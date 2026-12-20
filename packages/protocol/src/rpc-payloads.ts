@@ -925,6 +925,27 @@ export const hubSessionsResponseSchema = z.object({
 });
 export type HubSessionsResponse = z.output<typeof hubSessionsResponseSchema>;
 
+export const hubExportTicketsQuerySchema = z
+  .object({
+    nodeId: nodeIdSchema.optional(),
+    ticketGraphId: ticketGraphIdSchema.optional(),
+    from: isoTimestampSchema.optional(),
+    to: isoTimestampSchema.optional(),
+  })
+  .refine(
+    (query) =>
+      query.from === undefined ||
+      query.to === undefined ||
+      Date.parse(query.from) <= Date.parse(query.to),
+    {
+      message: "`from` timestamp must be earlier than or equal to `to`.",
+      path: ["from"],
+    },
+  );
+export type HubExportTicketsQuery = z.output<
+  typeof hubExportTicketsQuerySchema
+>;
+
 export const hubExportJsonlQuerySchema = z
   .object({
     nodeId: nodeIdSchema.optional(),

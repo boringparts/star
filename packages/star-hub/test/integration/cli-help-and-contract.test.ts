@@ -256,7 +256,10 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
           ["structured", "text"],
         );
         for (const ex of summaryDoc.examples) {
-          assert.equal(ex.argv[0], child.name);
+          assert.deepStrictEqual(
+            ex.argv.slice(0, expectedPath.length),
+            expectedPath,
+          );
           assert.notEqual(ex.argv[0], identity.commandName);
           assert.equal("shell" in ex, false);
         }
@@ -1592,6 +1595,51 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
         parseJsonUnknown(exportSummaryRun.stdout()),
       );
       assert.ok(exportSummary.examples.length >= 1);
+
+      const ticketsExportHelpRun = testRuntime({
+        args: ["tickets", "export", "--help"],
+      });
+      assert.equal(await runCli(ticketsExportHelpRun.runtime), 0);
+      const ticketsExportHelp = ticketsExportHelpRun.stdout();
+      assert.match(ticketsExportHelp, /\[--strict\] \(default: false\)/u);
+      assert.match(ticketsExportHelp, /archive\.jsonl/u);
+      assert.match(ticketsExportHelp, /transcript\.jsonl/u);
+      assert.match(ticketsExportHelp, /attachments/u);
+      assert.match(ticketsExportHelp, /EXPORT_DESTINATION_EXISTS/u);
+      assert.match(ticketsExportHelp, /EXPORT_INCOMPLETE/u);
+      assert.match(ticketsExportHelp, /observedAt/u);
+      assert.match(ticketsExportHelp, /recordsCount: 0/u);
+      assert.doesNotMatch(
+        ticketsExportHelp,
+        /\b(?:outbox|workerPool|config\.json|compressedBlobBytes)\b/iu,
+      );
+
+      const ticketsExportInputRun = testRuntime({
+        args: ["tickets", "export", "--schema=input"],
+      });
+      assert.equal(await runCli(ticketsExportInputRun.runtime), 0);
+      const ticketsExportInput = schemaInputDocSchema.parse(
+        parseJsonUnknown(ticketsExportInputRun.stdout()),
+      );
+      assert.equal(
+        ticketsExportInput.fields.find((f) => f.key === "strict")?.default,
+        false,
+      );
+      assert.ok(
+        ticketsExportInput.fields.find((f) => f.key === "graph") !== undefined,
+      );
+      assert.ok(
+        ticketsExportInput.fields.find((f) => f.key === "node") !== undefined,
+      );
+
+      const ticketsExportSummaryRun = testRuntime({
+        args: ["tickets", "export", "--schema"],
+      });
+      assert.equal(await runCli(ticketsExportSummaryRun.runtime), 0);
+      const ticketsExportSummary = schemaSummaryDocSchema.parse(
+        parseJsonUnknown(ticketsExportSummaryRun.stdout()),
+      );
+      assert.ok(ticketsExportSummary.examples.length >= 1);
 
       const workDir = mkdtempSync(
         path.join(tmpdir(), "star-hub-contract-exp-"),

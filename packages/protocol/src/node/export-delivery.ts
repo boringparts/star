@@ -15,8 +15,12 @@ import path from "node:path";
 import {
   isExportRecordGap,
   isExportRecordIncomplete,
+  isTicketExportRecordIncomplete,
   portableExportRecordSchema,
+  ticketExportRecordSchema,
+  type ArchiveExportOutput,
   type PortableExportRecord,
+  type TicketExportRecord,
 } from "../export.ts";
 import { isSafeRelativeExportPath } from "../transcript.ts";
 
@@ -712,12 +716,40 @@ export async function deliverSingleAttachmentToFile(
   }
 }
 
+const RESERVED_EXPORT_NAMES = [
+  "archive.jsonl",
+  "transcript.jsonl",
+  "attachments",
+] as const;
+
+function findExistingReservedExportNames(outDir: string): string[] {
+  const existingNames: string[] = [];
+  for (const name of RESERVED_EXPORT_NAMES) {
+    let stat: Stats | undefined;
+    try {
+      stat = lstatSafe(path.join(outDir, name));
+    } catch (error) {
+      throw new ExportDeliveryError(
+        "invalid_argument",
+        "INVALID_OUTPUT_PATH",
+        `Cannot inspect export destination '${outDir}': ${formatErrorDetail(error)}`,
+        error,
+      );
+    }
+    if (stat !== undefined) {
+      existingNames.push(name);
+    }
+  }
+  return existingNames;
+}
+
 /**
  * Validates that `outputDir` is a safe destination for an offline export
  * bundle, rejecting filesystem roots, symlinks along the ancestor chain or at
- * `outputDir`, non-directory targets, and existing `transcript.jsonl` or
- * `attachments` entries (`EXPORT_DESTINATION_EXISTS`, including empty items
- * or symlinks). Unrelated sibling files inside an existing directory are allowed.
+ * `outputDir`, non-directory targets, and existing `archive.jsonl`,
+ * `transcript.jsonl`, or `attachments` entries (`EXPORT_DESTINATION_EXISTS`,
+ * including empty items or symlinks). Unrelated sibling files inside an
+ * existing directory are allowed.
  */
 export function validateExportDirectoryDestination(
   outputDir: string,
@@ -821,29 +853,7 @@ export function validateExportDirectoryDestination(
       );
     }
 
-    const existingTranscript = path.join(outDir, "transcript.jsonl");
-    const existingAttachments = path.join(outDir, "attachments");
-    let transcriptStat: Stats | undefined;
-    let attStat: Stats | undefined;
-    try {
-      transcriptStat = lstatSafe(existingTranscript);
-      attStat = lstatSafe(existingAttachments);
-    } catch (error) {
-      throw new ExportDeliveryError(
-        "invalid_argument",
-        "INVALID_OUTPUT_PATH",
-        `Cannot inspect export destination '${outDir}': ${formatErrorDetail(error)}`,
-        error,
-      );
-    }
-
-    const existingNames: string[] = [];
-    if (transcriptStat !== undefined) {
-      existingNames.push("transcript.jsonl");
-    }
-    if (attStat !== undefined) {
-      existingNames.push("attachments");
-    }
+    const existingNames = findExistingReservedExportNames(outDir);
     if (existingNames.length > 0) {
       throw new ExportDeliveryError(
         "state_conflict",
@@ -882,10 +892,12 @@ function assertAttachmentMetadataConsistent(
  * Streams `records` as chunked UTF-8 NDJSON (`application/x-ndjson`) and closes
  * the underlying iterator cleanly on cancel.
  */
-export function createNdjsonExportStream(
-  records: Iterable<PortableExportRecord> | Iterator<PortableExportRecord>,
+export function createNdjsonExportStream<
+  TRecord = PortableExportRecord | TicketExportRecord,
+>(
+  records: Iterable<TRecord> | Iterator<TRecord>,
 ): ReadableStream<Uint8Array<ArrayBuffer>> {
-  const iterator: Iterator<PortableExportRecord> =
+  const iterator: Iterator<TRecord> =
     Symbol.iterator in records ? records[Symbol.iterator]() : records;
   const encoder = new TextEncoder();
   const linesPerChunk = 32;
@@ -1348,15 +1360,16 @@ export async function deliverExportBundleToDirectory(
         const stagedAttachments = path.join(stagingDir, "attachments");
         let movedAttachments = false;
 
+        const existingNames = findExistingReservedExportNames(outDir);
+        if (existingNames.length > 0) {
+          throw new ExportDeliveryError(
+            "state_conflict",
+            "EXPORT_DESTINATION_EXISTS",
+            `Export destination '${outDir}' already contains export artifacts (${existingNames.join(", ")}); choose a new directory or remove existing export files first.`,
+          );
+        }
         try {
           if (lstatSafe(stagedAttachments) !== undefined) {
-            if (lstatSafe(targetAttachments) !== undefined) {
-              throw new ExportDeliveryError(
-                "state_conflict",
-                "EXPORT_DESTINATION_EXISTS",
-                `Export destination '${outDir}' already contains export artifacts (attachments); choose a new directory or remove existing export files first.`,
-              );
-            }
             renameImpl(stagedAttachments, targetAttachments);
             movedAttachments = true;
           }
@@ -1405,6 +1418,361 @@ export async function deliverExportBundleToDirectory(
       externalReferencesCount,
       totalAttachmentBytes,
       attachmentPaths,
+    };
+  } catch (error) {
+    if (options.signal?.aborted || isAbortLikeError(error, options.signal)) {
+      throw new ExportDeliveryError(
+        "aborted",
+        "OPERATION_ABORTED",
+        "Export aborted by signal.",
+        options.signal?.reason ?? error,
+      );
+    }
+    throw error;
+  } finally {
+    await jsonlHandle?.close().catch(() => {});
+    if (!streamCompleted && !streamCancelled) {
+      await cancelStreamSafely(options.stream, streamReader);
+    }
+    if (
+      createdParents.length > 0 &&
+      outDir.length > 0 &&
+      lstatSafe(outDir) === undefined
+    ) {
+      cleanupEmptyCreatedDirs(createdParents);
+    }
+    if (stagingDir !== undefined && !stagingConsumed) {
+      try {
+        rmSync(stagingDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort staging cleanup.
+      }
+    }
+  }
+}
+
+export type DeliverTicketArchiveExportOptions = {
+  readonly stream: ReadableStream<Uint8Array>;
+  readonly outputDir: string;
+  readonly cwd?: string | undefined;
+  readonly strict?: boolean | undefined;
+  readonly signal?: AbortSignal | undefined;
+  /** Optional filesystem rename implementation for boundary fault-recovery tests. */
+  readonly renameSync?:
+    | ((oldPath: string, newPath: string) => void)
+    | undefined;
+};
+
+/**
+ * Incrementally streams v2 ticket export NDJSON (`ticket_graph_observation`
+ * and `ticket_change`) into a staging directory, verifying schema, identifier
+ * uniqueness, and optional `--strict` completeness before atomically committing
+ * `<outDir>/archive.jsonl`.
+ *
+ * Refuses destinations containing `archive.jsonl`, `transcript.jsonl`, or
+ * `attachments` (`EXPORT_DESTINATION_EXISTS`) on both pre-flight and pre-commit
+ * checks while preserving unrelated sibling files. Zero matching records write
+ * an empty 0-byte `archive.jsonl`.
+ */
+export async function deliverTicketArchiveExport(
+  options: DeliverTicketArchiveExportOptions,
+): Promise<ArchiveExportOutput> {
+  let streamReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  let streamCompleted = false;
+  let streamCancelled = false;
+  let stagingDir: string | undefined;
+  let stagingConsumed = false;
+  let createdParents: readonly string[] = [];
+  let jsonlHandle: Awaited<ReturnType<typeof open>> | undefined;
+  let outDir = "";
+  const renameImpl = options.renameSync ?? renameSync;
+
+  try {
+    if (options.signal?.aborted) {
+      throw new ExportDeliveryError(
+        "aborted",
+        "OPERATION_ABORTED",
+        "Export aborted by signal.",
+        options.signal.reason,
+      );
+    }
+
+    const initialValidation = validateExportDirectoryDestination(
+      options.outputDir,
+      options.cwd,
+    );
+    outDir = initialValidation.outDir;
+    const { outParentDir, existingAncestor } = initialValidation;
+
+    const stagingParent =
+      lstatSafe(outParentDir) !== undefined ? outParentDir : existingAncestor;
+
+    try {
+      stagingDir = mkdtempSync(path.join(stagingParent, ".star-export-"));
+      const realStagingParent = realpathSync(stagingParent);
+      const realStagingDir = realpathSync(stagingDir);
+      if (!realStagingDir.startsWith(`${realStagingParent}${path.sep}`)) {
+        throw new Error(
+          `Staging directory '${stagingDir}' resolved outside '${stagingParent}'.`,
+        );
+      }
+    } catch (error) {
+      throw new ExportDeliveryError(
+        "invalid_argument",
+        "EXPORT_FAILED",
+        `Failed to create staging directory for export: ${formatErrorDetail(error)}`,
+        error,
+      );
+    }
+
+    const stagedArchivePath = path.join(stagingDir, "archive.jsonl");
+    const finalArchivePath = path.join(outDir, "archive.jsonl");
+
+    const seenFactIds = new Set<string>();
+    const seenChangeIds = new Set<string>();
+    const recordCountsByType: Record<string, number> = {};
+    let recordsCount = 0;
+    let gapsCount = 0;
+    let complete = true;
+
+    jsonlHandle = await open(stagedArchivePath, "wx", 0o644);
+    streamReader = options.stream.getReader();
+    const decoder = new TextDecoder("utf8", { fatal: true });
+    let pendingLine = "";
+
+    const processLine = async (rawLine: string): Promise<void> => {
+      const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+      if (line.length === 0) {
+        throw new ExportDeliveryError(
+          "invalid_response",
+          "INVALID_EXPORT_JSON",
+          "Encountered unexpected empty line in NDJSON export stream.",
+        );
+      }
+
+      let parsedJson: unknown;
+      try {
+        parsedJson = JSON.parse(line);
+      } catch (error) {
+        throw new ExportDeliveryError(
+          "invalid_response",
+          "INVALID_EXPORT_JSON",
+          `Invalid JSON in NDJSON export stream: ${formatErrorDetail(error)}`,
+          error,
+        );
+      }
+
+      const parsedRecord = ticketExportRecordSchema.safeParse(parsedJson);
+      if (!parsedRecord.success) {
+        const issue = parsedRecord.error.issues[0];
+        const detail =
+          issue !== undefined
+            ? `${issue.path.join(".") || "record"}: ${issue.message}`
+            : "schema validation failed";
+        throw new ExportDeliveryError(
+          "invalid_response",
+          "INVALID_EXPORT_RECORD",
+          `Ticket export record failed schema validation (${detail}).`,
+          parsedRecord.error,
+        );
+      }
+      const record = parsedRecord.data;
+
+      if (record.recordType === "ticket_graph_observation") {
+        if (seenFactIds.has(record.factId)) {
+          throw new ExportDeliveryError(
+            "invalid_response",
+            "INVALID_EXPORT_RECORD",
+            `Duplicate ticket_graph_observation factId '${record.factId}' in export stream.`,
+          );
+        }
+        seenFactIds.add(record.factId);
+      } else {
+        if (seenChangeIds.has(record.changeId)) {
+          throw new ExportDeliveryError(
+            "invalid_response",
+            "INVALID_EXPORT_RECORD",
+            `Duplicate ticket_change changeId '${record.changeId}' in export stream.`,
+          );
+        }
+        seenChangeIds.add(record.changeId);
+      }
+
+      if (isTicketExportRecordIncomplete(record)) {
+        gapsCount += 1;
+        complete = false;
+        if (options.strict === true) {
+          const idLabel =
+            record.recordType === "ticket_graph_observation"
+              ? `factId=${record.factId}, completeness=${record.completeness}`
+              : `changeId=${record.changeId}, fileState=${record.fileState}, historyState=${record.historyState}`;
+          throw new ExportDeliveryError(
+            "state_conflict",
+            "EXPORT_INCOMPLETE",
+            `Strict export rejected incomplete ${record.recordType} record (${idLabel}).`,
+          );
+        }
+      }
+
+      await jsonlHandle!.write(`${line}\n`, undefined, "utf8");
+      recordsCount += 1;
+      recordCountsByType[record.recordType] =
+        (recordCountsByType[record.recordType] ?? 0) + 1;
+    };
+
+    try {
+      while (true) {
+        if (options.signal?.aborted) {
+          await streamReader.cancel().catch(() => {});
+          streamCancelled = true;
+          throw new ExportDeliveryError(
+            "aborted",
+            "OPERATION_ABORTED",
+            "Export aborted by signal.",
+            options.signal.reason,
+          );
+        }
+        let readResult: Awaited<ReturnType<typeof streamReader.read>>;
+        try {
+          readResult = await streamReader.read();
+        } catch (error) {
+          await streamReader.cancel().catch(() => {});
+          streamCancelled = true;
+          if (isAbortLikeError(error, options.signal)) {
+            throw new ExportDeliveryError(
+              "aborted",
+              "OPERATION_ABORTED",
+              "Export aborted by signal.",
+              options.signal?.reason ?? error,
+            );
+          }
+          throw new ExportDeliveryError(
+            "transport_failed",
+            "EXPORT_STREAM_FAILED",
+            `NDJSON export stream interrupted: ${formatErrorDetail(error)}`,
+            error,
+          );
+        }
+        if (readResult.done) {
+          streamCompleted = true;
+          if (options.signal?.aborted) {
+            throw new ExportDeliveryError(
+              "aborted",
+              "OPERATION_ABORTED",
+              "Export aborted by signal.",
+              options.signal.reason,
+            );
+          }
+          try {
+            pendingLine += decoder.decode(new Uint8Array(0), { stream: false });
+          } catch (error) {
+            throw new ExportDeliveryError(
+              "invalid_response",
+              "INVALID_EXPORT_JSON",
+              `Export stream contained invalid UTF-8 bytes: ${formatErrorDetail(error)}`,
+              error,
+            );
+          }
+          break;
+        }
+        if (readResult.value !== undefined && readResult.value.byteLength > 0) {
+          try {
+            pendingLine += decoder.decode(readResult.value, { stream: true });
+          } catch (error) {
+            throw new ExportDeliveryError(
+              "invalid_response",
+              "INVALID_EXPORT_JSON",
+              `Export stream contained invalid UTF-8 bytes: ${formatErrorDetail(error)}`,
+              error,
+            );
+          }
+          let newlineIdx = pendingLine.indexOf("\n");
+          while (newlineIdx >= 0) {
+            const line = pendingLine.slice(0, newlineIdx);
+            pendingLine = pendingLine.slice(newlineIdx + 1);
+            await processLine(line);
+            newlineIdx = pendingLine.indexOf("\n");
+          }
+        }
+      }
+    } finally {
+      if (!streamCompleted && !streamCancelled) {
+        await streamReader.cancel().catch(() => {});
+        streamCancelled = true;
+      }
+      try {
+        streamReader.releaseLock();
+      } catch {
+        // Reader lock already released.
+      }
+      streamReader = undefined;
+    }
+
+    if (pendingLine.length > 0) {
+      throw new ExportDeliveryError(
+        "invalid_response",
+        "EXPORT_STREAM_TRUNCATED",
+        "JSONL export stream ended mid-record without a newline terminator.",
+      );
+    }
+
+    await jsonlHandle.close();
+    jsonlHandle = undefined;
+
+    if (options.signal?.aborted) {
+      throw new ExportDeliveryError(
+        "aborted",
+        "OPERATION_ABORTED",
+        "Export aborted by signal.",
+        options.signal.reason,
+      );
+    }
+
+    // Re-verify destination path safety and all three reserved names right before commit.
+    validateExportDirectoryDestination(outDir, options.cwd);
+
+    try {
+      createdParents = ensureMissingParentDirs(outParentDir);
+      const existingDestStat = lstatSafe(outDir);
+
+      if (existingDestStat === undefined) {
+        renameImpl(stagingDir, outDir);
+        stagingConsumed = true;
+      } else {
+        const existingNames = findExistingReservedExportNames(outDir);
+        if (existingNames.length > 0) {
+          throw new ExportDeliveryError(
+            "state_conflict",
+            "EXPORT_DESTINATION_EXISTS",
+            `Export destination '${outDir}' already contains export artifacts (${existingNames.join(", ")}); choose a new directory or remove existing export files first.`,
+          );
+        }
+        renameImpl(stagedArchivePath, finalArchivePath);
+      }
+    } catch (error) {
+      if (error instanceof ExportDeliveryError) {
+        throw error;
+      }
+      throw new ExportDeliveryError(
+        "invalid_argument",
+        "WRITE_FAILED",
+        `Failed to commit export bundle to '${outDir}': ${formatErrorDetail(error)}`,
+        error,
+      );
+    }
+
+    return {
+      outDir,
+      archivePath: finalArchivePath,
+      exportKind: "ticket_window",
+      recordsCount,
+      recordCountsByType,
+      gapsCount,
+      complete,
+      inlineAttachmentsDownloaded: 0,
+      externalReferencesCount: 0,
+      totalAttachmentBytes: 0,
+      attachmentPaths: [],
     };
   } catch (error) {
     if (options.signal?.aborted || isAbortLikeError(error, options.signal)) {

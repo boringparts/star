@@ -1,6 +1,7 @@
 import {
   hubDiagnosticsSchema,
   hubExportJsonlQuerySchema,
+  hubExportTicketsQuerySchema,
   hubGraphTicketsPageResponseSchema,
   hubMilestonesListResponseSchema,
   hubModelsResponseSchema,
@@ -26,6 +27,7 @@ import {
   transcriptRecordSchema,
   turnsPageResponseSchema,
   type AgentSessionSummaryStatus,
+  type ArchiveExportOutput,
   type HubDiagnostics,
   type HubGraphTicketsPageResponse,
   type HubMilestonesListResponse,
@@ -55,6 +57,7 @@ import {
 import {
   deliverExportBundleToDirectory,
   deliverSingleAttachmentToFile,
+  deliverTicketArchiveExport,
   ExportDeliveryError,
   validateAttachmentOutputPath,
   validateExportDirectoryDestination,
@@ -1677,4 +1680,138 @@ export async function executeTicketsObservationDetailCommand(
       });
     },
   );
+}
+
+/**
+ * Incrementally streams `GET /api/v2/export/tickets` to `<out>/archive.jsonl`,
+ * verifying protocol v2 headers, schema, uniqueness, destination reserved names
+ * (`archive.jsonl`, `transcript.jsonl`, `attachments`), and optional `--strict`
+ * completeness without mixing in execution records.
+ */
+export async function executeTicketsExportCommand(
+  deps: HubCliDependencies,
+  input: ConnectionInput & {
+    readonly out: string;
+    readonly node?: string | undefined;
+    readonly graph?: string | undefined;
+    readonly from?: string | undefined;
+    readonly to?: string | undefined;
+    readonly strict?: boolean | undefined;
+  },
+): Promise<HubQueryResult<ArchiveExportOutput>> {
+  const parsedQuery = hubExportTicketsQuerySchema.safeParse({
+    ...(input.node !== undefined ? { nodeId: input.node } : {}),
+    ...(input.graph !== undefined ? { ticketGraphId: input.graph } : {}),
+    ...(input.from !== undefined ? { from: input.from } : {}),
+    ...(input.to !== undefined ? { to: input.to } : {}),
+  });
+  if (!parsedQuery.success) {
+    const issueMsg = formatHubValidationIssues(parsedQuery.error.issues);
+    return {
+      kind: "failure",
+      code: "BAD_REQUEST",
+      message: issueMsg || "Invalid ticket export query parameters.",
+    };
+  }
+
+  const conn = resolveHubConnection({
+    hubUrl: input.hubUrl,
+    token: input.token,
+    env: deps.env,
+  });
+  if (!conn.ok) {
+    return conn.failure;
+  }
+
+  try {
+    validateExportDirectoryDestination(input.out, deps.cwd);
+  } catch (error) {
+    return mapExportDeliveryFailure(error, conn.baseUrl, deps.signal);
+  }
+
+  let exportResponse: Awaited<
+    ReturnType<HubClient["api"]["v2"]["export"]["tickets"]["$get"]>
+  >;
+  try {
+    exportResponse = await conn.client.api.v2.export.tickets.$get(
+      {
+        query: parsedQuery.data,
+      },
+      requestInit(conn.headers, deps.signal),
+    );
+  } catch (error) {
+    return redactHubFailure(
+      mapHubRequestException(error, conn.baseUrl, deps.signal),
+      conn.headers,
+    );
+  }
+
+  const protocolFailure = await checkHubProtocolResponse(
+    exportResponse,
+    conn.baseUrl,
+  );
+  if (protocolFailure !== undefined) {
+    return redactHubFailure(protocolFailure, conn.headers);
+  }
+  if (exportResponse.status !== 200) {
+    return redactHubFailure(
+      await readHubHttpFailure(exportResponse, conn.baseUrl, deps.signal),
+      conn.headers,
+    );
+  }
+  if (deps.signal?.aborted) {
+    await exportResponse.body?.cancel().catch(() => {});
+    return redactHubFailure(createAbortedFailure(conn.baseUrl), conn.headers);
+  }
+  const mediaType = exportResponse.headers
+    .get("content-type")
+    ?.split(";")[0]
+    ?.trim()
+    .toLowerCase();
+  if (
+    mediaType !== "application/x-ndjson" &&
+    mediaType !== "application/ndjson" &&
+    mediaType !== "application/jsonl"
+  ) {
+    await exportResponse.body?.cancel().catch(() => {});
+    const contentTypeDetail =
+      mediaType !== undefined && mediaType.length > 0
+        ? `unexpected Content-Type '${mediaType}'`
+        : "missing Content-Type";
+    return redactHubFailure(
+      {
+        kind: "failure",
+        code: "INVALID_RESPONSE",
+        statusCode: 200,
+        message: `Hub at '${conn.baseUrl}' returned ${contentTypeDetail} for NDJSON ticket export.`,
+      },
+      conn.headers,
+    );
+  }
+  if (exportResponse.body === null) {
+    return {
+      kind: "failure",
+      code: "EXPORT_FAILED",
+      message: "Hub ticket export endpoint returned an empty response body.",
+    };
+  }
+
+  try {
+    const delivered = await deliverTicketArchiveExport({
+      stream: exportResponse.body,
+      outputDir: input.out,
+      cwd: deps.cwd,
+      ...(input.strict !== undefined ? { strict: input.strict } : {}),
+      ...(deps.signal !== undefined ? { signal: deps.signal } : {}),
+    });
+    return {
+      kind: "ok",
+      data: delivered,
+    };
+  } catch (error) {
+    return redactHubFailure(
+      mapExportDeliveryFailure(error, conn.baseUrl, deps.signal),
+      conn.headers,
+    );
+  }
 }

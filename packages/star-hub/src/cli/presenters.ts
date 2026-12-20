@@ -1,6 +1,7 @@
 import { text } from "@boringparts/cli-contract";
 import {
   transcriptRecordSchema,
+  type ArchiveExportOutput,
   type HarnessHealth,
   type HubDiagnostics,
   type HubGraphTicketsPageResponse,
@@ -384,7 +385,7 @@ const HUB_FAILURE_NEXT_STEPS: Readonly<Record<string, string>> = {
   CONFLICT:
     "Verify target IDs and scope with 'star-hub sessions', 'star-hub turns <sessionId>', or 'star-hub tools <id>'.",
   EXPORT_DESTINATION_EXISTS:
-    "Choose a new '--out' directory or remove existing 'transcript.jsonl' and 'attachments' first.",
+    "Choose a new '--out' directory or remove existing 'archive.jsonl', 'transcript.jsonl', and 'attachments' first.",
   EXPORT_INCOMPLETE:
     "Inspect gaps via 'star-hub session <sessionId>' and 'star-hub transcript <sessionId>', or re-run without '--strict'.",
   UNPROCESSABLE_ENTITY:
@@ -1268,5 +1269,19 @@ export function presentTicketsObservationDetailText(
       }
     }
   }
+  return text.lines(lines);
+}
+
+/** Formats a summary of a completed `star-hub tickets export` run. */
+export function presentTicketsExportText(payload: ArchiveExportOutput) {
+  const counts = Object.entries(payload.recordCountsByType)
+    .toSorted(([left], [right]) => left.localeCompare(right))
+    .map(([recordType, count]) => `${recordType}=${String(count)}`)
+    .join(", ");
+  const lines: [string, ...string[]] = [
+    `Ticket export completed: outDir=${toSingleSafeLine(payload.outDir, ".")}`,
+    `Archive: ${toSingleSafeLine(payload.archivePath, "archive.jsonl")} records=${String(payload.recordsCount)} gaps=${String(payload.gapsCount)} complete=${String(payload.complete)}`,
+    ...(counts.length > 0 ? [`RecordCounts: ${counts}`] : []),
+  ];
   return text.lines(lines);
 }

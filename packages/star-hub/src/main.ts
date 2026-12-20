@@ -31,6 +31,7 @@ import {
   executeSessionCommand,
   executeSessionHistoryCommand,
   executeSessionsCommand,
+  executeTicketsExportCommand,
   executeTicketsGraphsCommand,
   executeTicketsHistoryCommand,
   executeTicketsListCommand,
@@ -60,6 +61,7 @@ import {
   presentSessionDetailText,
   presentSessionHistoryText,
   presentSessionsText,
+  presentTicketsExportText,
   presentTicketsGraphsText,
   presentTicketsHistoryText,
   presentTicketsListText,
@@ -102,6 +104,8 @@ import {
   sessionHistoryOutputSchema,
   sessionsInputSchema,
   sessionsOutputSchema,
+  ticketsExportInputSchema,
+  ticketsExportOutputSchema,
   ticketsGraphsInputSchema,
   ticketsGraphsOutputSchema,
   ticketsHistoryInputSchema,
@@ -2446,6 +2450,124 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
                   notFound: formatFailureLine,
                   requestFailed: formatFailureLine,
                 },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("ticketsExport")({
+        kind: "command",
+        parent: "tickets",
+        name: "export",
+        description:
+          "Stream filtered ticket_graph_observation and ticket_change records to an offline archive.jsonl directory.",
+        helpSupplement: text.lines([
+          "Time filters --from and --to require an explicit timezone offset (Z or +-HH:MM), require from <= to, and match each observation's original observedAt (inclusive closed range) rather than Hub receivedAt.",
+          "Writes <out>/archive.jsonl without mixing in execution records (sessions, turns, transcripts, tools, or ledger). Stages output before committing and refuses with EXPORT_DESTINATION_EXISTS if archive.jsonl, transcript.jsonl, or attachments already exists under --out (preserving unrelated sibling files and rejecting symlinks in --out or its ancestors).",
+          "Matching zero records into a non-conflicting directory succeeds with exit 0 (recordsCount: 0, 0-byte archive.jsonl). --strict rejects incomplete_gap observations, non-empty gaps, or failed file/history states with EXPORT_INCOMPLETE before committing to --out.",
+        ]),
+        examples: [
+          {
+            input: {
+              node: "node-a",
+              graph: "tg_1234567890abcdef12345678",
+              from: "2026-12-20T00:00:00Z",
+              to: "2026-12-20T23:59:59+00:00",
+              strict: true,
+              out: "./ticket-export",
+            },
+          },
+          {
+            input: {
+              node: "node-a",
+              out: "./ticket-export",
+            },
+            outputMode: "text",
+          },
+        ],
+        fields: {
+          out: {
+            kind: "valueOption",
+            longOption: "--out",
+            placeholder: "dir",
+            description:
+              "Output directory where archive.jsonl is written (refuses existing archive.jsonl, transcript.jsonl, or attachments without overwriting; keeps unrelated sibling files; rejects symlinks).",
+          },
+          node: {
+            kind: "valueOption",
+            longOption: "--node",
+            placeholder: "id",
+            description:
+              "Filter exported ticket observations by exact node ID.",
+          },
+          graph: {
+            kind: "valueOption",
+            longOption: "--graph",
+            placeholder: "ticketGraphId",
+            description:
+              "Filter exported ticket observations by exact ticketGraphId.",
+          },
+          from: {
+            kind: "valueOption",
+            longOption: "--from",
+            placeholder: "iso",
+            description:
+              "Inclusive start ISO-8601 timestamp with explicit offset (Z or +-HH:MM), matched on original observedAt.",
+          },
+          to: {
+            kind: "valueOption",
+            longOption: "--to",
+            placeholder: "iso",
+            description:
+              "Inclusive end ISO-8601 timestamp with explicit offset (Z or +-HH:MM), matched on original observedAt (requires from <= to).",
+          },
+          strict: {
+            kind: "flag",
+            longOption: "--strict",
+            description:
+              "Fail (EXPORT_INCOMPLETE) if any exported ticket record has completeness=incomplete_gap, non-empty gaps, or failed file/history state.",
+          },
+          ...connectionFields,
+        },
+        input: ticketsExportInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                exported: {
+                  description:
+                    "Verified offline ticket archive export summary (recordsCount may be 0 when no observations match)",
+                  exitCode: 0,
+                  schema: ticketsExportOutputSchema,
+                },
+              },
+            },
+            failures: { requestFailed: requestFailedDef },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTicketsExportCommand(
+                dependencies,
+                input,
+              );
+              return res.kind === "ok"
+                ? outcome.data.exported({
+                    ...res.data,
+                    attachmentPaths: [...res.data.attachmentPaths],
+                  })
+                : mapHubFailure(res, outcome);
+            },
+          });
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: { exported: presentTicketsExportText },
+                failures: { requestFailed: formatFailureLine },
               }),
             },
           };

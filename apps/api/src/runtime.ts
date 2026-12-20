@@ -5,6 +5,7 @@ import {
   HUB_ARCHIVE_PROTOCOL_HEADER,
   HUB_ARCHIVE_PROTOCOL_VERSION,
   hubExportJsonlQuerySchema,
+  hubExportTicketsQuerySchema,
   hubGraphTicketsQuerySchema,
   hubIngestBatchRequestSchema,
   hubMilestonesQuerySchema,
@@ -210,6 +211,21 @@ export function createHubApp(options: HubAppOptions) {
       (context) => {
         const query = context.req.valid("query");
         return jsonWithCursorGuard(context, () => storage.listSessions(query));
+      },
+    )
+    .get(
+      "/api/v2/export/tickets",
+      requireReadAuth,
+      zValidator("query", hubExportTicketsQuerySchema),
+      (context) => {
+        const query = context.req.valid("query");
+        const stream = createNdjsonExportStream(
+          storage.iterateTicketExportRecords(query),
+        );
+        return context.body(stream, 200, {
+          "content-type": "application/x-ndjson; charset=utf-8",
+          "cache-control": "no-store",
+        });
       },
     )
     .get(

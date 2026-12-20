@@ -383,6 +383,7 @@ void test(
         "attachment",
         "diagnostics",
         "export",
+        "tickets",
       ]) {
         assert.ok(
           helpRes.stdout.includes(cmd),
@@ -492,6 +493,15 @@ void test(
             c !== null &&
             "command" in c &&
             c.command === "export",
+        ),
+      );
+      assert.ok(
+        schemaDoc.children.some(
+          (c) =>
+            typeof c === "object" &&
+            c !== null &&
+            "command" in c &&
+            c.command === "tickets",
         ),
       );
 
@@ -667,6 +677,29 @@ void test(
         .parse(packedExportSummaryRaw);
       assert.ok(packedExportSummary.examples.length >= 1);
 
+      const packedTicketsExportHelp = runExec(
+        packedBin,
+        ["tickets", "export", "--help"],
+        consumerDir,
+      );
+      assert.match(packedTicketsExportHelp, /--out <dir>/u);
+      assert.match(packedTicketsExportHelp, /--graph <ticketGraphId>/u);
+      assert.match(packedTicketsExportHelp, /\[--strict\] \(default: false\)/u);
+      assert.match(packedTicketsExportHelp, /archive\.jsonl/u);
+
+      const packedTicketsExportSchemaRaw: unknown = JSON.parse(
+        runExec(packedBin, ["tickets", "export", "--schema"], consumerDir),
+      );
+      const packedTicketsExportSchema = z
+        .object({
+          schemaVersion: z.literal("7"),
+          command: z.literal("ticketsExport"),
+          name: z.literal("export"),
+          examples: z.array(z.unknown()),
+        })
+        .parse(packedTicketsExportSchemaRaw);
+      assert.ok(packedTicketsExportSchema.examples.length >= 1);
+
       // Artifact-level X-Star-Archive-Protocol v2 guard: reject legacy/headerless responses without writing files,
       // and distinguish valid v2 404 (NOT_FOUND) across different component versions.
       let compatMode:
@@ -684,6 +717,17 @@ void test(
           return;
         }
         if (compatMode === "v1_export" && reqPath === "/api/v2/export/jsonl") {
+          res.writeHead(200, {
+            "content-type": "application/x-ndjson",
+            "x-star-archive-protocol": "1",
+          });
+          res.end('{"shouldNot":"write"}\n');
+          return;
+        }
+        if (
+          compatMode === "v1_export" &&
+          reqPath === "/api/v2/export/tickets"
+        ) {
           res.writeHead(200, {
             "content-type": "application/x-ndjson",
             "x-star-archive-protocol": "1",
@@ -780,6 +824,27 @@ void test(
           "PROTOCOL_INCOMPATIBLE",
         );
 
+        const untouchedV1TicketsExportDir = path.join(
+          consumerDir,
+          "never-v1-tickets-export",
+        );
+        const v1TicketsExportRun = await runPackedAsync([
+          "tickets",
+          "export",
+          "--out",
+          untouchedV1TicketsExportDir,
+        ]);
+        assert.equal(v1TicketsExportRun.status, 1);
+        assert.equal(existsSync(untouchedV1TicketsExportDir), false);
+        assert.equal(
+          (
+            JSON.parse(v1TicketsExportRun.stderr) as {
+              readonly data: { readonly code: string };
+            }
+          ).data.code,
+          "PROTOCOL_INCOMPATIBLE",
+        );
+
         compatMode = "v1_attachment";
         const existingAttFile = path.join(consumerDir, "existing-v1-att.bin");
         writeFileSync(existingAttFile, "preserve-me", "utf8");
@@ -840,6 +905,7 @@ void test(
           ["turn-history", "trn_1"],
           ["tool-history", "ses_1", "call_1"],
           ["export", "--out", untouchedExportDir],
+          ["tickets", "export", "--out", untouchedExportDir],
         ]) {
           const managedRes = spawnSync(packedBin, args, {
             cwd: consumerDir,

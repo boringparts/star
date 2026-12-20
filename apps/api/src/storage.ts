@@ -84,6 +84,7 @@ import {
   type HubDiagnostics,
   type HubExportJsonlQuery,
   type HubExportRecord,
+  type HubExportTicketsQuery,
   type HubGraphTicketHead,
   type HubGraphTicketsPageResponse,
   type HubGraphTicketsQuery,
@@ -133,6 +134,7 @@ import {
   type PaginationQuery,
   type QuotaSnapshot,
   type RawCatalog,
+  type TicketExportRecord,
   type TicketGraphObservationFactPayload,
   type ToolCall,
   type ToolCallDetailResponse,
@@ -7685,5 +7687,177 @@ export class HubStorage {
       ...(origin !== undefined ? { ticketChangeOrigin: origin } : {}),
       items,
     };
+  }
+
+  /**
+   * Streams v2 `ticket_graph_observation` and `ticket_change` export records
+   * strictly from `hub_ticket_observations` and `hub_ticket_items` (plus
+   * decompressed UTF-8 Markdown from `hub_blobs`), ordered ascending by
+   * original `(observed_at_ms, fact_id)` within the closed `[from, to]` window.
+   */
+  *iterateTicketExportRecords(
+    query: HubExportTicketsQuery = {},
+  ): Generator<TicketExportRecord, void, void> {
+    const where: string[] = [];
+    const params: SQLInputValue[] = [];
+    if (query.nodeId !== undefined) {
+      where.push("node_id = ?");
+      params.push(query.nodeId);
+    }
+    if (query.ticketGraphId !== undefined) {
+      where.push("ticket_graph_id = ?");
+      params.push(query.ticketGraphId);
+    }
+    if (query.from !== undefined) {
+      where.push("observed_at_ms >= ?");
+      params.push(toEpochMs(query.from));
+    }
+    if (query.to !== undefined) {
+      where.push("observed_at_ms <= ?");
+      params.push(toEpochMs(query.to));
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+    const obsRows = this.#db
+      .prepare(
+        `SELECT *
+         FROM hub_ticket_observations
+         ${whereSql}
+         ORDER BY observed_at_ms ASC, fact_id ASC`,
+      )
+      .all(...params)
+      .map(asPlainRow);
+
+    const itemStmt = this.#db.prepare(
+      `SELECT *
+       FROM hub_ticket_items
+       WHERE observation_fact_id = ?
+       ORDER BY seq ASC`,
+    );
+
+    const seenFactIds = new Set<string>();
+    const seenChangeIds = new Set<string>();
+
+    for (const row of obsRows) {
+      const factId = reqStr(row, "fact_id");
+      if (seenFactIds.has(factId)) {
+        continue;
+      }
+      seenFactIds.add(factId);
+
+      const nodeId = reqStr(row, "node_id");
+      const ticketGraphId = reqStr(row, "ticket_graph_id");
+      const observedAt = reqStr(row, "observed_at");
+      const operation = ticketObservationOperationSchema.parse(
+        reqStr(row, "operation"),
+      );
+      const replica = {
+        copyRoot: reqStr(row, "copy_root"),
+        configPath: reqStr(row, "config_path"),
+      };
+      const graphConfig = parseJsonWithSchema(
+        optStr(row, "graph_config_json"),
+        ticketObservationGraphConfigSchema,
+      );
+      const previousTicketGraphId = optStr(row, "previous_ticket_graph_id");
+      const manifestTicketIds = parseJsonWithSchema(
+        optStr(row, "manifest_ticket_ids_json"),
+        stringArraySchema,
+      );
+      const gaps = parseJsonWithSchema(
+        optStr(row, "gaps_json"),
+        z.array(archivedTicketGapSchema),
+      );
+      const origin = this.#projectTicketOrigin(row);
+      const completeness = archivedTicketObservationCompletenessSchema.parse(
+        reqStr(row, "completeness"),
+      );
+
+      yield {
+        schemaVersion: 2,
+        recordType: "ticket_graph_observation",
+        factId,
+        observationId: reqStr(row, "observation_id") as `obs_${string}`,
+        nodeId,
+        ticketGraphId: ticketGraphId as `tg_${string}`,
+        observedAt,
+        contentSha256: reqStr(row, "content_sha256"),
+        operation,
+        replica,
+        ...(graphConfig !== undefined ? { graphConfig } : {}),
+        ...(previousTicketGraphId !== undefined
+          ? { previousTicketGraphId: previousTicketGraphId as `tg_${string}` }
+          : {}),
+        completeness,
+        ...(completeness === "complete_manifest" &&
+        manifestTicketIds !== undefined
+          ? { manifestTicketIds }
+          : {}),
+        ...(gaps !== undefined ? { gaps } : {}),
+        ...(origin !== undefined ? { ticketChangeOrigin: origin } : {}),
+      };
+
+      const itemRows = itemStmt.all(factId).map(asPlainRow);
+      for (const itemRow of itemRows) {
+        const changeId = reqStr(itemRow, "change_id");
+        if (seenChangeIds.has(changeId)) {
+          continue;
+        }
+        seenChangeIds.add(changeId);
+
+        const ref = optStr(itemRow, "ref");
+        const filePath = optStr(itemRow, "file_path");
+        const statusBefore = optStr(itemRow, "status_before");
+        const statusAfter = optStr(itemRow, "status_after");
+        const blockedByBefore = parseJsonWithSchema(
+          optStr(itemRow, "blocked_by_before_json"),
+          stringArraySchema,
+        );
+        const blockedByAfter = parseJsonWithSchema(
+          optStr(itemRow, "blocked_by_after_json"),
+          stringArraySchema,
+        );
+        const contentBlobHash = optStr(itemRow, "content_blob_hash");
+        const markdownText =
+          contentBlobHash !== undefined
+            ? this.#readBlobText(contentBlobHash)
+            : undefined;
+        const error = parseJsonWithSchema(
+          optStr(itemRow, "error_json"),
+          archivedTicketErrorSchema,
+        );
+        const itemOrigin = this.#projectTicketOrigin(itemRow);
+
+        yield {
+          schemaVersion: 2,
+          recordType: "ticket_change",
+          changeId,
+          observationFactId: factId,
+          nodeId,
+          ticketGraphId: ticketGraphId as `tg_${string}`,
+          ticketId: reqStr(itemRow, "ticket_id"),
+          seq: reqNum(itemRow, "seq"),
+          ...(ref !== undefined ? { ref } : {}),
+          observedAt: reqStr(itemRow, "observed_at"),
+          replica,
+          operation,
+          ...(filePath !== undefined ? { filePath } : {}),
+          fileState: archivedTicketFileStateSchema.parse(
+            reqStr(itemRow, "file_state"),
+          ),
+          historyState: ticketHistoryStateSchema.parse(
+            reqStr(itemRow, "history_state"),
+          ),
+          ...(statusBefore !== undefined ? { statusBefore } : {}),
+          ...(statusAfter !== undefined ? { statusAfter } : {}),
+          ...(blockedByBefore !== undefined ? { blockedByBefore } : {}),
+          ...(blockedByAfter !== undefined ? { blockedByAfter } : {}),
+          ...(markdownText !== undefined ? { markdownText } : {}),
+          ...(error !== undefined ? { error } : {}),
+          ...(itemOrigin !== undefined
+            ? { ticketChangeOrigin: itemOrigin }
+            : {}),
+        };
+      }
+    }
   }
 }
