@@ -253,7 +253,7 @@ void describe("Hub API usage ledger pagination routes", () => {
         tokens: { inputTokens: 99 },
       };
 
-      const ingestRes = await hub.app.request("/api/v1/ingest/batch", {
+      const ingestRes = await hub.app.request("/api/v2/ingest/batch", {
         method: "POST",
         headers: {
           ...authHeaders(INGEST_TOKEN),
@@ -289,18 +289,18 @@ void describe("Hub API usage ledger pagination routes", () => {
 
       // 1. Auth isolation checks.
       const unauthRes = await hub.app.request(
-        "/api/v1/sessions/ses_ldg_1/ledger",
+        "/api/v2/sessions/ses_ldg_1/ledger",
       );
       assert.equal(unauthRes.status, 401);
       const ingestTokenRes = await hub.app.request(
-        "/api/v1/sessions/ses_ldg_1/ledger",
+        "/api/v2/sessions/ses_ldg_1/ledger",
         { headers: authHeaders(INGEST_TOKEN) },
       );
       assert.equal(ingestTokenRes.status, 403);
 
       // 2. Default limit=50 session pagination (page 1 -> 50 items + snapPage1 deduplicated, page 2 -> 5 items + snapPage2).
       const sesP1Res = await hub.app.request(
-        "/api/v1/sessions/ses_ldg_1/ledger",
+        "/api/v2/sessions/ses_ldg_1/ledger",
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(sesP1Res.status, 200);
@@ -322,7 +322,7 @@ void describe("Hub API usage ledger pagination routes", () => {
       assert.ok(sesP1.nextCursor !== undefined);
 
       const sesP2Res = await hub.app.request(
-        `/api/v1/sessions/ses_ldg_1/ledger?cursor=${encodeURIComponent(sesP1.nextCursor)}`,
+        `/api/v2/sessions/ses_ldg_1/ledger?cursor=${encodeURIComponent(sesP1.nextCursor)}`,
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(sesP2Res.status, 200);
@@ -341,7 +341,7 @@ void describe("Hub API usage ledger pagination routes", () => {
 
       // 3. Turn-scoped pagination (>50 in trn_ldg_1, 0 in trn_ldg_empty, custom limit in trn_ldg_3).
       const turnP1Res = await hub.app.request(
-        "/api/v1/turns/trn_ldg_1/ledger",
+        "/api/v2/turns/trn_ldg_1/ledger",
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(turnP1Res.status, 200);
@@ -352,7 +352,7 @@ void describe("Hub API usage ledger pagination routes", () => {
       assert.ok(turnP1.nextCursor !== undefined);
 
       const turnP2Res = await hub.app.request(
-        `/api/v1/turns/trn_ldg_1/ledger?cursor=${encodeURIComponent(turnP1.nextCursor)}`,
+        `/api/v2/turns/trn_ldg_1/ledger?cursor=${encodeURIComponent(turnP1.nextCursor)}`,
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(turnP2Res.status, 200);
@@ -365,7 +365,7 @@ void describe("Hub API usage ledger pagination routes", () => {
       assert.equal(turnP2.nextCursor, undefined);
 
       const emptyTurnRes = await hub.app.request(
-        "/api/v1/turns/trn_ldg_empty/ledger",
+        "/api/v2/turns/trn_ldg_empty/ledger",
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(emptyTurnRes.status, 200);
@@ -379,7 +379,7 @@ void describe("Hub API usage ledger pagination routes", () => {
       assert.equal(emptyTurn.nextCursor, undefined);
 
       const customTurnRes = await hub.app.request(
-        "/api/v1/turns/trn_ldg_3/ledger?limit=2",
+        "/api/v2/turns/trn_ldg_3/ledger?limit=2",
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(customTurnRes.status, 200);
@@ -398,7 +398,7 @@ void describe("Hub API usage ledger pagination routes", () => {
 
       // 4. Existence check runs before cursor check (404 over 400).
       const missingSesRes = await hub.app.request(
-        "/api/v1/sessions/ses_unknown/ledger?cursor=bad_cursor",
+        "/api/v2/sessions/ses_unknown/ledger?cursor=bad_cursor",
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(missingSesRes.status, 404);
@@ -408,7 +408,7 @@ void describe("Hub API usage ledger pagination routes", () => {
       );
 
       const missingTurnRes = await hub.app.request(
-        "/api/v1/turns/trn_unknown/ledger?cursor=bad_cursor",
+        "/api/v2/turns/trn_unknown/ledger?cursor=bad_cursor",
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(missingTurnRes.status, 404);
@@ -431,15 +431,15 @@ void describe("Hub API usage ledger pagination routes", () => {
       ).toString("base64url");
 
       for (const pathWithQuery of [
-        `/api/v1/sessions/ses_ldg_1/ledger?cursor=not-valid-json`,
-        `/api/v1/sessions/ses_ldg_1/ledger?cursor=${encodeURIComponent(nonCanonicalCursor)}`,
-        `/api/v1/sessions/ses_ldg_1/ledger?cursor=${encodeURIComponent(wrongKindCursor)}`,
-        `/api/v1/sessions/ses_ldg_other/ledger?cursor=${encodeURIComponent(sesP1.nextCursor)}`,
-        `/api/v1/turns/trn_ldg_1/ledger?cursor=${encodeURIComponent(sesP1.nextCursor)}`,
-        `/api/v1/turns/trn_ldg_3/ledger?cursor=${encodeURIComponent(turnP1.nextCursor)}`,
-        `/api/v1/sessions/ses_ldg_1/ledger?cursor=${encodeURIComponent(turnP1.nextCursor)}`,
-        `/api/v1/sessions/ses_ldg_1/ledger?limit=0`,
-        `/api/v1/sessions/ses_ldg_1/ledger?limit=1001`,
+        `/api/v2/sessions/ses_ldg_1/ledger?cursor=not-valid-json`,
+        `/api/v2/sessions/ses_ldg_1/ledger?cursor=${encodeURIComponent(nonCanonicalCursor)}`,
+        `/api/v2/sessions/ses_ldg_1/ledger?cursor=${encodeURIComponent(wrongKindCursor)}`,
+        `/api/v2/sessions/ses_ldg_other/ledger?cursor=${encodeURIComponent(sesP1.nextCursor)}`,
+        `/api/v2/turns/trn_ldg_1/ledger?cursor=${encodeURIComponent(sesP1.nextCursor)}`,
+        `/api/v2/turns/trn_ldg_3/ledger?cursor=${encodeURIComponent(turnP1.nextCursor)}`,
+        `/api/v2/sessions/ses_ldg_1/ledger?cursor=${encodeURIComponent(turnP1.nextCursor)}`,
+        `/api/v2/sessions/ses_ldg_1/ledger?limit=0`,
+        `/api/v2/sessions/ses_ldg_1/ledger?limit=1001`,
       ]) {
         const badRes = await hub.app.request(pathWithQuery, {
           headers: authHeaders(READ_TOKEN),

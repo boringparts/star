@@ -472,6 +472,14 @@ function buildWorkspaceStatusLines(
   if (ws.baseCommit !== undefined) {
     lines.push(`BaseCommit: ${ws.baseCommit}`);
   }
+  if (ws.creatorSessionId !== undefined) {
+    lines.push(`CreatorSession: ${ws.creatorSessionId}`);
+  }
+  if (ws.activeUserSessionIds !== undefined) {
+    lines.push(
+      `ActiveUsers: ${ws.activeUserSessionIds.length > 0 ? ws.activeUserSessionIds.join(",") : "(none)"}`,
+    );
+  }
   if (ws.reclamation !== undefined) {
     lines.push(
       `ReclamationHistory (historical evidence, not live Git state): reclaimedAt=${ws.reclamation.reclaimedAt} commitHash=${ws.reclamation.commitHash} preservedGitRef=${ws.reclamation.preservedGitRef}`,
@@ -1171,8 +1179,18 @@ function buildCloseSuccessText(payload: {
   const wtPath = payload.worktreePath ?? payload.session.workspace.worktreePath;
   const reclamation =
     payload.reclamation ?? payload.session.workspace.reclamation;
+  const creatorSessionId = payload.session.workspace.creatorSessionId;
+  const activeUserSessionIds = payload.session.workspace.activeUserSessionIds;
   return text.lines([
     `Session ${payload.session.sessionId} closed (lifecycle=${payload.session.lifecycle}, archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)}, worktreeRetained=${String(payload.worktreeRetained)}).`,
+    ...(creatorSessionId !== undefined
+      ? [`CreatorSession: ${creatorSessionId}`]
+      : []),
+    ...(activeUserSessionIds !== undefined
+      ? [
+          `ActiveUsers: ${activeUserSessionIds.length > 0 ? activeUserSessionIds.join(",") : "(none)"}`,
+        ]
+      : []),
     ...(payload.worktreeRetained && wtPath !== undefined
       ? [`WorktreePath: ${wtPath}`]
       : []),

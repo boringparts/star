@@ -2794,7 +2794,7 @@ process.stdin.on("end", () => {
             // Deliver once AND replay identically (simulating dropped ACK): HubStorage.ingestBatch must return ZERO 409 conflicts!
             for (let attempt = 0; attempt < 2; attempt += 1) {
               const ingestRes = await fetch(
-                `${realHubUrl}/api/v1/ingest/batch`,
+                `${realHubUrl}/api/v2/ingest/batch`,
                 {
                   method: "POST",
                   headers: {
@@ -2812,7 +2812,7 @@ process.stdin.on("end", () => {
             }
 
             const hubTurnRes = await fetch(
-              `${realHubUrl}/api/v1/turns/${encodeURIComponent(revertCompleteData.turnId)}`,
+              `${realHubUrl}/api/v2/turns/${encodeURIComponent(revertCompleteData.turnId)}`,
               { headers: { authorization: "Bearer mono-read-token" } },
             );
             assert.equal(hubTurnRes.status, 200);

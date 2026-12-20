@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { isoTimestampSchema } from "./identifiers.ts";
+import { isoTimestampSchema, sessionIdSchema } from "./identifiers.ts";
 
 export const workspaceModeSchema = z.enum(["worktree", "inherit"]);
 export type WorkspaceMode = z.output<typeof workspaceModeSchema>;
@@ -62,6 +62,8 @@ export const workspaceSchema = z.object({
   baseCommit: z.string().min(1).optional(),
   keepWorktree: z.boolean(),
   worktreeRetained: z.boolean(),
+  creatorSessionId: sessionIdSchema.optional(),
+  activeUserSessionIds: z.array(sessionIdSchema).readonly().optional(),
   reclamation: worktreeReclamationEvidenceSchema.optional(),
 });
 export type Workspace = z.output<typeof workspaceSchema>;

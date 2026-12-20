@@ -357,7 +357,10 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       let observedReadHits = 0;
       const echoingAuthServer = http.createServer((_req, res) => {
         observedReadHits += 1;
-        res.writeHead(401, { "content-type": "application/json" });
+        res.writeHead(401, {
+          "content-type": "application/json",
+          "x-star-archive-protocol": "2",
+        });
         res.end(
           JSON.stringify({
             code: "UNAUTHORIZED",
@@ -634,7 +637,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
             ],
           },
         };
-        const ack = await client.api.v1.ingest.batch.$post(
+        const ack = await client.api.v2.ingest.batch.$post(
           { json: batch },
           { headers: ingestHeaders },
         );
@@ -665,7 +668,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
           },
         };
       });
-      const richAck = await client.api.v1.ingest.batch.$post(
+      const richAck = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-page-01",
@@ -1050,7 +1053,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       const client = hc<HubApi>(hub.baseUrl);
       const ingestHeaders = { authorization: `Bearer ${hub.ingestToken}` };
       const oldSnapshotAt = "2026-12-13T09:00:00.000Z";
-      const ack = await client.api.v1.ingest.batch.$post(
+      const ack = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-filter",
@@ -1288,7 +1291,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
 
       const client = hc<HubApi>(hub.baseUrl);
       const ingestHeaders = { authorization: `Bearer ${hub.ingestToken}` };
-      const ack = await client.api.v1.ingest.batch.$post(
+      const ack = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-provider-precedence",
@@ -1566,7 +1569,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       const relPath = buildSafeAttachmentExportPath("att_in_win", "win.bin");
 
       const client = hc<HubApi>(hub.baseUrl);
-      const ack = await client.api.v1.ingest.batch.$post(
+      const ack = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-exp",

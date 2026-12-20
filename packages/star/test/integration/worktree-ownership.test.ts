@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 
+import { createStarClient, isStarClientError } from "@boringparts/star";
 import { z } from "zod";
 
 import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
@@ -2747,6 +2748,413 @@ exec ${JSON.stringify(realGit)} "$@"
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
+    },
+  );
+
+  void it(
+    "exposes creatorSessionId and activeUserSessionIds via CLI and SDK, skips Git while shared, rejects inherit on reclaimed worktrees, enforces monotonic keepWorktree, preserves dirty worktrees on kill, and keeps repeat close/gc idempotent",
+    { timeout: 90_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (ctx) => {
+        const subDir = path.join(ctx.repoDir, "packages", "review");
+        mkdirSync(subDir, { recursive: true });
+        writeFileSync(
+          path.join(subDir, "mod.ts"),
+          "export const v = 1;\n",
+          "utf8",
+        );
+        git(ctx.repoDir, "add", ".");
+        git(ctx.repoDir, "commit", "-q", "-m", "add review subdir");
+
+        const sdk = createStarClient({
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+
+        // 1. Create A (worktree), B (inherit subdir of A), and C (ordinary external inherit).
+        const createdA = await sdk.createSession({
+          harness: "mcode",
+          model: "acme/shared-model",
+          workspace: "worktree",
+          cwd: ctx.repoDir,
+        });
+        const sesA = createdA.session;
+        const wtA = sesA.workspace.worktreePath!;
+        assert.equal(sesA.workspace.creatorSessionId, sesA.sessionId);
+        assert.deepStrictEqual(sesA.workspace.activeUserSessionIds, [
+          sesA.sessionId,
+        ]);
+
+        const createdB = await sdk.createSession({
+          harness: "mcode",
+          model: "acme/shared-model",
+          workspace: "inherit",
+          cwd: path.join(wtA, "packages", "review"),
+        });
+        const sesB = createdB.session;
+        assert.equal(sesB.workspace.creatorSessionId, sesA.sessionId);
+        assert.deepStrictEqual(sesB.workspace.activeUserSessionIds, [
+          sesA.sessionId,
+          sesB.sessionId,
+        ]);
+
+        const createdC = await sdk.createSession({
+          harness: "mcode",
+          model: "acme/shared-model",
+          workspace: "inherit",
+          cwd: ctx.repoDir,
+        });
+        assert.equal(createdC.session.workspace.creatorSessionId, undefined);
+        assert.equal(
+          createdC.session.workspace.activeUserSessionIds,
+          undefined,
+        );
+
+        // Text mode exposes CreatorSession and ActiveUsers only for managed worktrees.
+        const statusAText = await runSourceCliCommand({
+          args: ["status", sesA.sessionId, "--output", "text"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(statusAText.exitCode, 0, statusAText.stderr);
+        assert.ok(
+          statusAText.stdout.includes(`CreatorSession: ${sesA.sessionId}`),
+        );
+        assert.ok(
+          statusAText.stdout.includes(
+            `ActiveUsers: ${sesA.sessionId},${sesB.sessionId}`,
+          ),
+        );
+
+        const statusCText = await runSourceCliCommand({
+          args: ["status", createdC.session.sessionId, "--output", "text"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(statusCText.exitCode, 0, statusCText.stderr);
+        assert.equal(statusCText.stdout.includes("CreatorSession:"), false);
+        assert.equal(statusCText.stdout.includes("ActiveUsers:"), false);
+
+        // 2. Wrap git to verify closing creator A while reviewer B is active triggers ZERO git commands.
+        const realGit = execFileSync("which", ["git"], {
+          encoding: "utf8",
+        }).trim();
+        const gitLogPath = path.join(ctx.rootDir, "git-close-a.log");
+        const gitWrapperPath = path.join(ctx.binDir, "git");
+        writeFileSync(
+          gitWrapperPath,
+          `#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> ${JSON.stringify(gitLogPath)}
+exec ${JSON.stringify(realGit)} "$@"
+`,
+          { encoding: "utf8", mode: 0o755 },
+        );
+
+        // Restart daemon so its PATH includes the git call-logging wrapper.
+        await ctx.stopDaemonGracefully();
+        const closeA = await sdk.closeSession({ sessionId: sesA.sessionId });
+        assert.equal(closeA.worktreeRetained, true);
+        assert.equal(closeA.worktreeRetainedReason, "shared_in_use");
+        assert.deepStrictEqual(closeA.session.workspace.activeUserSessionIds, [
+          sesB.sessionId,
+        ]);
+        assert.equal(existsSync(wtA), true);
+        assert.equal(
+          existsSync(gitLogPath),
+          false,
+          `Expected zero git invocations while closing creator of active shared worktree, got: ${existsSync(gitLogPath) ? readFileSync(gitLogPath, "utf8") : ""}`,
+        );
+        rmSync(gitWrapperPath, { force: true });
+
+        // Reviewer B remains usable after creator A closed.
+        const statusB = await sdk.getSessionStatus({
+          sessionId: sesB.sessionId,
+        });
+        assert.equal(
+          statusB.session.workspace.creatorSessionId,
+          sesA.sessionId,
+        );
+        assert.deepStrictEqual(statusB.session.workspace.activeUserSessionIds, [
+          sesB.sessionId,
+        ]);
+        const sentB = await sdk.sendTurn({
+          sessionId: sesB.sessionId,
+          prompt: "review-after-creator-closed",
+        });
+        assert.equal(sentB.turn.status, "running");
+        const waitedB = await sdk.waitForTurns({
+          ids: [sentB.turn.turnId],
+          mode: "all",
+        });
+        assert.equal(waitedB.satisfied, true);
+
+        // 3. B commits unextracted commit C1, then closes -> reclaimed with persistent ref.
+        writeFileSync(
+          path.join(wtA, "review-result.txt"),
+          "approved-commit\n",
+          "utf8",
+        );
+        git(wtA, "add", "review-result.txt");
+        git(wtA, "commit", "-q", "-m", "review commit");
+        const commitHash = git(wtA, "rev-parse", "HEAD");
+        const expectedRef = `refs/star/sessions/${sesA.sessionId}`;
+
+        const closeB = await sdk.closeSession({ sessionId: sesB.sessionId });
+        assert.equal(closeB.worktreeRetained, false);
+        assert.equal(closeB.preservedGitRef, expectedRef);
+        assert.ok(closeB.reclamation !== undefined);
+        assert.equal(closeB.reclamation.commitHash, commitHash);
+        assert.equal(closeB.reclamation.preservedGitRef, expectedRef);
+        assert.equal(existsSync(wtA), false);
+        assert.equal(
+          git(ctx.repoDir, "show", `${expectedRef}:review-result.txt`),
+          "approved-commit",
+        );
+
+        const statusAJson = await runSourceCliCommand({
+          args: ["status", sesA.sessionId],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(statusAJson.exitCode, 0, statusAJson.stderr);
+        const statusAData = parseJsonData<{
+          readonly session: {
+            readonly workspace: {
+              readonly creatorSessionId?: string;
+              readonly activeUserSessionIds?: readonly string[];
+              readonly reclamation?: {
+                readonly reclaimedAt: string;
+                readonly commitHash: string;
+                readonly preservedGitRef: string;
+              };
+            };
+          };
+        }>(statusAJson.stdout).data.session.workspace;
+        assert.equal(statusAData.creatorSessionId, sesA.sessionId);
+        assert.deepStrictEqual(statusAData.activeUserSessionIds, []);
+        assert.deepStrictEqual(statusAData.reclamation, closeB.reclamation);
+
+        // Repeat close on both A and B plus gc are idempotent and preserve exact evidence.
+        const repeatCloseA = await sdk.closeSession({
+          sessionId: sesA.sessionId,
+        });
+        assert.deepStrictEqual(repeatCloseA.reclamation, closeB.reclamation);
+        const repeatCloseB = await sdk.closeSession({
+          sessionId: sesB.sessionId,
+        });
+        assert.deepStrictEqual(repeatCloseB.reclamation, closeB.reclamation);
+        const repeatGc = await runSourceCliCommand({
+          args: ["gc", "--idle-ms", "0"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(repeatGc.exitCode, 0, repeatGc.stderr);
+        const repeatGcData = parseJsonData<{
+          readonly removedWorktreePaths: readonly string[];
+          readonly reclaimedWorktrees: readonly unknown[];
+        }>(repeatGc.stdout).data;
+        assert.equal(repeatGcData.removedWorktreePaths.length, 0);
+        assert.equal(repeatGcData.reclaimedWorktrees.length, 0);
+        assert.equal(
+          git(ctx.repoDir, "show", `${expectedRef}:review-result.txt`),
+          "approved-commit",
+        );
+
+        // 4. Inherit pointing to reclaimed managed worktree is rejected both when absent and when recreated as a stale dir.
+        await assert.rejects(
+          () =>
+            sdk.createSession({
+              harness: "mcode",
+              model: "acme/shared-model",
+              workspace: "inherit",
+              cwd: wtA,
+            }),
+          (err) =>
+            isStarClientError(err) &&
+            err.code === "INVALID_CWD" &&
+            /reclaimed/iu.test(err.message),
+        );
+
+        mkdirSync(wtA, { recursive: true });
+        try {
+          await assert.rejects(
+            () =>
+              sdk.createSession({
+                harness: "mcode",
+                model: "acme/shared-model",
+                workspace: "inherit",
+                cwd: wtA,
+              }),
+            (err) =>
+              isStarClientError(err) &&
+              err.category === "state_conflict" &&
+              err.code === "WORKTREE_RECLAIMED",
+          );
+          const afterRejected = await sdk.getSessionStatus({
+            sessionId: sesA.sessionId,
+          });
+          assert.deepStrictEqual(
+            afterRejected.session.workspace.activeUserSessionIds,
+            [],
+          );
+        } finally {
+          rmSync(wtA, { recursive: true, force: true });
+        }
+
+        // 5. Monotonic keepWorktree from shared user B1 survives B2 closing without keepWorktree.
+        const keepOwner = (
+          await sdk.createSession({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "worktree",
+            cwd: ctx.repoDir,
+          })
+        ).session;
+        const keepWt = keepOwner.workspace.worktreePath!;
+        const keepB1 = (
+          await sdk.createSession({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: keepWt,
+          })
+        ).session;
+        const keepB2 = (
+          await sdk.createSession({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: keepWt,
+          })
+        ).session;
+        const closeKeepOwner = await sdk.closeSession({
+          sessionId: keepOwner.sessionId,
+        });
+        assert.equal(closeKeepOwner.worktreeRetainedReason, "shared_in_use");
+        const closeKeepB1 = await sdk.closeSession({
+          sessionId: keepB1.sessionId,
+          keepWorktree: true,
+        });
+        assert.equal(closeKeepB1.worktreeRetained, true);
+        assert.equal(closeKeepB1.worktreeRetainedReason, "explicit_keep");
+        const closeKeepB2 = await sdk.closeSession({
+          sessionId: keepB2.sessionId,
+        });
+        assert.equal(closeKeepB2.worktreeRetained, true);
+        assert.equal(closeKeepB2.worktreeRetainedReason, "explicit_keep");
+        assert.equal(existsSync(keepWt), true);
+        assert.equal(
+          (await sdk.getSessionStatus({ sessionId: keepOwner.sessionId }))
+            .session.workspace.keepWorktree,
+          true,
+        );
+
+        // 6. kill (`close --force`) with hanging turn preserves dirty tracked + unignored files AND unextracted commit once cleaned.
+        ctx.writeFakeConfig({
+          harnessVersion: "0.8.8",
+          authenticated: true,
+          models: [
+            {
+              model: "acme/shared-model",
+              provider: "acme",
+              supportedEfforts: ["low"],
+              defaultEffort: "low",
+              enabled: true,
+            },
+          ],
+          turns: [
+            {
+              matchPrompt: "hang-kill-dirty",
+              hangUntilInterrupt: true,
+              ignoreInterrupt: true,
+            },
+          ],
+        });
+        const killInv = await sdk.invoke({
+          harness: "mcode",
+          model: "acme/shared-model",
+          workspace: "worktree",
+          cwd: ctx.repoDir,
+          prompt: "hang-kill-dirty",
+        });
+        const killWt = killInv.session.workspace.worktreePath!;
+        await new Promise((r) => setTimeout(r, 150));
+
+        writeFileSync(
+          path.join(killWt, "committed.txt"),
+          "safe-commit\n",
+          "utf8",
+        );
+        git(killWt, "add", "committed.txt");
+        git(killWt, "commit", "-q", "-m", "commit before kill");
+        const killCommit = git(killWt, "rev-parse", "HEAD");
+        writeFileSync(
+          path.join(killWt, "README.md"),
+          "dirty-tracked\n",
+          "utf8",
+        );
+        writeFileSync(path.join(killWt, "unignored.txt"), "keep-me\n", "utf8");
+
+        const killed = await sdk.closeSession({
+          sessionId: killInv.session.sessionId,
+          force: true,
+        });
+        assert.equal(killed.session.lifecycle, "aborted");
+        assert.equal(killed.worktreeRetained, true);
+        assert.equal(killed.worktreeRetainedReason, "dirty_workspace");
+        assert.deepStrictEqual(
+          killed.session.workspace.activeUserSessionIds,
+          [],
+        );
+        assert.equal(
+          readFileSync(path.join(killWt, "README.md"), "utf8"),
+          "dirty-tracked\n",
+        );
+        assert.equal(
+          readFileSync(path.join(killWt, "unignored.txt"), "utf8"),
+          "keep-me\n",
+        );
+
+        git(killWt, "checkout", "--", "README.md");
+        rmSync(path.join(killWt, "unignored.txt"), { force: true });
+        const gcAfterClean = await runSourceCliCommand({
+          args: ["gc", "--idle-ms", "0"],
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        });
+        assert.equal(gcAfterClean.exitCode, 0, gcAfterClean.stderr);
+        const gcData = parseJsonData<{
+          readonly reclaimedWorktrees: readonly {
+            readonly sessionId: string;
+            readonly worktreePath: string;
+            readonly reclaimedAt: string;
+            readonly commitHash: string;
+            readonly preservedGitRef: string;
+          }[];
+        }>(gcAfterClean.stdout).data;
+        const reclaimedEntry = gcData.reclaimedWorktrees.find(
+          (e) => e.sessionId === killInv.session.sessionId,
+        );
+        assert.ok(reclaimedEntry !== undefined);
+        assert.equal(reclaimedEntry.worktreePath, killWt);
+        assert.equal(reclaimedEntry.commitHash, killCommit);
+        assert.equal(
+          reclaimedEntry.preservedGitRef,
+          `refs/star/sessions/${killInv.session.sessionId}`,
+        );
+        assert.equal(existsSync(killWt), false);
+        assert.equal(
+          git(
+            ctx.repoDir,
+            "show",
+            `${reclaimedEntry.preservedGitRef}:committed.txt`,
+          ),
+          "safe-commit",
+        );
+
+        await sdk.closeSession({ sessionId: createdC.session.sessionId });
+      });
     },
   );
 });

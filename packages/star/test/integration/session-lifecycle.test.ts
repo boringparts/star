@@ -3172,7 +3172,7 @@ process.exit(res.status ?? 1);
             Date.now() < syncDeadline &&
             (!hubBranchedSynced || !hubUnbranchedSynced)
           ) {
-            const r1 = await hubClient.api.v1.sessions[":sessionId"].$get(
+            const r1 = await hubClient.api.v2.sessions[":sessionId"].$get(
               { param: { sessionId: branchedInv.session.sessionId } },
               { headers: hubHeaders },
             );
@@ -3189,7 +3189,7 @@ process.exit(res.status ?? 1);
                 hubBranchedSynced = true;
               }
             }
-            const r2 = await hubClient.api.v1.sessions[":sessionId"].$get(
+            const r2 = await hubClient.api.v2.sessions[":sessionId"].$get(
               { param: { sessionId: unbranchedInv.session.sessionId } },
               { headers: hubHeaders },
             );

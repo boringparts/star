@@ -3,7 +3,12 @@ import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
 
 import type { HubApi } from "@star/api/rpc";
-import type { TranscriptEntryIndex, TranscriptRecord } from "@star/protocol";
+import {
+  HUB_ARCHIVE_PROTOCOL_HEADER,
+  HUB_ARCHIVE_PROTOCOL_VERSION,
+  type TranscriptEntryIndex,
+  type TranscriptRecord,
+} from "@star/protocol";
 import { hc } from "hono/client";
 
 import {
@@ -34,7 +39,7 @@ export async function verifyStarHubRpcContracts(
   const client = hc<HubApi>(baseUrl);
   const headers = { authorization: `Bearer ${readToken}` };
 
-  const nodesRes = await client.api.v1.nodes.$get(
+  const nodesRes = await client.api.v2.nodes.$get(
     { query: { nodeId: "node-a", limit: "10" } },
     { headers },
   );
@@ -46,7 +51,7 @@ export async function verifyStarHubRpcContracts(
     assert.equal(badField, undefined);
   }
 
-  const modelsRes = await client.api.v1.models.$get(
+  const modelsRes = await client.api.v2.models.$get(
     { query: { model: "vendor/same/id+v #1", provider: "star-one" } },
     { headers },
   );
@@ -58,7 +63,7 @@ export async function verifyStarHubRpcContracts(
     assert.equal(badQuota, undefined);
   }
 
-  const sessionsRes = await client.api.v1.sessions.$get(
+  const sessionsRes = await client.api.v2.sessions.$get(
     { query: { summaryStatus: "lost", model: "vendor/same/id+v #1" } },
     { headers },
   );
@@ -70,12 +75,12 @@ export async function verifyStarHubRpcContracts(
     assert.equal(badEntries, undefined);
   }
 
-  await client.api.v1.export.jsonl.$get(
+  await client.api.v2.export.jsonl.$get(
     { query: { nodeId: "node-a", sessionId: "ses_1" } },
     { headers },
   );
 
-  const sesMilRes = await client.api.v1.sessions[":sessionId"].milestones.$get(
+  const sesMilRes = await client.api.v2.sessions[":sessionId"].milestones.$get(
     { param: { sessionId: "ses_1" }, query: { tail: "10", afterSeq: "0" } },
     { headers },
   );
@@ -87,7 +92,7 @@ export async function verifyStarHubRpcContracts(
     assert.equal(badEntries, undefined);
   }
 
-  const trnMilRes = await client.api.v1.turns[":turnId"].milestones.$get(
+  const trnMilRes = await client.api.v2.turns[":turnId"].milestones.$get(
     { param: { turnId: "trn_1" }, query: {} },
     { headers },
   );
@@ -96,16 +101,16 @@ export async function verifyStarHubRpcContracts(
     assert.ok(Array.isArray(body.milestones));
   }
 
-  await client.api.v1.sessions[":sessionId"].milestones.$get({
+  await client.api.v2.sessions[":sessionId"].milestones.$get({
     param: { sessionId: "ses_1" },
     // @ts-expect-error Hub milestones endpoint does not accept `follow`
     query: { follow: "true" },
   });
 
   // @ts-expect-error missing required `turnId` param
-  await client.api.v1.turns[":turnId"].milestones.$get({ param: {} });
+  await client.api.v2.turns[":turnId"].milestones.$get({ param: {} });
 
-  const sessionToolsRes = await client.api.v1.sessions[":sessionId"].tools.$get(
+  const sessionToolsRes = await client.api.v2.sessions[":sessionId"].tools.$get(
     { param: { sessionId: "ses_1" }, query: { limit: "50" } },
     { headers },
   );
@@ -114,7 +119,7 @@ export async function verifyStarHubRpcContracts(
     assert.ok(Array.isArray(body.items));
   }
 
-  const turnToolRes = await client.api.v1.turns[":turnId"].tool.$get(
+  const turnToolRes = await client.api.v2.turns[":turnId"].tool.$get(
     { param: { turnId: "trn_1" }, query: { toolCallId: "mcp/ns:call:1" } },
     { headers },
   );
@@ -123,7 +128,7 @@ export async function verifyStarHubRpcContracts(
     assert.equal(typeof body.sessionId, "string");
   }
 
-  const sessionDetailRes = await client.api.v1.sessions[":sessionId"].$get(
+  const sessionDetailRes = await client.api.v2.sessions[":sessionId"].$get(
     { param: { sessionId: "ses_1" } },
     { headers },
   );
@@ -138,13 +143,13 @@ export async function verifyStarHubRpcContracts(
     assert.equal(badEntries, undefined);
   }
 
-  await client.api.v1.sessions[":sessionId"].$get({
+  await client.api.v2.sessions[":sessionId"].$get({
     param: { sessionId: "ses_1" },
     // @ts-expect-error Hub session detail endpoint no longer accepts slice query params
     query: { cursor: "0", limit: "10" },
   });
 
-  const turnDetailRes = await client.api.v1.turns[":turnId"].$get(
+  const turnDetailRes = await client.api.v2.turns[":turnId"].$get(
     { param: { turnId: "trn_1" } },
     { headers },
   );
@@ -159,48 +164,51 @@ export async function verifyStarHubRpcContracts(
     assert.equal(badSummary, undefined);
   }
 
-  await client.api.v1.turns[":turnId"].$get({
+  await client.api.v2.turns[":turnId"].$get({
     param: { turnId: "trn_1" },
     // @ts-expect-error Hub turn detail endpoint no longer accepts slice query params
     query: { cursor: "0", limit: "10" },
   });
   // Negative compile-time assertions for misspelled query params, missing params, and bad methods.
-  await client.api.v1.nodes.$get({
+  await client.api.v2.nodes.$get({
     // @ts-expect-error misspelled query parameter `node` instead of `nodeId`
     query: { node: "node-a" },
   });
 
-  await client.api.v1.models.$get({
+  await client.api.v2.models.$get({
     // @ts-expect-error misspelled query parameter `modelId` instead of `model`
     query: { modelId: "gpt-5" },
   });
 
-  await client.api.v1.sessions.$get({
+  await client.api.v2.sessions.$get({
     // @ts-expect-error misspelled query parameter `status` instead of `summaryStatus`
     query: { status: "idle" },
   });
 
-  await client.api.v1.sessions.$get({
+  await client.api.v2.sessions.$get({
     // @ts-expect-error invalid summaryStatus literal value
     query: { summaryStatus: "invalid_status" },
   });
 
-  await client.api.v1.export.jsonl.$get({
+  await client.api.v2.export.jsonl.$get({
     // @ts-expect-error misspelled query parameter `startTime` instead of `from`
     query: { startTime: "2026-12-13T00:00:00Z" },
   });
 
   // @ts-expect-error missing required `sessionId` param
-  await client.api.v1.sessions[":sessionId"].$get({ param: {} });
+  await client.api.v2.sessions[":sessionId"].$get({ param: {} });
 
   // @ts-expect-error missing required `entryId` param
-  await client.api.v1["transcript-entries"][":entryId"].$get({ param: {} });
+  await client.api.v2["transcript-entries"][":entryId"].$get({ param: {} });
 
   // @ts-expect-error missing required `attachmentId` param
-  await client.api.v1.attachments[":attachmentId"].$get({ param: {} });
+  await client.api.v2.attachments[":attachmentId"].$get({ param: {} });
 
   // @ts-expect-error GET-only diagnostics route rejects $post
-  await client.api.v1.diagnostics.$post();
+  await client.api.v2.diagnostics.$post();
+
+  // @ts-expect-error /api/v1 routes were removed in Hub archive protocol v2
+  await client.api.v1.diagnostics.$get();
 }
 
 void describe("star-hub RPC contract and connection helpers", () => {
@@ -755,9 +763,13 @@ void describe("star-hub RPC contract and connection helpers", () => {
   });
 
   void it("preserves field-level validation issues in readHubHttpFailure ahead of generic error parsing", async () => {
+    const v2Headers = new Headers({
+      [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+    });
     const validationFailure = await readHubHttpFailure(
       {
         status: 400,
+        headers: v2Headers,
         json: () =>
           Promise.resolve({
             code: "VALIDATION_ERROR",
@@ -779,6 +791,7 @@ void describe("star-hub RPC contract and connection helpers", () => {
     const notFoundFailure = await readHubHttpFailure(
       {
         status: 404,
+        headers: v2Headers,
         json: () =>
           Promise.resolve({
             code: "NODE_NOT_FOUND",
@@ -793,6 +806,7 @@ void describe("star-hub RPC contract and connection helpers", () => {
     const nonJson502 = await readHubHttpFailure(
       {
         status: 502,
+        headers: v2Headers,
         json: () => Promise.reject(new SyntaxError("Unexpected token <")),
       },
       "http://127.0.0.1:4999",
@@ -801,10 +815,54 @@ void describe("star-hub RPC contract and connection helpers", () => {
     assert.equal(nonJson502.statusCode, 502);
   });
 
+  void it("rejects missing or mismatched X-Star-Archive-Protocol headers in readHubHttpFailure before reading JSON and cancels the body", async () => {
+    for (const [label, headers, expectedServerCode] of [
+      ["missing", new Headers(), "HUB_PROTOCOL_MISSING"],
+      [
+        "v1",
+        new Headers({ [HUB_ARCHIVE_PROTOCOL_HEADER]: "1" }),
+        "HUB_PROTOCOL_MISMATCH",
+      ],
+    ] as const) {
+      let jsonCalled = false;
+      let cancelled = false;
+      const failure = await readHubHttpFailure(
+        {
+          status: 404,
+          headers,
+          body: {
+            cancel: () => {
+              cancelled = true;
+              return Promise.resolve();
+            },
+          },
+          json: () => {
+            jsonCalled = true;
+            return Promise.resolve({
+              code: "NODE_NOT_FOUND",
+              message: "Node not found.",
+            });
+          },
+        },
+        "http://127.0.0.1:4999",
+      );
+      assert.equal(failure.code, "PROTOCOL_INCOMPATIBLE", label);
+      assert.equal(failure.serverCode, expectedServerCode, label);
+      assert.equal(failure.statusCode, 404, label);
+      assert.equal(jsonCalled, false, label);
+      assert.equal(cancelled, true, label);
+      assert.match(failure.message, /X-Star-Archive-Protocol|upgrade/iu);
+    }
+  });
+
   void it("returns structured ABORTED failure from readHubHttpFailure without rethrowing on AbortError or signal abort reasons", async () => {
+    const v2Headers = new Headers({
+      [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+    });
     const directAbortError = await readHubHttpFailure(
       {
         status: 400,
+        headers: v2Headers,
         json: () =>
           Promise.reject(
             new DOMException("The operation was aborted.", "AbortError"),
@@ -824,6 +882,7 @@ void describe("star-hub RPC contract and connection helpers", () => {
       const failure = await readHubHttpFailure(
         {
           status: 400,
+          headers: v2Headers,
           json: () => {
             trigger(controller);
             return Promise.reject(controller.signal.reason);
@@ -842,6 +901,7 @@ void describe("star-hub RPC contract and connection helpers", () => {
     const preAbortedFailure = await readHubHttpFailure(
       {
         status: 500,
+        headers: v2Headers,
         json: () => {
           jsonCalled = true;
           return Promise.resolve({});
@@ -855,9 +915,13 @@ void describe("star-hub RPC contract and connection helpers", () => {
   });
 
   void it("preserves serverCode on 404/409 responses and maps HTTP 409 conflict without losing business codes", async () => {
+    const v2Headers = new Headers({
+      [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+    });
     const turnNotFound = await readHubHttpFailure(
       {
         status: 404,
+        headers: v2Headers,
         json: () =>
           Promise.resolve({
             code: "TURN_NOT_FOUND",
@@ -873,6 +937,7 @@ void describe("star-hub RPC contract and connection helpers", () => {
     const toolNotFound = await readHubHttpFailure(
       {
         status: 404,
+        headers: v2Headers,
         json: () =>
           Promise.resolve({
             code: "TOOL_CALL_NOT_FOUND",
@@ -887,6 +952,7 @@ void describe("star-hub RPC contract and connection helpers", () => {
     const mismatch = await readHubHttpFailure(
       {
         status: 409,
+        headers: v2Headers,
         json: () =>
           Promise.resolve({
             code: "TOOL_CALL_TURN_MISMATCH",
@@ -902,6 +968,7 @@ void describe("star-hub RPC contract and connection helpers", () => {
     const genericConflict = await readHubHttpFailure(
       {
         status: 409,
+        headers: v2Headers,
         json: () =>
           Promise.resolve({
             code: "SOME_CONFLICT",
