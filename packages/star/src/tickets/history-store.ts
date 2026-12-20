@@ -444,7 +444,8 @@ function resolveTicketObservationArchiveMeta(
       archiveConflictReason: "NODE_CONFIG_CORRUPT",
     };
   }
-  if (disk.kind === "ok" && disk.config.defaultHubUrl !== null) {
+  if (disk.kind === "ok" && !disk.config.paused && disk.config.hub !== null) {
+    const nodeHubUrl = disk.config.hub.url;
     if (!envArchive.ok) {
       return {
         archiveMode: "local_only",
@@ -453,7 +454,7 @@ function resolveTicketObservationArchiveMeta(
     }
     if (
       envArchive.archiveMode === "hub" &&
-      envArchive.archiveHubUrl !== disk.config.defaultHubUrl
+      envArchive.archiveHubUrl !== nodeHubUrl
     ) {
       return {
         archiveMode: "local_only",
@@ -462,8 +463,23 @@ function resolveTicketObservationArchiveMeta(
     }
     return {
       archiveMode: "hub",
-      archiveHubUrl: disk.config.defaultHubUrl,
+      archiveHubUrl: nodeHubUrl,
     };
+  }
+  if (disk.kind === "ok") {
+    if (!envArchive.ok) {
+      return {
+        archiveMode: "local_only",
+        archiveConflictReason: envArchive.code,
+      };
+    }
+    if (envArchive.archiveMode === "hub") {
+      return {
+        archiveMode: "local_only",
+        archiveConflictReason: "ARCHIVE_DESTINATION_CONFLICT",
+      };
+    }
+    return { archiveMode: "local_only" };
   }
   if (envArchive.ok && envArchive.archiveMode === "hub") {
     return {
