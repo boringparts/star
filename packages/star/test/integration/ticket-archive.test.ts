@@ -703,7 +703,7 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
           "status",
           "10",
           "--status",
-          "in_progress",
+          "review",
           "--output",
           "text",
         ],
@@ -716,7 +716,7 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
       });
       assert.equal(gapTextRes.code, 0, gapTextRes.stderr);
       assert.equal(
-        gapTextRes.stdout.includes("  10  open -> in_progress"),
+        gapTextRes.stdout.includes("  10  in_progress -> review"),
         true,
       );
       assert.equal(gapTextRes.stdout.includes("HistoryRecorded: false"), true);
@@ -1110,7 +1110,7 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
           "--config",
           graphEph.configPath,
           "--status",
-          "in_progress",
+          "review",
           "--output",
           "text",
         ],
@@ -1125,7 +1125,7 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
       });
       assert.equal(conflictTextRes.code, 0, conflictTextRes.stderr);
       assert.equal(
-        conflictTextRes.stdout.includes("  01  open -> in_progress"),
+        conflictTextRes.stdout.includes("  01  in_progress -> review"),
         true,
       );
       assert.match(
@@ -1380,7 +1380,7 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
           "--config",
           graph.configPath,
           "--status",
-          "in_progress",
+          "review",
           "--output",
           "text",
         ],
@@ -1393,15 +1393,15 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
       });
       assert.equal(corruptTextRes.code, 0, corruptTextRes.stderr);
       assert.equal(
-        corruptTextRes.stdout.includes("  01  open -> in_progress"),
+        corruptTextRes.stdout.includes("  01  in_progress -> review"),
         true,
       );
       assert.equal(corruptTextRes.stdout.includes("Archive: failed"), true);
       assert.equal(corruptTextRes.stdout.includes("Archive: queued"), false);
+      const corruptItem = corruptWrite.items[0];
+      assert.ok(corruptItem !== undefined);
       assert.equal(
-        readFileSync(corruptWrite.ticket.filePath, "utf8").includes(
-          'status: "in_progress"',
-        ),
+        readFileSync(corruptItem.filePath, "utf8").includes('status: "review"'),
         true,
       );
 
