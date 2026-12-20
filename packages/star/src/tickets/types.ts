@@ -1,27 +1,41 @@
 import type {
+  CheckTicketGraphResult,
   CreateTicketResult,
   InitTicketGraphResult,
   ListTicketsResult,
   ShowTicketResult,
   TicketGraphConfig,
   TicketGraphId,
+  TicketGraphIssue,
+  TicketGraphIssueCode,
   TicketId,
+  TicketListFilter,
   TicketRecord,
   TicketStatus,
   TicketSummary,
+  UpdateTicketDepsResult,
+  UpdateTicketStatusItemResult,
+  UpdateTicketStatusResult,
 } from "@star/protocol";
 
 export type {
+  CheckTicketGraphResult,
   CreateTicketResult,
   InitTicketGraphResult,
   ListTicketsResult,
   ShowTicketResult,
   TicketGraphConfig,
   TicketGraphId,
+  TicketGraphIssue,
+  TicketGraphIssueCode,
   TicketId,
+  TicketListFilter,
   TicketRecord,
   TicketStatus,
   TicketSummary,
+  UpdateTicketDepsResult,
+  UpdateTicketStatusItemResult,
+  UpdateTicketStatusResult,
 };
 
 export type StarTicketsClientOptions = {
@@ -34,6 +48,10 @@ export type InitTicketGraphInput = {
   readonly configPath?: string | undefined;
   readonly ticketsDir?: string | undefined;
   readonly completedStatuses: readonly string[];
+};
+
+export type CheckTicketGraphInput = {
+  readonly configPath?: string | undefined;
 };
 
 export type CreateTicketInput = {
@@ -52,11 +70,32 @@ export type ShowTicketInput = {
 
 export type ListTicketsInput = {
   readonly configPath?: string | undefined;
+  readonly filter?: TicketListFilter | undefined;
+  readonly status?: string | undefined;
+};
+
+export type UpdateTicketStatusInput = {
+  readonly configPath?: string | undefined;
+  readonly ticketIds: readonly string[];
+  readonly status: string;
+};
+
+export type UpdateTicketDepsInput = {
+  readonly configPath?: string | undefined;
+  readonly ticketId: string;
+  readonly blockedBy: readonly string[];
 };
 
 export interface StarTicketsClient {
   initGraph(input: InitTicketGraphInput): Promise<InitTicketGraphResult>;
+  checkGraph(input?: CheckTicketGraphInput): Promise<CheckTicketGraphResult>;
   createTicket(input: CreateTicketInput): Promise<CreateTicketResult>;
   showTicket(input: ShowTicketInput): Promise<ShowTicketResult>;
   listTickets(input?: ListTicketsInput): Promise<ListTicketsResult>;
+  updateTicketStatus(
+    input: UpdateTicketStatusInput,
+  ): Promise<UpdateTicketStatusResult>;
+  updateTicketDeps(
+    input: UpdateTicketDepsInput,
+  ): Promise<UpdateTicketDepsResult>;
 }
