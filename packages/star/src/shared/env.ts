@@ -7,6 +7,12 @@ import {
 
 export { isManagedSubagentEnv };
 
+export const MANAGED_CALLER_HEADER = "x-star-managed-caller";
+export const MANAGED_TOKEN_HEADER = "x-star-managed-token";
+export const MANAGED_WORKER_TOKEN_HEADER = "x-star-managed-worker-token";
+export const MANAGED_NATIVE_SESSION_ID_HEADER =
+  "x-star-managed-native-session-id";
+
 const exactPollutionKeys = new Set([
   "STAR_MANAGED",
   "STAR_SESSION_ID",
@@ -29,7 +35,7 @@ const exactPollutionKeys = new Set([
   "GEMINI_CLI",
 ]);
 
-const pollutionPrefixes = ["ANTIGRAVITY_", "CLAUDE_CODE_"];
+const pollutionPrefixes = ["ANTIGRAVITY_", "CLAUDE_CODE_", "STAR_MANAGED_"];
 
 function isPollutionKey(key: string): boolean {
   if (exactPollutionKeys.has(key)) {
@@ -59,7 +65,99 @@ export function stripParentAgentPollution(
 export function isManagedCallerEnv(
   env: Readonly<Record<string, string | undefined>>,
 ): boolean {
-  return isManagedSubagentEnv(env);
+  return inspectManagedCallerEnv(env).isManaged;
+}
+
+const nativeSessionEnvKeys = [
+  "CODEX_THREAD_ID",
+  "OPENCODE_SESSION_ID",
+  "MCODE_SESSION_ID",
+  "AGY_SESSION_ID",
+] as const;
+
+function readNonEmptyEnv(
+  env: Readonly<Record<string, string | undefined>>,
+  key: string,
+): string | undefined {
+  const raw = env[key]?.trim();
+  return raw !== undefined && raw.length > 0 ? raw : undefined;
+}
+
+export type ManagedCallerEnvInfo = {
+  readonly isManaged: boolean;
+  readonly stateDir?: string;
+  readonly workerId?: string;
+  readonly workerToken?: string;
+  readonly sessionId?: string;
+  readonly callerToken?: string;
+  readonly nativeSessionId?: string;
+  readonly nestedDispatchHint: boolean;
+  readonly hasDaemonCredentials: boolean;
+};
+
+/**
+ * Inspects managed caller markers, injected session/worker tokens, and native
+ * harness session identifiers without touching the filesystem or network.
+ */
+export function inspectManagedCallerEnv(
+  env: Readonly<Record<string, string | undefined>>,
+): ManagedCallerEnvInfo {
+  const stateDir = readNonEmptyEnv(env, "STAR_MANAGED_STATE_DIR");
+  const workerId = readNonEmptyEnv(env, "STAR_MANAGED_WORKER_ID");
+  const workerToken = readNonEmptyEnv(env, "STAR_MANAGED_WORKER_TOKEN");
+  const sessionId = readNonEmptyEnv(env, "STAR_MANAGED_SESSION_ID");
+  const callerToken = readNonEmptyEnv(env, "STAR_MANAGED_CALLER_TOKEN");
+  let nativeSessionId: string | undefined;
+  for (const key of nativeSessionEnvKeys) {
+    const val = readNonEmptyEnv(env, key);
+    if (val !== undefined) {
+      nativeSessionId = val;
+      break;
+    }
+  }
+  const rawNestedHint = env.STAR_MANAGED_NESTED_DISPATCH?.trim().toLowerCase();
+  const nestedDispatchHint = rawNestedHint === "1" || rawNestedHint === "true";
+  const isManaged =
+    isManagedSubagentEnv(env) ||
+    callerToken !== undefined ||
+    workerToken !== undefined;
+  const hasDaemonCredentials =
+    callerToken !== undefined ||
+    (workerToken !== undefined && nativeSessionId !== undefined);
+
+  return {
+    isManaged,
+    ...(stateDir !== undefined ? { stateDir } : {}),
+    ...(workerId !== undefined ? { workerId } : {}),
+    ...(workerToken !== undefined ? { workerToken } : {}),
+    ...(sessionId !== undefined ? { sessionId } : {}),
+    ...(callerToken !== undefined ? { callerToken } : {}),
+    ...(nativeSessionId !== undefined ? { nativeSessionId } : {}),
+    nestedDispatchHint,
+    hasDaemonCredentials,
+  };
+}
+
+/** Builds IPC headers forwarded to the running daemon for managed authorization checks. */
+export function buildManagedCallerHeaders(
+  info: ManagedCallerEnvInfo,
+): Record<string, string> {
+  if (!info.isManaged) {
+    return {};
+  }
+  const headers: Record<string, string> = {
+    [MANAGED_CALLER_HEADER]: "1",
+  };
+  if (info.callerToken !== undefined) {
+    headers[MANAGED_TOKEN_HEADER] = info.callerToken;
+  }
+  if (info.workerToken !== undefined) {
+    headers[MANAGED_WORKER_TOKEN_HEADER] = info.workerToken;
+  }
+  if (info.nativeSessionId !== undefined) {
+    headers[MANAGED_NATIVE_SESSION_ID_HEADER] = info.nativeSessionId;
+  }
+  return headers;
 }
 
 export type NormalizeHubUrlResult =

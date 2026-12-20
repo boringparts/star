@@ -61,6 +61,7 @@ export type DaemonRpcErrorCategory =
   | "invalid_argument"
   | "config_conflict"
   | "node_conflict"
+  | "managed_forbidden"
   | "transport_failed"
   | "state_conflict"
   | "invalid_response";
@@ -1691,12 +1692,72 @@ export async function ensureDaemonClient(options: {
 }
 
 /**
+ * Connects strictly to an already-running compatible local daemon over IPC
+ * without creating directories, reading node config, acquiring startup locks,
+ * or spawning a daemon process. Used for managed callers so authorization is
+ * verified exclusively by the active daemon.
+ */
+export async function connectExistingDaemonClient(options: {
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly defaultHeaders?: Readonly<Record<string, string>> | undefined;
+  readonly homeDir?: string;
+  readonly probeTimeoutMs?: number;
+  readonly signal?: AbortSignal;
+}): Promise<{
+  readonly client: DaemonClient;
+  readonly ipcEndpoint: string;
+  readonly stateDir: string;
+  readonly stateDirRealpath: string;
+  readonly stateDirRealpathHash: string;
+  readonly health: DaemonHealthResponse;
+  readonly alreadyRunning: true;
+}> {
+  if (options.signal?.aborted) {
+    throw toAbortError(options.signal.reason);
+  }
+  const { paths, requestedNodeName } = validateAndResolvePaths(options);
+  const ipcFetch = createIpcFetch(paths.ipcEndpoint, {
+    defaultHeaders: options.defaultHeaders,
+  });
+  const client = hc<DaemonApi>("http://star.local", { fetch: ipcFetch });
+  const probeTimeoutMs = options.probeTimeoutMs ?? 1500;
+  const probe = await probeEndpointHealth({
+    ipcFetch,
+    expectedStateDirRealpathHash: paths.stateDirRealpathHash,
+    requestedNodeName,
+    timeoutMs: probeTimeoutMs,
+    signal: options.signal,
+  });
+  if (probe.kind !== "healthy") {
+    throw new DaemonRpcError({
+      category: "managed_forbidden",
+      code: "MANAGED_RECURSION_FORBIDDEN",
+      message:
+        "Managed caller authorization cannot be verified because no compatible running star daemon is available.",
+      retryable: false,
+    });
+  }
+  return {
+    client,
+    ipcEndpoint: paths.ipcEndpoint,
+    stateDir: paths.stateDir,
+    stateDirRealpath: paths.stateDirRealpath,
+    stateDirRealpathHash: paths.stateDirRealpathHash,
+    health: probe.health,
+    alreadyRunning: true,
+  };
+}
+
+/**
  * Builds an Hono RPC client pinned to an already-verified daemon IPC endpoint
  * without spawning or modifying any daemon state.
  */
-export function createConnectedDaemonClient(ipcEndpoint: string): DaemonClient {
+export function createConnectedDaemonClient(
+  ipcEndpoint: string,
+  defaultHeaders?: Readonly<Record<string, string>>,
+): DaemonClient {
   return hc<DaemonApi>("http://star.local", {
-    fetch: createIpcFetch(ipcEndpoint),
+    fetch: createIpcFetch(ipcEndpoint, { defaultHeaders }),
   });
 }
 

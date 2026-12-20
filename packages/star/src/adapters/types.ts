@@ -63,6 +63,30 @@ export type HarnessQuotaProbeOutcome =
         | undefined;
     };
 
+export type ManagedWorkerRegistration = {
+  readonly workerToken: string;
+  readonly env: Readonly<Record<string, string>>;
+};
+
+export type ManagedWorkerLifecycleCallbacks = {
+  readonly onWorkerCreated?:
+    | ((info: {
+        readonly workerId: string;
+        readonly harness: string;
+        readonly exclusiveSessionId?: string | undefined;
+        readonly supportsPerSessionEnvIdentity?: boolean | undefined;
+      }) => ManagedWorkerRegistration)
+    | undefined;
+  readonly onWorkerAttached?:
+    | ((info: {
+        readonly workerId: string;
+        readonly harness: string;
+        readonly sessionId: string;
+      }) => void)
+    | undefined;
+  readonly onWorkerClosed?: ((workerId: string) => void) | undefined;
+};
+
 export type HarnessTurnRequest = {
   readonly sessionId: string;
   readonly turnId: string;
@@ -71,6 +95,13 @@ export type HarnessTurnRequest = {
   readonly prompt: string;
   readonly cwd: string;
   readonly tracingEnabled: boolean;
+  readonly allowNestedDispatch?: boolean | undefined;
+  readonly managedCallerEnv?:
+    | {
+        readonly sessionId: string;
+        readonly callerToken: string;
+      }
+    | undefined;
 };
 
 export type HarnessStreamEvent =

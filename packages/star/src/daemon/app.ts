@@ -33,8 +33,30 @@ import { Hono, type Context } from "hono";
 import { streamSSE } from "hono/streaming";
 
 import { isAbortError } from "../shared/abort.ts";
+import {
+  MANAGED_CALLER_HEADER,
+  MANAGED_TOKEN_HEADER,
+  MANAGED_WORKER_TOKEN_HEADER,
+} from "../shared/env.ts";
+import type { DispatchOriginRecordInput } from "../storage/sqlite.ts";
 import type { DaemonCoordinator } from "./coordinator.ts";
 import { zValidator } from "./z-validator.ts";
+
+type DaemonAppEnv = {
+  Variables: {
+    managedDispatchOrigin: DispatchOriginRecordInput | undefined;
+  };
+};
+
+function isManagedRequestHeaders(headers: Headers): boolean {
+  const rawManaged = headers.get(MANAGED_CALLER_HEADER)?.trim().toLowerCase();
+  return (
+    rawManaged === "1" ||
+    rawManaged === "true" ||
+    (headers.get(MANAGED_TOKEN_HEADER)?.trim().length ?? 0) > 0 ||
+    (headers.get(MANAGED_WORKER_TOKEN_HEADER)?.trim().length ?? 0) > 0
+  );
+}
 
 function createAttachmentByteStream(
   bytes: Uint8Array,
@@ -295,7 +317,55 @@ export function createDaemonApp(
   coordinator: DaemonCoordinator,
   hooks?: DaemonAppHooks,
 ) {
-  return new Hono()
+  return new Hono<DaemonAppEnv>()
+    .use("*", async (c, next) => {
+      const reqPath = c.req.path;
+      if (
+        reqPath === "/healthz" ||
+        reqPath === "/v1/managed/resolve-write-origin"
+      ) {
+        await next();
+        return undefined;
+      }
+      if (!reqPath.startsWith("/v1/") && reqPath !== "/diagnostics") {
+        await next();
+        return undefined;
+      }
+      const headers = c.req.raw.headers;
+      if (!isManagedRequestHeaders(headers)) {
+        await next();
+        return undefined;
+      }
+      if (
+        reqPath === "/diagnostics" ||
+        reqPath === "/v1/daemon" ||
+        reqPath.startsWith("/v1/daemon/") ||
+        reqPath === "/v1/config" ||
+        reqPath.startsWith("/v1/config/")
+      ) {
+        return c.json(
+          {
+            code: "MANAGED_RECURSION_FORBIDDEN",
+            message:
+              "Managed callers are forbidden from changing node configuration or controlling the daemon.",
+          },
+          403,
+        );
+      }
+      const auth = coordinator.authorizeManagedCaller(headers);
+      if (!auth.ok) {
+        return c.json(
+          {
+            code: "MANAGED_RECURSION_FORBIDDEN",
+            message: auth.message,
+          },
+          403,
+        );
+      }
+      c.set("managedDispatchOrigin", auth.dispatchOrigin);
+      await next();
+      return undefined;
+    })
     .get("/healthz", (c) =>
       c.json(
         {
@@ -311,6 +381,52 @@ export function createDaemonApp(
         200,
       ),
     )
+    .post("/v1/managed/resolve-write-origin", async (c) => {
+      if (c.req.query("sessionId") !== undefined) {
+        return c.json(
+          {
+            code: "VALIDATION_ERROR" as const,
+            message:
+              "resolve-write-origin does not accept an external sessionId parameter.",
+          },
+          400,
+        );
+      }
+      const rawBody = await c.req.text();
+      if (rawBody.trim().length > 0) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawBody);
+        } catch {
+          return c.json(
+            {
+              code: "VALIDATION_ERROR" as const,
+              message: "Invalid JSON body for resolve-write-origin.",
+            },
+            400,
+          );
+        }
+        if (
+          typeof parsed !== "object" ||
+          parsed === null ||
+          Array.isArray(parsed) ||
+          Object.keys(parsed).length > 0
+        ) {
+          return c.json(
+            {
+              code: "VALIDATION_ERROR" as const,
+              message:
+                "resolve-write-origin does not accept external parameters or sessionId.",
+            },
+            400,
+          );
+        }
+      }
+      return c.json(
+        coordinator.resolveManagedWriteOrigin(c.req.raw.headers),
+        200,
+      );
+    })
     .get("/v1/daemon/status", (c) => c.json(coordinator.getDaemonStatus(), 200))
     .post("/v1/daemon/stop", async (c) => {
       const outcome = await coordinator.requestControlledStop();
@@ -404,20 +520,12 @@ export function createDaemonApp(
       "/v1/sessions",
       zValidator("json", createSessionRequestSchema),
       async (c) => {
-        const managedHeader = c.req.header("x-star-managed-caller");
-        if (managedHeader === "1" || managedHeader === "true") {
-          return c.json(
-            {
-              code: "MANAGED_RECURSION_FORBIDDEN",
-              message:
-                "Nested session creation from a star-managed session is not allowed.",
-            },
-            403,
-          );
-        }
-
         const body = c.req.valid("json");
-        const outcome = await coordinator.createSession(body);
+        const dispatchOrigin = c.get("managedDispatchOrigin");
+        const outcome = await coordinator.createSession(
+          body,
+          dispatchOrigin !== undefined ? { dispatchOrigin } : undefined,
+        );
         if (!outcome.ok) {
           switch (outcome.error.status) {
             case 409:
@@ -442,21 +550,14 @@ export function createDaemonApp(
       zValidator("param", sessionIdParamSchema),
       zValidator("json", sendTurnRequestSchema),
       async (c) => {
-        const managedHeader = c.req.header("x-star-managed-caller");
-        if (managedHeader === "1" || managedHeader === "true") {
-          return c.json(
-            {
-              code: "MANAGED_RECURSION_FORBIDDEN",
-              message:
-                "Nested turn dispatch from a star-managed session is not allowed.",
-            },
-            403,
-          );
-        }
-
         const { sessionId } = c.req.valid("param");
         const body = c.req.valid("json");
-        const outcome = await coordinator.sendTurn(sessionId, body);
+        const dispatchOrigin = c.get("managedDispatchOrigin");
+        const outcome = await coordinator.sendTurn(
+          sessionId,
+          body,
+          dispatchOrigin !== undefined ? { dispatchOrigin } : undefined,
+        );
         if (!outcome.ok) {
           switch (outcome.error.status) {
             case 409:
@@ -480,20 +581,12 @@ export function createDaemonApp(
       "/v1/sessions/invoke",
       zValidator("json", invokeRequestSchema),
       async (c) => {
-        const managedHeader = c.req.header("x-star-managed-caller");
-        if (managedHeader === "1" || managedHeader === "true") {
-          return c.json(
-            {
-              code: "MANAGED_RECURSION_FORBIDDEN",
-              message:
-                "Nested invocation from a star-managed session is not allowed.",
-            },
-            403,
-          );
-        }
-
         const body = c.req.valid("json");
-        const outcome = await coordinator.invoke(body);
+        const dispatchOrigin = c.get("managedDispatchOrigin");
+        const outcome = await coordinator.invoke(
+          body,
+          dispatchOrigin !== undefined ? { dispatchOrigin } : undefined,
+        );
         if (!outcome.ok) {
           switch (outcome.error.status) {
             case 409:

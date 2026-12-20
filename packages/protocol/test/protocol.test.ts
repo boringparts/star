@@ -38,6 +38,7 @@ import {
   doctorOverallStatusSchema,
   ignoredLegacyUnknownTurnSchema,
   deriveAgentSessionSummary,
+  dispatchOriginSchema,
   executionTargetSchema,
   formatManagedSubagentCliFailure,
   gcRequestSchema,
@@ -93,6 +94,7 @@ import {
   rawCatalogSchema,
   reclaimedWorktreeEntrySchema,
   replyDeliveryStatusSchema,
+  resolveWriteOriginResponseSchema,
   sendTurnRequestSchema,
   sendTurnResponseSchema,
   sessionIdSchema,
@@ -3549,5 +3551,127 @@ void describe("@star/protocol domain contracts", () => {
         assert.match(result.message, /upgrade/iu);
       }
     }
+  });
+
+  void it("supports nested dispatch authorization and dispatchOrigin on sessions, turns, and RPC payloads", () => {
+    assert.deepStrictEqual(
+      dispatchOriginSchema.parse({ sessionId: "ses_parent" }),
+      { sessionId: "ses_parent" },
+    );
+    assert.deepStrictEqual(
+      dispatchOriginSchema.parse({
+        sessionId: "ses_parent",
+        turnId: "trn_parent",
+      }),
+      { sessionId: "ses_parent", turnId: "trn_parent" },
+    );
+    assert.equal(dispatchOriginSchema.safeParse({}).success, false);
+
+    const baseSession = {
+      sessionId: "ses_child",
+      nodeId: "node_1",
+      lifecycle: "open",
+      summaryStatus: "created",
+      executionTarget: { harness: "codex", model: "gpt-5" },
+      effortSelection: "harness_default",
+      workspace: {
+        mode: "inherit",
+        requestedCwd: "/tmp/repo",
+        effectiveCwd: "/tmp/repo",
+        keepWorktree: false,
+        worktreeRetained: false,
+      },
+      archiveMode: "local_only",
+      nativeContextRecoverable: false,
+      turnCount: 0,
+      createdAt: "2026-12-20T00:00:00.000Z",
+      updatedAt: "2026-12-20T00:00:00.000Z",
+    };
+
+    const defaultSession = agentSessionSchema.parse(baseSession);
+    assert.equal(defaultSession.allowNestedDispatch, false);
+    assert.equal(defaultSession.dispatchOrigin, undefined);
+
+    const authorizedSession = agentSessionSchema.parse({
+      ...baseSession,
+      allowNestedDispatch: true,
+      dispatchOrigin: { sessionId: "ses_parent", turnId: "trn_parent" },
+    });
+    assert.equal(authorizedSession.allowNestedDispatch, true);
+    assert.deepStrictEqual(authorizedSession.dispatchOrigin, {
+      sessionId: "ses_parent",
+      turnId: "trn_parent",
+    });
+
+    const turn = turnSchema.parse({
+      turnId: "trn_child",
+      sessionId: "ses_child",
+      turnSeq: 1,
+      status: "running",
+      replyDeliveryStatus: "pending",
+      requestedTarget: { harness: "codex", model: "gpt-5" },
+      effortSelection: "harness_default",
+      dispatchOrigin: { sessionId: "ses_parent" },
+      hasTranscriptGap: false,
+      startedAt: "2026-12-20T00:00:00.000Z",
+    });
+    assert.deepStrictEqual(turn.dispatchOrigin, { sessionId: "ses_parent" });
+    assert.deepStrictEqual(toTurnSummary(turn).dispatchOrigin, {
+      sessionId: "ses_parent",
+    });
+
+    assert.equal(
+      createSessionRequestSchema.parse({
+        harness: "codex",
+        model: "gpt-5",
+        workspace: "inherit",
+        cwd: "/tmp/repo",
+        allowNestedDispatch: true,
+      }).allowNestedDispatch,
+      true,
+    );
+    assert.equal(
+      invokeRequestSchema.parse({
+        harness: "codex",
+        model: "gpt-5",
+        workspace: "inherit",
+        cwd: "/tmp/repo",
+        prompt: "hi",
+        allowNestedDispatch: false,
+      }).allowNestedDispatch,
+      false,
+    );
+    assert.equal(
+      sendTurnRequestSchema.safeParse({
+        prompt: "hi",
+        allowNestedDispatch: true,
+      }).success,
+      false,
+    );
+
+    assert.deepStrictEqual(
+      resolveWriteOriginResponseSchema.parse({ resolved: false }),
+      { resolved: false },
+    );
+    assert.deepStrictEqual(
+      resolveWriteOriginResponseSchema.parse({
+        resolved: true,
+        origin: {
+          sessionId: "ses_1",
+          turnId: "trn_1",
+          archiveMode: "hub",
+          archiveHubUrl: "https://hub.example.com",
+        },
+      }),
+      {
+        resolved: true,
+        origin: {
+          sessionId: "ses_1",
+          turnId: "trn_1",
+          archiveMode: "hub",
+          archiveHubUrl: "https://hub.example.com",
+        },
+      },
+    );
   });
 });

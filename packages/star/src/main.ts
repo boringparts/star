@@ -13,7 +13,6 @@ import { isNodeBrokenPipe } from "@boringparts/cli-contract/node";
 import {
   DEFAULT_MILESTONES_TAIL,
   formatManagedSubagentCliFailure,
-  isManagedSubagentEnv,
   isTerminalTurnStatus,
   MAX_MILESTONES_TAIL,
   type AgentSession,
@@ -21,6 +20,7 @@ import {
   type DaemonStatusResult,
   type DaemonStopBlocker,
   type DaemonStopResult,
+  type DispatchOrigin,
   type ExecutionTarget,
   type ObservationGap,
   type ObservedTarget,
@@ -188,6 +188,48 @@ import {
   type NodeSetupResult,
   type StarClientError,
 } from "./client/index.ts";
+import { inspectManagedCallerEnv } from "./shared/env.ts";
+
+function formatDispatchOriginLabel(origin: DispatchOrigin): string {
+  return origin.turnId !== undefined
+    ? `${origin.sessionId}/${origin.turnId}`
+    : `${origin.sessionId} (turn unknown)`;
+}
+
+function formatDispatchOriginLines(
+  origin: DispatchOrigin | undefined,
+  label = "DispatchOrigin",
+): string[] {
+  return origin !== undefined
+    ? [`${label}: ${formatDispatchOriginLabel(origin)}`]
+    : [];
+}
+
+function extractTopLevelCommandToken(
+  args: readonly string[],
+): string | undefined {
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i]!;
+    if (token === "--") {
+      return args[i + 1];
+    }
+    if (token === "--output") {
+      i += 1;
+      continue;
+    }
+    if (token.startsWith("-")) {
+      continue;
+    }
+    return token;
+  }
+  return undefined;
+}
+
+function isRestrictedManagedCommand(command: string): boolean {
+  return (
+    command === "setup" || command === "daemon" || /^daemon[A-Z]/u.test(command)
+  );
+}
 
 function formatRequestedTargetSummary(
   target: ExecutionTarget,
@@ -1365,7 +1407,13 @@ function buildAcceptedTurnText(payload: {
   readonly archiveHubUrl?: string | undefined;
   readonly archiveSync?: SessionArchiveSyncStatus | undefined;
   readonly archiveNotice?: ArchiveNotice | undefined;
+  readonly allowNestedDispatch?: boolean | undefined;
+  readonly dispatchOrigin?: DispatchOrigin | undefined;
 }) {
+  const nestedLabel =
+    payload.allowNestedDispatch !== undefined
+      ? ` | NestedDispatch: ${String(payload.allowNestedDispatch)}`
+      : "";
   const lines: [string, ...string[]] = [
     `Session: ${payload.sessionId} | Turn: ${payload.turnId} | Status: ${payload.status}`,
     formatReplyDeliveryLine(
@@ -1373,7 +1421,8 @@ function buildAcceptedTurnText(payload: {
       payload.replyDeliveryDetail,
     ),
     formatTranscriptGapLine(payload.hasTranscriptGap, payload.observationGaps),
-    `RequestedTarget: ${formatRequestedTargetSummary(payload.executionTarget, payload.effortSelection)} | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)} | ArchiveSync: ${formatSessionArchiveSyncSummary(payload.archiveMode, payload.archiveSync)}`,
+    `RequestedTarget: ${formatRequestedTargetSummary(payload.executionTarget, payload.effortSelection)} | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)} | ArchiveSync: ${formatSessionArchiveSyncSummary(payload.archiveMode, payload.archiveSync)}${nestedLabel}`,
+    ...formatDispatchOriginLines(payload.dispatchOrigin),
     ...formatArchiveNoticeLines(payload.archiveNotice),
     ...formatTargetObservationLines({
       observedTarget: payload.observedTarget,
@@ -1401,14 +1450,21 @@ function buildCompletedTurnText(payload: {
   readonly archiveHubUrl?: string | undefined;
   readonly archiveSync?: SessionArchiveSyncStatus | undefined;
   readonly archiveNotice?: ArchiveNotice | undefined;
+  readonly allowNestedDispatch?: boolean | undefined;
+  readonly dispatchOrigin?: DispatchOrigin | undefined;
 }) {
-  const header = `Session: ${payload.sessionId} | Turn: ${payload.turnId} | Status: completed | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)} | ArchiveSync: ${formatSessionArchiveSyncSummary(payload.archiveMode, payload.archiveSync)}`;
+  const nestedLabel =
+    payload.allowNestedDispatch !== undefined
+      ? ` | NestedDispatch: ${String(payload.allowNestedDispatch)}`
+      : "";
+  const header = `Session: ${payload.sessionId} | Turn: ${payload.turnId} | Status: completed | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)} | ArchiveSync: ${formatSessionArchiveSyncSummary(payload.archiveMode, payload.archiveSync)}${nestedLabel}`;
   const requestedLine =
     payload.effortSelection !== undefined
       ? [
           `RequestedTarget: ${formatRequestedTargetSummary(payload.executionTarget, payload.effortSelection)}`,
         ]
       : [];
+  const originLines = formatDispatchOriginLines(payload.dispatchOrigin);
   const noticeLines = formatArchiveNoticeLines(payload.archiveNotice);
   const observationLines = formatTargetObservationLines({
     observedTarget: payload.observedTarget,
@@ -1429,6 +1485,7 @@ function buildCompletedTurnText(payload: {
       payload.replyDeliveryDetail,
     ),
     formatTranscriptGapLine(payload.hasTranscriptGap, payload.observationGaps),
+    ...originLines,
     ...noticeLines,
     ...requestedLine,
     ...observationLines,
@@ -1466,6 +1523,8 @@ function presentInvokeOrSendResult<
         readonly archiveHubUrl?: string;
         readonly archiveSync?: SessionArchiveSyncStatus;
         readonly archiveNotice?: ArchiveNotice;
+        readonly allowNestedDispatch: boolean;
+        readonly dispatchOrigin?: DispatchOrigin;
         readonly idempotentReplay: boolean;
         readonly reused: boolean;
       }) => TAccepted;
@@ -1487,6 +1546,8 @@ function presentInvokeOrSendResult<
         readonly archiveHubUrl?: string;
         readonly archiveSync?: SessionArchiveSyncStatus;
         readonly archiveNotice?: ArchiveNotice;
+        readonly allowNestedDispatch: boolean;
+        readonly dispatchOrigin?: DispatchOrigin;
         readonly idempotentReplay: boolean;
         readonly reused: boolean;
       }) => TCompleted;
@@ -1623,6 +1684,10 @@ function presentInvokeOrSendResult<
       ...(result.archiveNotice !== undefined
         ? { archiveNotice: result.archiveNotice }
         : {}),
+      allowNestedDispatch: result.session.allowNestedDispatch,
+      ...(result.turn.dispatchOrigin !== undefined
+        ? { dispatchOrigin: result.turn.dispatchOrigin }
+        : {}),
       idempotentReplay: result.idempotentReplay,
       reused: result.idempotentReplay,
     });
@@ -1662,6 +1727,10 @@ function presentInvokeOrSendResult<
         : {}),
       ...(result.archiveNotice !== undefined
         ? { archiveNotice: result.archiveNotice }
+        : {}),
+      allowNestedDispatch: result.session.allowNestedDispatch,
+      ...(result.turn.dispatchOrigin !== undefined
+        ? { dispatchOrigin: result.turn.dispatchOrigin }
         : {}),
       idempotentReplay: result.idempotentReplay,
       reused: result.idempotentReplay,
@@ -1902,12 +1971,18 @@ function createStarCliContract(identity: CliCommandIdentity) {
             description:
               "Working directory for the session (defaults to current directory; 'worktree' requires a Git repo whose HEAD contains any relative subdir).",
           },
+          allowNestedDispatch: {
+            kind: "flag",
+            longOption: "--allow-nested-dispatch",
+            description:
+              "Explicitly authorize this new session to perform nested Star session calls (defaults to false; child sessions still default to false and `star send` cannot change it).",
+          },
           requestId: {
             kind: "valueOption",
             longOption: "--request-id",
             placeholder: "id",
             description:
-              "Optional idempotency key retained across restarts, close, and gc; canonically scoped to {harness, model, effort, workspace, resolved cwd}.",
+              "Optional idempotency key retained across restarts, close, and gc; canonically scoped to {harness, model, effort, workspace, resolved cwd, allowNestedDispatch}.",
           },
         },
         helpSupplement: text.lines([
@@ -2011,6 +2086,10 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 ...(res.archiveNotice !== undefined
                   ? { archiveNotice: res.archiveNotice }
                   : {}),
+                allowNestedDispatch: res.session.allowNestedDispatch,
+                ...(res.session.dispatchOrigin !== undefined
+                  ? { dispatchOrigin: res.session.dispatchOrigin }
+                  : {}),
                 turnCount: res.session.turnCount,
                 idempotentReplay: res.idempotentReplay,
                 reused: res.idempotentReplay,
@@ -2029,7 +2108,8 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 success: {
                   created: (payload) =>
                     text.lines([
-                      `Session: ${payload.sessionId} | Status: ${payload.summaryStatus} | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)}`,
+                      `Session: ${payload.sessionId} | Status: ${payload.summaryStatus} | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)} | NestedDispatch: ${String(payload.allowNestedDispatch)}`,
+                      ...formatDispatchOriginLines(payload.dispatchOrigin),
                       ...formatArchiveNoticeLines(payload.archiveNotice),
                       `RequestedTarget: ${formatRequestedTargetSummary(payload.executionTarget, payload.effortSelection)}`,
                       ...buildWorkspaceStatusLines(payload.workspace),
@@ -2262,12 +2342,18 @@ function createStarCliContract(identity: CliCommandIdentity) {
             description:
               "Return immediately after durable dispatch acceptance (`sessionId`, `turnId`) instead of waiting for completion; excluded from `--request-id` fingerprint.",
           },
+          allowNestedDispatch: {
+            kind: "flag",
+            longOption: "--allow-nested-dispatch",
+            description:
+              "Explicitly authorize this new session to perform nested Star session calls (defaults to false; child sessions still default to false and `star send` cannot change it).",
+          },
           requestId: {
             kind: "valueOption",
             longOption: "--request-id",
             placeholder: "id",
             description:
-              "Optional idempotency key retained across restarts, close, and gc; canonically scoped to {harness, model, effort, workspace, resolved cwd, prompt} (excludes --detach and HEAD).",
+              "Optional idempotency key retained across restarts, close, and gc; canonically scoped to {harness, model, effort, workspace, resolved cwd, prompt, allowNestedDispatch} (excludes --detach and HEAD).",
           },
         },
         usageConstraints: [
@@ -2906,7 +2992,10 @@ function createStarCliContract(identity: CliCommandIdentity) {
                         ? `${payload.session.latestTurnStatus}(${payload.session.latestTurnId ?? "-"})`
                         : "none";
                     const lines: [string, ...string[]] = [
-                      `Session ${payload.session.sessionId}: summary=${payload.session.summaryStatus} open=${String(isOpen)} lifecycle=${payload.session.lifecycle} activeTurn=${activeTurnLabel} latestTurnStatus=${payload.session.latestTurnStatus ?? "none"} turns=${String(payload.session.turnCount)} archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)} sessionSync=${syncSummary}`,
+                      `Session ${payload.session.sessionId}: summary=${payload.session.summaryStatus} open=${String(isOpen)} lifecycle=${payload.session.lifecycle} activeTurn=${activeTurnLabel} latestTurnStatus=${payload.session.latestTurnStatus ?? "none"} turns=${String(payload.session.turnCount)} archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)} nestedDispatch=${String(payload.session.allowNestedDispatch)} sessionSync=${syncSummary}`,
+                      ...formatDispatchOriginLines(
+                        payload.session.dispatchOrigin,
+                      ),
                       formatSessionFollowUpLine(payload.session),
                       `RequestedTarget: ${formatRequestedTargetSummary(payload.session.executionTarget, payload.session.effortSelection)}`,
                       ...formatTargetObservationLines({
@@ -2943,6 +3032,12 @@ function createStarCliContract(identity: CliCommandIdentity) {
                         formatTranscriptGapLine(
                           payload.latestTurn.hasTranscriptGap,
                           payload.latestTurn.observationGaps,
+                        ),
+                      );
+                      lines.push(
+                        ...formatDispatchOriginLines(
+                          payload.latestTurn.dispatchOrigin,
+                          "LatestTurnDispatchOrigin",
                         ),
                       );
                       if (
@@ -2986,7 +3081,12 @@ function createStarCliContract(identity: CliCommandIdentity) {
                         ? `${payload.session.latestTurnStatus}(${payload.session.latestTurnId ?? "-"})`
                         : "none";
                     const lines: [string, ...string[]] = [
-                      `Turn ${payload.turn.turnId} (session ${payload.session.sessionId}): status=${payload.turn.status} open=${String(isOpen)} lifecycle=${payload.session.lifecycle} activeTurn=${activeTurnLabel} turnCount=${String(payload.session.turnCount)} archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)} sessionSync=${syncSummary}`,
+                      `Turn ${payload.turn.turnId} (session ${payload.session.sessionId}): status=${payload.turn.status} open=${String(isOpen)} lifecycle=${payload.session.lifecycle} activeTurn=${activeTurnLabel} turnCount=${String(payload.session.turnCount)} archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)} nestedDispatch=${String(payload.session.allowNestedDispatch)} sessionSync=${syncSummary}`,
+                      ...formatDispatchOriginLines(payload.turn.dispatchOrigin),
+                      ...formatDispatchOriginLines(
+                        payload.session.dispatchOrigin,
+                        "SessionDispatchOrigin",
+                      ),
                       formatReplyDeliveryLine(
                         payload.turn.replyDeliveryStatus,
                         payload.turn.replyDeliveryDetail,
@@ -3250,7 +3350,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
                               ws.reclamation !== undefined
                                 ? `  reclamationHistory(reclaimedAt=${ws.reclamation.reclaimedAt},commit=${ws.reclamation.commitHash},ref=${ws.reclamation.preservedGitRef})`
                                 : "";
-                            return `${s.sessionId}  summary=${s.summaryStatus} latestTurn=${s.latestTurnStatus ?? "none"}${turnPart}  ${s.executionTarget.harness}/${s.executionTarget.model}  turns=${String(s.turnCount)}  archive=${formatArchiveLabel(s.archiveMode, s.archiveHubUrl)}  workspace=${ws.mode}  cwd=${ws.effectiveCwd}${worktreePart}${basePart}  worktreeRetained=${String(ws.worktreeRetained)}${reclamationPart}`;
+                            const originPart =
+                              s.dispatchOrigin !== undefined
+                                ? `  origin=${s.dispatchOrigin.turnId !== undefined ? `${s.dispatchOrigin.sessionId}/${s.dispatchOrigin.turnId}` : s.dispatchOrigin.sessionId}`
+                                : "";
+                            return `${s.sessionId}  summary=${s.summaryStatus} latestTurn=${s.latestTurnStatus ?? "none"}${turnPart}  ${s.executionTarget.harness}/${s.executionTarget.model}  turns=${String(s.turnCount)}  archive=${formatArchiveLabel(s.archiveMode, s.archiveHubUrl)}  nestedDispatch=${String(s.allowNestedDispatch)}${originPart}  workspace=${ws.mode}  cwd=${ws.effectiveCwd}${worktreePart}${basePart}  worktreeRetained=${String(ws.worktreeRetained)}${reclamationPart}`;
                           });
                     if (payload.nextCursor !== undefined) {
                       lines.push(`NextCursor: ${payload.nextCursor}`);
@@ -7027,7 +7131,40 @@ export async function runCli(runtime: CliRuntime): Promise<number> {
     | { readonly command: string; readonly outputMode: string }
     | undefined;
   try {
-    if (isManagedSubagentEnv(runtime.env)) {
+    const managedEnv = inspectManagedCallerEnv(runtime.env);
+    const args = runtime.argv.slice(2);
+    if (managedEnv.isManaged) {
+      const topLevelCommand = extractTopLevelCommandToken(args);
+      if (
+        !managedEnv.hasDaemonCredentials ||
+        (topLevelCommand !== undefined &&
+          isRestrictedManagedCommand(topLevelCommand))
+      ) {
+        try {
+          await runtime.write(
+            formatManagedSubagentCliFailure({
+              command: "star",
+            }),
+          );
+        } catch (error) {
+          if (
+            error instanceof CliWriteError &&
+            error.destination === "stdout" &&
+            isNodeBrokenPipe(error)
+          ) {
+            return 0;
+          }
+        }
+        return 1;
+      }
+    }
+    const contract = createStarCliContract(runtime.identity);
+    const invocation = parseCliInvocation(contract, args);
+    if (
+      managedEnv.isManaged &&
+      invocation.kind === "parsed" &&
+      isRestrictedManagedCommand(invocation.command)
+    ) {
       try {
         await runtime.write(
           formatManagedSubagentCliFailure({
@@ -7045,8 +7182,6 @@ export async function runCli(runtime: CliRuntime): Promise<number> {
       }
       return 1;
     }
-    const contract = createStarCliContract(runtime.identity);
-    const invocation = parseCliInvocation(contract, runtime.argv.slice(2));
     if (invocation.kind === "parsed") {
       parsedInvocation = {
         command: invocation.command,

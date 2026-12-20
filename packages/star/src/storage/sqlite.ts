@@ -50,6 +50,7 @@ import {
   type AgentSessionSummaryStatus,
   type ArchiveMode,
   type DaemonDiagnostics,
+  type DispatchOrigin,
   type EffortSelection,
   type ExecutionTarget,
   type HarnessQuotaState,
@@ -167,6 +168,13 @@ export type ReverifyTurnResult = {
   readonly milestone?: MilestoneEvent;
 };
 
+export type DispatchOriginRecordInput = {
+  readonly sessionId: string;
+  readonly turnId?: string;
+  readonly archiveMode: ArchiveMode;
+  readonly archiveHubUrl?: string;
+};
+
 export type AcceptInvokeInput = {
   readonly sessionId?: string;
   readonly requestId?: string;
@@ -176,6 +184,8 @@ export type AcceptInvokeInput = {
   readonly workspace: Workspace;
   readonly inheritedWorktreePath?: string;
   readonly prompt: string;
+  readonly allowNestedDispatch?: boolean;
+  readonly dispatchOrigin?: DispatchOriginRecordInput;
   readonly archiveMode: ArchiveMode;
   readonly archiveHubUrl?: string;
 };
@@ -212,6 +222,8 @@ export type AcceptCreateInput = {
   readonly effortSelection: EffortSelection;
   readonly workspace: Workspace;
   readonly inheritedWorktreePath?: string;
+  readonly allowNestedDispatch?: boolean;
+  readonly dispatchOrigin?: DispatchOriginRecordInput;
   readonly archiveMode: ArchiveMode;
   readonly archiveHubUrl?: string;
 };
@@ -241,6 +253,7 @@ export type AcceptSendInput = {
   readonly requestId?: string;
   readonly requestHash: string;
   readonly prompt: string;
+  readonly dispatchOrigin?: DispatchOriginRecordInput;
 };
 
 export type AcceptSendResult =
@@ -988,6 +1001,11 @@ export class StarStorage {
         preserved_git_ref TEXT,
         archive_mode TEXT NOT NULL,
         archive_hub_url TEXT,
+        allow_nested_dispatch INTEGER NOT NULL DEFAULT 0,
+        dispatch_origin_session_id TEXT,
+        dispatch_origin_turn_id TEXT,
+        dispatch_origin_archive_mode TEXT,
+        dispatch_origin_archive_hub_url TEXT,
         native_context_recoverable INTEGER NOT NULL,
         turn_seq_counter INTEGER NOT NULL DEFAULT 0,
         transcript_seq_counter INTEGER NOT NULL DEFAULT 0,
@@ -1058,6 +1076,10 @@ export class StarStorage {
         observation_gaps_json TEXT,
         worker_pid INTEGER,
         worker_pgid INTEGER,
+        dispatch_origin_session_id TEXT,
+        dispatch_origin_turn_id TEXT,
+        dispatch_origin_archive_mode TEXT,
+        dispatch_origin_archive_hub_url TEXT,
         started_at TEXT NOT NULL,
         ended_at TEXT,
         UNIQUE(session_id, turn_seq)
@@ -1298,6 +1320,19 @@ export class StarStorage {
       "has_content_text",
       "INTEGER NOT NULL DEFAULT 0",
     );
+    this.#ensureColumn(
+      "sessions",
+      "allow_nested_dispatch",
+      "INTEGER NOT NULL DEFAULT 0",
+    );
+    this.#ensureColumn("sessions", "dispatch_origin_session_id", "TEXT");
+    this.#ensureColumn("sessions", "dispatch_origin_turn_id", "TEXT");
+    this.#ensureColumn("sessions", "dispatch_origin_archive_mode", "TEXT");
+    this.#ensureColumn("sessions", "dispatch_origin_archive_hub_url", "TEXT");
+    this.#ensureColumn("turns", "dispatch_origin_session_id", "TEXT");
+    this.#ensureColumn("turns", "dispatch_origin_turn_id", "TEXT");
+    this.#ensureColumn("turns", "dispatch_origin_archive_mode", "TEXT");
+    this.#ensureColumn("turns", "dispatch_origin_archive_hub_url", "TEXT");
 
     this.#db.exec(`
       CREATE INDEX IF NOT EXISTS idx_tool_calls_session_order
@@ -2038,6 +2073,15 @@ export class StarStorage {
       deferred?.input.targetDivergence ?? persistedDivergence;
     const effectiveError = deferred?.input.error ?? error;
     const effectiveEndedAt = deferred?.endedAt ?? endedAt;
+    const originSessionId = optStr(row, "dispatch_origin_session_id");
+    const originTurnId = optStr(row, "dispatch_origin_turn_id");
+    const dispatchOrigin: DispatchOrigin | undefined =
+      originSessionId !== undefined
+        ? {
+            sessionId: originSessionId,
+            ...(originTurnId !== undefined ? { turnId: originTurnId } : {}),
+          }
+        : undefined;
     const effectiveStatus =
       deferred?.input.status ?? parseTurnStatus(reqStr(row, "status"));
     const effectiveHasTranscriptGap =
@@ -2099,6 +2143,7 @@ export class StarStorage {
       ...(effectiveDivergence !== undefined
         ? { targetDivergence: effectiveDivergence }
         : {}),
+      ...(dispatchOrigin !== undefined ? { dispatchOrigin } : {}),
       ...(effectiveError !== undefined ? { error: effectiveError } : {}),
       hasTranscriptGap: effectiveHasTranscriptGap,
       ...(effectiveObservationGaps !== undefined
@@ -2233,6 +2278,16 @@ export class StarStorage {
         ? managedWorktree.reclamation
         : sessionReclamation;
     const archiveHubUrl = optStr(row, "archive_hub_url");
+    const allowNestedDispatch = reqBool(row, "allow_nested_dispatch");
+    const originSessionId = optStr(row, "dispatch_origin_session_id");
+    const originTurnId = optStr(row, "dispatch_origin_turn_id");
+    const dispatchOrigin: DispatchOrigin | undefined =
+      originSessionId !== undefined
+        ? {
+            sessionId: originSessionId,
+            ...(originTurnId !== undefined ? { turnId: originTurnId } : {}),
+          }
+        : undefined;
     const closedAt = optStr(row, "closed_at");
 
     return {
@@ -2267,6 +2322,8 @@ export class StarStorage {
       },
       archiveMode: parseArchiveMode(reqStr(row, "archive_mode")),
       ...(archiveHubUrl !== undefined ? { archiveHubUrl } : {}),
+      allowNestedDispatch,
+      ...(dispatchOrigin !== undefined ? { dispatchOrigin } : {}),
       nativeContextRecoverable: reqBool(row, "native_context_recoverable"),
       turnCount,
       ...(latestTurnId !== undefined ? { latestTurnId } : {}),
@@ -2733,12 +2790,18 @@ export class StarStorage {
     readonly effortSelection: EffortSelection;
     readonly workspace: Workspace;
     readonly inheritedWorktreePath?: string;
+    readonly allowNestedDispatch?: boolean;
+    readonly dispatchOrigin?: DispatchOriginRecordInput;
     readonly archiveMode: ArchiveMode;
     readonly archiveHubUrl?: string;
     readonly turnSeqCounter: number;
     readonly timestamp: string;
     readonly enqueueOutbox?: boolean;
   }): void {
+    const originHubUrl =
+      options.dispatchOrigin?.archiveMode === "hub"
+        ? canonicalizeOptionalHubUrl(options.dispatchOrigin.archiveHubUrl)
+        : undefined;
     this.#db
       .prepare(
         `INSERT INTO sessions (
@@ -2747,10 +2810,14 @@ export class StarStorage {
           worktree_path, inherited_worktree_path, base_commit,
           keep_worktree, worktree_retained,
           reclaimed_at, reclaimed_commit_hash, preserved_git_ref,
-          archive_mode, archive_hub_url, native_context_recoverable,
+          archive_mode, archive_hub_url,
+          allow_nested_dispatch,
+          dispatch_origin_session_id, dispatch_origin_turn_id,
+          dispatch_origin_archive_mode, dispatch_origin_archive_hub_url,
+          native_context_recoverable,
           turn_seq_counter, transcript_seq_counter, milestone_seq_counter,
           created_at, updated_at
-        ) VALUES (?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 0, ?, ?)`,
+        ) VALUES (?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 0, ?, ?)`,
       )
       .run(
         options.sessionId,
@@ -2774,6 +2841,11 @@ export class StarStorage {
         options.workspace.reclamation?.preservedGitRef ?? null,
         options.archiveMode,
         options.archiveHubUrl ?? null,
+        options.allowNestedDispatch === true ? 1 : 0,
+        options.dispatchOrigin?.sessionId ?? null,
+        options.dispatchOrigin?.turnId ?? null,
+        options.dispatchOrigin?.archiveMode ?? null,
+        originHubUrl ?? null,
         options.turnSeqCounter,
         options.timestamp,
         options.timestamp,
@@ -3124,6 +3196,7 @@ export class StarStorage {
     readonly requestedTarget: ExecutionTarget;
     readonly effortSelection: EffortSelection;
     readonly prompt: string;
+    readonly dispatchOrigin?: DispatchOriginRecordInput;
     readonly requestId?: string;
     readonly idempotencyOperation?: "invoke" | "send";
     readonly requestHash?: string;
@@ -3131,6 +3204,10 @@ export class StarStorage {
   }): void {
     const promptBytes = Buffer.from(options.prompt, "utf8");
     const promptBlobHash = this.#insertBlobIfMissing(promptBytes, "utf8");
+    const originHubUrl =
+      options.dispatchOrigin?.archiveMode === "hub"
+        ? canonicalizeOptionalHubUrl(options.dispatchOrigin.archiveHubUrl)
+        : undefined;
 
     this.#db
       .prepare(
@@ -3138,8 +3215,11 @@ export class StarStorage {
           turn_id, session_id, turn_seq, status, reply_delivery_status,
           requested_harness, requested_model,
           requested_effort, effort_selection, prompt_blob_hash, has_transcript_gap,
-          owner_daemon_instance_id, dispatch_state, started_at
-        ) VALUES (?, ?, ?, 'running', 'pending', ?, ?, ?, ?, ?, 0, ?, 'dispatching', ?)`,
+          owner_daemon_instance_id, dispatch_state,
+          dispatch_origin_session_id, dispatch_origin_turn_id,
+          dispatch_origin_archive_mode, dispatch_origin_archive_hub_url,
+          started_at
+        ) VALUES (?, ?, ?, 'running', 'pending', ?, ?, ?, ?, ?, 0, ?, 'dispatching', ?, ?, ?, ?, ?)`,
       )
       .run(
         options.turnId,
@@ -3151,6 +3231,10 @@ export class StarStorage {
         options.effortSelection,
         promptBlobHash,
         this.#daemonInstanceId,
+        options.dispatchOrigin?.sessionId ?? null,
+        options.dispatchOrigin?.turnId ?? null,
+        options.dispatchOrigin?.archiveMode ?? null,
+        originHubUrl ?? null,
         options.timestamp,
       );
 
@@ -3245,6 +3329,12 @@ export class StarStorage {
         workspace: input.workspace,
         ...(input.inheritedWorktreePath !== undefined
           ? { inheritedWorktreePath: input.inheritedWorktreePath }
+          : {}),
+        ...(input.allowNestedDispatch !== undefined
+          ? { allowNestedDispatch: input.allowNestedDispatch }
+          : {}),
+        ...(input.dispatchOrigin !== undefined
+          ? { dispatchOrigin: input.dispatchOrigin }
           : {}),
         archiveMode: input.archiveMode,
         ...(canonicalHubUrl !== undefined
@@ -3373,6 +3463,9 @@ export class StarStorage {
         requestedTarget: session.executionTarget,
         effortSelection: session.effortSelection,
         prompt: input.prompt,
+        ...(input.dispatchOrigin !== undefined
+          ? { dispatchOrigin: input.dispatchOrigin }
+          : {}),
         ...(input.requestId !== undefined
           ? { requestId: input.requestId }
           : {}),
@@ -3451,6 +3544,12 @@ export class StarStorage {
         ...(input.inheritedWorktreePath !== undefined
           ? { inheritedWorktreePath: input.inheritedWorktreePath }
           : {}),
+        ...(input.allowNestedDispatch !== undefined
+          ? { allowNestedDispatch: input.allowNestedDispatch }
+          : {}),
+        ...(input.dispatchOrigin !== undefined
+          ? { dispatchOrigin: input.dispatchOrigin }
+          : {}),
         archiveMode: input.archiveMode,
         ...(canonicalHubUrl !== undefined
           ? { archiveHubUrl: canonicalHubUrl }
@@ -3474,6 +3573,9 @@ export class StarStorage {
         requestedTarget: input.requestedTarget,
         effortSelection: input.effortSelection,
         prompt: input.prompt,
+        ...(input.dispatchOrigin !== undefined
+          ? { dispatchOrigin: input.dispatchOrigin }
+          : {}),
         ...(input.requestId !== undefined
           ? { requestId: input.requestId }
           : {}),
@@ -5902,6 +6004,28 @@ export class StarStorage {
     return isTerminalTurnStatus(turn.status) ? undefined : turn;
   }
 
+  /**
+   * Returns the active turn ID only when unambiguously running or stopping;
+   * `unknown` and terminal turns yield `undefined` so origin attribution never guesses.
+   */
+  getRunningOrStoppingTurnIdForSession(sessionId: string): string | undefined {
+    const raw = this.#db
+      .prepare(
+        "SELECT turn_id, status FROM turns WHERE session_id = ? AND status IN ('running', 'stopping') ORDER BY turn_seq DESC LIMIT 1",
+      )
+      .get(sessionId);
+    if (raw === undefined) {
+      return undefined;
+    }
+    const row = asPlainRow(raw);
+    const turnId = reqStr(row, "turn_id");
+    const deferred = this.#pendingDeferredSettlements.get(turnId);
+    if (deferred !== undefined && isTerminalTurnStatus(deferred.input.status)) {
+      return undefined;
+    }
+    return turnId;
+  }
+
   getLatestTurnForSession(sessionId: string): Turn | undefined {
     const raw = this.#db
       .prepare(
@@ -6646,6 +6770,8 @@ export class StarStorage {
           t.observed_effort,
           t.observed_native_session_id,
           t.target_divergence_json,
+          t.dispatch_origin_session_id,
+          t.dispatch_origin_turn_id,
           t.result_blob_hash,
           t.error_json,
           t.has_transcript_gap,

@@ -145,6 +145,7 @@ export const createSessionRequestSchema = z.strictObject({
   effort: effortSchema.optional(),
   workspace: workspaceModeSchema,
   cwd: z.string().min(1),
+  allowNestedDispatch: z.boolean().optional(),
   requestId: requestIdSchema.optional(),
   callerArchiveIntent: callerArchiveIntentSchema.optional(),
 });
@@ -173,6 +174,7 @@ export const invokeRequestSchema = z.strictObject({
   workspace: workspaceModeSchema,
   cwd: z.string().min(1),
   prompt: z.string().min(1),
+  allowNestedDispatch: z.boolean().optional(),
   requestId: requestIdSchema.optional(),
   callerArchiveIntent: callerArchiveIntentSchema.optional(),
 });
@@ -899,3 +901,27 @@ export const nodeSetupResultSchema = z.strictObject({
   retainedArchivedWorktreeSessionIds: z.array(sessionIdSchema).optional(),
 });
 export type NodeSetupResult = z.output<typeof nodeSetupResultSchema>;
+
+export const managedWriteOriginSchema = z.strictObject({
+  sessionId: sessionIdSchema,
+  turnId: turnIdSchema.optional(),
+  archiveMode: archiveModeSchema,
+  archiveHubUrl: z.string().min(1).optional(),
+});
+export type ManagedWriteOrigin = z.output<typeof managedWriteOriginSchema>;
+
+export const resolveWriteOriginResponseSchema = z.discriminatedUnion(
+  "resolved",
+  [
+    z.strictObject({
+      resolved: z.literal(false),
+    }),
+    z.strictObject({
+      resolved: z.literal(true),
+      origin: managedWriteOriginSchema,
+    }),
+  ],
+);
+export type ResolveWriteOriginResponse = z.output<
+  typeof resolveWriteOriginResponseSchema
+>;

@@ -14,7 +14,6 @@ import {
   harnessSchema,
   interruptResponseSchema,
   invokeResponseSchema,
-  isManagedSubagentEnv,
   isTerminalTurnStatus,
   ledgerPageResponseSchema,
   MAX_MILESTONE_AFTER_SEQ,
@@ -51,6 +50,7 @@ import {
 import type { z } from "zod";
 
 import {
+  connectExistingDaemonClient,
   createConnectedDaemonClient,
   DaemonRpcError,
   ensureDaemonClient,
@@ -61,7 +61,12 @@ import {
   stopRunningDaemon,
 } from "../rpc/ensure-daemon.ts";
 import { parseSseStream } from "../rpc/sse.ts";
-import { buildCallerArchiveIntent } from "../shared/env.ts";
+import {
+  buildCallerArchiveIntent,
+  buildManagedCallerHeaders,
+  inspectManagedCallerEnv,
+  type ManagedCallerEnvInfo,
+} from "../shared/env.ts";
 import {
   buildDoctorConfigReport,
   fingerprintToken,
@@ -225,15 +230,31 @@ function mapDeliveryError(
 function assertNotManagedCaller(
   env: Readonly<Record<string, string | undefined>>,
 ): void {
-  if (isManagedSubagentEnv(env)) {
+  if (inspectManagedCallerEnv(env).isManaged) {
     throw new StarClientError({
       category: "managed_forbidden",
       code: "MANAGED_RECURSION_FORBIDDEN",
       message:
-        "Managed sub-agents (STAR_MANAGED=1) are forbidden from invoking the star client.",
+        "Managed sub-agents (STAR_MANAGED=1) are forbidden from changing node configuration or controlling the daemon.",
       retryable: false,
     });
   }
+}
+
+function assertManagedCallerRoutable(
+  env: Readonly<Record<string, string | undefined>>,
+): ManagedCallerEnvInfo {
+  const info = inspectManagedCallerEnv(env);
+  if (info.isManaged && !info.hasDaemonCredentials) {
+    throw new StarClientError({
+      category: "managed_forbidden",
+      code: "MANAGED_RECURSION_FORBIDDEN",
+      message:
+        "Managed sub-agents (STAR_MANAGED=1) without verifiable session credentials are forbidden from invoking the star client.",
+      retryable: false,
+    });
+  }
+  return info;
 }
 
 function assertNotAborted(signal?: AbortSignal): void {
@@ -1105,8 +1126,16 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     Record<string, string | undefined>
   > => {
     const base = options?.env ?? process.env;
+    const managed = inspectManagedCallerEnv(base);
+    const defaultStateDir =
+      options?.stateDir === undefined &&
+      (base.STAR_STATE_DIR === undefined || base.STAR_STATE_DIR === "") &&
+      managed.stateDir !== undefined
+        ? managed.stateDir
+        : undefined;
     if (
       options?.stateDir === undefined &&
+      defaultStateDir === undefined &&
       options?.worktreesDir === undefined &&
       options?.socketPath === undefined
     ) {
@@ -1114,19 +1143,21 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     }
     return {
       ...base,
-      ...(options.stateDir !== undefined
+      ...(options?.stateDir !== undefined
         ? { STAR_STATE_DIR: options.stateDir }
-        : {}),
-      ...(options.worktreesDir !== undefined
+        : defaultStateDir !== undefined
+          ? { STAR_STATE_DIR: defaultStateDir }
+          : {}),
+      ...(options?.worktreesDir !== undefined
         ? { STAR_WORKTREES_DIR: options.worktreesDir }
         : {}),
-      ...(options.socketPath !== undefined
+      ...(options?.socketPath !== undefined
         ? { STAR_SOCKET_PATH: options.socketPath }
         : {}),
     };
   };
 
-  assertNotManagedCaller(resolveEffectiveEnv());
+  assertManagedCallerRoutable(resolveEffectiveEnv());
 
   const mapDaemonConnectError = (
     error: unknown,
@@ -1169,9 +1200,16 @@ export function createStarClient(options?: StarClientOptions): StarClient {
 
   const connect = async (signal?: AbortSignal) => {
     const effectiveEnv = resolveEffectiveEnv();
-    assertNotManagedCaller(effectiveEnv);
+    const managed = assertManagedCallerRoutable(effectiveEnv);
     assertNotAborted(signal);
     try {
+      if (managed.isManaged) {
+        return await connectExistingDaemonClient({
+          env: effectiveEnv,
+          defaultHeaders: buildManagedCallerHeaders(managed),
+          ...(signal !== undefined ? { signal } : {}),
+        });
+      }
       return await ensureDaemonClient({
         env: effectiveEnv,
         ...(signal !== undefined ? { signal } : {}),
@@ -1301,7 +1339,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     input: GetSessionStatusInput,
     callOptions?: RequestCallOptions,
   ): Promise<SessionStatusResponse> => {
-    assertNotManagedCaller(resolveEffectiveEnv());
+    assertManagedCallerRoutable(resolveEffectiveEnv());
     assertNotAborted(callOptions?.signal);
     validateUrlSafeIdentifier(input.sessionId, "Session ID");
 
@@ -1322,7 +1360,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     input: GetTurnStatusInput,
     callOptions?: RequestCallOptions,
   ): Promise<TurnStatusResponse> => {
-    assertNotManagedCaller(resolveEffectiveEnv());
+    assertManagedCallerRoutable(resolveEffectiveEnv());
     assertNotAborted(callOptions?.signal);
     validateUrlSafeIdentifier(input.turnId, "Turn ID");
 
@@ -1343,7 +1381,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     input: InterruptInput,
     callOptions?: RequestCallOptions,
   ): Promise<InterruptResponse> => {
-    assertNotManagedCaller(resolveEffectiveEnv());
+    assertManagedCallerRoutable(resolveEffectiveEnv());
     assertNotAborted(callOptions?.signal);
 
     if (input.id !== undefined) {
@@ -1405,7 +1443,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     input: SendTurnInput,
     callOptions?: InternalRpcCallOptions,
   ): Promise<SendTurnResult> => {
-    assertNotManagedCaller(resolveEffectiveEnv());
+    assertManagedCallerRoutable(resolveEffectiveEnv());
     const signals: RpcTransportSignals = {
       connectSignal: callOptions?.connectSignal ?? callOptions?.signal,
       requestSignal: callOptions?.requestSignal ?? callOptions?.signal,
@@ -1424,6 +1462,15 @@ export function createStarClient(options?: StarClientOptions): StarClient {
         code: "TARGET_OVERRIDE_FORBIDDEN",
         message:
           "Cannot override harness, model, effort, or workspace on an existing session.",
+        retryable: false,
+      });
+    }
+    if (rawExtra.allowNestedDispatch !== undefined) {
+      throw new StarClientError({
+        category: "invalid_argument",
+        code: "ALLOW_NESTED_DISPATCH_FORBIDDEN",
+        message:
+          "Cannot change allowNestedDispatch on an existing session; pass it only to createSession or invoke.",
         retryable: false,
       });
     }
@@ -1465,7 +1512,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     callOptions?: InternalRpcCallOptions,
   ): Promise<InvokeResult> => {
     const effectiveEnv = resolveEffectiveEnv();
-    assertNotManagedCaller(effectiveEnv);
+    assertManagedCallerRoutable(effectiveEnv);
     const signals: RpcTransportSignals = {
       connectSignal: callOptions?.connectSignal ?? callOptions?.signal,
       requestSignal: callOptions?.requestSignal ?? callOptions?.signal,
@@ -1474,6 +1521,10 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     assertNotAborted(signals.requestSignal);
     validateDispatchTargetInput(input);
     validateArchiveDispatchOptions(input);
+    const allowNestedDispatch = validateOptionalBoolean(
+      input.allowNestedDispatch,
+      "allowNestedDispatch",
+    );
     const prompt = validateNonEmptyPrompt(input.prompt);
     const requestId = validateOptionalRequestId(input.requestId);
     const resolvedCwd = resolveCallerCwd(
@@ -1495,6 +1546,9 @@ export function createStarClient(options?: StarClientOptions): StarClient {
               workspace: input.workspace,
               cwd: resolvedCwd,
               prompt,
+              ...(allowNestedDispatch !== undefined
+                ? { allowNestedDispatch }
+                : {}),
               ...(requestId !== undefined ? { requestId } : {}),
               callerArchiveIntent,
             },
@@ -1523,7 +1577,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     input: WaitForTurnsInput,
     callOptions?: RequestCallOptions,
   ): Promise<WaitResponse> => {
-    assertNotManagedCaller(resolveEffectiveEnv());
+    assertManagedCallerRoutable(resolveEffectiveEnv());
     assertNotAborted(callOptions?.signal);
     validateWaitInput(input);
 
@@ -1647,7 +1701,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     readonly archiveSync?: SessionArchiveSyncStatus;
     readonly archiveNotice?: import("@star/protocol").ArchiveNotice;
   }> => {
-    assertNotManagedCaller(resolveEffectiveEnv());
+    assertManagedCallerRoutable(resolveEffectiveEnv());
     assertNotAborted(callOptions?.signal);
     assertNotAborted(callOptions?.settleSignal);
     validateOptionalPositiveSafeInteger(input.timeoutMs, "timeoutMs");
@@ -1977,7 +2031,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     input: GetAttachmentInput,
     callOptions?: RequestCallOptions,
   ): Promise<AttachmentDeliveryResult> => {
-    assertNotManagedCaller(resolveEffectiveEnv());
+    assertManagedCallerRoutable(resolveEffectiveEnv());
     assertNotAborted(callOptions?.signal);
     validateUrlSafeIdentifier(input.attachmentId, "Attachment ID");
     if (input.sessionId !== undefined) {
@@ -2344,7 +2398,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       input?: ListModelsInput,
       callOptions?: RequestCallOptions,
     ): Promise<ModelsResponse> {
-      assertNotManagedCaller(resolveEffectiveEnv());
+      assertManagedCallerRoutable(resolveEffectiveEnv());
       assertNotAborted(callOptions?.signal);
       const refresh =
         validateOptionalBoolean(input?.refresh, "refresh") ?? false;
@@ -2393,7 +2447,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       callOptions?: RequestCallOptions,
     ): Promise<DoctorResponse> {
       const effectiveEnv = resolveEffectiveEnv();
-      assertNotManagedCaller(effectiveEnv);
+      const managed = assertManagedCallerRoutable(effectiveEnv);
       assertNotAborted(callOptions?.signal);
       const refresh =
         validateOptionalBoolean(input?.refresh, "refresh") ?? true;
@@ -2404,7 +2458,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       );
       const callerEnv = inspectCallerArchiveEnv(effectiveEnv);
 
-      if (!refresh) {
+      if (!refresh && !managed.isManaged) {
         let daemonStatus: DaemonStatusResult;
         try {
           daemonStatus = await probeDaemonStatus({
@@ -2483,7 +2537,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       input?: GetQuotaInput,
       callOptions?: RequestCallOptions,
     ): Promise<QuotaResponse> {
-      assertNotManagedCaller(resolveEffectiveEnv());
+      assertManagedCallerRoutable(resolveEffectiveEnv());
       assertNotAborted(callOptions?.signal);
       const refresh =
         validateOptionalBoolean(input?.refresh, "refresh") ?? false;
@@ -2525,7 +2579,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       input?: ListSessionsInput,
       callOptions?: RequestCallOptions,
     ): Promise<ListSessionsResponse> {
-      assertNotManagedCaller(resolveEffectiveEnv());
+      assertManagedCallerRoutable(resolveEffectiveEnv());
       assertNotAborted(callOptions?.signal);
 
       if (input?.allRepos === true && input.cwd !== undefined) {
@@ -2614,7 +2668,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       input: ListTurnsInput,
       callOptions?: RequestCallOptions,
     ): Promise<TurnsPageResponse> {
-      assertNotManagedCaller(resolveEffectiveEnv());
+      assertManagedCallerRoutable(resolveEffectiveEnv());
       assertNotAborted(callOptions?.signal);
       validateUrlSafeIdentifier(input.sessionId, "Session ID");
       const paginationQuery = validatePageQueryInput(input);
@@ -2643,7 +2697,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       input: GetStatusInput,
       callOptions?: RequestCallOptions,
     ): Promise<StatusResult> {
-      assertNotManagedCaller(resolveEffectiveEnv());
+      assertManagedCallerRoutable(resolveEffectiveEnv());
       assertNotAborted(callOptions?.signal);
       validateUrlSafeIdentifier(input.id, "Target ID");
 
@@ -2775,7 +2829,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       input: CloseSessionInput,
       callOptions?: RequestCallOptions,
     ): Promise<CloseSessionResponse> {
-      assertNotManagedCaller(resolveEffectiveEnv());
+      assertManagedCallerRoutable(resolveEffectiveEnv());
       assertNotAborted(callOptions?.signal);
       validateUrlSafeIdentifier(input.sessionId, "Session ID");
 
@@ -2804,7 +2858,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       input?: GcInput,
       callOptions?: RequestCallOptions,
     ): Promise<GcResponse> {
-      assertNotManagedCaller(resolveEffectiveEnv());
+      assertManagedCallerRoutable(resolveEffectiveEnv());
       assertNotAborted(callOptions?.signal);
 
       if (
@@ -2841,7 +2895,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       input: ListToolCallsInput,
       callOptions?: RequestCallOptions,
     ): Promise<ToolsPageResponse> {
-      assertNotManagedCaller(resolveEffectiveEnv());
+      assertManagedCallerRoutable(resolveEffectiveEnv());
       assertNotAborted(callOptions?.signal);
 
       const scope = validateExclusiveScopeTarget(input);
@@ -2880,7 +2934,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       input: GetToolCallInput,
       callOptions?: RequestCallOptions,
     ): Promise<ToolCallDetailResponse> {
-      assertNotManagedCaller(resolveEffectiveEnv());
+      assertManagedCallerRoutable(resolveEffectiveEnv());
       assertNotAborted(callOptions?.signal);
 
       const scope = validateExclusiveScopeTarget(input);
@@ -2932,7 +2986,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       input: ListTranscriptInput,
       callOptions?: RequestCallOptions,
     ): Promise<TranscriptPageResponse> {
-      assertNotManagedCaller(resolveEffectiveEnv());
+      assertManagedCallerRoutable(resolveEffectiveEnv());
       assertNotAborted(callOptions?.signal);
 
       if (input.id !== undefined && input.sessionId !== undefined) {
@@ -3095,7 +3149,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       input: GetTranscriptEntryInput,
       callOptions?: RequestCallOptions,
     ): Promise<TranscriptEntryDetailResponse> {
-      assertNotManagedCaller(resolveEffectiveEnv());
+      assertManagedCallerRoutable(resolveEffectiveEnv());
       assertNotAborted(callOptions?.signal);
       validateUrlSafeIdentifier(input.entryId, "Transcript entry ID");
       if (input.sessionId !== undefined) {
@@ -3126,7 +3180,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       input: ListLedgerInput,
       callOptions?: RequestCallOptions,
     ): Promise<LedgerPageResponse> {
-      assertNotManagedCaller(resolveEffectiveEnv());
+      assertManagedCallerRoutable(resolveEffectiveEnv());
       assertNotAborted(callOptions?.signal);
 
       const scope = validateExclusiveScopeTarget(input);
@@ -3165,7 +3219,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       input: ExportSessionInput,
       callOptions?: RequestCallOptions,
     ): Promise<ExportSessionResult> {
-      assertNotManagedCaller(resolveEffectiveEnv());
+      assertManagedCallerRoutable(resolveEffectiveEnv());
       assertNotAborted(callOptions?.signal);
       validateUrlSafeIdentifier(input.sessionId, "Session ID");
 
@@ -3268,10 +3322,14 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       callOptions?: RequestCallOptions,
     ): Promise<CreateSessionResult> {
       const effectiveEnv = resolveEffectiveEnv();
-      assertNotManagedCaller(effectiveEnv);
+      assertManagedCallerRoutable(effectiveEnv);
       assertNotAborted(callOptions?.signal);
       validateDispatchTargetInput(input);
       validateArchiveDispatchOptions(input);
+      const allowNestedDispatch = validateOptionalBoolean(
+        input.allowNestedDispatch,
+        "allowNestedDispatch",
+      );
       const requestId = validateOptionalRequestId(input.requestId);
       const resolvedCwd = resolveCallerCwd(
         options?.cwd,
@@ -3291,6 +3349,9 @@ export function createStarClient(options?: StarClientOptions): StarClient {
                 ...(input.effort !== undefined ? { effort: input.effort } : {}),
                 workspace: input.workspace,
                 cwd: resolvedCwd,
+                ...(allowNestedDispatch !== undefined
+                  ? { allowNestedDispatch }
+                  : {}),
                 ...(requestId !== undefined ? { requestId } : {}),
                 callerArchiveIntent,
               },
@@ -3343,7 +3404,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       input: SubscribeMilestonesInput,
       callOptions?: RequestCallOptions,
     ): AsyncIterable<MilestoneStreamFrame> {
-      assertNotManagedCaller(resolveEffectiveEnv());
+      assertManagedCallerRoutable(resolveEffectiveEnv());
       validateMilestoneSubscriptionInput(input);
 
       const iterate = async function* (): AsyncGenerator<
@@ -3352,7 +3413,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
         void
       > {
         const signal = callOptions?.signal;
-        assertNotManagedCaller(resolveEffectiveEnv());
+        assertManagedCallerRoutable(resolveEffectiveEnv());
         assertNotAborted(signal);
 
         const follow = input.follow === true;

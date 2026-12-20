@@ -900,6 +900,13 @@ export function presentLocalTurnsText(payload: TurnsPageResponse) {
         `prompt=${t.hasPromptText ? "yes" : "no"}`,
         `result=${t.hasResultText ? "yes" : "no"}`,
       ];
+      if (t.dispatchOrigin !== undefined) {
+        const originLabel =
+          t.dispatchOrigin.turnId !== undefined
+            ? `${t.dispatchOrigin.sessionId}/${t.dispatchOrigin.turnId}`
+            : t.dispatchOrigin.sessionId;
+        parts.push(`origin=${originLabel}`);
+      }
       if (t.targetDivergence !== undefined) {
         const obs = t.targetDivergence.observed;
         const obsParts = [
