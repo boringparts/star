@@ -450,8 +450,8 @@ void test(
           (c) =>
             typeof c === "object" &&
             c !== null &&
-            "command" in c &&
-            c.command === "turn-history",
+            "name" in c &&
+            c.name === "turn-history",
         ),
       );
       assert.ok(
@@ -551,9 +551,11 @@ void test(
         .object({
           examples: z.array(z.unknown()),
           command: z.string(),
+          name: z.string(),
         })
         .parse(packedTurnHistorySchemaRaw);
-      assert.equal(packedTurnHistorySchema.command, "turn-history");
+      assert.equal(packedTurnHistorySchema.command, "turnHistory");
+      assert.equal(packedTurnHistorySchema.name, "turn-history");
       assert.ok(packedTurnHistorySchema.examples.length >= 1);
 
       const rejectedSessionLimit = spawnSync(
