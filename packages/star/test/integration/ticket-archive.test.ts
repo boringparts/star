@@ -486,12 +486,30 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
         ticketId: "07",
         blockedBy: [],
       });
+      assert.equal(deps07.fileState, "written");
       assert.equal(deps07.archiveStatus?.state, "queued");
 
-      await sdkA.updateTicketDeps({
-        ticketId: "07",
-        blockedBy: ["08"],
+      const deps07TextRes = await runNodeCli({
+        entry: STAR_CLI_ENTRY,
+        args: ["tickets", "deps", "07", "--set", "08", "--output", "text"],
+        cwd: repoA,
+        env: baseEnv,
       });
+      assert.equal(deps07TextRes.code, 0, deps07TextRes.stderr);
+      assert.equal(
+        deps07TextRes.stdout.includes("  07  blocked_by: none -> 08"),
+        true,
+      );
+      for (const forbidden of [
+        "Archive: queued",
+        "fileWritten=",
+        "fileState=",
+        "BeforeBlockedBy:",
+        "AfterBlockedBy:",
+        "File:",
+      ]) {
+        assert.equal(deps07TextRes.stdout.includes(forbidden), false);
+      }
 
       // Pure queries and pre-check rejections must create ZERO observations
       await sdkA.checkGraph();
@@ -509,6 +527,36 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
         sdkA.updateTicketDeps({ ticketId: "07", blockedBy: ["999"] }),
       );
 
+      const status07TextRes = await runNodeCli({
+        entry: STAR_CLI_ENTRY,
+        args: [
+          "tickets",
+          "status",
+          "07",
+          "--status",
+          "in_progress",
+          "--output",
+          "text",
+        ],
+        cwd: repoA,
+        env: baseEnv,
+      });
+      assert.equal(status07TextRes.code, 0, status07TextRes.stderr);
+      assert.equal(
+        status07TextRes.stdout.includes("  07  open -> in_progress"),
+        true,
+      );
+      for (const forbidden of [
+        "Archive: queued",
+        "fileWritten=",
+        "fileState=",
+        "historyState=",
+        "completed=",
+        "file=",
+      ]) {
+        assert.equal(status07TextRes.stdout.includes(forbidden), false);
+      }
+
       // --- AC5: Offline, 401, 500, missing protocol header, legacy v1 header ---
       const faultModes: FaultMode[] = [
         "offline",
@@ -522,7 +570,7 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
         faultMode = mode;
         const res = await sdkA.updateTicketStatus({
           ticketIds: ["07"],
-          status: idx % 2 === 0 ? "in_progress" : "open",
+          status: idx % 2 === 0 ? "review" : "in_progress",
         });
         assert.equal(res.historyRecorded, true);
         assert.equal(res.archiveStatus?.state, "queued");
@@ -647,6 +695,34 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
       assert.equal(gapRes.archiveStatus?.state, "queued");
       assert.equal(gapRes.archiveStatus?.queued, true);
 
+      // CLI text output distinguishes local history gap from a queued archive.
+      const gapTextRes = await runNodeCli({
+        entry: STAR_CLI_ENTRY,
+        args: [
+          "tickets",
+          "status",
+          "10",
+          "--status",
+          "review",
+          "--output",
+          "text",
+        ],
+        cwd: repoB,
+        env: {
+          ...baseEnv,
+          STAR_STATE_DIR: tempGapState,
+          STAR_SOCKET_PATH: path.join(root, "gap.sock"),
+        },
+      });
+      assert.equal(gapTextRes.code, 0, gapTextRes.stderr);
+      assert.equal(
+        gapTextRes.stdout.includes("  10  in_progress -> review"),
+        true,
+      );
+      assert.equal(gapTextRes.stdout.includes("HistoryRecorded: false"), true);
+      assert.equal(gapTextRes.stdout.includes("HistoryGap:"), true);
+      assert.equal(gapTextRes.stdout.includes("Archive: queued"), true);
+
       // Recover Hub and wait until all queued observations (including node-gap's) are delivered and confirmed!
       faultMode = "ok";
       await waitFor(
@@ -763,7 +839,7 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
         }
         cursor = page.nextCursor;
       }
-      assert.equal(collected07.length, 8);
+      assert.equal(collected07.length, 9);
       assert.ok(collected07.every((item) => item.filePath === "issues/07.md"));
       assert.ok(
         collected07[0]?.content?.includes(`Ref: ${decoyRefUrl}`) === true,
@@ -1025,6 +1101,39 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
       assert.equal(localWrite.archiveNotice?.callerHubUrl, hubB.baseUrl);
       assert.equal(localWrite.archiveNotice?.nodeHubUrl, undefined);
 
+      const conflictTextRes = await runNodeCli({
+        entry: STAR_CLI_ENTRY,
+        args: [
+          "tickets",
+          "status",
+          "01",
+          "--config",
+          graphEph.configPath,
+          "--status",
+          "review",
+          "--output",
+          "text",
+        ],
+        cwd: repo,
+        env: {
+          HOME: root,
+          PATH: process.env.PATH,
+          STAR_STATE_DIR: stateLocal,
+          STAR_HUB_INGEST_URL: hubB.baseUrl,
+          STAR_HUB_INGEST_TOKEN: "tok_eph_b",
+        },
+      });
+      assert.equal(conflictTextRes.code, 0, conflictTextRes.stderr);
+      assert.equal(
+        conflictTextRes.stdout.includes("  01  in_progress -> review"),
+        true,
+      );
+      assert.match(
+        conflictTextRes.stdout,
+        /ArchiveNotice: \[ARCHIVE_DESTINATION_CONFLICT\] queued=false/u,
+      );
+      assert.equal(conflictTextRes.stdout.includes("Archive: queued"), false);
+
       const localDb = new StarStorage({
         dbPath: path.join(stateLocal, "star.sqlite"),
         stateDir: stateLocal,
@@ -1261,6 +1370,40 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
       assert.equal(corruptWrite.archiveStatus?.state, "failed");
       assert.equal(corruptWrite.archiveStatus?.queued, false);
       assert.match(corruptWrite.archiveStatus?.error ?? "", /config\.json/u);
+
+      const corruptTextRes = await runNodeCli({
+        entry: STAR_CLI_ENTRY,
+        args: [
+          "tickets",
+          "status",
+          "01",
+          "--config",
+          graph.configPath,
+          "--status",
+          "review",
+          "--output",
+          "text",
+        ],
+        cwd: repo,
+        env: {
+          HOME: root,
+          PATH: process.env.PATH,
+          STAR_STATE_DIR: stateCorrupt,
+        },
+      });
+      assert.equal(corruptTextRes.code, 0, corruptTextRes.stderr);
+      assert.equal(
+        corruptTextRes.stdout.includes("  01  in_progress -> review"),
+        true,
+      );
+      assert.equal(corruptTextRes.stdout.includes("Archive: failed"), true);
+      assert.equal(corruptTextRes.stdout.includes("Archive: queued"), false);
+      const corruptItem = corruptWrite.items[0];
+      assert.ok(corruptItem !== undefined);
+      assert.equal(
+        readFileSync(corruptItem.filePath, "utf8").includes('status: "review"'),
+        true,
+      );
 
       // 3. Running daemon + unapplied config.json edit on disk: succeeds locally, explicit failed status.
       await unappliedClient.listModels();
