@@ -6,14 +6,29 @@ import path from "node:path";
 import {
   archiveExportRecordSchema,
   type ArchiveExportRecord,
+  type ArchiveExportRecordType,
 } from "@star/protocol";
+
+export type TicketGraphWriteDeduplicationExpectation = {
+  readonly ticketGraphId: string;
+  readonly writeTurnId: string;
+  readonly expectedTicketChangesCount: number;
+  readonly minTurnObservationsCount?: number;
+  readonly expectedUsageLedgerCount?: number;
+  readonly requireSparseCostUnknown?: boolean;
+  readonly excludedTurnIds?: readonly string[];
+  readonly excludedSessionIds?: readonly string[];
+  readonly excludedTicketIdsFromWriteTurn?: readonly string[];
+};
 
 export type OfflineExportVerificationResult = {
   readonly movedExportDir: string;
   readonly archivePath: string;
   readonly recordsCount: number;
+  readonly recordCountsByType: Readonly<Record<string, number>>;
   readonly sessionIds: readonly string[];
   readonly turnIds: readonly string[];
+  readonly toolCallKeys: readonly string[];
   readonly gapRecordsCount: number;
   readonly verifiedAttachments: ReadonlyArray<{
     readonly attachmentId: string;
@@ -26,16 +41,24 @@ export type OfflineExportVerificationResult = {
 };
 
 /**
- * Moves a `star-hub export` bundle directory to a brand-new location, proving
- * every reference is self-contained and relative, and verifies v2
- * `archive.jsonl` schema validity, per-entity uniqueness, gap markers, and
- * exact inline attachment bytes.
+ * Moves a `star-hub export`, `star-hub tickets export`, or
+ * `star-hub tickets export-graph` bundle directory to an isolated location
+ * detached from the source repository and node state dir, validates every line
+ * of `archive.jsonl` against `archiveExportRecordSchema`, verifies unique
+ * original identifiers (keying tool calls by `(sessionId, toolCallId)` so
+ * identical IDs across sessions stay distinct), checks reference closure, and
+ * verifies inline attachment bytes and SHA-256 digests on disk.
  */
-export async function moveAndVerifyOfflineExport(options: {
+export async function moveAndVerifyOfflineArchiveExport(options: {
   readonly exportDir: string;
   readonly movedExportDir: string;
-  readonly expectedSessionIds: readonly string[];
+  readonly allowEmpty?: boolean;
+  readonly expectedSessionIds?: readonly string[];
+  readonly expectedTurnIds?: readonly string[];
   readonly expectedAttachmentContents?: ReadonlyMap<string, Buffer>;
+  readonly forbiddenRecordTypes?: readonly ArchiveExportRecordType[];
+  readonly allowedRecordTypes?: readonly ArchiveExportRecordType[];
+  readonly expectedTicketGraphDeduplication?: TicketGraphWriteDeduplicationExpectation;
 }): Promise<OfflineExportVerificationResult> {
   await rename(options.exportDir, options.movedExportDir);
 
@@ -45,7 +68,9 @@ export async function moveAndVerifyOfflineExport(options: {
     .split(/\r?\n/u)
     .map((line) => line.trim())
     .filter((line) => line.length > 0);
-  assert.ok(lines.length > 0, "Exported archive.jsonl must not be empty");
+  if (!options.allowEmpty) {
+    assert.ok(lines.length > 0, "Exported archive.jsonl must not be empty");
+  }
 
   const records = lines.map((line, index) => {
     const parsed = JSON.parse(line) as unknown;
@@ -57,9 +82,24 @@ export async function moveAndVerifyOfflineExport(options: {
     return validated.data;
   });
 
+  const allowedSet =
+    options.allowedRecordTypes !== undefined
+      ? new Set(options.allowedRecordTypes)
+      : undefined;
+  const forbiddenSet =
+    options.forbiddenRecordTypes !== undefined
+      ? new Set(options.forbiddenRecordTypes)
+      : undefined;
+
+  const recordCountsByType: Record<string, number> = {};
   const seenSessions = new Set<string>();
+  const seenSessionContextIds = new Set<string>();
   const seenTurns = new Set<string>();
+  const seenTurnContextIds = new Set<string>();
+  const seenToolCallKeys = new Set<string>();
   const seenFactIds = new Set<string>();
+  const seenChangeIds = new Set<string>();
+  const seenTicketObservationFactIds = new Set<string>();
   const seenEntryIds = new Set<string>();
   const seenLedgerIds = new Set<string>();
   const seenSnapshotIds = new Set<string>();
@@ -73,6 +113,22 @@ export async function moveAndVerifyOfflineExport(options: {
   let gapRecordsCount = 0;
 
   for (const record of records) {
+    recordCountsByType[record.recordType] =
+      (recordCountsByType[record.recordType] ?? 0) + 1;
+    if (allowedSet !== undefined) {
+      assert.ok(
+        allowedSet.has(record.recordType),
+        `Unexpected recordType '${record.recordType}' in archive.jsonl`,
+      );
+    }
+    if (forbiddenSet !== undefined) {
+      assert.equal(
+        forbiddenSet.has(record.recordType),
+        false,
+        `Forbidden recordType '${record.recordType}' appeared in archive.jsonl`,
+      );
+    }
+
     if ("factId" in record) {
       assert.equal(
         seenFactIds.has(record.factId),
@@ -88,6 +144,43 @@ export async function moveAndVerifyOfflineExport(options: {
       seenTurns.add(record.turnId);
     }
 
+    if (record.recordType === "session") {
+      assert.equal(
+        seenSessionContextIds.has(record.sessionId),
+        false,
+        `Duplicate session context record '${record.sessionId}' in archive.jsonl`,
+      );
+      seenSessionContextIds.add(record.sessionId);
+    }
+    if (record.recordType === "turn") {
+      assert.equal(
+        seenTurnContextIds.has(record.turnId),
+        false,
+        `Duplicate turn context record '${record.turnId}' in archive.jsonl`,
+      );
+      seenTurnContextIds.add(record.turnId);
+    }
+    if (record.recordType === "tool_call") {
+      // Tool call IDs are only unique within a single session, never globally.
+      const toolKey = `${record.sessionId}\0${record.toolCallId}`;
+      assert.equal(
+        seenToolCallKeys.has(toolKey),
+        false,
+        `Duplicate (sessionId, toolCallId) pair '${record.sessionId}:${record.toolCallId}' in archive.jsonl`,
+      );
+      seenToolCallKeys.add(toolKey);
+    }
+    if (record.recordType === "ticket_graph_observation") {
+      seenTicketObservationFactIds.add(record.factId);
+    }
+    if (record.recordType === "ticket_change") {
+      assert.equal(
+        seenChangeIds.has(record.changeId),
+        false,
+        `Duplicate changeId '${record.changeId}' in archive.jsonl`,
+      );
+      seenChangeIds.add(record.changeId);
+    }
     if (record.recordType === "usage_ledger") {
       assert.equal(
         seenLedgerIds.has(record.ledgerId),
@@ -197,21 +290,172 @@ export async function moveAndVerifyOfflineExport(options: {
     }
   }
 
-  for (const expectedSid of options.expectedSessionIds) {
+  // Reference closure across ticket observations, context records, and facts.
+  for (const record of records) {
+    if (record.recordType === "ticket_change") {
+      assert.ok(
+        seenTicketObservationFactIds.has(record.observationFactId),
+        `ticket_change '${record.changeId}' references missing observationFactId '${record.observationFactId}'`,
+      );
+    }
+    if (
+      seenTurnContextIds.size > 0 &&
+      (record.recordType === "turn_observation" ||
+        record.recordType === "tool_call" ||
+        record.recordType === "tool_call_observation" ||
+        record.recordType === "usage_ledger")
+    ) {
+      assert.ok(
+        seenTurnContextIds.has(record.turnId),
+        `${record.recordType} references missing turn context '${record.turnId}'`,
+      );
+    }
+    if (
+      seenSessionContextIds.size > 0 &&
+      (record.recordType === "turn" ||
+        record.recordType === "turn_observation" ||
+        record.recordType === "tool_call" ||
+        record.recordType === "tool_call_observation" ||
+        record.recordType === "usage_ledger")
+    ) {
+      assert.ok(
+        seenSessionContextIds.has(record.sessionId),
+        `${record.recordType} references missing session context '${record.sessionId}'`,
+      );
+    }
+  }
+
+  for (const expectedSid of options.expectedSessionIds ?? []) {
     assert.ok(
       seenSessions.has(expectedSid),
       `Exported archive.jsonl missing expected sessionId ${expectedSid}`,
     );
+  }
+  for (const expectedTid of options.expectedTurnIds ?? []) {
+    assert.ok(
+      seenTurns.has(expectedTid),
+      `Exported archive.jsonl missing expected turnId ${expectedTid}`,
+    );
+  }
+
+  if (options.expectedTicketGraphDeduplication !== undefined) {
+    const exp = options.expectedTicketGraphDeduplication;
+    const minObs = exp.minTurnObservationsCount ?? 2;
+    const expectedLedgers = exp.expectedUsageLedgerCount ?? 1;
+
+    const writeChanges = records.filter(
+      (
+        r,
+      ): r is Extract<
+        ArchiveExportRecord,
+        { readonly recordType: "ticket_change" }
+      > =>
+        r.recordType === "ticket_change" &&
+        r.ticketGraphId === exp.ticketGraphId &&
+        r.ticketChangeOrigin?.turnId === exp.writeTurnId &&
+        r.fileState === "written",
+    );
+    assert.equal(
+      writeChanges.length,
+      exp.expectedTicketChangesCount,
+      `Expected ${String(exp.expectedTicketChangesCount)} written ticket_change records for turn '${exp.writeTurnId}', got ${String(writeChanges.length)}`,
+    );
+
+    const writeTurns = records.filter(
+      (r): r is Extract<ArchiveExportRecord, { readonly recordType: "turn" }> =>
+        r.recordType === "turn" && r.turnId === exp.writeTurnId,
+    );
+    assert.equal(
+      writeTurns.length,
+      1,
+      `Expected exactly 1 deduplicated turn record for '${exp.writeTurnId}', got ${String(writeTurns.length)}`,
+    );
+
+    const writeTurnObs = records.filter(
+      (
+        r,
+      ): r is Extract<
+        ArchiveExportRecord,
+        { readonly recordType: "turn_observation" }
+      > => r.recordType === "turn_observation" && r.turnId === exp.writeTurnId,
+    );
+    assert.ok(
+      writeTurnObs.length >= minObs,
+      `Expected >= ${String(minObs)} turn_observation records for '${exp.writeTurnId}', got ${String(writeTurnObs.length)}`,
+    );
+    const obsStatuses = new Set(writeTurnObs.map((r) => r.status));
+    assert.ok(
+      obsStatuses.has("running") && obsStatuses.has("completed"),
+      `Expected running and completed turn_observation records for '${exp.writeTurnId}', got ${[...obsStatuses].join(", ")}`,
+    );
+
+    const writeLedgers = records.filter(
+      (
+        r,
+      ): r is Extract<
+        ArchiveExportRecord,
+        { readonly recordType: "usage_ledger" }
+      > => r.recordType === "usage_ledger" && r.turnId === exp.writeTurnId,
+    );
+    assert.equal(
+      writeLedgers.length,
+      expectedLedgers,
+      `Expected exactly ${String(expectedLedgers)} deduplicated usage_ledger record(s) for '${exp.writeTurnId}', got ${String(writeLedgers.length)}`,
+    );
+    if (exp.requireSparseCostUnknown) {
+      assert.equal(
+        writeLedgers[0]?.cost,
+        undefined,
+        "Expected sparse usage_ledger with unknown cost to stay undefined",
+      );
+    }
+
+    for (const excludedTid of exp.excludedTurnIds ?? []) {
+      assert.equal(
+        seenTurns.has(excludedTid),
+        false,
+        `Excluded turn '${excludedTid}' must not appear in ticket-graph export`,
+      );
+    }
+    for (const excludedSid of exp.excludedSessionIds ?? []) {
+      assert.equal(
+        seenSessions.has(excludedSid),
+        false,
+        `Excluded session '${excludedSid}' must not appear in ticket-graph export`,
+      );
+    }
+    for (const excludedTicketId of exp.excludedTicketIdsFromWriteTurn ?? []) {
+      assert.equal(
+        writeChanges.some((c) => c.ticketId === excludedTicketId),
+        false,
+        `Ticket '${excludedTicketId}' must not appear as written by turn '${exp.writeTurnId}'`,
+      );
+    }
   }
 
   return {
     movedExportDir: options.movedExportDir,
     archivePath,
     recordsCount: records.length,
+    recordCountsByType,
     sessionIds: [...seenSessions],
     turnIds: [...seenTurns],
+    toolCallKeys: [...seenToolCallKeys],
     gapRecordsCount,
     verifiedAttachments,
     records,
   };
+}
+
+/**
+ * Convenience alias preserved for callers checking execution-window exports
+ * with required `sessionIds`.
+ */
+export async function moveAndVerifyOfflineExport(options: {
+  readonly exportDir: string;
+  readonly movedExportDir: string;
+  readonly expectedSessionIds: readonly string[];
+  readonly expectedAttachmentContents?: ReadonlyMap<string, Buffer>;
+}): Promise<OfflineExportVerificationResult> {
+  return await moveAndVerifyOfflineArchiveExport(options);
 }
