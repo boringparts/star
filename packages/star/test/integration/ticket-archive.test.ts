@@ -24,7 +24,6 @@ import {
   hubTicketGraphsPageResponseSchema,
   hubTicketHistoryPageResponseSchema,
   hubTicketObservationDetailResponseSchema,
-  hubTicketObservationsPageResponseSchema,
 } from "@star/protocol";
 
 import { createStarClient } from "../../src/client/index.ts";
@@ -653,13 +652,13 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
       await waitFor(
         async () => {
           const res = await fetch(
-            `${realHub.baseUrl}/api/v2/ticket-observations?limit=100`,
+            `${realHub.baseUrl}/api/v2/ticket-history?limit=100`,
             { headers: { authorization: `Bearer ${READ_TOKEN}` } },
           );
           if (!res.ok) {
             return undefined;
           }
-          const page = hubTicketObservationsPageResponseSchema.parse(
+          const page = hubTicketHistoryPageResponseSchema.parse(
             await res.json(),
           );
           const obsIds = new Set(page.items.map((o) => o.factId));
@@ -678,7 +677,7 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
         "all queued ticket observations confirmed on Hub",
       ).catch(async (err) => {
         const res = await fetch(
-          `${realHub.baseUrl}/api/v2/ticket-observations?limit=100`,
+          `${realHub.baseUrl}/api/v2/ticket-history?limit=100`,
           { headers: { authorization: `Bearer ${READ_TOKEN}` } },
         );
         const page = await res.json();
@@ -744,11 +743,10 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
       }[] = [];
       let cursor: string | undefined;
       for (let i = 0; i < 20; i += 1) {
-        const histRes = await hubRead.api.v2["ticket-graphs"][
-          ":ticketGraphId"
-        ].tickets[":ticketId"].history.$get({
-          param: { ticketGraphId: graphA, ticketId: "07" },
+        const histRes = await hubRead.api.v2["ticket-history"].$get({
           query: {
+            ticketGraphId: graphA,
+            ticketId: "07",
             includeContent: "true",
             limit: "2",
             ...(cursor !== undefined ? { cursor } : {}),
@@ -759,7 +757,7 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
         const page = hubTicketHistoryPageResponseSchema.parse(
           await histRes.json(),
         );
-        collected07.push(...page.items);
+        collected07.push(...page.items.flatMap((obs) => obs.items));
         if (page.nextCursor === undefined) {
           break;
         }
@@ -854,26 +852,29 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
       ]);
 
       // Graph B ticket 01 preserves verbatim links without fetching
-      const b01HistRes = await hubRead.api.v2["ticket-graphs"][
-        ":ticketGraphId"
-      ].tickets[":ticketId"].history.$get({
-        param: { ticketGraphId: graphB, ticketId: "01" },
-        query: { includeContent: "true" },
+      const b01HistRes = await hubRead.api.v2["ticket-history"].$get({
+        query: {
+          ticketGraphId: graphB,
+          ticketId: "01",
+          includeContent: "true",
+        },
       });
       assertHubProtocolV2(b01HistRes);
       assert.equal(b01HistRes.status, 200);
       const b01Hist = hubTicketHistoryPageResponseSchema.parse(
         await b01HistRes.json(),
       );
-      assert.ok(b01Hist.items[0]?.content?.includes(repoBBody.trim()));
+      assert.ok(
+        b01Hist.items[0]?.items[0]?.content?.includes(repoBBody.trim()),
+      );
 
       // Confirm zero duplicates and zero credentials/argv/env leaks across all archived facts
-      const allObsRes = await hubRead.api.v2["ticket-observations"].$get({
+      const allObsRes = await hubRead.api.v2["ticket-history"].$get({
         query: { limit: "100" },
       });
       assertHubProtocolV2(allObsRes);
       assert.equal(allObsRes.status, 200);
-      const allObs = hubTicketObservationsPageResponseSchema.parse(
+      const allObs = hubTicketHistoryPageResponseSchema.parse(
         await allObsRes.json(),
       );
       assert.equal(
@@ -1036,14 +1037,14 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
       }
 
       const hubBRead = createHubReadClient(hubB.baseUrl, "read_eph_b");
-      const hubBObs = await hubBRead.api.v2["ticket-observations"].$get({
+      const hubBObs = await hubBRead.api.v2["ticket-history"].$get({
         query: {},
       });
       assertHubProtocolV2(hubBObs);
       assert.equal(hubBObs.status, 200);
       assert.equal(
-        hubTicketObservationsPageResponseSchema.parse(await hubBObs.json())
-          .items.length,
+        hubTicketHistoryPageResponseSchema.parse(await hubBObs.json()).items
+          .length,
         0,
       );
     } finally {
@@ -1158,11 +1159,8 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
         const hubRead = createHubReadClient(hub.baseUrl, "read_managed_eph");
         const history = await waitFor(
           async () => {
-            const res = await hubRead.api.v2["ticket-graphs"][
-              ":ticketGraphId"
-            ].tickets[":ticketId"].history.$get({
-              param: { ticketGraphId: graph.ticketGraphId, ticketId: "42" },
-              query: {},
+            const res = await hubRead.api.v2["ticket-history"].$get({
+              query: { ticketGraphId: graph.ticketGraphId, ticketId: "42" },
             });
             if (res.status !== 200) {
               return undefined;
@@ -1176,7 +1174,7 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
           15_000,
           "managed ticket write archived under ephemeral_env",
         );
-        assert.deepStrictEqual(history.items[0]?.ticketChangeOrigin, {
+        assert.deepStrictEqual(history.items[0]?.items[0]?.ticketChangeOrigin, {
           sessionId: run.session.sessionId,
           turnId: run.turn.turnId,
         });

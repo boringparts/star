@@ -10,8 +10,6 @@ export { isManagedSubagentEnv };
 export const MANAGED_CALLER_HEADER = "x-star-managed-caller";
 export const MANAGED_TOKEN_HEADER = "x-star-managed-token";
 export const MANAGED_WORKER_TOKEN_HEADER = "x-star-managed-worker-token";
-export const MANAGED_NATIVE_SESSION_ID_HEADER =
-  "x-star-managed-native-session-id";
 
 const exactPollutionKeys = new Set([
   "STAR_MANAGED",
@@ -68,13 +66,6 @@ export function isManagedCallerEnv(
   return inspectManagedCallerEnv(env).isManaged;
 }
 
-const nativeSessionEnvKeys = [
-  "CODEX_THREAD_ID",
-  "OPENCODE_SESSION_ID",
-  "MCODE_SESSION_ID",
-  "AGY_SESSION_ID",
-] as const;
-
 function readNonEmptyEnv(
   env: Readonly<Record<string, string | undefined>>,
   key: string,
@@ -90,14 +81,13 @@ export type ManagedCallerEnvInfo = {
   readonly workerToken?: string;
   readonly sessionId?: string;
   readonly callerToken?: string;
-  readonly nativeSessionId?: string;
   readonly nestedDispatchHint: boolean;
   readonly hasDaemonCredentials: boolean;
 };
 
 /**
- * Inspects managed caller markers, injected session/worker tokens, and native
- * harness session identifiers without touching the filesystem or network.
+ * Inspects managed caller markers and injected session/worker tokens without
+ * touching the filesystem or network.
  */
 export function inspectManagedCallerEnv(
   env: Readonly<Record<string, string | undefined>>,
@@ -107,23 +97,13 @@ export function inspectManagedCallerEnv(
   const workerToken = readNonEmptyEnv(env, "STAR_MANAGED_WORKER_TOKEN");
   const sessionId = readNonEmptyEnv(env, "STAR_MANAGED_SESSION_ID");
   const callerToken = readNonEmptyEnv(env, "STAR_MANAGED_CALLER_TOKEN");
-  let nativeSessionId: string | undefined;
-  for (const key of nativeSessionEnvKeys) {
-    const val = readNonEmptyEnv(env, key);
-    if (val !== undefined) {
-      nativeSessionId = val;
-      break;
-    }
-  }
   const rawNestedHint = env.STAR_MANAGED_NESTED_DISPATCH?.trim().toLowerCase();
   const nestedDispatchHint = rawNestedHint === "1" || rawNestedHint === "true";
   const isManaged =
     isManagedSubagentEnv(env) ||
     callerToken !== undefined ||
     workerToken !== undefined;
-  const hasDaemonCredentials =
-    callerToken !== undefined ||
-    (workerToken !== undefined && nativeSessionId !== undefined);
+  const hasDaemonCredentials = callerToken !== undefined;
 
   return {
     isManaged,
@@ -132,7 +112,6 @@ export function inspectManagedCallerEnv(
     ...(workerToken !== undefined ? { workerToken } : {}),
     ...(sessionId !== undefined ? { sessionId } : {}),
     ...(callerToken !== undefined ? { callerToken } : {}),
-    ...(nativeSessionId !== undefined ? { nativeSessionId } : {}),
     nestedDispatchHint,
     hasDaemonCredentials,
   };
@@ -153,9 +132,6 @@ export function buildManagedCallerHeaders(
   }
   if (info.workerToken !== undefined) {
     headers[MANAGED_WORKER_TOKEN_HEADER] = info.workerToken;
-  }
-  if (info.nativeSessionId !== undefined) {
-    headers[MANAGED_NATIVE_SESSION_ID_HEADER] = info.nativeSessionId;
   }
   return headers;
 }

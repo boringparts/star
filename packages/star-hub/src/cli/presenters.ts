@@ -11,7 +11,6 @@ import {
   type HubModelsResponse,
   type HubNodeDetailResponse,
   type HubNodesResponse,
-  type HubOriginTicketChangesPageResponse,
   type HubQuotasResponse,
   type HubSessionDetailResponse,
   type HubSessionHistoryPageResponse,
@@ -19,7 +18,6 @@ import {
   type HubTicketGraphsPageResponse,
   type HubTicketHistoryPageResponse,
   type HubTicketObservationDetailResponse,
-  type HubTicketObservationsPageResponse,
   type HubToolCallHistoryPageResponse,
   type HubTurnDetailResponse,
   type HubTurnHistoryPageResponse,
@@ -707,7 +705,7 @@ export function presentSessionDetailText(payload: HubSessionDetailResponse) {
     `star-hub ledger ${s.sessionId}`,
     `star-hub tools ${s.sessionId}`,
     `star-hub transcript ${s.sessionId}`,
-    `star-hub ticket-changes ${s.sessionId}`,
+    `star-hub tickets history --session ${s.sessionId}`,
   ];
   lines.push(`InspectMore: ${inspectTargets.join(" | ")}`);
   return text.lines(lines);
@@ -778,7 +776,7 @@ export function presentTurnDetailText(payload: HubTurnDetailResponse) {
     `Counts: toolCalls=${String(payload.toolCallsCount)} transcriptEntries=${String(payload.transcriptEntriesCount)} transcriptGaps=${String(payload.transcriptGapsCount)} milestones=${String(payload.milestonesCount)} usageLedger=${String(payload.usageLedgerCount)}`,
   );
   lines.push(
-    `InspectMore: star-hub turn-history ${t.turnId} | star-hub dispatched ${t.turnId} | star-hub logs ${t.turnId} | star-hub ledger ${t.turnId} | star-hub tools ${t.turnId} | star-hub transcript ${t.turnId} | star-hub ticket-changes ${t.turnId} | star-hub session ${ctx.sessionId}`,
+    `InspectMore: star-hub turn-history ${t.turnId} | star-hub dispatched ${t.turnId} | star-hub logs ${t.turnId} | star-hub ledger ${t.turnId} | star-hub tools ${t.turnId} | star-hub transcript ${t.turnId} | star-hub tickets history --turn ${t.turnId} | star-hub session ${ctx.sessionId}`,
   );
   return text.lines(lines);
 }
@@ -1237,67 +1235,61 @@ export function presentTicketsHistoryText(
   payload: HubTicketHistoryPageResponse,
 ) {
   const lines: [string, ...string[]] = [
-    `TicketHistory: graph=${payload.ticketGraphId} ticket=${payload.ticketId} count=${String(payload.items.length)} total=${String(payload.totalCount)}`,
+    `TicketHistory: count=${String(payload.items.length)} total=${String(payload.totalCount)}`,
   ];
   if (payload.items.length === 0) {
-    lines.push("  No archived history items found.");
-  } else {
-    for (const item of payload.items) {
-      const refPart =
-        item.ref !== undefined
-          ? `  ref=${toSingleSafeLine(item.ref, "-")}`
-          : "";
-      const statusPart =
-        item.statusBefore !== undefined || item.statusAfter !== undefined
-          ? `  status=${toSingleSafeLine(item.statusBefore ?? "none", "none")} -> ${toSingleSafeLine(item.statusAfter ?? "none", "none")}`
-          : "";
-      const originPart =
-        item.ticketChangeOrigin !== undefined
-          ? `  ticketChangeOrigin=${item.ticketChangeOrigin.sessionId}/${item.ticketChangeOrigin.turnId}`
-          : "";
-      lines.push(
-        `  ${item.changeId}  ${item.observedAt}  node=${item.nodeId}  op=${item.operation}  completeness=${item.completeness}  fileState=${item.fileState}  historyState=${item.historyState}${refPart}${statusPart}${originPart}`,
-      );
-      if (item.error !== undefined) {
-        lines.push(
-          `    Error: [${toSingleSafeLine(item.error.code, "ERROR")}] ${toSingleSafeLine(item.error.message, "-")}`,
-        );
-      }
-      if (item.content !== undefined && item.content.length > 0) {
-        lines.push("    ---");
-        for (const contentLine of toSafeTextLines(item.content, "")) {
-          lines.push(`    ${contentLine}`);
-        }
-      }
-    }
-  }
-  if (payload.nextCursor !== undefined) {
-    lines.push(`NextCursor: ${payload.nextCursor}`);
-  }
-  return text.lines(lines);
-}
-
-export function presentTicketsObservationsText(
-  payload: HubTicketObservationsPageResponse,
-) {
-  const lines: [string, ...string[]] = [
-    `TicketObservations: count=${String(payload.items.length)} total=${String(payload.totalCount)}`,
-  ];
-  if (payload.items.length === 0) {
-    lines.push("  No archived ticket observations found.");
+    lines.push("  No archived ticket history found.");
   } else {
     for (const obs of payload.items) {
       const manifestPart =
         obs.manifestTicketIdsCount !== undefined
           ? `  manifest=${String(obs.manifestTicketIdsCount)}`
           : "";
+      const gapsCount = obs.gaps?.length ?? 0;
       const originPart =
         obs.ticketChangeOrigin !== undefined
           ? `  ticketChangeOrigin=${obs.ticketChangeOrigin.sessionId}/${obs.ticketChangeOrigin.turnId}`
           : "";
       lines.push(
-        `  ${obs.factId}  ${obs.observedAt}  graph=${obs.ticketGraphId}  node=${obs.nodeId}  op=${obs.operation}  completeness=${obs.completeness}  items=${String(obs.itemsCount)}  gaps=${String(obs.gapsCount)}${manifestPart}${originPart}`,
+        `  ${obs.factId}  ${obs.observedAt}  graph=${obs.ticketGraphId}  node=${obs.nodeId}  copyRoot=${toSingleSafeLine(obs.replica.copyRoot, "-")}  op=${obs.operation}  completeness=${obs.completeness}  items=${String(obs.items.length)}/${String(obs.totalItemsCount)}  gaps=${String(gapsCount)}${manifestPart}${originPart}`,
       );
+      if (obs.gaps !== undefined) {
+        for (const gap of obs.gaps) {
+          lines.push(
+            `    Gap: [${toSingleSafeLine(gap.code, "GAP")}] ${toSingleSafeLine(gap.message, "-")}`,
+          );
+        }
+      }
+      for (const item of obs.items) {
+        const statusPart =
+          item.statusBefore !== undefined || item.statusAfter !== undefined
+            ? `  status=${toSingleSafeLine(item.statusBefore ?? "none", "none")} -> ${toSingleSafeLine(item.statusAfter ?? "none", "none")}`
+            : "";
+        const depsPart =
+          item.blockedByBefore !== undefined ||
+          item.blockedByAfter !== undefined
+            ? `  blockedBy=${toSingleSafeLine(item.blockedByBefore?.join(",") ?? "none", "none")} -> ${toSingleSafeLine(item.blockedByAfter?.join(",") ?? "none", "none")}`
+            : "";
+        const itemOriginPart =
+          item.ticketChangeOrigin !== undefined
+            ? `  ticketChangeOrigin=${item.ticketChangeOrigin.sessionId}/${item.ticketChangeOrigin.turnId}`
+            : "";
+        lines.push(
+          `    ${item.seq}. ${item.ticketId}  ${item.changeId}  fileState=${item.fileState}  historyState=${item.historyState}${statusPart}${depsPart}${itemOriginPart}`,
+        );
+        if (item.error !== undefined) {
+          lines.push(
+            `      Error: [${toSingleSafeLine(item.error.code, "ERROR")}] ${toSingleSafeLine(item.error.message, "-")}`,
+          );
+        }
+        if (item.content !== undefined && item.content.length > 0) {
+          lines.push("      ---");
+          for (const contentLine of toSafeTextLines(item.content, "")) {
+            lines.push(`      ${contentLine}`);
+          }
+        }
+      }
+      lines.push(`    InspectMore: star-hub tickets observation ${obs.factId}`);
     }
   }
   if (payload.nextCursor !== undefined) {
@@ -1320,7 +1312,7 @@ export function presentTicketsObservationDetailText(
       `TicketChangeOrigin: session=${payload.ticketChangeOrigin.sessionId} turn=${payload.ticketChangeOrigin.turnId} (confirmed ticket write source; distinct from dispatchOrigin)`,
     );
     lines.push(
-      `InspectMore: star-hub ticket-changes ${payload.ticketChangeOrigin.turnId} | star-hub turn ${payload.ticketChangeOrigin.turnId} | star-hub session ${payload.ticketChangeOrigin.sessionId}`,
+      `InspectMore: star-hub tickets history --turn ${payload.ticketChangeOrigin.turnId} | star-hub turn ${payload.ticketChangeOrigin.turnId} | star-hub session ${payload.ticketChangeOrigin.sessionId}`,
     );
   }
   if (payload.manifestTicketIds !== undefined) {
@@ -1359,60 +1351,5 @@ export function presentTicketsObservationDetailText(
       }
     }
   }
-  return text.lines(lines);
-}
-
-/**
- * Formats paginated confirmed written ticket changes (`file_state = 'written'`)
- * attributed to a turn or session via `ticketChangeOrigin`.
- */
-export function presentTicketChangesText(
-  payload: HubOriginTicketChangesPageResponse,
-) {
-  const lines: [string, ...string[]] = [
-    `TicketChanges: scope=${payload.scope} id=${payload.scopeId} count=${String(payload.items.length)} total=${String(payload.totalCount)} (confirmed written changes via ticketChangeOrigin; distinct from dispatchOrigin)`,
-  ];
-  if (payload.items.length === 0) {
-    lines.push(
-      `  No confirmed written ticket changes found for this ${payload.scope}.`,
-    );
-  } else {
-    for (const item of payload.items) {
-      const statusPart =
-        item.statusBefore !== undefined || item.statusAfter !== undefined
-          ? `  status=${toSingleSafeLine(item.statusBefore ?? "none", "none")} -> ${toSingleSafeLine(item.statusAfter ?? "none", "none")}`
-          : "";
-      const depsPart =
-        item.blockedByBefore !== undefined || item.blockedByAfter !== undefined
-          ? `  blockedBy=${toSingleSafeLine(item.blockedByBefore?.join(",") ?? "none", "none")} -> ${toSingleSafeLine(item.blockedByAfter?.join(",") ?? "none", "none")}`
-          : "";
-      lines.push(
-        `  ${item.changeId}  ${item.observedAt}  graph=${item.ticketGraphId}  ticket=${item.ticketId}  op=${item.operation}  node=${item.nodeId}  obs=${item.observationFactId}  fileState=${item.fileState}  historyState=${item.historyState}${statusPart}${depsPart}  ticketChangeOrigin=${item.ticketChangeOrigin.sessionId}/${item.ticketChangeOrigin.turnId}`,
-      );
-      if (item.content !== undefined && item.content.length > 0) {
-        lines.push("    ---");
-        for (const contentLine of toSafeTextLines(item.content, "")) {
-          lines.push(`    ${contentLine}`);
-        }
-      }
-    }
-  }
-  if (payload.nextCursor !== undefined) {
-    lines.push(`NextCursor: ${payload.nextCursor}`);
-  }
-  return text.lines(lines);
-}
-
-/** Formats a summary of a completed `star-hub tickets export` run. */
-export function presentTicketsExportText(payload: ArchiveExportOutput) {
-  const counts = Object.entries(payload.recordCountsByType)
-    .toSorted(([left], [right]) => left.localeCompare(right))
-    .map(([recordType, count]) => `${recordType}=${String(count)}`)
-    .join(", ");
-  const lines: [string, ...string[]] = [
-    `Ticket export completed: outDir=${toSingleSafeLine(payload.outDir, ".")}`,
-    `Archive: ${toSingleSafeLine(payload.archivePath, "archive.jsonl")} records=${String(payload.recordsCount)} gaps=${String(payload.gapsCount)} complete=${String(payload.complete)}`,
-    ...(counts.length > 0 ? [`RecordCounts: ${counts}`] : []),
-  ];
   return text.lines(lines);
 }

@@ -905,6 +905,23 @@ export class CodexAdapter implements HarnessAdapter {
             throw error;
           }
           const resumed = codexThreadEnvelopeSchema.parse(rawResume);
+          if (resumed.thread.id !== request.nativeSessionId) {
+            const resumedVersion = resumed.thread.cliVersion ?? harnessVersion;
+            return {
+              status: "failed",
+              observedTarget: {
+                ...(resumedVersion !== undefined
+                  ? { harnessVersion: resumedVersion }
+                  : {}),
+                nativeSessionId: request.nativeSessionId,
+              },
+              error: {
+                code: "harness_error",
+                message: `Codex thread/resume returned unexpected thread id '${resumed.thread.id}' instead of requested '${request.nativeSessionId}'.`,
+              },
+              nativeContextRecoverable: false,
+            };
+          }
           nativeSessionId = resumed.thread.id;
           harnessVersion = resumed.thread.cliVersion ?? harnessVersion;
           provider =
@@ -1591,8 +1608,11 @@ export class CodexAdapter implements HarnessAdapter {
             const turnObj = isPlainRecord(params.turn)
               ? params.turn
               : undefined;
-            const turnStatus =
-              typeof turnObj?.status === "string" ? turnObj.status : "failed";
+            const rawTurnStatus =
+              typeof turnObj?.status === "string" ? turnObj.status : undefined;
+            const isCompleted = rawTurnStatus === "completed";
+            const isInterrupted = rawTurnStatus === "interrupted";
+            const isFailed = rawTurnStatus === "failed";
             const itemsView = turnObj?.itemsView;
 
             // Preserve any previously streamed items when itemsView is notLoaded;
@@ -1637,14 +1657,12 @@ export class CodexAdapter implements HarnessAdapter {
 
             if (activeTools.size > 0) {
               closeDanglingTools(
-                turnStatus === "interrupted" ? "interrupted" : "failed",
-                turnStatus === "interrupted"
-                  ? "partial_interrupted"
-                  : "unknown",
+                isInterrupted ? "interrupted" : "failed",
+                isInterrupted ? "partial_interrupted" : "unknown",
               );
             }
 
-            emitAccumulatedUsage(turnStatus !== "completed");
+            emitAccumulatedUsage(!isCompleted);
 
             const resultText =
               finalAnswerTexts.length > 0
@@ -1655,7 +1673,7 @@ export class CodexAdapter implements HarnessAdapter {
 
             const currentObservedTarget = buildObservedTarget();
 
-            if (turnStatus === "completed") {
+            if (isCompleted) {
               finish({
                 status: "completed",
                 observedTarget: currentObservedTarget,
@@ -1665,7 +1683,7 @@ export class CodexAdapter implements HarnessAdapter {
               return;
             }
 
-            if (turnStatus === "interrupted") {
+            if (isInterrupted) {
               finish({
                 status: "interrupted",
                 observedTarget: currentObservedTarget,
@@ -1679,15 +1697,33 @@ export class CodexAdapter implements HarnessAdapter {
               return;
             }
 
+            if (isFailed) {
+              finish({
+                status: "failed",
+                observedTarget: currentObservedTarget,
+                ...(resultText !== undefined ? { resultText } : {}),
+                error: mapCodexTurnError(turnObj?.error) ??
+                  lastNonRetryError ?? {
+                    code: "harness_error",
+                    message: "Codex turn failed.",
+                  },
+                nativeContextRecoverable: true,
+              });
+              return;
+            }
+
+            const displayStatus = rawTurnStatus ?? "<missing>";
             finish({
               status: "failed",
               observedTarget: currentObservedTarget,
               ...(resultText !== undefined ? { resultText } : {}),
-              error: mapCodexTurnError(turnObj?.error) ??
-                lastNonRetryError ?? {
-                  code: "harness_error",
-                  message: "Codex turn failed.",
-                },
+              error: {
+                code: "harness_error",
+                message: `Codex turn/completed reported unrecognized status '${displayStatus}'.`,
+                ...(rawTurnStatus !== undefined
+                  ? { detail: `turnStatus=${rawTurnStatus}` }
+                  : {}),
+              },
               nativeContextRecoverable: true,
             });
           }

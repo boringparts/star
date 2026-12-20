@@ -4,9 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   rmSync,
-  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,13 +13,18 @@ import type { TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import type { DaemonDiagnostics } from "@star/protocol";
-import { pinnedHarnessVersions } from "@star/tooling-config/harness-versions";
+import {
+  buildIsolatedPathWithoutHarnesses,
+  buildIsolatedVerificationPath,
+  verifyIsolatedPinnedHarness,
+} from "@star/tooling-config/verification-env";
 
-import { resolveExecutableOnPath } from "../../src/adapters/env.ts";
 import {
   ensureDaemonClient,
   type DaemonClient,
 } from "../../src/rpc/ensure-daemon.ts";
+
+export { buildIsolatedPathWithoutHarnesses };
 
 const supportDir = path.dirname(fileURLToPath(import.meta.url));
 export const packageRoot = path.resolve(supportDir, "..", "..");
@@ -41,7 +44,7 @@ export function ensurePackageTestResultsDir(): string {
 
 /**
  * Creates a package-local temporary directory outside `/tmp` (required by both
- * `package-fs-boundary` and Codex 0.177.0 schema/app-server behavior) and removes it on exit.
+ * `package-fs-boundary` and Codex app-server behavior) and removes it on exit.
  */
 export async function withPackageTempDir<T>(
   prefix: string,
@@ -63,47 +66,24 @@ export async function withPackageTempDir<T>(
 }
 
 /**
- * Verifies the real `codex` binary is installed on `PATH` and matches the pinned
- * repository version. Fails loudly when absent or mismatched; never skips.
+ * Verifies the real `codex` binary in the isolated verification directory
+ * matches the pinned repository version. Fails loudly when absent, unable to
+ * start, or mismatched; never searches host `PATH` and never skips.
  */
-export function assertPinnedCodexBinary(
-  pathEnv: string | undefined = process.env.PATH,
-): {
+export function assertPinnedCodexBinary(binDirOverride?: string): {
   readonly executable: string;
   readonly version: string;
   readonly rawVersionOutput: string;
 } {
-  const expectedVersion = pinnedHarnessVersions.codex.version;
-  const executable = resolveExecutableOnPath("codex", pathEnv);
-  assert.ok(
-    executable !== undefined,
-    `Pinned codex binary (${expectedVersion}) not found on PATH (${pathEnv ?? ""}). Install ${pinnedHarnessVersions.codex.npmPackage}@${expectedVersion}.`,
+  const verified = verifyIsolatedPinnedHarness(
+    "codex",
+    process.env,
+    binDirOverride !== undefined ? { binDirOverride } : undefined,
   );
-
-  let stdout = "";
-  try {
-    stdout = execFileSync(executable, ["--version"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-      timeout: 5000,
-    }).trim();
-  } catch (error) {
-    assert.fail(
-      `Failed to execute '${executable} --version': ${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-
-  const expectedBanner = `codex-cli ${expectedVersion}`;
-  assert.equal(
-    stdout,
-    expectedBanner,
-    `Codex binary version mismatch at ${executable}: expected '${expectedBanner}', got '${stdout}'`,
-  );
-
   return {
-    executable,
-    version: expectedVersion,
-    rawVersionOutput: stdout,
+    executable: verified.executable,
+    version: verified.version,
+    rawVersionOutput: verified.rawVersionOutput,
   };
 }
 
@@ -290,67 +270,11 @@ export type IsolatedCodexTestEnv = {
   stopDaemonGracefully(): Promise<void>;
 };
 
-function directoryContainsAnyCommand(
-  dir: string,
-  commands: ReadonlySet<string>,
-): boolean {
-  const exts =
-    process.platform === "win32" ? ["", ".exe", ".cmd", ".bat", ".com"] : [""];
-  for (const cmd of commands) {
-    for (const ext of exts) {
-      if (existsSync(path.join(dir, `${cmd}${ext}`))) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-/**
- * Mirrors only PATH entries that contain `agy` or `mcode`, stripping those
- * executables so Codex harness tests (which retain host `$HOME` for `fnm`) never
- * probe or create state under host `~/.agy-gem` or `~/.minimax`.
- */
-export function buildIsolatedPathWithoutHarnesses(
-  rawPath: string | undefined,
-  excludedCommands: ReadonlySet<string>,
-  scratchRoot: string,
-): string {
-  if (rawPath === undefined || rawPath.trim().length === 0) {
-    return "";
-  }
-  const entries = rawPath.split(path.delimiter).filter((d) => d.length > 0);
-  const mirrorBase = path.join(scratchRoot, "isolated-bin");
-  const outDirs: string[] = [];
-
-  for (let idx = 0; idx < entries.length; idx += 1) {
-    const dir = entries[idx]!;
-    if (!directoryContainsAnyCommand(dir, excludedCommands)) {
-      outDirs.push(dir);
-      continue;
-    }
-    const mirrorDir = path.join(mirrorBase, String(idx));
-    mkdirSync(mirrorDir, { recursive: true });
-    for (const name of readdirSync(dir)) {
-      const base =
-        process.platform === "win32"
-          ? name.replace(/\.(?:exe|cmd|bat|com)$/iu, "").toLowerCase()
-          : name;
-      if (excludedCommands.has(base)) {
-        continue;
-      }
-      symlinkSync(path.join(dir, name), path.join(mirrorDir, name));
-    }
-    outDirs.push(mirrorDir);
-  }
-  return outDirs.join(path.delimiter);
-}
-
 /**
  * Provisions an empty isolated `CODEX_HOME` inside `packages/star/test-results/`
- * (outside `/tmp`), retains the host `$HOME`, isolates `MINIMAX_DATA_DIR`, excludes
- * `agy`/`mcode`/`opencode` from `PATH`, initializes an isolated git repo, and ensures all
- * daemon-managed `codex` worker processes exit cleanly on teardown.
+ * (outside `/tmp`), retains the host `$HOME`, isolates `MINIMAX_DATA_DIR`, exposes
+ * only the isolated pinned `codex` binary on `PATH`, initializes an isolated git repo,
+ * and ensures all daemon-managed `codex` worker processes exit cleanly on teardown.
  */
 export async function withIsolatedCodexTestEnv(
   t: TestContext,
@@ -395,11 +319,16 @@ export async function withIsolatedCodexTestEnv(
   execFileSync("git", ["add", "README.md"], { cwd: repoDir });
   execFileSync("git", ["commit", "-q", "-m", "initial"], { cwd: repoDir });
 
-  const isolatedPath = buildIsolatedPathWithoutHarnesses(
-    options.extraEnv?.PATH ?? process.env.PATH,
-    new Set(["agy", "mcode", "opencode"]),
-    rootDir,
-  );
+  const isolatedPath = buildIsolatedVerificationPath({
+    env: {
+      ...process.env,
+      ...(options.extraEnv?.PATH !== undefined
+        ? { PATH: options.extraEnv.PATH }
+        : {}),
+    },
+    allowedHarnesses: new Set(["codex"]),
+    scratchRoot: rootDir,
+  });
 
   const env = sanitizeIsolatedBaseEnv(process.env, {
     CODEX_HOME: codexHome,

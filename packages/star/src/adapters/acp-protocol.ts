@@ -14,6 +14,19 @@ import type { HarnessStreamEvent } from "./types.ts";
 
 export const ACP_PROTOCOL_VERSION = 1;
 
+/**
+ * Known non-cancellation ACP `session/prompt` stop reasons that represent a
+ * completed turn. Missing or unrecognized values are treated as failures so
+ * unknown upstream terminal states are never silently reported as success.
+ */
+export const KNOWN_ACP_COMPLETED_STOP_REASONS: ReadonlySet<string> = new Set([
+  "end_turn",
+  "max_tokens",
+  "max_turn_requests",
+  "refusal",
+  "stop_sequence",
+]);
+
 export type AcpHarnessFlavor = "agy" | "mcode";
 
 export type AcpSelectOption = {
@@ -98,7 +111,6 @@ export type AcpInitializeInfo = {
     readonly supportsLoadSession: boolean;
     readonly supportsList: boolean;
     readonly supportsFork: boolean;
-    readonly perSessionEnvIdentity?: boolean | undefined;
   };
   readonly raw: Record<string, unknown>;
 };
@@ -229,9 +241,6 @@ export function parseAcpInitializeResult(raw: unknown): AcpInitializeInfo {
         (sessionCaps !== undefined && "load" in sessionCaps),
       supportsList: sessionCaps !== undefined && "list" in sessionCaps,
       supportsFork: sessionCaps !== undefined && "fork" in sessionCaps,
-      ...(caps?._meta?.starPerSessionEnvIdentity === true
-        ? { perSessionEnvIdentity: true }
-        : {}),
     },
     raw: parsed,
   };

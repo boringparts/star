@@ -25,8 +25,8 @@ import {
   hubGraphTicketsPageResponseSchema,
   hubIngestBatchRequestSchema,
   hubTicketGraphsPageResponseSchema,
+  hubTicketHistoryPageResponseSchema,
   hubTicketObservationDetailResponseSchema,
-  hubTicketObservationsPageResponseSchema,
   ticketExportRecordSchema,
   type ArchiveFact,
   type TicketExportRecord,
@@ -712,13 +712,13 @@ void describe("ticket 21: full graph sync, fork-id, multi-replica isolation, and
       await waitFor(
         async () => {
           const res = await fetch(
-            `${realHub.baseUrl}/api/v2/ticket-observations?limit=100`,
+            `${realHub.baseUrl}/api/v2/ticket-history?limit=100`,
             { headers: { authorization: `Bearer ${READ_TOKEN}` } },
           );
           if (!res.ok) {
             return undefined;
           }
-          const page = hubTicketObservationsPageResponseSchema.parse(
+          const page = hubTicketHistoryPageResponseSchema.parse(
             await res.json(),
           );
           const arrived = new Set(page.items.map((o) => o.factId));
@@ -730,7 +730,7 @@ void describe("ticket 21: full graph sync, fork-id, multi-replica isolation, and
         "all ticket 21 observations confirmed on Hub",
       ).catch(async (err) => {
         const res = await fetch(
-          `${realHub.baseUrl}/api/v2/ticket-observations?limit=100`,
+          `${realHub.baseUrl}/api/v2/ticket-history?limit=100`,
           { headers: { authorization: `Bearer ${READ_TOKEN}` } },
         );
         const page = (await res.json()) as { items?: { factId: string }[] };
@@ -759,11 +759,12 @@ void describe("ticket 21: full graph sync, fork-id, multi-replica isolation, and
       const hubRead = createHubReadClient(realHub.baseUrl, READ_TOKEN);
 
       // Verify AC1: Hub only received gamma version of 01, never alpha or beta.
-      const hist01Res = await hubRead.api.v2["ticket-graphs"][
-        ":ticketGraphId"
-      ].tickets[":ticketId"].history.$get({
-        param: { ticketGraphId: graphId, ticketId: "01" },
-        query: { includeContent: "true" },
+      const hist01Res = await hubRead.api.v2["ticket-history"].$get({
+        query: {
+          ticketGraphId: graphId,
+          ticketId: "01",
+          includeContent: "true",
+        },
       });
       assertHubProtocolV2(hist01Res);
       assert.equal(hist01Res.status, 200);
@@ -773,7 +774,7 @@ void describe("ticket 21: full graph sync, fork-id, multi-replica isolation, and
       assert.equal(hist01Body.includes("VERSION_BETA_乙"), false);
 
       // Verify AC2: sync1 and sync2 remain two distinct sync observations.
-      const syncObsRes = await hubRead.api.v2["ticket-observations"].$get({
+      const syncObsRes = await hubRead.api.v2["ticket-history"].$get({
         query: {
           nodeId: "node-t21",
           ticketGraphId: graphId,
@@ -783,12 +784,12 @@ void describe("ticket 21: full graph sync, fork-id, multi-replica isolation, and
       });
       assertHubProtocolV2(syncObsRes);
       assert.equal(syncObsRes.status, 200);
-      const syncObsP1 = hubTicketObservationsPageResponseSchema.parse(
+      const syncObsP1 = hubTicketHistoryPageResponseSchema.parse(
         await syncObsRes.json(),
       );
       assert.equal(syncObsP1.totalCount, 5); // wtA sync1, sync2, syncWithout08 + wtB healthy + syncCorrupt
       assert.ok(syncObsP1.nextCursor !== undefined);
-      const syncObsP2Res = await hubRead.api.v2["ticket-observations"].$get({
+      const syncObsP2Res = await hubRead.api.v2["ticket-history"].$get({
         query: {
           nodeId: "node-t21",
           ticketGraphId: graphId,
@@ -799,7 +800,7 @@ void describe("ticket 21: full graph sync, fork-id, multi-replica isolation, and
       });
       assertHubProtocolV2(syncObsP2Res);
       assert.equal(syncObsP2Res.status, 200);
-      const syncObsP2 = hubTicketObservationsPageResponseSchema.parse(
+      const syncObsP2 = hubTicketHistoryPageResponseSchema.parse(
         await syncObsP2Res.json(),
       );
       const syncIds = [...syncObsP1.items, ...syncObsP2.items].map(

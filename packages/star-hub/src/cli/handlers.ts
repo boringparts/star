@@ -10,7 +10,6 @@ import {
   hubModelsResponseSchema,
   hubNodeDetailResponseSchema,
   hubNodesResponseSchema,
-  hubOriginTicketChangesPageResponseSchema,
   hubQuotasQuerySchema,
   hubQuotasResponseSchema,
   hubSessionDetailResponseSchema,
@@ -18,9 +17,8 @@ import {
   hubSessionsResponseSchema,
   hubTicketGraphsPageResponseSchema,
   hubTicketHistoryPageResponseSchema,
+  hubTicketHistoryQuerySchema,
   hubTicketObservationDetailResponseSchema,
-  hubTicketObservationsPageResponseSchema,
-  hubTicketObservationsQuerySchema,
   hubToolCallHistoryPageResponseSchema,
   hubTurnDetailResponseSchema,
   hubTurnHistoryPageResponseSchema,
@@ -40,7 +38,6 @@ import {
   type HubModelsResponse,
   type HubNodeDetailResponse,
   type HubNodesResponse,
-  type HubOriginTicketChangesPageResponse,
   type HubQuotasResponse,
   type HubSessionDetailResponse,
   type HubSessionHistoryPageResponse,
@@ -48,7 +45,6 @@ import {
   type HubTicketGraphsPageResponse,
   type HubTicketHistoryPageResponse,
   type HubTicketObservationDetailResponse,
-  type HubTicketObservationsPageResponse,
   type HubToolCallHistoryPageResponse,
   type HubTurnDetailResponse,
   type HubTurnHistoryPageResponse,
@@ -1626,36 +1622,6 @@ export async function executeExportCommand(
   });
 }
 
-/**
- * Incrementally streams `GET /api/v2/export/ticket-graph/:ticketGraphId` to
- * `<out>/archive.jsonl`, downloads inline attachments referenced by write-turn
- * `transcript_entry` records without fetching external references, verifies
- * protocol v2 headers, schema, uniqueness, reserved names, and optional
- * `--strict` completeness (including missing archived write turns).
- */
-export async function executeTicketsExportGraphCommand(
-  deps: HubCliDependencies,
-  input: ConnectionInput & {
-    readonly ticketGraphId: string;
-    readonly out: string;
-    readonly strict?: boolean | undefined;
-  },
-): Promise<HubQueryResult<ArchiveExportOutput>> {
-  return deliverHubArchiveExportStream({
-    deps,
-    input,
-    exportKind: "ticket_graph",
-    endpointLabel: "ticket-graph export",
-    openStream: ({ client, headers, signal }) =>
-      client.api.v2.export["ticket-graph"][":ticketGraphId"].$get(
-        {
-          param: { ticketGraphId: input.ticketGraphId },
-        },
-        requestInit(headers, signal),
-      ),
-  });
-}
-
 /** Queries `GET /api/v2/ticket-graphs` via `hc<HubApi>`. */
 export async function executeTicketsGraphsCommand(
   deps: HubCliDependencies,
@@ -1732,55 +1698,12 @@ export async function executeTicketsListCommand(
   );
 }
 
-/** Queries `GET /api/v2/ticket-graphs/:ticketGraphId/tickets/:ticketId/history` via `hc<HubApi>`. */
+/**
+ * Queries `GET /api/v2/ticket-history` via `hc<HubApi>` across graphs,
+ * tickets, replicas, operations, original `observedAt` windows, and confirmed
+ * write origins (`fileState === "written"`).
+ */
 export async function executeTicketsHistoryCommand(
-  deps: HubCliDependencies,
-  input: ConnectionInput & {
-    readonly ticketGraphId: string;
-    readonly ticketId: string;
-    readonly node?: string | undefined;
-    readonly replica?: string | undefined;
-    readonly includeContent?: boolean | undefined;
-    readonly cursor?: string | undefined;
-    readonly limit?: string | undefined;
-  },
-): Promise<HubQueryResult<HubTicketHistoryPageResponse>> {
-  return withHubRequest(
-    deps,
-    input,
-    async ({ client, baseUrl, headers, signal }) => {
-      const res = await client.api.v2["ticket-graphs"][
-        ":ticketGraphId"
-      ].tickets[":ticketId"].history.$get(
-        {
-          param: {
-            ticketGraphId: input.ticketGraphId,
-            ticketId: input.ticketId,
-          },
-          query: {
-            ...(input.node !== undefined ? { nodeId: input.node } : {}),
-            ...(input.replica !== undefined ? { copyRoot: input.replica } : {}),
-            ...(input.includeContent === true
-              ? { includeContent: "true" }
-              : {}),
-            ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
-            ...(input.limit !== undefined ? { limit: input.limit } : {}),
-          },
-        },
-        requestInit(headers, signal),
-      );
-      return parseHubJsonResponse({
-        response: res,
-        baseUrl,
-        signal,
-        schema: hubTicketHistoryPageResponseSchema,
-      });
-    },
-  );
-}
-
-/** Queries `GET /api/v2/ticket-observations` via `hc<HubApi>`. */
-export async function executeTicketsObservationsCommand(
   deps: HubCliDependencies,
   input: ConnectionInput & {
     readonly graph?: string | undefined;
@@ -1790,11 +1713,14 @@ export async function executeTicketsObservationsCommand(
     readonly operation?: TicketObservationOperation | undefined;
     readonly from?: string | undefined;
     readonly to?: string | undefined;
+    readonly session?: string | undefined;
+    readonly turn?: string | undefined;
+    readonly includeContent?: boolean | undefined;
     readonly cursor?: string | undefined;
     readonly limit?: string | undefined;
   },
-): Promise<HubQueryResult<HubTicketObservationsPageResponse>> {
-  const checked = hubTicketObservationsQuerySchema.safeParse({
+): Promise<HubQueryResult<HubTicketHistoryPageResponse>> {
+  const query = {
     ...(input.graph !== undefined ? { ticketGraphId: input.graph } : {}),
     ...(input.ticket !== undefined ? { ticketId: input.ticket } : {}),
     ...(input.node !== undefined ? { nodeId: input.node } : {}),
@@ -1802,9 +1728,15 @@ export async function executeTicketsObservationsCommand(
     ...(input.operation !== undefined ? { operation: input.operation } : {}),
     ...(input.from !== undefined ? { from: input.from } : {}),
     ...(input.to !== undefined ? { to: input.to } : {}),
+    ...(input.session !== undefined ? { originSessionId: input.session } : {}),
+    ...(input.turn !== undefined ? { originTurnId: input.turn } : {}),
+    ...(input.includeContent === true
+      ? { includeContent: "true" as const }
+      : {}),
     ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
     ...(input.limit !== undefined ? { limit: input.limit } : {}),
-  });
+  };
+  const checked = hubTicketHistoryQuerySchema.safeParse(query);
   if (!checked.success) {
     return {
       kind: "failure",
@@ -1816,31 +1748,15 @@ export async function executeTicketsObservationsCommand(
     deps,
     input,
     async ({ client, baseUrl, headers, signal }) => {
-      const res = await client.api.v2["ticket-observations"].$get(
-        {
-          query: {
-            ...(input.graph !== undefined
-              ? { ticketGraphId: input.graph }
-              : {}),
-            ...(input.ticket !== undefined ? { ticketId: input.ticket } : {}),
-            ...(input.node !== undefined ? { nodeId: input.node } : {}),
-            ...(input.replica !== undefined ? { copyRoot: input.replica } : {}),
-            ...(input.operation !== undefined
-              ? { operation: input.operation }
-              : {}),
-            ...(input.from !== undefined ? { from: input.from } : {}),
-            ...(input.to !== undefined ? { to: input.to } : {}),
-            ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
-            ...(input.limit !== undefined ? { limit: input.limit } : {}),
-          },
-        },
+      const res = await client.api.v2["ticket-history"].$get(
+        { query },
         requestInit(headers, signal),
       );
       return parseHubJsonResponse({
         response: res,
         baseUrl,
         signal,
-        schema: hubTicketObservationsPageResponseSchema,
+        schema: hubTicketHistoryPageResponseSchema,
       });
     },
   );
@@ -1877,76 +1793,13 @@ export async function executeTicketsObservationDetailCommand(
 }
 
 /**
- * Queries `GET /api/v2/turns/:turnId/ticket-changes` or
- * `GET /api/v2/sessions/:sessionId/ticket-changes`, routing by ID prefix
- * (`trn_` vs `ses_`) with exact primary-404 fallback.
- */
-export async function executeTicketChangesCommand(
-  deps: HubCliDependencies,
-  input: ConnectionInput & {
-    readonly id: string;
-    readonly includeContent?: boolean | undefined;
-    readonly cursor?: string | undefined;
-    readonly limit?: string | undefined;
-  },
-): Promise<HubQueryResult<HubOriginTicketChangesPageResponse>> {
-  return withHubRequest(
-    deps,
-    input,
-    async ({ client, baseUrl, headers, signal }) => {
-      const query = {
-        ...(input.includeContent === true
-          ? { includeContent: "true" as const }
-          : {}),
-        ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
-        ...(input.limit !== undefined ? { limit: input.limit } : {}),
-      };
-      return executeScopedHubQuery({
-        id: input.id,
-        fetchByTurn: async () => {
-          const res = await client.api.v2.turns[":turnId"][
-            "ticket-changes"
-          ].$get(
-            {
-              param: { turnId: input.id },
-              query,
-            },
-            requestInit(headers, signal),
-          );
-          return parseHubJsonResponse({
-            response: res,
-            baseUrl,
-            signal,
-            schema: hubOriginTicketChangesPageResponseSchema,
-          });
-        },
-        fetchBySession: async () => {
-          const res = await client.api.v2.sessions[":sessionId"][
-            "ticket-changes"
-          ].$get(
-            {
-              param: { sessionId: input.id },
-              query,
-            },
-            requestInit(headers, signal),
-          );
-          return parseHubJsonResponse({
-            response: res,
-            baseUrl,
-            signal,
-            schema: hubOriginTicketChangesPageResponseSchema,
-          });
-        },
-      });
-    },
-  );
-}
-
-/**
- * Incrementally streams `GET /api/v2/export/tickets` to `<out>/archive.jsonl`,
- * verifying protocol v2 headers, schema, uniqueness, destination reserved names
- * (`archive.jsonl`, `transcript.jsonl`, `attachments`), and optional `--strict`
- * completeness without mixing in execution records.
+ * Incrementally streams `GET /api/v2/export/tickets` to `<out>/archive.jsonl`.
+ * Default (`includeWriteTurns` omitted or `false`) writes ticket-graph records
+ * only (`ticket_window`); setting `includeWriteTurns: true` requires `graph`
+ * without `node`/`from`/`to`, exports deduplicated confirmed write-origin
+ * turns (`ticket_graph`), and downloads inline attachments without fetching
+ * external references. Validates scope conflicts locally before touching `--out`
+ * or contacting the Hub.
  */
 export async function executeTicketsExportCommand(
   deps: HubCliDependencies,
@@ -1956,6 +1809,7 @@ export async function executeTicketsExportCommand(
     readonly graph?: string | undefined;
     readonly from?: string | undefined;
     readonly to?: string | undefined;
+    readonly includeWriteTurns?: boolean | undefined;
     readonly strict?: boolean | undefined;
   },
 ): Promise<HubQueryResult<ArchiveExportOutput>> {
@@ -1964,6 +1818,9 @@ export async function executeTicketsExportCommand(
     ...(input.graph !== undefined ? { ticketGraphId: input.graph } : {}),
     ...(input.from !== undefined ? { from: input.from } : {}),
     ...(input.to !== undefined ? { to: input.to } : {}),
+    ...(input.includeWriteTurns === true
+      ? { includeWriteTurns: "true" as const }
+      : {}),
   });
   if (!parsedQuery.success) {
     const issueMsg = formatHubValidationIssues(parsedQuery.error.issues);
@@ -1972,6 +1829,22 @@ export async function executeTicketsExportCommand(
       code: "BAD_REQUEST",
       message: issueMsg || "Invalid ticket export query parameters.",
     };
+  }
+
+  if (parsedQuery.data.includeWriteTurns === "true") {
+    return deliverHubArchiveExportStream({
+      deps,
+      input,
+      exportKind: "ticket_graph",
+      endpointLabel: "ticket-graph export",
+      openStream: ({ client, headers, signal }) =>
+        client.api.v2.export.tickets.$get(
+          {
+            query: parsedQuery.data,
+          },
+          requestInit(headers, signal),
+        ),
+    });
   }
 
   return deliverHubArchiveExportStream({

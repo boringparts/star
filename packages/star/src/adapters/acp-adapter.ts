@@ -14,6 +14,7 @@ import { createAbortError, throwIfAborted } from "../shared/abort.ts";
 import { isProcessGroupAlive } from "../shared/process.ts";
 import {
   ACP_PROTOCOL_VERSION,
+  KNOWN_ACP_COMPLETED_STOP_REASONS,
   acpSessionCreateOrLoadResultSchema,
   acpSetConfigOptionResultSchema,
   assertAgyCompatibleVersion,
@@ -82,7 +83,6 @@ export type AcpAdapterOptions = {
   readonly dispatchAckTimeoutMs?: number | undefined;
   readonly promptTimeoutMs?: number | undefined;
   readonly managedWorkerCallbacks?: ManagedWorkerLifecycleCallbacks | undefined;
-  readonly supportsPerSessionEnvIdentity?: boolean | undefined;
 };
 
 type CachedAcpSessionState = {
@@ -216,8 +216,6 @@ export class AcpAdapter implements HarnessAdapter {
   readonly #managedWorkerCallbacks?:
     | ManagedWorkerLifecycleCallbacks
     | undefined;
-  readonly #supportsPerSessionEnvIdentity: boolean;
-  #perSessionEnvIdentitySupported = false;
   readonly #workerMeta = new WeakMap<PooledWorker, WorkerMetadata>();
   readonly #initByClient = new WeakMap<JsonRpcStdioClient, AcpInitializeInfo>();
   readonly #latestWorkerBySession = new Map<string, PooledWorker>();
@@ -247,8 +245,6 @@ export class AcpAdapter implements HarnessAdapter {
         ? options.dispatchAckTimeoutMs
         : ACP_DISPATCH_ACK_TIMEOUT_MS;
     this.#managedWorkerCallbacks = options.managedWorkerCallbacks;
-    this.#supportsPerSessionEnvIdentity =
-      options.supportsPerSessionEnvIdentity === true;
     this.#promptTimeoutMs =
       options.promptTimeoutMs !== undefined &&
       Number.isSafeInteger(options.promptTimeoutMs) &&
@@ -323,8 +319,6 @@ export class AcpAdapter implements HarnessAdapter {
       ACP_CONTROL_RPC_TIMEOUT_MS,
     );
     const parsed = parseAcpInitializeResult(rawInit);
-    this.#perSessionEnvIdentitySupported =
-      parsed.capabilities.perSessionEnvIdentity === true;
     if (parsed.harnessVersion !== undefined || cliVersion === undefined) {
       return parsed;
     }
@@ -914,13 +908,8 @@ export class AcpAdapter implements HarnessAdapter {
     });
     this.#inflightTurnsBySession.set(request.sessionId, sessionFlightPromise);
 
-    const shareByPerSessionEnv =
-      this.#supportsPerSessionEnvIdentity ||
-      this.#perSessionEnvIdentitySupported;
     const exclusiveSessionId =
-      request.allowNestedDispatch === true && !shareByPerSessionEnv
-        ? request.sessionId
-        : undefined;
+      request.allowNestedDispatch === true ? request.sessionId : undefined;
     let acquired: { readonly worker: PooledWorker; readonly cacheHit: boolean };
     try {
       try {
@@ -940,9 +929,6 @@ export class AcpAdapter implements HarnessAdapter {
               harness: this.harness,
               ...(exclusiveSessionId !== undefined
                 ? { exclusiveSessionId }
-                : {}),
-              ...(shareByPerSessionEnv
-                ? { supportsPerSessionEnvIdentity: true }
                 : {}),
             });
             const extraManagedEnv: Record<string, string> = {
@@ -1184,13 +1170,15 @@ export class AcpAdapter implements HarnessAdapter {
         // 1. Establish or restore ACP session.
         if (sessionState === undefined) {
           if (request.nativeSessionId !== undefined) {
-            const useLoadRestore =
-              this.#sessionRestoreMethod === "load" &&
+            const supportsResume = workerMeta.init.capabilities.supportsResume;
+            const supportsLoadSession =
               workerMeta.init.capabilities.supportsLoadSession;
-            if (
-              !useLoadRestore &&
-              !workerMeta.init.capabilities.supportsResume
-            ) {
+            // Automatically fall back to session/load when resume is absent (and vice versa)
+            // because session/load replay updates are suppressed before session/prompt starts.
+            const useLoadRestore =
+              supportsLoadSession &&
+              (this.#sessionRestoreMethod === "load" || !supportsResume);
+            if (!useLoadRestore && !supportsResume) {
               return {
                 status: "failed",
                 observedTarget: {
@@ -1199,7 +1187,7 @@ export class AcpAdapter implements HarnessAdapter {
                 },
                 error: {
                   code: "harness_error",
-                  message: `Harness '${this.harness}' does not declare ACP session/resume capability.`,
+                  message: `Harness '${this.harness}' does not declare ACP session/resume or session/load capability required to restore session context.`,
                 },
                 nativeContextRecoverable: false,
               };
@@ -1220,6 +1208,23 @@ export class AcpAdapter implements HarnessAdapter {
               );
               const resumed =
                 acpSessionCreateOrLoadResultSchema.parse(rawResume);
+              if (
+                resumed.sessionId !== undefined &&
+                resumed.sessionId !== request.nativeSessionId
+              ) {
+                return {
+                  status: "failed",
+                  observedTarget: {
+                    ...(harnessVersion !== undefined ? { harnessVersion } : {}),
+                    nativeSessionId: request.nativeSessionId,
+                  },
+                  error: {
+                    code: "harness_error",
+                    message: `ACP ${restoreMethod} returned unexpected session id '${resumed.sessionId}' instead of requested '${request.nativeSessionId}'.`,
+                  },
+                  nativeContextRecoverable: false,
+                };
+              }
               const cfg = resumed.configOptions ?? [];
               sessionState = {
                 nativeSessionId: request.nativeSessionId,
@@ -1705,6 +1710,28 @@ export class AcpAdapter implements HarnessAdapter {
                 isPlainRecord(resultRec._meta) &&
                 resultRec._meta.transcriptGap === true;
               const effectiveGap = hasTranscriptGap || resultMetaGap;
+              // Do not treat missing, error, or unrecognized stopReason values as completed.
+              if (
+                stopReason === undefined ||
+                !KNOWN_ACP_COMPLETED_STOP_REASONS.has(stopReason)
+              ) {
+                const displayReason = stopReason ?? "<missing>";
+                settleOnce({
+                  status: "failed",
+                  observedTarget: observed,
+                  ...(resultText !== undefined ? { resultText } : {}),
+                  ...(effectiveGap ? { hasTranscriptGap: true } : {}),
+                  error: {
+                    code: "harness_error",
+                    message: `ACP session/prompt returned unrecognized or non-success stopReason '${displayReason}'.`,
+                    ...(stopReason !== undefined
+                      ? { detail: `stopReason=${stopReason}` }
+                      : {}),
+                  },
+                  nativeContextRecoverable: true,
+                });
+                return;
+              }
               settleOnce({
                 status: "completed",
                 observedTarget: observed,

@@ -12,9 +12,11 @@ import path from "node:path";
 import { promisify } from "node:util";
 
 import type { DaemonDiagnostics } from "@star/protocol";
-import { pinnedHarnessVersions } from "@star/tooling-config/harness-versions";
+import {
+  buildIsolatedVerificationPath,
+  verifyIsolatedPinnedHarness,
+} from "@star/tooling-config/verification-env";
 
-import { resolveExecutableOnPath } from "../../src/adapters/env.ts";
 import {
   ensureDaemonClient,
   type DaemonClient,
@@ -85,52 +87,34 @@ function initIsolatedGitRepo(repoDir: string): void {
   execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
 }
 
-/** Verifies `mcode` binary exists on `PATH` and matches `pinnedHarnessVersions.mcode.version`. */
+/**
+ * Verifies the real `mcode` binary in the isolated verification directory
+ * matches `pinnedHarnessVersions.mcode.version` (never searches host `PATH`).
+ */
 export async function assertPinnedMcodeBinary(
-  pathEnv: string | undefined = process.env.PATH,
+  binDirOverride?: string,
 ): Promise<{ readonly path: string; readonly version: string }> {
-  const expected = pinnedHarnessVersions.mcode.version;
-  const resolved = resolveExecutableOnPath("mcode", pathEnv);
-  if (resolved === undefined) {
-    throw new Error(
-      `Pinned mcode binary (${expected}) not found on PATH (${pathEnv ?? ""}). Install ${pinnedHarnessVersions.mcode.npmPackage}@${expected}.`,
-    );
-  }
-  const { stdout } = await execFileAsync(resolved, ["--version"], {
-    env: { PATH: pathEnv ?? "" },
-    timeout: 10_000,
-  });
-  const actual = stdout.trim();
-  if (actual !== expected) {
-    throw new Error(
-      `Pinned mcode version mismatch at '${resolved}': expected '${expected}', received '${actual}'.`,
-    );
-  }
-  return { path: resolved, version: actual };
+  const verified = verifyIsolatedPinnedHarness(
+    "mcode",
+    process.env,
+    binDirOverride !== undefined ? { binDirOverride } : undefined,
+  );
+  return { path: verified.executable, version: verified.version };
 }
 
-/** Verifies `agy` binary exists on `PATH` and matches `pinnedHarnessVersions.agy.version`. */
+/**
+ * Verifies the real `agy` binary in the isolated verification directory
+ * matches `pinnedHarnessVersions.agy.version` (never searches host `PATH`).
+ */
 export async function assertPinnedAgyBinary(
-  pathEnv: string | undefined = process.env.PATH,
+  binDirOverride?: string,
 ): Promise<{ readonly path: string; readonly version: string }> {
-  const expected = pinnedHarnessVersions.agy.version;
-  const resolved = resolveExecutableOnPath("agy", pathEnv);
-  if (resolved === undefined) {
-    throw new Error(
-      `Pinned agy binary (${expected}) not found on PATH (${pathEnv ?? ""}). Install from ${pinnedHarnessVersions.agy.linuxAmd64ArchiveUrl}.`,
-    );
-  }
-  const { stdout } = await execFileAsync(resolved, ["--version"], {
-    env: { PATH: pathEnv ?? "" },
-    timeout: 10_000,
-  });
-  const actual = stdout.trim();
-  if (actual !== expected) {
-    throw new Error(
-      `Pinned agy version mismatch at '${resolved}': expected '${expected}', received '${actual}'.`,
-    );
-  }
-  return { path: resolved, version: actual };
+  const verified = verifyIsolatedPinnedHarness(
+    "agy",
+    process.env,
+    binDirOverride !== undefined ? { binDirOverride } : undefined,
+  );
+  return { path: verified.executable, version: verified.version };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -164,7 +148,7 @@ function extractMessageText(content: unknown): string {
 }
 
 /**
- * Starts a local `127.0.0.1` OpenAI Completions mock server speaking `mcode 0.8.8`'s
+ * Starts a local `127.0.0.1` OpenAI Completions mock server speaking `mcode`'s
  * `provider add --use` health probe, SSE streaming tool calls (`run_code`), retry, and hang/cancel flows.
  */
 export async function startFakeMcodeCompletionsServer(): Promise<FakeMcodeServerController> {
@@ -462,14 +446,14 @@ export async function startFakeMcodeCompletionsServer(): Promise<FakeMcodeServer
 }
 
 /**
- * Provisions an isolated `mcode 0.8.8` environment inside `packages/star/test-results/`
+ * Provisions an isolated `mcode` environment inside `packages/star/test-results/`
  * (hard-link capable filesystem & within `verule` package boundary), starts the local
  * Fake OpenAI Completions server, and registers `star-local` via `mcode provider add --use`.
  */
 export async function withIsolatedMcodeTestEnv<T>(
   fn: (ctx: IsolatedMcodeTestContext) => Promise<T>,
 ): Promise<T> {
-  const mcode = await assertPinnedMcodeBinary(process.env.PATH);
+  const mcode = await assertPinnedMcodeBinary();
   mkdirSync(testResultsRoot, { recursive: true });
   const rootDir = mkdtempSync(path.join(testResultsRoot, "mcode-harness-"));
   const sockDir = mkdtempSync(path.join(tmpdir(), "mc-"));
@@ -491,6 +475,11 @@ export async function withIsolatedMcodeTestEnv<T>(
   initIsolatedGitRepo(repoDir);
 
   const server = await startFakeMcodeCompletionsServer();
+  const isolatedPath = buildIsolatedVerificationPath({
+    env: process.env,
+    allowedHarnesses: new Set(["mcode"]),
+    scratchRoot: rootDir,
+  });
   const env = sanitizeIsolatedBaseEnv(process.env, {
     HOME: homeDir,
     MINIMAX_DATA_DIR: dataDir,
@@ -506,6 +495,7 @@ export async function withIsolatedMcodeTestEnv<T>(
     STAR_DISABLE_AGY_QUOTA: "1",
     STAR_AGY_APP_DATA_DIR: "agy-app",
     STAR_AGY_GEMINI_DIR: ".agy-gem",
+    PATH: isolatedPath,
   });
 
   const getDaemonClient = async (): Promise<DaemonClient> => {
@@ -602,7 +592,7 @@ export async function withIsolatedMcodeTestEnv<T>(
 export async function withIsolatedAgyUnauthTestEnv<T>(
   fn: (ctx: IsolatedAgyTestContext) => Promise<T>,
 ): Promise<T> {
-  const agy = await assertPinnedAgyBinary(process.env.PATH);
+  const agy = await assertPinnedAgyBinary();
   mkdirSync(testResultsRoot, { recursive: true });
   const rootDir = mkdtempSync(path.join(testResultsRoot, "agy-handshake-"));
   const homeDir = path.join(rootDir, "home");
@@ -615,6 +605,12 @@ export async function withIsolatedAgyUnauthTestEnv<T>(
   mkdirSync(repoDir, { recursive: true });
   mkdirSync(xdgDir, { recursive: true });
 
+  const isolatedPath = buildIsolatedVerificationPath({
+    env: process.env,
+    allowedHarnesses: new Set(["agy"]),
+    scratchRoot: rootDir,
+  });
+
   const env = sanitizeIsolatedBaseEnv(process.env, {
     HOME: homeDir,
     XDG_CONFIG_HOME: path.join(xdgDir, "config"),
@@ -624,6 +620,7 @@ export async function withIsolatedAgyUnauthTestEnv<T>(
     STAR_DISABLE_AGY_QUOTA: "1",
     STAR_AGY_APP_DATA_DIR: appDataDir,
     STAR_AGY_GEMINI_DIR: geminiDir,
+    PATH: isolatedPath,
   });
 
   try {

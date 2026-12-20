@@ -11,7 +11,7 @@ import {
   HUB_ARCHIVE_PROTOCOL_VERSION,
   hubGraphTicketsPageResponseSchema,
   hubTicketGraphsPageResponseSchema,
-  hubTicketObservationsPageResponseSchema,
+  hubTicketHistoryPageResponseSchema,
   ticketExportRecordSchema,
   type ArchiveFact,
   type TicketExportRecord,
@@ -396,10 +396,8 @@ void describe("GET /api/v2/export/tickets and multi-replica isolation", () => {
       assert.equal(ch07.recordType, "ticket_change");
       assert.equal(ch07.ticketId, "07");
       assert.equal(ch07.markdownText, md07);
-      assert.deepStrictEqual(ch07.ticketChangeOrigin, {
-        sessionId: "ses_1",
-        turnId: "trn_1",
-      });
+      // `sync` items have fileState="observed" and must never inherit observation-level write origin.
+      assert.equal(ch07.ticketChangeOrigin, undefined);
       const obs2 = records[3]!;
       assert.equal(obs2.recordType, "ticket_graph_observation");
       assert.equal(obs2.factId, obsBackfilledGap.factId);
@@ -597,10 +595,10 @@ void describe("GET /api/v2/export/tickets and multi-replica isolation", () => {
       assert.equal(wt1Zero8?.absentInLatestManifest, true);
       assert.equal(wt2Zero8?.absentInLatestManifest, false);
 
-      const wt2Obs = hubTicketObservationsPageResponseSchema.parse(
+      const wt2Obs = hubTicketHistoryPageResponseSchema.parse(
         await (
           await hub.app.request(
-            `/api/v2/ticket-observations?ticketGraphId=${graphId}&copyRoot=${encodeURIComponent("/wt-2")}`,
+            `/api/v2/ticket-history?ticketGraphId=${graphId}&copyRoot=${encodeURIComponent("/wt-2")}`,
             { headers: { authorization: `Bearer ${READ_TOKEN}` } },
           )
         ).json(),

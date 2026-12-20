@@ -6,13 +6,15 @@ import { describe, it } from "node:test";
 import { promisify } from "node:util";
 
 import { createStarClient, isStarClientError } from "../../src/client/index.ts";
+import { createDaemonApp } from "../../src/daemon/app.ts";
+import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
 import { createIpcFetch } from "../../src/rpc/ipc-fetch.ts";
 import {
   MANAGED_CALLER_HEADER,
-  MANAGED_NATIVE_SESSION_ID_HEADER,
   MANAGED_TOKEN_HEADER,
   MANAGED_WORKER_TOKEN_HEADER,
 } from "../../src/shared/env.ts";
+import { StarStorage } from "../../src/storage/sqlite.ts";
 import { packageRoot, withIsolatedTestEnv } from "../support/test-harness.ts";
 
 const execFileAsync = promisify(execFile);
@@ -669,30 +671,25 @@ void describe("session-scoped nested dispatch integration", () => {
     );
   });
 
-  void it("enforces opposite authorizations on a single shared worker and directory using per-session native env identity", async (t) => {
+  void it("isolates concurrent authorized sessions into exclusive processes while reusing a shared process for ordinary sessions, and never cross-wires auth across spoofing, exits, gc, close, or restart", async (t) => {
     await withIsolatedTestEnv(t, {}, async (ctx) => {
       const envLogPath = path.join(ctx.rootDir, "out", "env-log.jsonl");
-      const authInvokeOut = path.join(ctx.rootDir, "out", "shared-auth.json");
-      const unauthStatusOut = path.join(
+      const releaseAllFile = path.join(ctx.rootDir, "flags", "release-all");
+      const auth1Started = path.join(ctx.rootDir, "flags", "auth1-started");
+      const auth2Started = path.join(ctx.rootDir, "flags", "auth2-started");
+      const norm1Started = path.join(ctx.rootDir, "flags", "norm1-started");
+      const norm2Started = path.join(ctx.rootDir, "flags", "norm2-started");
+      const auth1StatusOut = path.join(ctx.rootDir, "out", "auth1-status.json");
+      const auth2StatusOut = path.join(ctx.rootDir, "out", "auth2-status.json");
+      const norm1StatusOut = path.join(ctx.rootDir, "out", "norm1-status.json");
+      const norm1InvokeOut = path.join(ctx.rootDir, "out", "norm1-invoke.json");
+      const norm1WaitOut = path.join(ctx.rootDir, "out", "norm1-wait.json");
+      const norm1InterruptOut = path.join(
         ctx.rootDir,
         "out",
-        "shared-unauth-status.json",
+        "norm1-interrupt.json",
       );
-      const unauthInvokeOut = path.join(
-        ctx.rootDir,
-        "out",
-        "shared-unauth-invoke.json",
-      );
-      const unauthWaitOut = path.join(
-        ctx.rootDir,
-        "out",
-        "shared-unauth-wait.json",
-      );
-      const unauthInterruptOut = path.join(
-        ctx.rootDir,
-        "out",
-        "shared-unauth-interrupt.json",
-      );
+      const norm2StatusOut = path.join(ctx.rootDir, "out", "norm2-status.json");
 
       const client = createStarClient({ cwd: ctx.repoDir, env: ctx.env });
       const targetOther = await client.createSession({
@@ -705,7 +702,6 @@ void describe("session-scoped nested dispatch integration", () => {
       ctx.writeFakeConfig({
         harnessVersion: "0.8.8",
         authenticated: true,
-        perSessionEnvIdentity: true,
         recordEnvLogPath: envLogPath,
         models: [
           {
@@ -718,36 +714,17 @@ void describe("session-scoped nested dispatch integration", () => {
         ],
         turns: [
           {
-            matchPrompt: "SHARED_AUTH",
-            resultText: "shared-auth-done",
-            runCommands: [
+            matchPrompt: "CONC_AUTH_1",
+            turnStartedFile: auth1Started,
+            updates: [
               {
-                bin: process.execPath,
-                args: [
-                  "--disable-warning=ExperimentalWarning",
-                  "--conditions=source",
-                  STAR_CLI_PATH,
-                  "invoke",
-                  "--harness",
-                  "mcode",
-                  "--model",
-                  "acme/shared-model",
-                  "--workspace",
-                  "inherit",
-                  "--cwd",
-                  ctx.repoDir,
-                  "--prompt",
-                  "SHARED_CHILD",
-                  "--detach",
-                ],
-                injectNativeSessionEnv: true,
-                outputFile: authInvokeOut,
+                sessionUpdate: "agent_message_chunk",
+                messageId: "ack_auth_1",
+                content: { type: "text", text: "working" },
               },
             ],
-          },
-          {
-            matchPrompt: "SHARED_UNAUTH",
-            resultText: "shared-unauth-done",
+            waitForFileBeforeTurnComplete: releaseAllFile,
+            resultText: "auth-1-done",
             runCommands: [
               {
                 bin: process.execPath,
@@ -758,8 +735,59 @@ void describe("session-scoped nested dispatch integration", () => {
                   "status",
                   targetOther.session.sessionId,
                 ],
-                injectNativeSessionEnv: true,
-                outputFile: unauthStatusOut,
+                outputFile: auth1StatusOut,
+              },
+            ],
+          },
+          {
+            matchPrompt: "CONC_AUTH_2",
+            turnStartedFile: auth2Started,
+            updates: [
+              {
+                sessionUpdate: "agent_message_chunk",
+                messageId: "ack_auth_2",
+                content: { type: "text", text: "working" },
+              },
+            ],
+            waitForFileBeforeTurnComplete: releaseAllFile,
+            resultText: "auth-2-done",
+            runCommands: [
+              {
+                bin: process.execPath,
+                args: [
+                  "--disable-warning=ExperimentalWarning",
+                  "--conditions=source",
+                  STAR_CLI_PATH,
+                  "status",
+                  targetOther.session.sessionId,
+                ],
+                outputFile: auth2StatusOut,
+              },
+            ],
+          },
+          {
+            matchPrompt: "CONC_NORM_1",
+            turnStartedFile: norm1Started,
+            updates: [
+              {
+                sessionUpdate: "agent_message_chunk",
+                messageId: "ack_norm_1",
+                content: { type: "text", text: "working" },
+              },
+            ],
+            waitForFileBeforeTurnComplete: releaseAllFile,
+            resultText: "norm-1-done",
+            runCommands: [
+              {
+                bin: process.execPath,
+                args: [
+                  "--disable-warning=ExperimentalWarning",
+                  "--conditions=source",
+                  STAR_CLI_PATH,
+                  "status",
+                  targetOther.session.sessionId,
+                ],
+                outputFile: norm1StatusOut,
               },
               {
                 bin: process.execPath,
@@ -780,8 +808,7 @@ void describe("session-scoped nested dispatch integration", () => {
                   "SHOULD_NOT_START",
                   "--detach",
                 ],
-                injectNativeSessionEnv: true,
-                outputFile: unauthInvokeOut,
+                outputFile: norm1InvokeOut,
               },
               {
                 bin: process.execPath,
@@ -792,8 +819,7 @@ void describe("session-scoped nested dispatch integration", () => {
                   "wait",
                   targetOther.session.sessionId,
                 ],
-                injectNativeSessionEnv: true,
-                outputFile: unauthWaitOut,
+                outputFile: norm1WaitOut,
               },
               {
                 bin: process.execPath,
@@ -804,80 +830,206 @@ void describe("session-scoped nested dispatch integration", () => {
                   "interrupt",
                   targetOther.session.sessionId,
                 ],
-                injectNativeSessionEnv: true,
-                outputFile: unauthInterruptOut,
+                outputFile: norm1InterruptOut,
               },
             ],
           },
           {
-            matchPrompt: "SHARED_CHILD",
-            resultText: "shared-child-done",
+            matchPrompt: "CONC_NORM_2",
+            turnStartedFile: norm2Started,
+            updates: [
+              {
+                sessionUpdate: "agent_message_chunk",
+                messageId: "ack_norm_2",
+                content: { type: "text", text: "working" },
+              },
+            ],
+            waitForFileBeforeTurnComplete: releaseAllFile,
+            resultText: "norm-2-done",
+            runCommands: [
+              {
+                bin: process.execPath,
+                args: [
+                  "--disable-warning=ExperimentalWarning",
+                  "--conditions=source",
+                  STAR_CLI_PATH,
+                  "status",
+                  targetOther.session.sessionId,
+                ],
+                outputFile: norm2StatusOut,
+              },
+            ],
+          },
+          {
+            matchPrompt: "CONC_CHILD",
+            resultText: "conc-child-done",
+          },
+          {
+            matchPrompt: "FOLLOWUP_OK",
+            resultText: "followup-ok",
           },
         ],
       });
 
-      // Probe first so the adapter learns perSessionEnvIdentity capability before first worker spawn.
-      await client.listModels({
-        cwd: ctx.repoDir,
-        refresh: true,
-        harness: "mcode",
-      });
+      // Start 4 concurrent sessions mixing CLI and SDK entrypoints: 2 authorized, 2 ordinary.
+      const auth1Cli = await runStarCli(
+        [
+          "invoke",
+          "--harness",
+          "mcode",
+          "--model",
+          "acme/shared-model",
+          "--workspace",
+          "inherit",
+          "--cwd",
+          ctx.repoDir,
+          "--prompt",
+          "CONC_AUTH_1",
+          "--allow-nested-dispatch",
+          "--detach",
+        ],
+        { cwd: ctx.repoDir, env: ctx.env },
+      );
+      assert.equal(auth1Cli.exitCode, 0, auth1Cli.stderr);
+      const auth1 = parseJson<{
+        readonly data: { readonly sessionId: string; readonly turnId: string };
+      }>(auth1Cli.stdout).data;
 
-      const authRes = await client.invokeAndWait({
+      const auth2 = await client.invoke({
         harness: "mcode",
         model: "acme/shared-model",
         workspace: "inherit",
         cwd: ctx.repoDir,
-        prompt: "SHARED_AUTH",
+        prompt: "CONC_AUTH_2",
         allowNestedDispatch: true,
       });
-      assert.equal(authRes.turn.status, "completed");
 
-      const unauthRes = await client.invokeAndWait({
+      const norm1Cli = await runStarCli(
+        [
+          "invoke",
+          "--harness",
+          "mcode",
+          "--model",
+          "acme/shared-model",
+          "--workspace",
+          "inherit",
+          "--cwd",
+          ctx.repoDir,
+          "--prompt",
+          "CONC_NORM_1",
+          "--detach",
+        ],
+        { cwd: ctx.repoDir, env: ctx.env },
+      );
+      assert.equal(norm1Cli.exitCode, 0, norm1Cli.stderr);
+      const norm1 = parseJson<{
+        readonly data: { readonly sessionId: string; readonly turnId: string };
+      }>(norm1Cli.stdout).data;
+
+      const norm2 = await client.invoke({
         harness: "mcode",
         model: "acme/shared-model",
         workspace: "inherit",
         cwd: ctx.repoDir,
-        prompt: "SHARED_UNAUTH",
+        prompt: "CONC_NORM_2",
       });
-      assert.equal(unauthRes.turn.status, "completed");
 
-      const authCmd = readCapturedResult(authInvokeOut);
-      const unauthStatusCmd = readCapturedResult(unauthStatusOut);
-      const unauthInvokeCmd = readCapturedResult(unauthInvokeOut);
-      const unauthWaitCmd = readCapturedResult(unauthWaitOut);
-      const unauthInterruptCmd = readCapturedResult(unauthInterruptOut);
+      await Promise.all([
+        waitForFile(auth1Started),
+        waitForFile(auth2Started),
+        waitForFile(norm1Started),
+        waitForFile(norm2Started),
+        waitForFile(auth1StatusOut),
+        waitForFile(auth2StatusOut),
+        waitForFile(norm1StatusOut),
+        waitForFile(norm1InvokeOut),
+        waitForFile(norm1WaitOut),
+        waitForFile(norm1InterruptOut),
+        waitForFile(norm2StatusOut),
+      ]);
 
-      // Confirm both opposite-authorization sessions shared the EXACT SAME worker PID and zero session tokens were injected!
-      assert.equal(authCmd.workerPid, unauthStatusCmd.workerPid);
-      assert.equal(authCmd.hasCallerToken, false);
-      assert.equal(authCmd.hasSessionIdEnv, false);
-      assert.equal(authCmd.hasNestedHintEnv, false);
-      assert.equal(authCmd.hasWorkerToken, true);
-
-      assert.equal(authCmd.status, 0, authCmd.stderr);
-      const spawnedChild = parseJson<{
+      // Verify exact worker isolation and ordinary-session reuse through public `star doctor`.
+      const doctorCli = await runStarCli(
+        ["doctor", "--cwd", ctx.repoDir, "--no-refresh"],
+        {
+          cwd: ctx.repoDir,
+          env: ctx.env,
+        },
+      );
+      assert.equal(doctorCli.exitCode, 0, doctorCli.stderr);
+      const doctorPayload = parseJson<{
         readonly data: {
-          readonly sessionId: string;
-          readonly allowNestedDispatch: boolean;
-          readonly dispatchOrigin?: {
-            readonly sessionId: string;
-            readonly turnId?: string;
+          readonly diagnostics: {
+            readonly workerPool: {
+              readonly hits: number;
+              readonly managedProcesses: readonly {
+                readonly pid: number;
+                readonly harness: string;
+                readonly activeSessions: number;
+              }[];
+            };
           };
         };
-      }>(authCmd.stdout).data;
-      assert.equal(spawnedChild.allowNestedDispatch, false);
-      assert.deepStrictEqual(spawnedChild.dispatchOrigin, {
-        sessionId: authRes.session.sessionId,
-        turnId: authRes.turn.turnId,
-      });
+      }>(doctorCli.stdout).data;
+      const mcodeProcs =
+        doctorPayload.diagnostics.workerPool.managedProcesses.filter(
+          (proc) => proc.harness === "mcode",
+        );
+      assert.equal(mcodeProcs.length, 3);
+      assert.ok(doctorPayload.diagnostics.workerPool.hits >= 1);
+
+      const auth1Cmd = readCapturedResult(auth1StatusOut);
+      const auth2Cmd = readCapturedResult(auth2StatusOut);
+      const norm1StatusCmd = readCapturedResult(norm1StatusOut);
+      const norm1InvokeCmd = readCapturedResult(norm1InvokeOut);
+      const norm1WaitCmd = readCapturedResult(norm1WaitOut);
+      const norm1InterruptCmd = readCapturedResult(norm1InterruptOut);
+      const norm2StatusCmd = readCapturedResult(norm2StatusOut);
+
+      // Two ordinary sessions share one PID; two authorized sessions each own an exclusive PID.
+      assert.equal(norm1StatusCmd.workerPid, norm2StatusCmd.workerPid);
+      const pidShared = norm1StatusCmd.workerPid;
+      const pidAuth1 = auth1Cmd.workerPid;
+      const pidAuth2 = auth2Cmd.workerPid;
+      assert.equal(new Set([pidShared, pidAuth1, pidAuth2]).size, 3);
+      assert.equal(
+        mcodeProcs.find((p) => p.pid === pidShared)?.activeSessions,
+        2,
+      );
+      assert.equal(
+        mcodeProcs.find((p) => p.pid === pidAuth1)?.activeSessions,
+        1,
+      );
+      assert.equal(
+        mcodeProcs.find((p) => p.pid === pidAuth2)?.activeSessions,
+        1,
+      );
+
+      for (const cmd of [auth1Cmd, auth2Cmd]) {
+        assert.equal(cmd.hasCallerToken, true);
+        assert.equal(cmd.hasSessionIdEnv, true);
+        assert.equal(cmd.hasNestedHintEnv, true);
+        assert.equal(cmd.hasWorkerToken, true);
+        assert.equal(cmd.status, 0, cmd.stderr);
+        assert.equal(
+          parseJson<{
+            readonly data: { readonly session: { readonly sessionId: string } };
+          }>(cmd.stdout).data.session.sessionId,
+          targetOther.session.sessionId,
+        );
+      }
 
       for (const denied of [
-        unauthStatusCmd,
-        unauthInvokeCmd,
-        unauthWaitCmd,
-        unauthInterruptCmd,
+        norm1StatusCmd,
+        norm1InvokeCmd,
+        norm1WaitCmd,
+        norm1InterruptCmd,
+        norm2StatusCmd,
       ]) {
+        assert.equal(denied.hasCallerToken, false);
+        assert.equal(denied.hasSessionIdEnv, false);
+        assert.equal(denied.hasNestedHintEnv, false);
+        assert.equal(denied.hasWorkerToken, true);
         assert.equal(denied.status, 1);
         assert.equal(
           parseJson<{ readonly data: { readonly code: string } }>(denied.stderr)
@@ -886,14 +1038,151 @@ void describe("session-scoped nested dispatch integration", () => {
         );
       }
 
-      // Single-session fallback must be permanently disabled once 2 sessions shared the worker.
       const envEntries = readEnvLog(envLogPath);
       const sharedWorkerEnv = envEntries.find(
-        (entry) => entry.pid === authCmd.workerPid,
+        (entry) => entry.pid === pidShared,
+      )?.env;
+      const auth1WorkerEnv = envEntries.find(
+        (entry) => entry.pid === pidAuth1,
+      )?.env;
+      const auth2WorkerEnv = envEntries.find(
+        (entry) => entry.pid === pidAuth2,
       )?.env;
       assert.ok(sharedWorkerEnv?.STAR_MANAGED_WORKER_TOKEN);
+      assert.ok(auth1WorkerEnv?.STAR_MANAGED_CALLER_TOKEN);
+      assert.ok(auth1WorkerEnv?.STAR_MANAGED_WORKER_TOKEN);
+      assert.ok(auth2WorkerEnv?.STAR_MANAGED_CALLER_TOKEN);
+      assert.ok(auth2WorkerEnv?.STAR_MANAGED_WORKER_TOKEN);
+
+      // While both authorized sessions are active, dispatch children using each session's real tokens.
+      const spawnFromAuth = async (workerEnv: Record<string, string>) => {
+        const res = await runStarCli(
+          [
+            "invoke",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "--cwd",
+            ctx.repoDir,
+            "--prompt",
+            "CONC_CHILD",
+            "--detach",
+          ],
+          {
+            cwd: ctx.repoDir,
+            env: {
+              ...ctx.env,
+              STAR_MANAGED: "1",
+              STAR_MANAGED_CALLER_TOKEN: workerEnv.STAR_MANAGED_CALLER_TOKEN,
+              STAR_MANAGED_WORKER_TOKEN: workerEnv.STAR_MANAGED_WORKER_TOKEN,
+              STAR_MANAGED_NESTED_DISPATCH: "1",
+            },
+          },
+        );
+        assert.equal(res.exitCode, 0, res.stderr);
+        return parseJson<{
+          readonly data: {
+            readonly sessionId: string;
+            readonly allowNestedDispatch: boolean;
+            readonly dispatchOrigin?: {
+              readonly sessionId: string;
+              readonly turnId?: string;
+            };
+          };
+        }>(res.stdout).data;
+      };
+      const spawnedChild1 = await spawnFromAuth(auth1WorkerEnv);
+      const spawnedChild2 = await spawnFromAuth(auth2WorkerEnv);
+      assert.equal(spawnedChild1.allowNestedDispatch, false);
+      assert.deepStrictEqual(spawnedChild1.dispatchOrigin, {
+        sessionId: auth1.sessionId,
+        turnId: auth1.turnId,
+      });
+      assert.equal(spawnedChild2.allowNestedDispatch, false);
+      assert.deepStrictEqual(spawnedChild2.dispatchOrigin, {
+        sessionId: auth2.session.sessionId,
+        turnId: auth2.turn.turnId,
+      });
+
+      // Release concurrent turns and settle spawned children before testing fault/eviction/restart isolation.
+      mkdirSync(path.dirname(releaseAllFile), { recursive: true });
+      writeFileSync(releaseAllFile, "go", "utf8");
+      await client.waitForTurns({
+        ids: [
+          auth1.turnId,
+          auth2.turn.turnId,
+          norm1.turnId,
+          norm2.turn.turnId,
+          spawnedChild1.sessionId,
+          spawnedChild2.sessionId,
+        ],
+        mode: "all",
+      });
 
       const ipcFetch = createIpcFetch(ctx.socketPath);
+
+      // Forging native session env vars on the shared worker is rejected by CLI and IPC.
+      for (const forgedEnv of [
+        { MCODE_SESSION_ID: auth1Cmd.nativeSessionId },
+        { CODEX_THREAD_ID: auth1Cmd.nativeSessionId },
+      ]) {
+        const forgedCli = await runStarCli(
+          ["status", targetOther.session.sessionId],
+          {
+            cwd: ctx.repoDir,
+            env: {
+              ...ctx.env,
+              STAR_MANAGED: "1",
+              STAR_MANAGED_WORKER_TOKEN:
+                sharedWorkerEnv.STAR_MANAGED_WORKER_TOKEN,
+              ...forgedEnv,
+            },
+          },
+        );
+        assert.equal(forgedCli.exitCode, 1);
+        assert.equal(
+          parseJson<{ readonly data: { readonly code: string } }>(
+            forgedCli.stderr,
+          ).data.code,
+          "MANAGED_RECURSION_FORBIDDEN",
+        );
+      }
+
+      // Missing callerToken and cross-process borrowed callerToken are rejected with 403.
+      for (const badHeaders of [
+        {
+          [MANAGED_CALLER_HEADER]: "1",
+          [MANAGED_WORKER_TOKEN_HEADER]:
+            sharedWorkerEnv.STAR_MANAGED_WORKER_TOKEN,
+        },
+        {
+          [MANAGED_CALLER_HEADER]: "1",
+          [MANAGED_TOKEN_HEADER]: auth1WorkerEnv.STAR_MANAGED_CALLER_TOKEN,
+          [MANAGED_WORKER_TOKEN_HEADER]:
+            sharedWorkerEnv.STAR_MANAGED_WORKER_TOKEN,
+        },
+        {
+          [MANAGED_CALLER_HEADER]: "1",
+          [MANAGED_TOKEN_HEADER]: auth1WorkerEnv.STAR_MANAGED_CALLER_TOKEN,
+          [MANAGED_WORKER_TOKEN_HEADER]:
+            auth2WorkerEnv.STAR_MANAGED_WORKER_TOKEN,
+        },
+      ]) {
+        const deniedRes = await ipcFetch(
+          "http://star.local/v1/sessions?allRepos=true",
+          { method: "GET", headers: badHeaders },
+        );
+        assert.equal(deniedRes.status, 403);
+        assert.equal(
+          ((await deniedRes.json()) as { readonly code: string }).code,
+          "MANAGED_RECURSION_FORBIDDEN",
+        );
+      }
+
+      // Single-session fallback is permanently disabled once 2 sessions shared the worker.
       const originWithoutNative = await ipcFetch(
         "http://star.local/v1/managed/resolve-write-origin",
         {
@@ -910,48 +1199,306 @@ void describe("session-scoped nested dispatch integration", () => {
         resolved: false,
       });
 
-      // resolve-write-origin must reject external sessionId in query or body.
+      // resolve-write-origin rejects external sessionId in query or body.
       const badQuery = await ipcFetch(
-        `http://star.local/v1/managed/resolve-write-origin?sessionId=${authRes.session.sessionId}`,
+        `http://star.local/v1/managed/resolve-write-origin?sessionId=${auth1.sessionId}`,
         { method: "POST" },
       );
       assert.equal(badQuery.status, 400);
-
       const badBody = await ipcFetch(
         "http://star.local/v1/managed/resolve-write-origin",
         {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ sessionId: authRes.session.sessionId }),
+          body: JSON.stringify({ sessionId: auth1.sessionId }),
         },
       );
       assert.equal(badBody.status, 400);
 
-      // Unknown nativeSessionId on the shared worker must be rejected with 403.
-      const unknownNative = await ipcFetch(
+      // Unexpected exclusive process exit revokes old workerToken; follow-up turn spawns a fresh exclusive PID.
+      process.kill(pidAuth1, "SIGKILL");
+      const waitRevoked = Date.now() + 5000;
+      while (Date.now() < waitRevoked) {
+        const check = await ipcFetch(
+          "http://star.local/v1/sessions?allRepos=true",
+          {
+            method: "GET",
+            headers: {
+              [MANAGED_CALLER_HEADER]: "1",
+              [MANAGED_TOKEN_HEADER]: auth1WorkerEnv.STAR_MANAGED_CALLER_TOKEN,
+              [MANAGED_WORKER_TOKEN_HEADER]:
+                auth1WorkerEnv.STAR_MANAGED_WORKER_TOKEN,
+            },
+          },
+        );
+        if (check.status === 403) {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      const afterCrash = await ipcFetch(
         "http://star.local/v1/sessions?allRepos=true",
         {
           method: "GET",
           headers: {
             [MANAGED_CALLER_HEADER]: "1",
+            [MANAGED_TOKEN_HEADER]: auth1WorkerEnv.STAR_MANAGED_CALLER_TOKEN,
             [MANAGED_WORKER_TOKEN_HEADER]:
-              sharedWorkerEnv.STAR_MANAGED_WORKER_TOKEN,
-            [MANAGED_NATIVE_SESSION_ID_HEADER]: "nat_does_not_exist",
+              auth1WorkerEnv.STAR_MANAGED_WORKER_TOKEN,
           },
         },
       );
-      assert.equal(unknownNative.status, 403);
+      assert.equal(afterCrash.status, 403);
+
+      // `star gc` evicts idle exclusive workers and revokes their worker tokens.
+      const gcRes = await client.gc({ idleMs: 0 });
+      assert.ok(gcRes.evictedWorkerCount >= 1);
+      const afterGc = await ipcFetch(
+        "http://star.local/v1/sessions?allRepos=true",
+        {
+          method: "GET",
+          headers: {
+            [MANAGED_CALLER_HEADER]: "1",
+            [MANAGED_TOKEN_HEADER]: auth2WorkerEnv.STAR_MANAGED_CALLER_TOKEN,
+            [MANAGED_WORKER_TOKEN_HEADER]:
+              auth2WorkerEnv.STAR_MANAGED_WORKER_TOKEN,
+          },
+        },
+      );
+      assert.equal(afterGc.status, 403);
+
+      // Closing auth2 revokes its callerToken even when workerToken is omitted.
+      await client.closeSession({ sessionId: auth2.session.sessionId });
+      const afterClose = await ipcFetch(
+        "http://star.local/v1/sessions?allRepos=true",
+        {
+          method: "GET",
+          headers: {
+            [MANAGED_CALLER_HEADER]: "1",
+            [MANAGED_TOKEN_HEADER]: auth2WorkerEnv.STAR_MANAGED_CALLER_TOKEN,
+          },
+        },
+      );
+      assert.equal(afterClose.status, 403);
+
+      // Follow-up turn on still-open auth1 spawns a fresh exclusive PID distinct from shared and earlier PIDs.
+      const envCountBeforeRestart = readEnvLog(envLogPath).length;
+      const auth1FollowUp = await client.sendTurnAndWait({
+        sessionId: auth1.sessionId,
+        prompt: "FOLLOWUP_OK",
+      });
+      assert.equal(auth1FollowUp.turn.status, "completed");
+      const postCrashEntries = readEnvLog(envLogPath).slice(
+        envCountBeforeRestart,
+      );
+      const newAuth1Env = postCrashEntries.find(
+        (entry) => entry.env.STAR_MANAGED_CALLER_TOKEN !== undefined,
+      );
+      assert.ok(newAuth1Env);
       assert.equal(
-        ((await unknownNative.json()) as { readonly code: string }).code,
-        "MANAGED_RECURSION_FORBIDDEN",
+        new Set([pidShared, pidAuth1, pidAuth2, newAuth1Env.pid]).size,
+        4,
       );
 
-      // Wait for spawnedChild to settle so teardown sees clean processes.
-      await client.waitForTurns({
-        ids: [spawnedChild.sessionId],
-        mode: "all",
+      // Restart daemon: pre-restart tokens are invalidated completely; fresh exclusive worker is spawned next turn.
+      const envCountBeforeDaemonStop = readEnvLog(envLogPath).length;
+      await client.stopDaemon();
+      const afterRestartStart = await client.startDaemon();
+      assert.equal(afterRestartStart.running, true);
+      const afterRestartCheck = await client.doctor({
+        cwd: ctx.repoDir,
+        refresh: false,
       });
+      assert.equal(afterRestartCheck.daemonRunning, true);
+      const afterRestartIpc = createIpcFetch(ctx.socketPath);
+      const afterRestartDenied = await afterRestartIpc(
+        "http://star.local/v1/sessions?allRepos=true",
+        {
+          method: "GET",
+          headers: {
+            [MANAGED_CALLER_HEADER]: "1",
+            [MANAGED_TOKEN_HEADER]:
+              newAuth1Env.env.STAR_MANAGED_CALLER_TOKEN ?? "",
+          },
+        },
+      );
+      assert.equal(afterRestartDenied.status, 403);
+
+      const auth1PostRestart = await client.sendTurnAndWait({
+        sessionId: auth1.sessionId,
+        prompt: "FOLLOWUP_OK",
+      });
+      assert.equal(auth1PostRestart.turn.status, "completed");
+      const norm1PostRestart = await client.sendTurnAndWait({
+        sessionId: norm1.sessionId,
+        prompt: "FOLLOWUP_OK",
+      });
+      assert.equal(norm1PostRestart.turn.status, "completed");
+      const postRestartEntries = readEnvLog(envLogPath).slice(
+        envCountBeforeDaemonStop,
+      );
+      const postRestartAuthEntry = postRestartEntries.find(
+        (entry) => entry.env.STAR_MANAGED_CALLER_TOKEN !== undefined,
+      );
+      const postRestartNormEntry = postRestartEntries.find(
+        (entry) => entry.env.STAR_MANAGED_CALLER_TOKEN === undefined,
+      );
+      assert.ok(postRestartAuthEntry && postRestartNormEntry);
+      assert.notEqual(postRestartAuthEntry.pid, postRestartNormEntry.pid);
+      assert.notEqual(
+        postRestartAuthEntry.env.STAR_MANAGED_CALLER_TOKEN,
+        newAuth1Env.env.STAR_MANAGED_CALLER_TOKEN,
+      );
+
       await closeAllOpenSessions(client);
+    });
+  });
+
+  void it("allows dispatch with omitted turnId when the authorized session's upper turn is unknown", async (t) => {
+    await withIsolatedTestEnv(t, {}, async (ctx) => {
+      const envLogPath = path.join(ctx.rootDir, "out", "unknown-env-log.jsonl");
+      const releaseParent = path.join(
+        ctx.rootDir,
+        "flags",
+        "release-unknown-parent",
+      );
+      ctx.writeFakeConfig({
+        harnessVersion: "0.8.8",
+        authenticated: true,
+        recordEnvLogPath: envLogPath,
+        models: [
+          {
+            model: "acme/shared-model",
+            provider: "acme",
+            displayName: "shared-model",
+            supportedEfforts: ["low", "medium", "high"],
+            defaultEffort: "medium",
+          },
+        ],
+        turns: [
+          {
+            matchPrompt: "STALL_DISPATCH_ACK",
+            waitForFileBeforeTurnStart: releaseParent,
+            resultText: "parent-eventually-done",
+          },
+          {
+            matchPrompt: "CHILD_DURING_UNKNOWN",
+            resultText: "child-ok",
+          },
+        ],
+      });
+
+      const storage = new StarStorage({
+        dbPath: path.join(ctx.stateDir, "star.sqlite"),
+        stateDir: ctx.stateDir,
+        nodeId: "node_unknown_origin",
+        daemonInstanceId: "dmn_unknown_origin",
+      });
+      const coordinator = new DaemonCoordinator({
+        storage,
+        daemonEnv: ctx.env,
+        dbInitMs: 0,
+        dispatchAckTimeoutMs: 120,
+      });
+      const app = createDaemonApp(coordinator);
+
+      try {
+        const parentRes = await app.request("/v1/sessions/invoke", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: ctx.repoDir,
+            prompt: "STALL_DISPATCH_ACK",
+            allowNestedDispatch: true,
+          }),
+        });
+        assert.equal(parentRes.status, 201);
+        const parent = (await parentRes.json()) as {
+          readonly session: { readonly sessionId: string };
+          readonly turn: { readonly turnId: string };
+        };
+
+        const waitUnknown = await coordinator.waitForTurns({
+          targets: [parent.turn.turnId],
+          mode: "all",
+          timeoutMs: 5000,
+        });
+        assert.equal(waitUnknown.ok, true);
+        if (!waitUnknown.ok) return;
+        assert.deepStrictEqual(waitUnknown.body.unknownTurnIds, [
+          parent.turn.turnId,
+        ]);
+
+        const envEntries = readEnvLog(envLogPath);
+        const parentEnv = envEntries.find(
+          (entry) => entry.env.STAR_MANAGED_CALLER_TOKEN !== undefined,
+        )?.env;
+        assert.ok(parentEnv?.STAR_MANAGED_CALLER_TOKEN);
+        assert.ok(parentEnv?.STAR_MANAGED_WORKER_TOKEN);
+
+        const childRes = await app.request("/v1/sessions/invoke", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            [MANAGED_CALLER_HEADER]: "1",
+            [MANAGED_TOKEN_HEADER]: parentEnv.STAR_MANAGED_CALLER_TOKEN,
+            [MANAGED_WORKER_TOKEN_HEADER]: parentEnv.STAR_MANAGED_WORKER_TOKEN,
+          },
+          body: JSON.stringify({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+            cwd: ctx.repoDir,
+            prompt: "CHILD_DURING_UNKNOWN",
+          }),
+        });
+        assert.equal(childRes.status, 201);
+        const child = (await childRes.json()) as {
+          readonly session: {
+            readonly sessionId: string;
+            readonly dispatchOrigin?: {
+              readonly sessionId: string;
+              readonly turnId?: string;
+            };
+          };
+          readonly turn: {
+            readonly turnId: string;
+            readonly dispatchOrigin?: {
+              readonly sessionId: string;
+              readonly turnId?: string;
+            };
+          };
+        };
+        assert.deepStrictEqual(child.session.dispatchOrigin, {
+          sessionId: parent.session.sessionId,
+        });
+        assert.equal(child.session.dispatchOrigin?.turnId, undefined);
+        assert.deepStrictEqual(child.turn.dispatchOrigin, {
+          sessionId: parent.session.sessionId,
+        });
+        assert.equal(child.turn.dispatchOrigin?.turnId, undefined);
+
+        await coordinator.waitForTurns({
+          targets: [child.turn.turnId],
+          mode: "all",
+          timeoutMs: 5000,
+        });
+        mkdirSync(path.dirname(releaseParent), { recursive: true });
+        writeFileSync(releaseParent, "go", "utf8");
+        await coordinator.waitForTurns({
+          targets: [parent.turn.turnId],
+          mode: "all",
+          timeoutMs: 5000,
+        });
+        await coordinator.closeSession(child.session.sessionId);
+        await coordinator.closeSession(parent.session.sessionId);
+      } finally {
+        await coordinator.shutdown();
+        storage.close();
+      }
     });
   });
 

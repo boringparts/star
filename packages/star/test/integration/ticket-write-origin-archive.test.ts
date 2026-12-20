@@ -8,10 +8,8 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
-  hubOriginTicketChangesPageResponseSchema,
   hubTicketHistoryPageResponseSchema,
   hubTicketObservationDetailResponseSchema,
-  hubTicketObservationsPageResponseSchema,
   transcriptPageResponseSchema,
   transcriptRecordSchema,
 } from "@star/protocol";
@@ -509,23 +507,24 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
 
           await waitFor(
             async () => {
-              const res = await hubRead.api.v2.turns[":turnId"][
-                "ticket-changes"
-              ].$get({
-                param: { turnId: writerTurnId },
-                query: {},
+              const res = await hubRead.api.v2["ticket-history"].$get({
+                query: { originTurnId: writerTurnId },
               });
               if (res.status !== 200) {
                 return undefined;
               }
               assertHubProtocolV2(res);
-              const parsed = hubOriginTicketChangesPageResponseSchema.parse(
+              const parsed = hubTicketHistoryPageResponseSchema.parse(
                 await res.json(),
               );
-              return parsed.totalCount >= 2 ? parsed : undefined;
+              const count = parsed.items.reduce(
+                (acc, obs) => acc + obs.items.length,
+                0,
+              );
+              return count >= 2 ? parsed : undefined;
             },
             15_000,
-            "delayed ticket-changes sync",
+            "delayed ticket history origin sync",
           );
 
           await waitFor(
@@ -550,14 +549,14 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
           // Wait for forked graph observation and codeOnlyRun turn to land as well.
           await waitFor(
             async () => {
-              const res = await hubRead.api.v2["ticket-observations"].$get({
+              const res = await hubRead.api.v2["ticket-history"].$get({
                 query: { limit: "100" },
               });
               if (res.status !== 200) {
                 return undefined;
               }
               assertHubProtocolV2(res);
-              const obs = hubTicketObservationsPageResponseSchema.parse(
+              const obs = hubTicketHistoryPageResponseSchema.parse(
                 await res.json(),
               );
               const hasFork = obs.items.some((o) => o.operation === "fork_id");
@@ -572,11 +571,8 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
 
           await waitFor(
             async () => {
-              const res = await hubRead.api.v2.turns[":turnId"][
-                "ticket-changes"
-              ].$get({
+              const res = await hubRead.api.v2.turns[":turnId"].$get({
                 param: { turnId: codeOnlyRun.turn.turnId },
-                query: {},
               });
               return res.status === 200 ? true : undefined;
             },
@@ -588,101 +584,92 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
           await starClient.closeSession({ sessionId: writerSessionId });
           await starClient.stopDaemon();
 
-          // Reverse lookup by turnId and sessionId returns only actual written changes (07 and 08).
-          const byTurnRes = await hubRead.api.v2.turns[":turnId"][
-            "ticket-changes"
-          ].$get({
-            param: { turnId: writerTurnId },
-            query: { includeContent: "true" },
+          // Reverse lookup by originTurnId and originSessionId returns only actual written changes (07 and 08).
+          const byTurnRes = await hubRead.api.v2["ticket-history"].$get({
+            query: { originTurnId: writerTurnId, includeContent: "true" },
           });
           assertHubProtocolV2(byTurnRes);
           assert.equal(byTurnRes.status, 200);
-          const byTurn = hubOriginTicketChangesPageResponseSchema.parse(
+          const byTurn = hubTicketHistoryPageResponseSchema.parse(
             await byTurnRes.json(),
           );
-          assert.equal(byTurn.scope, "turn");
-          assert.equal(byTurn.totalCount, 2);
+          const byTurnItems = byTurn.items.flatMap((obs) => obs.items);
+          assert.equal(byTurnItems.length, 2);
           assert.deepStrictEqual(
-            byTurn.items.map((item) => item.ticketId),
+            byTurnItems.map((item) => item.ticketId),
             ["07", "08"],
           );
-          assert.match(byTurn.items[0]?.content ?? "", /Ticket 07 Initial/u);
-          assert.equal(byTurn.items[0]?.statusBefore, "open");
-          assert.equal(byTurn.items[0]?.statusAfter, "in_progress");
-          assert.deepStrictEqual(byTurn.items[0]?.ticketChangeOrigin, {
+          assert.match(byTurnItems[0]?.content ?? "", /Ticket 07 Initial/u);
+          assert.equal(byTurnItems[0]?.statusBefore, "open");
+          assert.equal(byTurnItems[0]?.statusAfter, "in_progress");
+          assert.deepStrictEqual(byTurnItems[0]?.ticketChangeOrigin, {
             sessionId: writerSessionId,
             turnId: writerTurnId,
           });
           assert.match(
-            byTurn.items[1]?.content ?? "",
+            byTurnItems[1]?.content ?? "",
             /Ticket 08 Written By Unauth Turn/u,
           );
-          assert.deepStrictEqual(byTurn.items[1]?.ticketChangeOrigin, {
+          assert.deepStrictEqual(byTurnItems[1]?.ticketChangeOrigin, {
             sessionId: writerSessionId,
             turnId: writerTurnId,
           });
 
-          const bySessionRes = await hubRead.api.v2.sessions[":sessionId"][
-            "ticket-changes"
-          ].$get({
-            param: { sessionId: writerSessionId },
-            query: {},
+          const bySessionRes = await hubRead.api.v2["ticket-history"].$get({
+            query: { originSessionId: writerSessionId },
           });
           assertHubProtocolV2(bySessionRes);
           assert.equal(bySessionRes.status, 200);
-          const bySession = hubOriginTicketChangesPageResponseSchema.parse(
+          const bySession = hubTicketHistoryPageResponseSchema.parse(
             await bySessionRes.json(),
           );
           assert.deepStrictEqual(
-            bySession.items.map((item) => item.ticketId),
+            bySession.items.flatMap((obs) =>
+              obs.items.map((item) => item.ticketId),
+            ),
             ["07", "08"],
           );
 
           // Code-only turn mentioning 04 has zero ticket changes.
-          const codeOnlyChangesRes = await hubRead.api.v2.turns[":turnId"][
-            "ticket-changes"
-          ].$get({
-            param: { turnId: codeOnlyRun.turn.turnId },
-            query: {},
-          });
+          const codeOnlyChangesRes = await hubRead.api.v2[
+            "ticket-history"
+          ].$get({ query: { originTurnId: codeOnlyRun.turn.turnId } });
           assertHubProtocolV2(codeOnlyChangesRes);
           assert.equal(codeOnlyChangesRes.status, 200);
-          const codeOnlyChanges =
-            hubOriginTicketChangesPageResponseSchema.parse(
-              await codeOnlyChangesRes.json(),
-            );
+          const codeOnlyChanges = hubTicketHistoryPageResponseSchema.parse(
+            await codeOnlyChangesRes.json(),
+          );
           assert.equal(codeOnlyChanges.totalCount, 0);
 
           // Forward lookup on 07 shows origin only on the written status change (not initial create, not no-op status, not sync).
-          const hist07Res = await hubRead.api.v2["ticket-graphs"][
-            ":ticketGraphId"
-          ].tickets[":ticketId"].history.$get({
-            param: { ticketGraphId: graph.ticketGraphId, ticketId: "07" },
-            query: {},
+          const hist07Res = await hubRead.api.v2["ticket-history"].$get({
+            query: { ticketGraphId: graph.ticketGraphId, ticketId: "07" },
           });
           assertHubProtocolV2(hist07Res);
           assert.equal(hist07Res.status, 200);
           const hist07 = hubTicketHistoryPageResponseSchema.parse(
             await hist07Res.json(),
           );
-          const attributed07 = hist07.items.filter(
-            (item) => item.ticketChangeOrigin !== undefined,
+          const attributed07 = hist07.items.flatMap((obs) =>
+            obs.items
+              .filter((item) => item.ticketChangeOrigin !== undefined)
+              .map((item) => ({ obs, item })),
           );
           assert.equal(attributed07.length, 1);
-          assert.equal(attributed07[0]?.operation, "status");
-          assert.equal(attributed07[0]?.fileState, "written");
-          assert.deepStrictEqual(attributed07[0]?.ticketChangeOrigin, {
+          assert.equal(attributed07[0]?.obs.operation, "status");
+          assert.equal(attributed07[0]?.item.fileState, "written");
+          assert.deepStrictEqual(attributed07[0]?.item.ticketChangeOrigin, {
             sessionId: writerSessionId,
             turnId: writerTurnId,
           });
 
           // Observation detail for sync, fork_id, init, and no-op status must omit ticketChangeOrigin.
-          const allObsRes = await hubRead.api.v2["ticket-observations"].$get({
+          const allObsRes = await hubRead.api.v2["ticket-history"].$get({
             query: { limit: "100" },
           });
           assertHubProtocolV2(allObsRes);
           assert.equal(allObsRes.status, 200);
-          const allObs = hubTicketObservationsPageResponseSchema.parse(
+          const allObs = hubTicketHistoryPageResponseSchema.parse(
             await allObsRes.json(),
           );
           for (const obs of allObs.items) {
@@ -710,7 +697,7 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
           const statusDetailRes = await hubRead.api.v2["ticket-observations"][
             ":factId"
           ].$get({
-            param: { factId: attributed07[0]!.observationFactId },
+            param: { factId: attributed07[0]!.obs.factId },
           });
           assertHubProtocolV2(statusDetailRes);
           assert.equal(statusDetailRes.status, 200);
@@ -724,11 +711,8 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
           assert.equal(forkedGraph.ticketGraphId.startsWith("tg_"), true);
 
           // Ticket 04 (mentioned in prompt, pasted, read, emitted in tool output) has zero origin links.
-          const hist04Res = await hubRead.api.v2["ticket-graphs"][
-            ":ticketGraphId"
-          ].tickets[":ticketId"].history.$get({
-            param: { ticketGraphId: graph.ticketGraphId, ticketId: "04" },
-            query: {},
+          const hist04Res = await hubRead.api.v2["ticket-history"].$get({
+            query: { ticketGraphId: graph.ticketGraphId, ticketId: "04" },
           });
           assertHubProtocolV2(hist04Res);
           assert.equal(hist04Res.status, 200);
@@ -736,7 +720,9 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
             await hist04Res.json(),
           );
           assert.ok(
-            hist04.items.every((item) => item.ticketChangeOrigin === undefined),
+            hist04.items
+              .flatMap((obs) => obs.items)
+              .every((item) => item.ticketChangeOrigin === undefined),
           );
 
           // AC 5: Verify pasted prompt text and tool output ticket text arrived verbatim in Hub transcript without rewriting.
@@ -849,7 +835,6 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
           ctx.writeFakeConfig({
             harnessVersion: "0.8.8",
             authenticated: true,
-            perSessionEnvIdentity: true,
             models: [
               {
                 model: "acme/shared-model",
@@ -876,7 +861,6 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
                       "--config",
                       configPath,
                     ],
-                    injectNativeSessionEnv: true,
                     outputFile: localWriteOut,
                   },
                 ],
@@ -897,7 +881,6 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
                       "--config",
                       configPath,
                     ],
-                    injectNativeSessionEnv: true,
                     extraEnv: {
                       STAR_HUB_INGEST_URL: "http://127.0.0.1:19999",
                     },
@@ -921,7 +904,6 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
                       "--config",
                       configPath,
                     ],
-                    injectNativeSessionEnv: true,
                     outputFile: pausedHubWriteOut,
                   },
                 ],
@@ -953,12 +935,13 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
           assert.equal(localRun.turn.status, "completed");
           assert.equal(readCapturedStatus(localWriteOut).status, 0);
 
-          // 2. Create a hub session.
+          // 2. Create a hub session on an exclusive worker so its write origin remains unambiguous without shared-process identity extensions.
           const hubSession = await starClient.createSession({
             harness: "mcode",
             model: "acme/shared-model",
             workspace: "inherit",
             cwd: ctx.repoDir,
+            allowNestedDispatch: true,
           });
           assert.equal(hubSession.session.archiveMode, "hub");
 
@@ -1010,13 +993,16 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
 
           await waitFor(
             async () => {
-              const res = await hubRead.api.v2["ticket-graphs"][
-                ":ticketGraphId"
-              ].tickets[":ticketId"].history.$get({
-                param: { ticketGraphId: graph.ticketGraphId, ticketId: "09" },
-                query: {},
+              const res = await hubRead.api.v2["ticket-history"].$get({
+                query: { ticketGraphId: graph.ticketGraphId, ticketId: "09" },
               });
-              return res.status === 200 ? res : undefined;
+              if (res.status !== 200) {
+                return undefined;
+              }
+              const page = hubTicketHistoryPageResponseSchema.parse(
+                await res.json(),
+              );
+              return page.totalCount >= 1 ? res : undefined;
             },
             15_000,
             "ticket 09 uploaded",
@@ -1024,11 +1010,8 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
 
           await waitFor(
             async () => {
-              const res = await hubRead.api.v2.sessions[":sessionId"][
-                "ticket-changes"
-              ].$get({
+              const res = await hubRead.api.v2.sessions[":sessionId"].$get({
                 param: { sessionId: hubSession.session.sessionId },
-                query: {},
               });
               return res.status === 200 ? res : undefined;
             },
@@ -1049,11 +1032,8 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
           );
 
           // Ticket 09 is on Hub with NO ticketChangeOrigin, while local tickets.sqlite retains it.
-          const hub09Res = await hubRead.api.v2["ticket-graphs"][
-            ":ticketGraphId"
-          ].tickets[":ticketId"].history.$get({
-            param: { ticketGraphId: graph.ticketGraphId, ticketId: "09" },
-            query: {},
+          const hub09Res = await hubRead.api.v2["ticket-history"].$get({
+            query: { ticketGraphId: graph.ticketGraphId, ticketId: "09" },
           });
           assertHubProtocolV2(hub09Res);
           assert.equal(hub09Res.status, 200);
@@ -1061,7 +1041,7 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
             await hub09Res.json(),
           );
           assert.equal(hub09.items.length, 1);
-          assert.equal(hub09.items[0]?.ticketChangeOrigin, undefined);
+          assert.equal(hub09.items[0]?.items[0]?.ticketChangeOrigin, undefined);
           const local09 = await tickets.listHistory({
             configPath,
             ticketId: "09",
@@ -1071,30 +1051,31 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
             localSession.session.sessionId,
           );
 
-          // Tickets 10 and 11 are absent on Hub, and hub session has zero ticket-changes.
-          const hub10Res = await hubRead.api.v2["ticket-graphs"][
-            ":ticketGraphId"
-          ].tickets[":ticketId"].history.$get({
-            param: { ticketGraphId: graph.ticketGraphId, ticketId: "10" },
-            query: {},
+          // Tickets 10 and 11 are absent on Hub, and hub session has zero written ticket changes.
+          const hub10Res = await hubRead.api.v2["ticket-history"].$get({
+            query: { ticketGraphId: graph.ticketGraphId, ticketId: "10" },
           });
-          assert.equal(hub10Res.status, 404);
-          const hub11Res = await hubRead.api.v2["ticket-graphs"][
-            ":ticketGraphId"
-          ].tickets[":ticketId"].history.$get({
-            param: { ticketGraphId: graph.ticketGraphId, ticketId: "11" },
-            query: {},
+          assert.equal(hub10Res.status, 200);
+          assert.equal(
+            hubTicketHistoryPageResponseSchema.parse(await hub10Res.json())
+              .totalCount,
+            0,
+          );
+          const hub11Res = await hubRead.api.v2["ticket-history"].$get({
+            query: { ticketGraphId: graph.ticketGraphId, ticketId: "11" },
           });
-          assert.equal(hub11Res.status, 404);
-          const hubChangesRes = await hubRead.api.v2.sessions[":sessionId"][
-            "ticket-changes"
-          ].$get({
-            param: { sessionId: hubSession.session.sessionId },
-            query: {},
+          assert.equal(hub11Res.status, 200);
+          assert.equal(
+            hubTicketHistoryPageResponseSchema.parse(await hub11Res.json())
+              .totalCount,
+            0,
+          );
+          const hubChangesRes = await hubRead.api.v2["ticket-history"].$get({
+            query: { originSessionId: hubSession.session.sessionId },
           });
           assertHubProtocolV2(hubChangesRes);
           assert.equal(hubChangesRes.status, 200);
-          const hubChanges = hubOriginTicketChangesPageResponseSchema.parse(
+          const hubChanges = hubTicketHistoryPageResponseSchema.parse(
             await hubChangesRes.json(),
           );
           assert.equal(hubChanges.totalCount, 0);
@@ -1243,23 +1224,23 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
           const hubRead = createHubReadClient(hub.baseUrl, READ_TOKEN);
           const hub31 = await waitFor(
             async () => {
-              const res = await hubRead.api.v2["ticket-graphs"][
-                ":ticketGraphId"
-              ].tickets[":ticketId"].history.$get({
-                param: { ticketGraphId: graph.ticketGraphId, ticketId: "31" },
-                query: {},
+              const res = await hubRead.api.v2["ticket-history"].$get({
+                query: { ticketGraphId: graph.ticketGraphId, ticketId: "31" },
               });
               if (res.status !== 200) {
                 return undefined;
               }
               assertHubProtocolV2(res);
-              return hubTicketHistoryPageResponseSchema.parse(await res.json());
+              const page = hubTicketHistoryPageResponseSchema.parse(
+                await res.json(),
+              );
+              return page.totalCount >= 1 ? page : undefined;
             },
             15_000,
             "ticket 31 archived",
           );
           assert.equal(hub31.items.length, 1);
-          assert.equal(hub31.items[0]?.ticketChangeOrigin, undefined);
+          assert.equal(hub31.items[0]?.items[0]?.ticketChangeOrigin, undefined);
 
           await starClient.closeSession({ sessionId: sesA.session.sessionId });
           await starClient.closeSession({ sessionId: sesB.session.sessionId });

@@ -12,9 +12,11 @@ import path from "node:path";
 import type { TestContext } from "node:test";
 
 import type { DaemonDiagnostics } from "@star/protocol";
-import { pinnedHarnessVersions } from "@star/tooling-config/harness-versions";
+import {
+  buildIsolatedVerificationPath,
+  verifyIsolatedPinnedHarness,
+} from "@star/tooling-config/verification-env";
 
-import { resolveExecutableOnPath } from "../../src/adapters/env.ts";
 import {
   ensureDaemonClient,
   type DaemonClient,
@@ -58,7 +60,7 @@ export type OpenCodeCustomProviderConfig = {
 };
 
 /**
- * Builds an `OPENCODE_CONFIG_CONTENT` document conforming to OpenCode v2.4.5
+ * Builds an `OPENCODE_CONFIG_CONTENT` document conforming to OpenCode v2
  * `Config.InfoEncoded` using `@opencode/ai/providers/openai-compatible`.
  */
 export function buildOpenCodeConfigContent(options: {
@@ -119,40 +121,22 @@ export function buildOpenCodeConfigContent(options: {
 }
 
 /**
- * Verifies the real `opencode` binary is installed on `PATH` and matches the
- * pinned repository version (`2.4.5`). Fails loudly when absent or mismatched.
+ * Verifies the real `opencode` binary in the isolated verification directory
+ * matches the pinned repository version. Fails loudly when absent, unable to
+ * start, or mismatched; never searches host `PATH`.
  */
-export function assertPinnedOpenCodeBinary(pathEnvOverride?: string): {
+export function assertPinnedOpenCodeBinary(binDirOverride?: string): {
   readonly executable: string;
   readonly version: string;
 } {
-  const expectedVersion = pinnedHarnessVersions.opencode.version;
-  const pathEnv = pathEnvOverride ?? process.env.PATH;
-  const executable = resolveExecutableOnPath("opencode", pathEnv);
-  assert.ok(
-    executable !== undefined,
-    `Pinned opencode binary (${expectedVersion}) not found on PATH (${pathEnv ?? ""}). Install ${pinnedHarnessVersions.opencode.npmPackage}@${expectedVersion}.`,
-  );
-
-  const versionOutput = execFileSync(executable, ["--version"], {
-    encoding: "utf8",
-    timeout: 5000,
-  })
-    .trim()
-    .split(/\r?\n/u)[0]
-    ?.trim();
-  const match = /^(?:opencode\s+)?v?(\d+\.\d+\.\d+(?:[-+][^\s]+)?)$/iu.exec(
-    versionOutput ?? "",
-  );
-  const actualVersion = match?.[1];
-  assert.equal(
-    actualVersion,
-    expectedVersion,
-    `OpenCode binary version mismatch: expected ${expectedVersion}, got '${versionOutput ?? ""}' from ${executable}.`,
+  const verified = verifyIsolatedPinnedHarness(
+    "opencode",
+    process.env,
+    binDirOverride !== undefined ? { binDirOverride } : undefined,
   );
   return {
-    executable,
-    version: actualVersion,
+    executable: verified.executable,
+    version: verified.version,
   };
 }
 
@@ -210,7 +194,8 @@ export type IsolatedOpenCodeTestEnv = {
 
 /**
  * Provisions a completely isolated OpenCode XDG + HOME + DB environment inside
- * `packages/star/test-results/` for real `opencode v2.4.5` harness tests.
+ * `packages/star/test-results/` exposing only the isolated pinned `opencode`
+ * binary on `PATH`.
  */
 export async function withIsolatedOpenCodeTestEnv(
   t: TestContext,
@@ -255,6 +240,17 @@ export async function withIsolatedOpenCodeTestEnv(
     extraRepoDirs.push(dir);
   }
 
+  const isolatedPath = buildIsolatedVerificationPath({
+    env: {
+      ...process.env,
+      ...(options.extraEnv?.PATH !== undefined
+        ? { PATH: options.extraEnv.PATH }
+        : {}),
+    },
+    allowedHarnesses: new Set(["opencode"]),
+    scratchRoot: rootDir,
+  });
+
   const env = sanitizeIsolatedBaseEnv(process.env, {
     HOME: homeDir,
     MINIMAX_DATA_DIR: path.join(rootDir, "minimax-data"),
@@ -271,6 +267,7 @@ export async function withIsolatedOpenCodeTestEnv(
     STAR_SOCKET_PATH: socketPath,
     STAR_NODE_NAME: "opencode-harness-node",
     ...options.extraEnv,
+    PATH: isolatedPath,
   });
 
   const getDaemonClient = async (): Promise<DaemonClient> => {

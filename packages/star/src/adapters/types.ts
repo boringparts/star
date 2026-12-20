@@ -74,7 +74,6 @@ export type ManagedWorkerLifecycleCallbacks = {
         readonly workerId: string;
         readonly harness: string;
         readonly exclusiveSessionId?: string | undefined;
-        readonly supportsPerSessionEnvIdentity?: boolean | undefined;
       }) => ManagedWorkerRegistration)
     | undefined;
   readonly onWorkerAttached?:
