@@ -591,6 +591,13 @@ async function exerciseTypes(): Promise<void> {
     const firstTurnSummary: TurnSummary | undefined = turnsPage.items[0];
     void firstTurnSummary?.hasPromptText;
     void firstTurnSummary?.hasResultText;
+    void firstTurnSummary?.replyDeliveryStatus;
+    void firstTurnSummary?.replyDeliveryDetail;
+    void firstTurnSummary?.observationGaps;
+    void turnsPage.archiveSync;
+    void invokedAndWaited.archiveSync;
+    void invokedAndWaited.turn.replyDeliveryStatus;
+    void invokedAndWaited.turn.observationGaps;
     if (ss.latestTurn !== undefined) {
       const ts: TurnStatusResponse = await client.getTurnStatus({
         turnId: ss.latestTurn.turnId,

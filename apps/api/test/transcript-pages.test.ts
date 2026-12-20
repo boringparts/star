@@ -68,6 +68,7 @@ function makeTurn(
     status: "completed",
     requestedTarget: { harness: "codex", model: "gpt-5.3-codex" },
     effortSelection: "harness_default",
+    replyDeliveryStatus: "no_reply_body",
     hasTranscriptGap: false,
     startedAt,
     endedAt: startedAt,

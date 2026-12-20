@@ -98,6 +98,7 @@ function makeTurn(
     status: "completed",
     requestedTarget: { harness: "mcode", model: "acme/model" },
     effortSelection: "harness_default",
+    replyDeliveryStatus: "no_reply_body",
     hasTranscriptGap: false,
     startedAt,
     endedAt: startedAt,

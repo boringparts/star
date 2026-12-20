@@ -248,6 +248,7 @@ export type InvokeCommandResult =
       readonly session: AgentSession;
       readonly turn: Turn;
       readonly idempotentReplay: boolean;
+      readonly archiveSync?: SessionArchiveSyncStatus;
       readonly archiveNotice?: ArchiveNotice;
     }
   | {
@@ -255,6 +256,7 @@ export type InvokeCommandResult =
       readonly session: AgentSession;
       readonly turn: Turn;
       readonly idempotentReplay: boolean;
+      readonly archiveSync?: SessionArchiveSyncStatus;
       readonly archiveNotice?: ArchiveNotice;
     }
   | RejectionResult
@@ -263,6 +265,7 @@ export type InvokeCommandResult =
       readonly kind: "turn_not_completed";
       readonly session: AgentSession;
       readonly turn: Turn;
+      readonly archiveSync?: SessionArchiveSyncStatus;
       readonly archiveNotice?: ArchiveNotice;
     };
 
@@ -274,12 +277,14 @@ async function runDispatchCommand(options: {
     readonly session: AgentSession;
     readonly turn: Turn;
     readonly reused: boolean;
+    readonly archiveSync?: SessionArchiveSyncStatus;
     readonly archiveNotice?: ArchiveNotice;
   }>;
   readonly onWait: (client: ReturnType<typeof createStarClient>) => Promise<{
     readonly session: AgentSession;
     readonly turn: Turn;
     readonly reused: boolean;
+    readonly archiveSync?: SessionArchiveSyncStatus;
     readonly archiveNotice?: ArchiveNotice;
   }>;
 }): Promise<InvokeCommandResult> {
@@ -297,6 +302,9 @@ async function runDispatchCommand(options: {
         session: accepted.session,
         turn: accepted.turn,
         idempotentReplay: accepted.reused,
+        ...(accepted.archiveSync !== undefined
+          ? { archiveSync: accepted.archiveSync }
+          : {}),
         ...(accepted.archiveNotice !== undefined
           ? { archiveNotice: accepted.archiveNotice }
           : {}),
@@ -309,6 +317,9 @@ async function runDispatchCommand(options: {
         session: settled.session,
         turn: settled.turn,
         idempotentReplay: settled.reused,
+        ...(settled.archiveSync !== undefined
+          ? { archiveSync: settled.archiveSync }
+          : {}),
         ...(settled.archiveNotice !== undefined
           ? { archiveNotice: settled.archiveNotice }
           : {}),
@@ -318,6 +329,9 @@ async function runDispatchCommand(options: {
       kind: "turn_not_completed",
       session: settled.session,
       turn: settled.turn,
+      ...(settled.archiveSync !== undefined
+        ? { archiveSync: settled.archiveSync }
+        : {}),
       ...(settled.archiveNotice !== undefined
         ? { archiveNotice: settled.archiveNotice }
         : {}),
