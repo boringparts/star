@@ -1,0 +1,165 @@
+import { z } from "zod";
+
+import { urlSafeIdSchema } from "./identifiers.ts";
+
+export const DEFAULT_TICKET_GRAPH_CONFIG_FILENAME = "star-tickets.json";
+export const TICKET_GRAPH_FORMAT = "star-ticket-graph";
+export const TICKET_GRAPH_SCHEMA_VERSION = 1;
+
+/**
+ * Normalizes a POSIX-style relative directory path contained within a ticket
+ * graph config directory. Returns `undefined` for empty, absolute, backslash,
+ * control-character, or escaping (`..`) paths.
+ */
+export function normalizeTicketRelativeDir(raw: string): string | undefined {
+  if (
+    raw.length === 0 ||
+    raw.includes("\0") ||
+    raw.includes("\r") ||
+    raw.includes("\n") ||
+    raw.includes("\\") ||
+    raw.startsWith("/") ||
+    /^[A-Za-z]:/u.test(raw)
+  ) {
+    return undefined;
+  }
+  const stack: string[] = [];
+  for (const segment of raw.split("/")) {
+    if (segment.length === 0 || segment === ".") {
+      continue;
+    }
+    if (segment === "..") {
+      if (stack.length === 0) {
+        return undefined;
+      }
+      stack.pop();
+      continue;
+    }
+    stack.push(segment);
+  }
+  return stack.length === 0 ? "." : stack.join("/");
+}
+
+/**
+ * Normalizes a POSIX-style relative Markdown file path contained within a
+ * ticket directory. Returns `undefined` if it escapes the directory or does not
+ * end with `.md`.
+ */
+export function normalizeTicketRelativeFilePath(
+  raw: string,
+): string | undefined {
+  const normalized = normalizeTicketRelativeDir(raw);
+  if (
+    normalized === undefined ||
+    normalized === "." ||
+    raw.endsWith("/") ||
+    !normalized.endsWith(".md")
+  ) {
+    return undefined;
+  }
+  return normalized;
+}
+
+export const ticketGraphIdSchema = z
+  .string()
+  .regex(
+    /^tg_[A-Za-z0-9._-]+$/u,
+    "Ticket graph ID must start with 'tg_' followed by URL-safe [A-Za-z0-9._-] characters.",
+  );
+export type TicketGraphId = z.output<typeof ticketGraphIdSchema>;
+
+export const ticketIdSchema = urlSafeIdSchema;
+export type TicketId = z.output<typeof ticketIdSchema>;
+
+export const ticketStatusSchema = z
+  .string()
+  .min(1, "Ticket status must not be empty.")
+  .refine(
+    (value) => value.trim() === value && !/[\0\r\n]/u.test(value),
+    "Ticket status must be a single-line string without leading or trailing whitespace.",
+  );
+export type TicketStatus = z.output<typeof ticketStatusSchema>;
+
+export const ticketRelativeDirSchema = z
+  .string()
+  .min(1, "Ticket directory must not be empty.")
+  .refine((value) => {
+    const normalized = normalizeTicketRelativeDir(value);
+    return normalized !== undefined && normalized === value;
+  }, "ticketsDir must be a normalized relative POSIX path within the config directory.");
+
+export const ticketCompletedStatusesSchema = z
+  .array(ticketStatusSchema)
+  .min(1, "At least one completed status is required.")
+  .refine(
+    (values) => new Set(values).size === values.length,
+    "completedStatuses must not contain duplicates.",
+  );
+
+export const ticketBlockedBySchema = z
+  .array(ticketIdSchema)
+  .refine(
+    (values) => new Set(values).size === values.length,
+    "blocked_by must not contain duplicate ticket IDs.",
+  );
+
+/**
+ * On-disk configuration schema for a Star local Markdown ticket graph
+ * (`star-tickets.json`). Contains no archive destination, Hub URL, or history.
+ */
+export const ticketGraphConfigSchema = z.strictObject({
+  format: z.literal(TICKET_GRAPH_FORMAT),
+  schemaVersion: z.literal(TICKET_GRAPH_SCHEMA_VERSION),
+  ticketGraphId: ticketGraphIdSchema,
+  ticketsDir: ticketRelativeDirSchema,
+  completedStatuses: ticketCompletedStatusesSchema,
+});
+export type TicketGraphConfig = z.output<typeof ticketGraphConfigSchema>;
+
+export const ticketSummarySchema = z.object({
+  id: ticketIdSchema,
+  status: ticketStatusSchema,
+  completed: z.boolean(),
+  blockedBy: z.array(ticketIdSchema),
+  filePath: z.string().min(1),
+  title: z.string().min(1).optional(),
+});
+export type TicketSummary = z.output<typeof ticketSummarySchema>;
+
+export const ticketRecordSchema = ticketSummarySchema.extend({
+  body: z.string(),
+});
+export type TicketRecord = z.output<typeof ticketRecordSchema>;
+
+export const initTicketGraphResultSchema = z.object({
+  configPath: z.string().min(1),
+  ticketGraphId: ticketGraphIdSchema,
+  ticketsDir: ticketRelativeDirSchema,
+  completedStatuses: ticketCompletedStatusesSchema,
+});
+export type InitTicketGraphResult = z.output<
+  typeof initTicketGraphResultSchema
+>;
+
+export const createTicketResultSchema = z.object({
+  ticketGraphId: ticketGraphIdSchema,
+  configPath: z.string().min(1),
+  ticket: ticketRecordSchema,
+  fileWritten: z.literal(true),
+});
+export type CreateTicketResult = z.output<typeof createTicketResultSchema>;
+
+export const showTicketResultSchema = z.object({
+  ticketGraphId: ticketGraphIdSchema,
+  configPath: z.string().min(1),
+  ticket: ticketRecordSchema,
+});
+export type ShowTicketResult = z.output<typeof showTicketResultSchema>;
+
+export const listTicketsResultSchema = z.object({
+  ticketGraphId: ticketGraphIdSchema,
+  configPath: z.string().min(1),
+  completedStatuses: ticketCompletedStatusesSchema,
+  items: z.array(ticketSummarySchema),
+});
+export type ListTicketsResult = z.output<typeof listTicketsResultSchema>;

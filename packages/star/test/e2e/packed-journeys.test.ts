@@ -89,8 +89,12 @@ void test(
       assert.ok(entries.includes("package/dist/daemon/entry.js"));
       assert.ok(entries.includes("package/dist/client/index.js"));
       assert.ok(entries.includes("package/dist/client/index.d.ts"));
+      assert.ok(entries.includes("package/dist/tickets/index.js"));
+      assert.ok(entries.includes("package/dist/tickets/index.d.ts"));
       assert.ok(entries.includes("package/dist/_protocol/index.js"));
       assert.ok(entries.includes("package/dist/_protocol/index.d.ts"));
+      assert.ok(entries.includes("package/dist/_protocol/tickets.js"));
+      assert.ok(entries.includes("package/dist/_protocol/tickets.d.ts"));
       assert.ok(entries.includes("package/package.json"));
 
       for (const entry of entries) {
@@ -177,6 +181,15 @@ void test(
         packedManifest.exports?.["./client"]?.types,
         "./dist/client/index.d.ts",
       );
+      assert.equal(packedManifest.exports?.["./tickets"]?.source, undefined);
+      assert.equal(
+        packedManifest.exports?.["./tickets"]?.default,
+        "./dist/tickets/index.js",
+      );
+      assert.equal(
+        packedManifest.exports?.["./tickets"]?.types,
+        "./dist/tickets/index.d.ts",
+      );
       assert.deepStrictEqual(packedManifest.engines, { node: ">=24.0.0" });
       assert.equal(
         packedManifest.dependencies?.["@boringparts/cli-contract"],
@@ -203,6 +216,7 @@ void test(
       }
       for (const dtsFile of [
         ...collectDtsFiles(path.join(unpackDir, "package/dist/client")),
+        ...collectDtsFiles(path.join(unpackDir, "package/dist/tickets")),
         ...collectDtsFiles(path.join(unpackDir, "package/dist/_protocol")),
       ]) {
         const dtsContent = readFileSync(dtsFile, "utf8");
@@ -215,9 +229,10 @@ void test(
           `Forbidden type leakage found in ${dtsFile}:\n${dtsContent}`,
         );
       }
-      for (const dtsFile of collectDtsFiles(
-        path.join(unpackDir, "package/dist/client"),
-      )) {
+      for (const dtsFile of [
+        ...collectDtsFiles(path.join(unpackDir, "package/dist/client")),
+        ...collectDtsFiles(path.join(unpackDir, "package/dist/tickets")),
+      ]) {
         const dtsContent = readFileSync(dtsFile, "utf8");
         assert.equal(
           /@star\//u.test(dtsContent),
@@ -413,9 +428,20 @@ void test(
   type WorktreeRetentionReason,
 } from "@boringparts/star";
 import { createStarClient } from "@boringparts/star/client";
+import {
+  createTicketsClient,
+  isStarTicketsError,
+  StarTicketsError,
+  type CreateTicketResult,
+  type InitTicketGraphResult,
+  type ListTicketsResult,
+  type ShowTicketResult,
+  type StarTicketsClient,
+} from "@boringparts/star/tickets";
 
 const client: StarClient = createStarClient({ cwd: "/tmp" });
 const rootClient: StarClient = createFromRoot({ cwd: "/tmp" });
+const ticketsClient: StarTicketsClient = createTicketsClient({ cwd: "/tmp" });
 
 async function exerciseTypes(): Promise<void> {
   const controller = new AbortController();
@@ -646,6 +672,32 @@ async function exerciseTypes(): Promise<void> {
     await client.getStatus({ id: "ses_check" });
   } catch (error) {
     if (isStarClientError(error) || error instanceof StarClientError) {
+      void error.category;
+      void error.code;
+    }
+  }
+  const initializedGraph: InitTicketGraphResult = await ticketsClient.initGraph({
+    ticketsDir: "issues",
+    completedStatuses: ["resolved"],
+  });
+  void initializedGraph.ticketGraphId;
+  const createdTicket: CreateTicketResult = await ticketsClient.createTicket({
+    id: "01",
+    status: "open",
+    blockedBy: [],
+    body: "# Ticket\\n",
+  });
+  void createdTicket.ticket.filePath;
+  const shownTicket: ShowTicketResult = await ticketsClient.showTicket({
+    ticketId: "01",
+  });
+  void shownTicket.ticket.body;
+  const listedTickets: ListTicketsResult = await ticketsClient.listTickets();
+  void listedTickets.items.length;
+  try {
+    await ticketsClient.showTicket({ ticketId: "missing" });
+  } catch (error) {
+    if (isStarTicketsError(error) || error instanceof StarTicketsError) {
       void error.category;
       void error.code;
     }
@@ -947,6 +999,10 @@ import {
   isStarClientError,
   StarClientError,
 } from "@boringparts/star/client";
+import {
+  createTicketsClient,
+  isStarTicketsError,
+} from "@boringparts/star/tickets";
 
 const packedBin = process.env.PACKED_BIN;
 const repoDir = process.env.TEST_REPO_DIR;
@@ -1044,6 +1100,92 @@ assert.equal(exportSchema.input.inputSchema.properties.strict.default, false);
 
 const setupHelpOut = execFileSync(packedBin, ["setup", "--help"], { cwd: repoDir, encoding: "utf8" });
 assert.equal(setupHelpOut.includes("Examples"), true);
+
+// A3. Pure local ticket graph alternating CLI and @boringparts/star/tickets SDK without node config, daemon, harnesses, or Hub.
+const ticketEnv = {
+  ...process.env,
+  STAR_STATE_DIR: untouchedStateDir,
+  STAR_SOCKET_PATH: untouchedSocketPath,
+};
+const ticketProjectDir = path.join(path.dirname(repoDir), "packed-tickets-project");
+mkdirSync(ticketProjectDir, { recursive: true });
+const ticketInitOut = JSON.parse(
+  execFileSync(
+    packedBin,
+    ["tickets", "init", "--tickets-dir", "issues", "--completed-status", "resolved"],
+    { cwd: ticketProjectDir, env: ticketEnv, encoding: "utf8" },
+  ),
+);
+assert.equal(ticketInitOut.kind, "data");
+assert.match(ticketInitOut.data.ticketGraphId, /^tg_[0-9a-f]{24}$/u);
+
+const ticketsSdk = createTicketsClient({ cwd: ticketProjectDir, env: ticketEnv });
+const sdkTicket = await ticketsSdk.createTicket({
+  id: "01",
+  status: "open",
+  body: "# Packed Ticket\\n\\nUnreachable: https://127.0.0.1:1/never\\n",
+});
+assert.equal(sdkTicket.ticket.id, "01");
+const sdkTicketOne = await ticketsSdk.createTicket({
+  id: "1",
+  status: "resolved",
+  blockedBy: ["01"],
+  body: "# Unpadded One\\n",
+});
+assert.equal(sdkTicketOne.ticket.id, "1");
+
+const editedTicketText = readFileSync(sdkTicket.ticket.filePath, "utf8").replace(
+  "# Packed Ticket",
+  "# Packed Ticket Edited",
+);
+writeFileSync(sdkTicket.ticket.filePath, editedTicketText, "utf8");
+const shownPackedTicket = JSON.parse(
+  execFileSync(packedBin, ["tickets", "show", "01"], {
+    cwd: ticketProjectDir,
+    env: ticketEnv,
+    encoding: "utf8",
+  }),
+);
+assert.equal(shownPackedTicket.data.ticket.title, "Packed Ticket Edited");
+assert.equal(
+  shownPackedTicket.data.ticket.body.includes("https://127.0.0.1:1/never"),
+  true,
+);
+const listedPackedTickets = JSON.parse(
+  execFileSync(packedBin, ["tickets", "list"], {
+    cwd: ticketProjectDir,
+    env: ticketEnv,
+    encoding: "utf8",
+  }),
+);
+assert.deepStrictEqual(
+  listedPackedTickets.data.items.map((item) => item.id),
+  ["01", "1"],
+);
+assert.equal(readFileSync(sdkTicket.ticket.filePath, "utf8"), editedTicketText);
+
+await assert.rejects(
+  () =>
+    ticketsSdk.createTicket({
+      id: "01",
+      status: "resolved",
+      body: "# Should fail\\n",
+    }),
+  (err) => isStarTicketsError(err) && err.code === "TICKET_ID_ALREADY_EXISTS",
+);
+assert.equal(readFileSync(sdkTicket.ticket.filePath, "utf8"), editedTicketText);
+
+const ticketsHelpOut = execFileSync(packedBin, ["tickets", "--help"], {
+  cwd: ticketProjectDir,
+  env: ticketEnv,
+  encoding: "utf8",
+});
+assert.equal(ticketsHelpOut.includes("init"), true);
+assert.equal(ticketsHelpOut.includes("create"), true);
+assert.equal(ticketsHelpOut.includes("show"), true);
+assert.equal(ticketsHelpOut.includes("list"), true);
+assert.equal(existsSync(untouchedStateDir), false);
+assert.equal(existsSync(untouchedSocketPath), false);
 
 // B. Coexistence without Hub config: pure local setup + CLI daemon status/start + passive doctor + SDK startDaemon/getDaemonStatus + create/dispatch/replay over IPC.
 const localSetupRes = JSON.parse(
