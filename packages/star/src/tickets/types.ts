@@ -4,10 +4,12 @@ import type {
   BatchCreateTicketsResult,
   CheckTicketGraphResult,
   CreateTicketResult,
+  ForkTicketGraphIdResult,
   InitTicketGraphResult,
   ListTicketHistoryResult,
   ListTicketsResult,
   ShowTicketResult,
+  SyncTicketGraphResult,
   TicketBatchIssue,
   TicketBatchIssueCode,
   TicketBatchRef,
@@ -44,10 +46,12 @@ export type {
   BatchCreateTicketsResult,
   CheckTicketGraphResult,
   CreateTicketResult,
+  ForkTicketGraphIdResult,
   InitTicketGraphResult,
   ListTicketHistoryResult,
   ListTicketsResult,
   ShowTicketResult,
+  SyncTicketGraphResult,
   TicketBatchIssue,
   TicketBatchIssueCode,
   TicketBatchRef,
@@ -143,10 +147,19 @@ export type UpdateTicketDepsInput = {
 export type ListTicketHistoryInput = {
   readonly configPath?: string | undefined;
   readonly graphId?: string | undefined;
+  readonly copyRoot?: string | undefined;
   readonly ticketId?: string | undefined;
   readonly includeContent?: boolean | undefined;
   readonly limit?: number | undefined;
   readonly cursor?: string | undefined;
+};
+
+export type ForkTicketGraphIdInput = {
+  readonly configPath?: string | undefined;
+};
+
+export type SyncTicketGraphInput = {
+  readonly configPath?: string | undefined;
 };
 
 export interface StarTicketsClient {
@@ -165,4 +178,6 @@ export interface StarTicketsClient {
     input: UpdateTicketDepsInput,
   ): Promise<UpdateTicketDepsResult>;
   listHistory(input?: ListTicketHistoryInput): Promise<ListTicketHistoryResult>;
+  forkGraphId(input?: ForkTicketGraphIdInput): Promise<ForkTicketGraphIdResult>;
+  syncGraph(input?: SyncTicketGraphInput): Promise<SyncTicketGraphResult>;
 }

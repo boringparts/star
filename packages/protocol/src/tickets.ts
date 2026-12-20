@@ -257,6 +257,8 @@ export type TicketHistoryState = z.output<typeof ticketHistoryStateSchema>;
 
 export const ticketHistoryGapSchema = z.object({
   code: z.string().min(1),
+  filePath: z.string().min(1).optional(),
+  ticketId: ticketIdSchema.optional(),
   message: z.string().min(1),
 });
 export type TicketHistoryGap = z.output<typeof ticketHistoryGapSchema>;
@@ -285,6 +287,7 @@ export const ticketObservationDetailsSchema = z.object({
   targetStatus: ticketStatusSchema.optional(),
   previousTicketGraphId: ticketGraphIdSchema.optional(),
   ticketIds: z.array(ticketIdSchema).optional(),
+  manifestTicketIds: z.array(ticketIdSchema).optional(),
   refToTicketId: z.record(z.string(), ticketIdSchema).optional(),
   error: ticketHistoryErrorSchema.optional(),
 });
@@ -337,6 +340,7 @@ export type TicketHistoryObservation = z.output<
 export const listTicketHistoryResultSchema = z.object({
   ticketGraphId: ticketGraphIdSchema.optional(),
   ticketId: ticketIdSchema.optional(),
+  copyRoot: z.string().min(1).optional(),
   items: z.array(ticketHistoryObservationSchema),
   nextCursor: z.string().min(1).optional(),
 });
@@ -477,4 +481,42 @@ export const updateTicketDepsResultSchema = z.object({
 });
 export type UpdateTicketDepsResult = z.output<
   typeof updateTicketDepsResultSchema
+>;
+
+export const forkTicketGraphIdResultSchema = z.object({
+  configPath: z.string().min(1),
+  copyRoot: z.string().min(1),
+  previousTicketGraphId: ticketGraphIdSchema,
+  ticketGraphId: ticketGraphIdSchema,
+  ticketsDir: ticketRelativeDirSchema,
+  completedStatuses: ticketCompletedStatusesSchema,
+  observationId: ticketObservationIdSchema.optional(),
+  factId: ticketObservationIdSchema.optional(),
+  observedAt: isoTimestampSchema,
+  historyRecorded: z.boolean(),
+  historyGap: ticketHistoryGapSchema.optional(),
+});
+export type ForkTicketGraphIdResult = z.output<
+  typeof forkTicketGraphIdResultSchema
+>;
+
+export const syncTicketGraphResultSchema = z.object({
+  ticketGraphId: ticketGraphIdSchema,
+  configPath: z.string().min(1),
+  copyRoot: z.string().min(1),
+  ticketsDir: ticketRelativeDirSchema,
+  completedStatuses: ticketCompletedStatusesSchema,
+  observationId: ticketObservationIdSchema.optional(),
+  factId: ticketObservationIdSchema.optional(),
+  observedAt: isoTimestampSchema,
+  complete: z.boolean(),
+  completeness: z.enum(["complete", "incomplete"]),
+  ticketIds: z.array(ticketIdSchema),
+  manifestTicketIds: z.array(ticketIdSchema).optional(),
+  gaps: z.array(ticketHistoryGapSchema),
+  historyRecorded: z.boolean(),
+  historyGap: ticketHistoryGapSchema.optional(),
+});
+export type SyncTicketGraphResult = z.output<
+  typeof syncTicketGraphResultSchema
 >;
