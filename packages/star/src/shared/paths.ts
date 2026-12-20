@@ -269,7 +269,7 @@ export function resolveStarPaths(
   const stateDirInput = nonEmptyEnv(env, "STAR_STATE_DIR");
   const rawStateDir =
     stateDirInput ??
-    path.join(xdgData ?? path.join(homeDir, ".local", "share"), "star");
+    path.join(xdgData ?? path.join(homeDir, ".local", "share"), "star-v2");
   const stateDir = path.resolve(rawStateDir);
   const stateDirRealpath = resolveCanonicalPathWithoutCreate(rawStateDir);
   const stateDirRealpathHash = sha256Hex(stateDirRealpath);

@@ -1511,10 +1511,12 @@ void describe("Outbox storage and OutboxSyncer", () => {
     const hubA = "http://hub-a.test";
     const hubB = "http://hub-b.test";
     try {
-      // Seed a legacy v1 hub_sync_state table without last_fact_ack_at, last_heartbeat_at, or auth_state.
+      // Seed a generation-2 hub_sync_state table without last_fact_ack_at, last_heartbeat_at, or auth_state.
       const legacyDb = new DatabaseSync(dbPath);
       try {
         legacyDb.exec(`
+          CREATE TABLE node_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+          INSERT INTO node_meta (key, value) VALUES ('storage_generation', '2'), ('schema_version', '2');
           CREATE TABLE hub_sync_state (
             target_hub_url TEXT PRIMARY KEY,
             acked_count INTEGER NOT NULL DEFAULT 0,
@@ -3092,7 +3094,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
       const hubB = "http://127.0.0.1:65439";
 
       writeNodeConfigAtomic(dir, {
-        schemaVersion: 1,
+        schemaVersion: 2,
         nodeId: "node-apply-unit",
         defaultHubUrl: hubA,
         hubs: {
@@ -3136,7 +3138,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
 
       // Switch default Hub A -> B on disk and hot-apply via HTTP IPC route.
       const savedSwitch = writeNodeConfigAtomic(dir, {
-        schemaVersion: 1,
+        schemaVersion: 2,
         nodeId: "node-apply-unit",
         defaultHubUrl: hubB,
         hubs: {
@@ -3199,7 +3201,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
 
       // Restore valid disk config, close ses_open_a, wait for outbox drain to hubA -> hubA credential is pruned automatically.
       writeNodeConfigAtomic(dir, {
-        schemaVersion: 1,
+        schemaVersion: 2,
         nodeId: "node-apply-unit",
         defaultHubUrl: hubB,
         hubs: {
@@ -3263,7 +3265,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
     let coord: DaemonCoordinator | undefined;
     try {
       writeNodeConfigAtomic(dir, {
-        schemaVersion: 1,
+        schemaVersion: 2,
         nodeId: "node-ephem-clear",
         defaultHubUrl: null,
         hubs: {},
@@ -3459,7 +3461,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
       const hubA = `http://127.0.0.1:${String(addr.port)}`;
 
       writeNodeConfigAtomic(dir, {
-        schemaVersion: 1,
+        schemaVersion: 2,
         nodeId: "node-backoff-unit",
         defaultHubUrl: hubA,
         hubs: {
@@ -4068,7 +4070,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
         assert.ok(storage3b.getStorageAndOutboxStats().outbox.pendingCount > 0);
 
         writeNodeConfigAtomic(dir, {
-          schemaVersion: 1,
+          schemaVersion: 2,
           nodeId: "node-corrupt-coord",
           defaultHubUrl: liveHubUrl,
           hubs: {

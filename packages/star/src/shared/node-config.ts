@@ -51,7 +51,7 @@ export {
 };
 
 export const nodeIdentityAnchorSchema = z.strictObject({
-  schemaVersion: z.literal(1),
+  schemaVersion: z.literal(2),
   nodeId: nodeIdSchema,
   initializedAt: z.string().min(1),
 });
@@ -101,7 +101,7 @@ export type PersistedHubCredential = z.output<
 
 export const persistedNodeConfigSchema = z
   .strictObject({
-    schemaVersion: z.literal(1),
+    schemaVersion: z.literal(2),
     nodeId: nodeIdSchema.optional(),
     defaultHubUrl: z.string().min(1).nullable(),
     hubs: z.record(z.string(), persistedHubCredentialSchema),
@@ -616,7 +616,7 @@ export function ensureNodeIdentityAnchor(
     };
   }
   const initial: NodeIdentityAnchor = nodeIdentityAnchorSchema.parse({
-    schemaVersion: 1,
+    schemaVersion: 2,
     nodeId,
     initializedAt: new Date().toISOString(),
   });
@@ -730,7 +730,7 @@ export function ensurePersistedNodeId(
   }
 
   const initial: PersistedNodeConfig = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     nodeId,
     defaultHubUrl: null,
     hubs: {},

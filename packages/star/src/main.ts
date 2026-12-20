@@ -375,6 +375,10 @@ const STAR_FAILURE_NEXT_STEPS: Readonly<Record<string, string>> = {
     "Stop the unrelated process holding 'STAR_SOCKET_PATH' or choose another socket path.",
   NODE_IDENTITY_CONFLICT:
     "Ensure 'STAR_STATE_DIR' and 'STAR_NODE_NAME' match the node initialized in that directory.",
+  LEGACY_STATE_DIR_UNSUPPORTED:
+    "Use a fresh STAR_STATE_DIR (default <xdgData>/star-v2). Upgrade order: finish active turns, worktrees, and outbox with Star 0.2.0 and stop old daemon/Hub -> deploy new Hub with fresh STAR_HUB_DB_PATH (/data/hub-v2.sqlite) -> start new node with fresh STAR_STATE_DIR and configure reporting -> switch to new star-hub.",
+  STATE_DIR_GENERATION_MISMATCH:
+    "Use a fresh STAR_STATE_DIR (default <xdgData>/star-v2); refusing to modify an incompatible storage generation.",
   STATE_DIR_ALREADY_MANAGED:
     "Wait for the existing daemon startup or target its active state directory.",
   INVALID_STATE_DIR:
