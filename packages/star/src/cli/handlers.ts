@@ -241,12 +241,14 @@ export type InvokeCommandResult =
       readonly session: AgentSession;
       readonly turn: Turn;
       readonly idempotentReplay: boolean;
+      readonly archiveSync?: SessionArchiveSyncStatus;
     }
   | {
       readonly kind: "completed";
       readonly session: AgentSession;
       readonly turn: Turn;
       readonly idempotentReplay: boolean;
+      readonly archiveSync?: SessionArchiveSyncStatus;
     }
   | RejectionResult
   | AbortedCommandResult
@@ -254,6 +256,7 @@ export type InvokeCommandResult =
       readonly kind: "turn_not_completed";
       readonly session: AgentSession;
       readonly turn: Turn;
+      readonly archiveSync?: SessionArchiveSyncStatus;
     };
 
 async function runDispatchCommand(options: {
@@ -264,11 +267,13 @@ async function runDispatchCommand(options: {
     readonly session: AgentSession;
     readonly turn: Turn;
     readonly reused: boolean;
+    readonly archiveSync?: SessionArchiveSyncStatus;
   }>;
   readonly onWait: (client: ReturnType<typeof createStarClient>) => Promise<{
     readonly session: AgentSession;
     readonly turn: Turn;
     readonly reused: boolean;
+    readonly archiveSync?: SessionArchiveSyncStatus;
   }>;
 }): Promise<InvokeCommandResult> {
   try {
@@ -285,6 +290,9 @@ async function runDispatchCommand(options: {
         session: accepted.session,
         turn: accepted.turn,
         idempotentReplay: accepted.reused,
+        ...(accepted.archiveSync !== undefined
+          ? { archiveSync: accepted.archiveSync }
+          : {}),
       };
     }
     const settled = await options.onWait(client);
@@ -294,12 +302,18 @@ async function runDispatchCommand(options: {
         session: settled.session,
         turn: settled.turn,
         idempotentReplay: settled.reused,
+        ...(settled.archiveSync !== undefined
+          ? { archiveSync: settled.archiveSync }
+          : {}),
       };
     }
     return {
       kind: "turn_not_completed",
       session: settled.session,
       turn: settled.turn,
+      ...(settled.archiveSync !== undefined
+        ? { archiveSync: settled.archiveSync }
+        : {}),
     };
   } catch (error) {
     if (isStarClientError(error)) {

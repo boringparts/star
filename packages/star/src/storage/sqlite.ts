@@ -13,18 +13,22 @@ import {
   canonicalizeValue,
   DEFAULT_PAGE_LIMIT,
   deriveAgentSessionSummary,
+  deriveReplyDeliveryStatus,
   hubIngestAttachmentSchema,
   isTerminalToolCallStatus,
   isTerminalTurnStatus,
   MAX_MILESTONE_AFTER_SEQ,
   MAX_MILESTONES_TAIL,
   MAX_PAGE_LIMIT,
+  mergeObservationGaps,
   milestoneEventSchema,
   milestoneKindSchema,
+  observationGapSchema,
   observedTargetSchema,
   planTranscriptFinalFold,
   quotaSnapshotSchema,
   quotaWindowSchema,
+  replyDeliveryStatusSchema,
   sanitizeExtraRecordFields,
   sessionIdSchema,
   targetDivergenceSchema,
@@ -408,7 +412,106 @@ export type SettleTurnInput = {
   readonly error?: TurnError;
   readonly nativeContextRecoverable?: boolean;
   readonly hasTranscriptGap?: boolean;
+  readonly observationGaps?: readonly ObservationGap[];
 };
+
+const LOST_REPLY_DETAIL =
+  "Turn execution stopped without reporting a terminal result; reply delivery could not be confirmed.";
+const READ_FAILED_REPLY_DETAIL =
+  "Saved reply body could not be read back from local storage.";
+
+function buildReplyDeliveryOutcome(input: {
+  readonly status: TurnStatus;
+  readonly hasReplyBody: boolean;
+  readonly replyStorageFailed?: boolean | undefined;
+  readonly replyFailureDetail?: string | undefined;
+  readonly resultBytes: number;
+  readonly hasTranscriptGap: boolean;
+  readonly errorCode?: TurnError["code"] | undefined;
+  readonly existingGaps?: readonly ObservationGap[] | undefined;
+  readonly incomingGaps?: readonly ObservationGap[] | undefined;
+}): {
+  readonly replyDeliveryStatus: ReplyDeliveryStatus;
+  readonly replyDeliveryDetail?: string;
+  readonly observationGaps?: readonly ObservationGap[];
+} {
+  const replyDeliveryStatus = deriveReplyDeliveryStatus({
+    status: input.status,
+    hasReplyBody: input.hasReplyBody,
+    replyStorageFailed: input.replyStorageFailed,
+    hasTranscriptGap: input.hasTranscriptGap,
+    errorCode: input.errorCode,
+  });
+
+  let replyDeliveryDetail: string | undefined;
+  if (replyDeliveryStatus === "delivery_failed") {
+    replyDeliveryDetail =
+      input.replyFailureDetail ??
+      "Harness returned a reply body, but it could not be delivered from local storage.";
+  } else if (replyDeliveryStatus === "no_reply_body") {
+    replyDeliveryDetail =
+      input.status === "completed"
+        ? "Harness completed without returning a reply body."
+        : input.status === "interrupted"
+          ? "Turn was interrupted without returning a reply body."
+          : `Turn failed (${input.errorCode ?? "failed"}) without returning a reply body.`;
+  } else if (replyDeliveryStatus === "unknown") {
+    replyDeliveryDetail =
+      input.status === "lost"
+        ? LOST_REPLY_DETAIL
+        : input.hasTranscriptGap
+          ? "A transcript or stream gap occurred without a captured reply body; whether the harness produced a reply cannot be confirmed."
+          : "Turn failed unexpectedly without a captured reply body; whether the harness produced a reply cannot be confirmed.";
+  }
+
+  const baseGaps = mergeObservationGaps(input.existingGaps, input.incomingGaps);
+  const synthesizedGaps: ObservationGap[] = [];
+  if (input.replyStorageFailed === true) {
+    synthesizedGaps.push({
+      scope: "reply",
+      code: "reply_write_failed",
+      message:
+        replyDeliveryDetail ??
+        "Harness returned a reply body, but it could not be saved to local storage.",
+      ...(input.resultBytes > 0 ? { omittedBytes: input.resultBytes } : {}),
+    });
+  } else if (
+    input.hasTranscriptGap &&
+    !(baseGaps ?? []).some((g) => g.scope !== "reply")
+  ) {
+    synthesizedGaps.push({
+      scope: "transcript",
+      code: "transcript_gap",
+      message: "Transcript or observation gap recorded for this turn.",
+    });
+  }
+
+  const observationGaps = mergeObservationGaps(baseGaps, synthesizedGaps);
+  return {
+    replyDeliveryStatus,
+    ...(replyDeliveryDetail !== undefined ? { replyDeliveryDetail } : {}),
+    ...(observationGaps !== undefined ? { observationGaps } : {}),
+  };
+}
+
+function parseObservationGapsJson(
+  raw: string | undefined,
+): readonly ObservationGap[] | undefined {
+  return parseJsonWithSchema(raw, z.array(observationGapSchema));
+}
+
+function formatDiskErrorReason(error: unknown): string {
+  if (typeof error === "object" && error !== null) {
+    const rec = error as { readonly code?: unknown; readonly message?: unknown };
+    if (typeof rec.code === "string" && rec.code.length > 0) {
+      return rec.code;
+    }
+    if (typeof rec.message === "string" && rec.message.length > 0) {
+      return rec.message;
+    }
+  }
+  return "disk write error";
+}
 
 type SqlRow = Record<string, unknown>;
 
@@ -772,12 +875,19 @@ export class StarStorage {
     readonly observedAt: string;
     readonly omittedBytes?: number;
     readonly summary: string;
+    readonly observationGap?: ObservationGap;
   }[] = [];
   readonly #deferredGapTurnIds = new Set<string>();
   readonly #deferredOutboxTurnIds = new Set<string>();
   readonly #pendingDeferredSettlements = new Map<
     string,
-    { readonly input: SettleTurnInput; readonly endedAt: string }
+    {
+      readonly input: SettleTurnInput;
+      readonly endedAt: string;
+      readonly replyDeliveryStatus: ReplyDeliveryStatus;
+      readonly replyDeliveryDetail?: string;
+      readonly observationGaps?: readonly ObservationGap[];
+    }
   >();
   #onOutboxEnqueued: (() => void) | undefined;
   #enqueuedInCurrentTx = false;
@@ -923,6 +1033,8 @@ export class StarStorage {
         session_id TEXT NOT NULL REFERENCES sessions(session_id),
         turn_seq INTEGER NOT NULL,
         status TEXT NOT NULL,
+        reply_delivery_status TEXT NOT NULL DEFAULT 'pending',
+        reply_delivery_detail TEXT,
         requested_harness TEXT NOT NULL,
         requested_model TEXT NOT NULL,
         requested_effort TEXT,
@@ -937,6 +1049,7 @@ export class StarStorage {
         result_blob_hash TEXT,
         error_json TEXT,
         has_transcript_gap INTEGER NOT NULL DEFAULT 0,
+        observation_gaps_json TEXT,
         worker_pid INTEGER,
         worker_pgid INTEGER,
         started_at TEXT NOT NULL,
@@ -1137,6 +1250,13 @@ export class StarStorage {
     this.#ensureColumn("outbox", "session_id", "TEXT");
     this.#ensureColumn("outbox", "conflict_error", "TEXT");
     this.#ensureColumn("turns", "target_divergence_json", "TEXT");
+    this.#ensureColumn(
+      "turns",
+      "reply_delivery_status",
+      "TEXT NOT NULL DEFAULT 'pending'",
+    );
+    this.#ensureColumn("turns", "reply_delivery_detail", "TEXT");
+    this.#ensureColumn("turns", "observation_gaps_json", "TEXT");
     this.#ensureColumn("hub_sync_state", "last_fact_ack_at", "TEXT");
     this.#ensureColumn("hub_sync_state", "last_heartbeat_at", "TEXT");
     this.#ensureColumn(
@@ -1569,7 +1689,7 @@ export class StarStorage {
         for (const [turnId, deferred] of this.#pendingDeferredSettlements) {
           const turnRaw = this.#db
             .prepare(
-              "SELECT session_id, turn_seq, status FROM turns WHERE turn_id = ?",
+              "SELECT session_id, turn_seq, status, observation_gaps_json FROM turns WHERE turn_id = ?",
             )
             .get(turnId);
           if (turnRaw !== undefined) {
@@ -1578,6 +1698,12 @@ export class StarStorage {
             const currentStatus = parseTurnStatus(reqStr(existing, "status"));
             if (!isTerminalTurnStatus(currentStatus)) {
               const { input, endedAt } = deferred;
+              const mergedGaps = mergeObservationGaps(
+                parseObservationGapsJson(
+                  optStr(existing, "observation_gaps_json"),
+                ),
+                deferred.observationGaps,
+              );
               const sessionUpdatedAt = this.#nextSessionUpdatedAtInTx(
                 sessionId,
                 endedAt,
@@ -1586,6 +1712,8 @@ export class StarStorage {
                 .prepare(
                   `UPDATE turns SET
                     status = ?,
+                    reply_delivery_status = ?,
+                    reply_delivery_detail = ?,
                     observed_harness_version = COALESCE(?, observed_harness_version),
                     observed_provider = COALESCE(?, observed_provider),
                     observed_model = COALESCE(?, observed_model),
@@ -1594,6 +1722,7 @@ export class StarStorage {
                     target_divergence_json = COALESCE(?, target_divergence_json),
                     error_json = COALESCE(?, error_json),
                     has_transcript_gap = 1,
+                    observation_gaps_json = ?,
                     dispatch_state = CASE WHEN dispatch_state IN ('dispatching', 'uncertain') AND ? IN ('completed', 'interrupted', 'failed') THEN 'confirmed' ELSE dispatch_state END,
                     unknown_reason = NULL,
                     unknown_detail = NULL,
@@ -1602,6 +1731,8 @@ export class StarStorage {
                 )
                 .run(
                   input.status,
+                  deferred.replyDeliveryStatus,
+                  deferred.replyDeliveryDetail ?? null,
                   input.observedTarget?.harnessVersion ?? null,
                   input.observedTarget?.provider ?? null,
                   input.observedTarget?.model ?? null,
@@ -1613,6 +1744,7 @@ export class StarStorage {
                   input.error !== undefined
                     ? JSON.stringify(input.error)
                     : null,
+                  mergedGaps !== undefined ? JSON.stringify(mergedGaps) : null,
                   input.status,
                   endedAt,
                   turnId,
@@ -1668,11 +1800,34 @@ export class StarStorage {
 
         for (const gap of this.#pendingDeferredGaps) {
           if (gap.turnId !== undefined) {
+            const existingTurnRaw = this.#db
+              .prepare(
+                "SELECT has_transcript_gap, observation_gaps_json FROM turns WHERE turn_id = ?",
+              )
+              .get(gap.turnId);
+            const existingTurn =
+              existingTurnRaw !== undefined
+                ? asPlainRow(existingTurnRaw)
+                : undefined;
+            const prevGaps =
+              existingTurn !== undefined
+                ? parseObservationGapsJson(
+                    optStr(existingTurn, "observation_gaps_json"),
+                  )
+                : undefined;
+            const nextGaps = mergeObservationGaps(
+              prevGaps,
+              gap.observationGap !== undefined ? [gap.observationGap] : undefined,
+            );
             const res = this.#db
               .prepare(
-                "UPDATE turns SET has_transcript_gap = 1 WHERE turn_id = ? AND has_transcript_gap = 0",
+                "UPDATE turns SET has_transcript_gap = 1, observation_gaps_json = ? WHERE turn_id = ? AND (has_transcript_gap = 0 OR COALESCE(observation_gaps_json, '') != ?)",
               )
-              .run(gap.turnId);
+              .run(
+                nextGaps !== undefined ? JSON.stringify(nextGaps) : null,
+                gap.turnId,
+                nextGaps !== undefined ? JSON.stringify(nextGaps) : "",
+              );
             if (res.changes > 0) {
               this.#enqueueTurnByIdInTx(gap.turnId, gap.observedAt);
             }
@@ -1748,6 +1903,48 @@ export class StarStorage {
     for (const hash of unique) {
       stmt.run(hash);
     }
+  }
+
+  #readResultBlobText(
+    blobHash: string | undefined,
+  ):
+    | { readonly kind: "absent" }
+    | { readonly kind: "ok"; readonly text: string }
+    | { readonly kind: "read_failed"; readonly detail: string } {
+    if (blobHash === undefined) {
+      return { kind: "absent" };
+    }
+    try {
+      const raw = this.#db
+        .prepare("SELECT content FROM transcript_blobs WHERE blob_hash = ?")
+        .get(blobHash);
+      if (raw === undefined) {
+        return { kind: "read_failed", detail: READ_FAILED_REPLY_DETAIL };
+      }
+      const row = asPlainRow(raw);
+      const content = row.content;
+      if (!(content instanceof Uint8Array)) {
+        return { kind: "read_failed", detail: READ_FAILED_REPLY_DETAIL };
+      }
+      return { kind: "ok", text: Buffer.from(content).toString("utf8") };
+    } catch (error) {
+      return {
+        kind: "read_failed",
+        detail: `${READ_FAILED_REPLY_DETAIL} (${formatDiskErrorReason(error)})`,
+      };
+    }
+  }
+
+  #getDeferredObservationGaps(
+    turnId: string,
+  ): readonly ObservationGap[] | undefined {
+    const gaps: ObservationGap[] = [];
+    for (const deferred of this.#pendingDeferredGaps) {
+      if (deferred.turnId === turnId && deferred.observationGap !== undefined) {
+        gaps.push(deferred.observationGap);
+      }
+    }
+    return gaps.length > 0 ? gaps : undefined;
   }
 
   #readBlobText(blobHash: string | undefined): string | undefined {
@@ -1833,12 +2030,55 @@ export class StarStorage {
       deferred?.input.targetDivergence ?? persistedDivergence;
     const effectiveError = deferred?.input.error ?? error;
     const effectiveEndedAt = deferred?.endedAt ?? endedAt;
+    const effectiveStatus =
+      deferred?.input.status ?? parseTurnStatus(reqStr(row, "status"));
+    const effectiveHasTranscriptGap =
+      reqBool(row, "has_transcript_gap") ||
+      this.#deferredGapTurnIds.has(turnId);
+    const storedReplyDeliveryRaw = optStr(row, "reply_delivery_status");
+    const parsedStoredReplyDelivery =
+      storedReplyDeliveryRaw !== undefined
+        ? replyDeliveryStatusSchema.parse(storedReplyDeliveryRaw)
+        : "pending";
+    const resultByteLength =
+      typeof row.result_byte_length === "number"
+        ? row.result_byte_length
+        : undefined;
+    const hasReplyBody =
+      resultByteLength !== undefined
+        ? resultByteLength > 0
+        : optStr(row, "result_blob_hash") !== undefined;
+    const effectiveReplyDeliveryStatus =
+      deferred !== undefined
+        ? deferred.replyDeliveryStatus
+        : isTerminalTurnStatus(effectiveStatus) &&
+            parsedStoredReplyDelivery === "pending"
+          ? deriveReplyDeliveryStatus({
+              status: effectiveStatus,
+              hasReplyBody,
+              hasTranscriptGap: effectiveHasTranscriptGap,
+              errorCode: effectiveError?.code,
+            })
+          : parsedStoredReplyDelivery;
+    const effectiveReplyDeliveryDetail =
+      deferred !== undefined
+        ? deferred.replyDeliveryDetail
+        : optStr(row, "reply_delivery_detail");
+    const effectiveObservationGaps = mergeObservationGaps(
+      parseObservationGapsJson(optStr(row, "observation_gaps_json")),
+      deferred?.observationGaps,
+      this.#getDeferredObservationGaps(turnId),
+    );
 
     return {
       turnId,
       sessionId: reqStr(row, "session_id"),
       turnSeq: reqNum(row, "turn_seq"),
-      status: deferred?.input.status ?? parseTurnStatus(reqStr(row, "status")),
+      status: effectiveStatus,
+      replyDeliveryStatus: effectiveReplyDeliveryStatus,
+      ...(effectiveReplyDeliveryDetail !== undefined
+        ? { replyDeliveryDetail: effectiveReplyDeliveryDetail }
+        : {}),
       requestedTarget: {
         harness: reqStr(row, "requested_harness"),
         model: reqStr(row, "requested_model"),
@@ -1852,9 +2092,10 @@ export class StarStorage {
         ? { targetDivergence: effectiveDivergence }
         : {}),
       ...(effectiveError !== undefined ? { error: effectiveError } : {}),
-      hasTranscriptGap:
-        reqBool(row, "has_transcript_gap") ||
-        this.#deferredGapTurnIds.has(turnId),
+      hasTranscriptGap: effectiveHasTranscriptGap,
+      ...(effectiveObservationGaps !== undefined
+        ? { observationGaps: effectiveObservationGaps }
+        : {}),
       startedAt: reqStr(row, "started_at"),
       ...(effectiveEndedAt !== undefined ? { endedAt: effectiveEndedAt } : {}),
     };
@@ -1864,15 +2105,33 @@ export class StarStorage {
     const row = asPlainRow(rawRow);
     const meta = this.#projectTurnMetadata(row);
     const promptText = this.#readBlobText(optStr(row, "prompt_blob_hash"));
-    const resultText = this.#readBlobText(optStr(row, "result_blob_hash"));
     const deferred = this.#pendingDeferredSettlements.get(meta.turnId);
+    const resultRead =
+      deferred === undefined
+        ? this.#readResultBlobText(optStr(row, "result_blob_hash"))
+        : ({ kind: "absent" } as const);
+
+    if (resultRead.kind === "read_failed") {
+      const readGap: ObservationGap = {
+        scope: "reply",
+        code: "reply_read_failed",
+        message: resultRead.detail,
+      };
+      const mergedGaps = mergeObservationGaps(meta.observationGaps, [readGap]);
+      return {
+        ...meta,
+        replyDeliveryStatus: "delivery_failed",
+        replyDeliveryDetail: resultRead.detail,
+        hasTranscriptGap: true,
+        ...(mergedGaps !== undefined ? { observationGaps: mergedGaps } : {}),
+        ...(promptText !== undefined ? { promptText } : {}),
+      };
+    }
 
     return {
       ...meta,
       ...(promptText !== undefined ? { promptText } : {}),
-      ...(deferred === undefined && resultText !== undefined
-        ? { resultText }
-        : {}),
+      ...(resultRead.kind === "ok" ? { resultText: resultRead.text } : {}),
     };
   }
 
@@ -2868,10 +3127,11 @@ export class StarStorage {
     this.#db
       .prepare(
         `INSERT INTO turns (
-          turn_id, session_id, turn_seq, status, requested_harness, requested_model,
+          turn_id, session_id, turn_seq, status, reply_delivery_status,
+          requested_harness, requested_model,
           requested_effort, effort_selection, prompt_blob_hash, has_transcript_gap,
           owner_daemon_instance_id, dispatch_state, started_at
-        ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, 0, ?, 'dispatching', ?)`,
+        ) VALUES (?, ?, ?, 'running', 'pending', ?, ?, ?, ?, ?, 0, ?, 'dispatching', ?)`,
       )
       .run(
         options.turnId,
@@ -3848,15 +4108,37 @@ export class StarStorage {
     readonly observedAt: string;
     readonly omittedBytes?: number;
     readonly summary: string;
+    readonly observationGap?: ObservationGap;
   }): string {
+    const gap: ObservationGap = options.observationGap ?? {
+      scope: "transcript",
+      code: "transcript_capacity_gap",
+      message: options.summary,
+      ...(options.omittedBytes !== undefined && options.omittedBytes > 0
+        ? { omittedBytes: options.omittedBytes }
+        : {}),
+    };
     try {
       return this.#inImmediateTransaction(() => {
         if (options.turnId !== undefined) {
+          const existingRaw = this.#db
+            .prepare("SELECT observation_gaps_json FROM turns WHERE turn_id = ?")
+            .get(options.turnId);
+          const prevGaps =
+            existingRaw !== undefined
+              ? parseObservationGapsJson(
+                  optStr(asPlainRow(existingRaw), "observation_gaps_json"),
+                )
+              : undefined;
+          const nextGaps = mergeObservationGaps(prevGaps, [gap]);
           this.#db
             .prepare(
-              "UPDATE turns SET has_transcript_gap = 1 WHERE turn_id = ?",
+              "UPDATE turns SET has_transcript_gap = 1, observation_gaps_json = ? WHERE turn_id = ?",
             )
-            .run(options.turnId);
+            .run(
+              nextGaps !== undefined ? JSON.stringify(nextGaps) : null,
+              options.turnId,
+            );
           this.#enqueueTurnByIdInTx(options.turnId, options.observedAt);
         }
         return this.#insertTranscriptEntryRowInTx({
@@ -3878,7 +4160,10 @@ export class StarStorage {
       if (!isDiskFullError(error)) {
         throw error;
       }
-      this.#pendingDeferredGaps.push(options);
+      this.#pendingDeferredGaps.push({
+        ...options,
+        observationGap: gap,
+      });
       if (options.turnId !== undefined) {
         this.#deferredGapTurnIds.add(options.turnId);
       }
@@ -4253,42 +4538,37 @@ export class StarStorage {
         }
 
         let resultBlobHash: string | undefined;
-        let capacityGapDetected = false;
         if (input.resultText !== undefined) {
-          if (
-            resultBytes > 0 &&
-            this.#checkAvailableDiskBytes(resultBytes).capacityBlocked
-          ) {
-            capacityGapDetected = true;
-            this.#insertTranscriptEntryRowInTx({
-              sessionId,
-              turnId: input.turnId,
-              observedAt: endedAt,
-              source: "star",
-              kind: "gap",
-              role: "gap",
-              byteLength: 0,
-              completeness: "missing_gap",
-              omittedBytes: resultBytes,
-              summary:
-                "Turn final result text omitted due to insufficient storage capacity.",
-            });
-          } else {
-            resultBlobHash = this.#insertBlobIfMissing(
-              Buffer.from(input.resultText, "utf8"),
-              "utf8",
-            );
-          }
+          // ADR-0022: prioritize persisting final reply body even below soft minFreeDiskBytes;
+          // only physical write failures (SQLITE_FULL / ENOSPC) fall through to delivery_failed.
+          resultBlobHash = this.#insertBlobIfMissing(
+            Buffer.from(input.resultText, "utf8"),
+            "utf8",
+          );
         }
 
         const effectiveHasGap =
-          initialHasGap ||
-          capacityGapDetected ||
-          reqBool(existing, "has_transcript_gap");
+          initialHasGap || reqBool(existing, "has_transcript_gap");
+        const existingGaps = mergeObservationGaps(
+          parseObservationGapsJson(optStr(existing, "observation_gaps_json")),
+          this.#getDeferredObservationGaps(input.turnId),
+        );
+        const delivery = buildReplyDeliveryOutcome({
+          status: input.status,
+          hasReplyBody:
+            input.resultText !== undefined && input.resultText.length > 0,
+          resultBytes,
+          hasTranscriptGap: effectiveHasGap,
+          errorCode: input.error?.code,
+          existingGaps,
+          incomingGaps: input.observationGaps,
+        });
         this.#db
           .prepare(
             `UPDATE turns SET
               status = ?,
+              reply_delivery_status = ?,
+              reply_delivery_detail = ?,
               observed_harness_version = COALESCE(?, observed_harness_version),
               observed_provider = COALESCE(?, observed_provider),
               observed_model = COALESCE(?, observed_model),
@@ -4298,6 +4578,7 @@ export class StarStorage {
               result_blob_hash = COALESCE(?, result_blob_hash),
               error_json = COALESCE(?, error_json),
               has_transcript_gap = CASE WHEN ? = 1 THEN 1 ELSE has_transcript_gap END,
+              observation_gaps_json = ?,
               dispatch_state = CASE WHEN dispatch_state IN ('dispatching', 'uncertain') AND ? IN ('completed', 'interrupted', 'failed') THEN 'confirmed' ELSE dispatch_state END,
               unknown_reason = NULL,
               unknown_detail = NULL,
@@ -4306,6 +4587,8 @@ export class StarStorage {
           )
           .run(
             input.status,
+            delivery.replyDeliveryStatus,
+            delivery.replyDeliveryDetail ?? null,
             input.observedTarget?.harnessVersion ?? null,
             input.observedTarget?.provider ?? null,
             input.observedTarget?.model ?? null,
@@ -4317,6 +4600,9 @@ export class StarStorage {
             resultBlobHash ?? null,
             input.error !== undefined ? JSON.stringify(input.error) : null,
             effectiveHasGap ? 1 : 0,
+            delivery.observationGaps !== undefined
+              ? JSON.stringify(delivery.observationGaps)
+              : null,
             input.status,
             endedAt,
             input.turnId,
@@ -4394,26 +4680,7 @@ export class StarStorage {
         throw error;
       }
 
-      if (resultBytes > 0) {
-        this.#pendingDeferredGaps.push({
-          sessionId: precheckSessionId,
-          turnId: input.turnId,
-          observedAt: endedAt,
-          omittedBytes: resultBytes,
-          summary: "Turn final result text omitted after disk write failure.",
-        });
-        this.#deferredGapTurnIds.add(input.turnId);
-      } else if (!this.#deferredGapTurnIds.has(input.turnId)) {
-        this.#pendingDeferredGaps.push({
-          sessionId: precheckSessionId,
-          turnId: input.turnId,
-          observedAt: endedAt,
-          summary:
-            "Turn settlement artifacts omitted after disk write failure.",
-        });
-        this.#deferredGapTurnIds.add(input.turnId);
-      }
-
+      const diskErrorReason = formatDiskErrorReason(error);
       try {
         return this.#inImmediateTransaction(() => {
           const existing = asPlainRow(
@@ -4433,18 +4700,96 @@ export class StarStorage {
             endedAt,
           );
 
+          let fallbackResultBlobHash: string | undefined;
+          let replyWriteFailed = false;
+          let replyFailureDetail: string | undefined;
+          if (input.resultText !== undefined) {
+            this.#db.exec("SAVEPOINT sp_settle_result");
+            try {
+              fallbackResultBlobHash = this.#insertBlobIfMissing(
+                Buffer.from(input.resultText, "utf8"),
+                "utf8",
+              );
+              this.#db.exec("RELEASE sp_settle_result");
+            } catch (resultErr) {
+              if (!isDiskFullError(resultErr) || !this.#db.isTransaction) {
+                throw resultErr;
+              }
+              this.#db.exec("ROLLBACK TO sp_settle_result");
+              this.#db.exec("RELEASE sp_settle_result");
+              replyWriteFailed = resultBytes > 0;
+              replyFailureDetail = `Harness returned a reply body, but it could not be saved due to a disk write failure (${formatDiskErrorReason(resultErr)}).`;
+            }
+          }
+
+          if (replyWriteFailed) {
+            this.#pendingDeferredGaps.push({
+              sessionId: precheckSessionId,
+              turnId: input.turnId,
+              observedAt: endedAt,
+              omittedBytes: resultBytes,
+              summary: "Turn final result text omitted after disk write failure.",
+              observationGap: {
+                scope: "reply",
+                code: "reply_write_failed",
+                message:
+                  replyFailureDetail ??
+                  "Turn final result text omitted after disk write failure.",
+                omittedBytes: resultBytes,
+              },
+            });
+            this.#deferredGapTurnIds.add(input.turnId);
+          } else if (!this.#deferredGapTurnIds.has(input.turnId)) {
+            this.#pendingDeferredGaps.push({
+              sessionId: precheckSessionId,
+              turnId: input.turnId,
+              observedAt: endedAt,
+              summary:
+                "Turn settlement artifacts omitted after disk write failure.",
+              observationGap: {
+                scope: "transcript",
+                code: "settlement_artifacts_omitted",
+                message: `Turn settlement artifacts omitted after disk write failure (${diskErrorReason}).`,
+              },
+            });
+            this.#deferredGapTurnIds.add(input.turnId);
+          }
+
+          const existingGaps = mergeObservationGaps(
+            parseObservationGapsJson(optStr(existing, "observation_gaps_json")),
+            this.#getDeferredObservationGaps(input.turnId),
+          );
+          const delivery = buildReplyDeliveryOutcome({
+            status: input.status,
+            hasReplyBody:
+              !replyWriteFailed &&
+              input.resultText !== undefined &&
+              input.resultText.length > 0,
+            replyStorageFailed: replyWriteFailed,
+            replyFailureDetail,
+            resultBytes,
+            hasTranscriptGap: true,
+            errorCode: input.error?.code,
+            existingGaps,
+            incomingGaps: input.observationGaps,
+          });
+
           this.#db
             .prepare(
               `UPDATE turns SET
                 status = ?,
+                reply_delivery_status = ?,
+                reply_delivery_detail = ?,
                 observed_harness_version = COALESCE(?, observed_harness_version),
                 observed_provider = COALESCE(?, observed_provider),
                 observed_model = COALESCE(?, observed_model),
                 observed_effort = COALESCE(?, observed_effort),
                 observed_native_session_id = COALESCE(?, observed_native_session_id),
                 target_divergence_json = COALESCE(?, target_divergence_json),
+                result_blob_hash = COALESCE(?, result_blob_hash),
                 error_json = COALESCE(?, error_json),
                 has_transcript_gap = 1,
+                observation_gaps_json = ?,
                 dispatch_state = CASE WHEN dispatch_state IN ('dispatching', 'uncertain') AND ? IN ('completed', 'interrupted', 'failed') THEN 'confirmed' ELSE dispatch_state END,
                 unknown_reason = NULL,
                 unknown_detail = NULL,
@@ -4453,6 +4798,8 @@ export class StarStorage {
             )
             .run(
               input.status,
+              delivery.replyDeliveryStatus,
+              delivery.replyDeliveryDetail ?? null,
               input.observedTarget?.harnessVersion ?? null,
               input.observedTarget?.provider ?? null,
               input.observedTarget?.model ?? null,
@@ -4461,7 +4808,11 @@ export class StarStorage {
               input.targetDivergence !== undefined
                 ? JSON.stringify(input.targetDivergence)
                 : null,
+              fallbackResultBlobHash ?? null,
               input.error !== undefined ? JSON.stringify(input.error) : null,
+              delivery.observationGaps !== undefined
+                ? JSON.stringify(delivery.observationGaps)
+                : null,
               input.status,
               endedAt,
               input.turnId,
@@ -4552,11 +4903,61 @@ export class StarStorage {
         if (!isDiskFullError(fallbackError)) {
           throw fallbackError;
         }
+        const fallbackDetail =
+          resultBytes > 0
+            ? `Harness returned a reply body, but it could not be saved due to a disk write failure (${formatDiskErrorReason(fallbackError)}).`
+            : undefined;
+        const deferredGap: ObservationGap =
+          resultBytes > 0
+            ? {
+                scope: "reply",
+                code: "reply_write_failed",
+                message:
+                  fallbackDetail ??
+                  "Turn final result text omitted after disk write failure.",
+                omittedBytes: resultBytes,
+              }
+            : {
+                scope: "transcript",
+                code: "settlement_artifacts_omitted",
+                message: `Turn settlement artifacts omitted after disk write failure (${formatDiskErrorReason(fallbackError)}).`,
+              };
+        this.#pendingDeferredGaps.push({
+          sessionId: precheckSessionId,
+          turnId: input.turnId,
+          observedAt: endedAt,
+          ...(resultBytes > 0 ? { omittedBytes: resultBytes } : {}),
+          summary: deferredGap.message,
+          observationGap: deferredGap,
+        });
+        this.#deferredGapTurnIds.add(input.turnId);
+        const delivery = buildReplyDeliveryOutcome({
+          status: input.status,
+          hasReplyBody: false,
+          replyStorageFailed: resultBytes > 0,
+          replyFailureDetail: fallbackDetail,
+          resultBytes,
+          hasTranscriptGap: true,
+          errorCode: input.error?.code,
+          existingGaps: mergeObservationGaps(
+            parseObservationGapsJson(
+              optStr(existingPrecheck, "observation_gaps_json"),
+            ),
+            this.#getDeferredObservationGaps(input.turnId),
+          ),
+          incomingGaps: input.observationGaps,
+        });
         this.#pendingDeferredSettlements.set(input.turnId, {
           input: { ...input, hasTranscriptGap: true },
           endedAt,
+          replyDeliveryStatus: delivery.replyDeliveryStatus,
+          ...(delivery.replyDeliveryDetail !== undefined
+            ? { replyDeliveryDetail: delivery.replyDeliveryDetail }
+            : {}),
+          ...(delivery.observationGaps !== undefined
+            ? { observationGaps: delivery.observationGaps }
+            : {}),
         });
-        this.#deferredGapTurnIds.add(input.turnId);
         this.#deferredOutboxTurnIds.add(input.turnId);
 
         const turnRow = asPlainRow(
@@ -4700,18 +5101,37 @@ export class StarStorage {
             ? `Harness worker exited without reporting a terminal result (${assessment.detail}).`
             : "Daemon restarted after harness worker process exited without reporting terminal result.",
       };
+      const lostGaps = mergeObservationGaps(
+        parseObservationGapsJson(optStr(row, "observation_gaps_json")),
+        [
+          {
+            scope: "transcript",
+            code: "worker_exited_without_result",
+            message: lostError.message,
+          },
+        ],
+      );
       this.#db
         .prepare(
           `UPDATE turns SET
             status = 'lost',
+            reply_delivery_status = 'unknown',
+            reply_delivery_detail = ?,
             has_transcript_gap = 1,
+            observation_gaps_json = ?,
             ended_at = COALESCE(ended_at, ?),
             error_json = COALESCE(error_json, ?),
             unknown_reason = NULL,
             unknown_detail = NULL
            WHERE turn_id = ?`,
         )
-        .run(observedAt, JSON.stringify(lostError), turnId);
+        .run(
+          LOST_REPLY_DETAIL,
+          lostGaps !== undefined ? JSON.stringify(lostGaps) : null,
+          observedAt,
+          JSON.stringify(lostError),
+          turnId,
+        );
 
       const recoverableAfterLostRow = asPlainRow(
         this.#db
@@ -5309,7 +5729,7 @@ export class StarStorage {
       if (input.settleUnknownTurn === true) {
         const unknownTurns = this.#db
           .prepare(
-            "SELECT turn_id, turn_seq FROM turns WHERE session_id = ? AND status = 'unknown'",
+            "SELECT turn_id, turn_seq, observation_gaps_json FROM turns WHERE session_id = ? AND status = 'unknown'",
           )
           .all(input.sessionId)
           .map(asPlainRow);
@@ -5320,17 +5740,37 @@ export class StarStorage {
         for (const unk of unknownTurns) {
           const unkTurnId = reqStr(unk, "turn_id");
           const unkTurnSeq = reqNum(unk, "turn_seq");
+          const lostGaps = mergeObservationGaps(
+            parseObservationGapsJson(optStr(unk, "observation_gaps_json")),
+            [
+              {
+                scope: "transcript",
+                code: "forced_close_unknown_turn",
+                message: abortedError.message,
+              },
+            ],
+          );
           this.#db
             .prepare(
               `UPDATE turns SET
                 status = 'lost',
+                reply_delivery_status = 'unknown',
+                reply_delivery_detail = ?,
+                has_transcript_gap = 1,
+                observation_gaps_json = ?,
                 unknown_reason = NULL,
                 unknown_detail = NULL,
                 ended_at = COALESCE(ended_at, ?),
                 error_json = COALESCE(error_json, ?)
                WHERE turn_id = ?`,
             )
-            .run(observedAt, JSON.stringify(abortedError), unkTurnId);
+            .run(
+              LOST_REPLY_DETAIL,
+              lostGaps !== undefined ? JSON.stringify(lostGaps) : null,
+              observedAt,
+              JSON.stringify(abortedError),
+              unkTurnId,
+            );
           settledUnknownTurnIds.push(unkTurnId);
           this.#enqueueTurnByIdInTx(unkTurnId, observedAt);
           turnMilestones.push(
@@ -6183,6 +6623,8 @@ export class StarStorage {
           t.session_id,
           t.turn_seq,
           t.status,
+          t.reply_delivery_status,
+          t.reply_delivery_detail,
           t.requested_harness,
           t.requested_model,
           t.requested_effort,
@@ -6193,12 +6635,15 @@ export class StarStorage {
           t.observed_effort,
           t.observed_native_session_id,
           t.target_divergence_json,
+          t.result_blob_hash,
           t.error_json,
           t.has_transcript_gap,
+          t.observation_gaps_json,
           t.started_at,
           t.ended_at,
           COALESCE(pb.byte_length, 0) AS prompt_byte_length,
-          COALESCE(rb.byte_length, 0) AS result_byte_length
+          COALESCE(rb.byte_length, 0) AS result_byte_length,
+          rb.blob_hash AS result_blob_present
          FROM turns t
          LEFT JOIN transcript_blobs pb ON pb.blob_hash = t.prompt_blob_hash
          LEFT JOIN transcript_blobs rb ON rb.blob_hash = t.result_blob_hash
@@ -6214,6 +6659,31 @@ export class StarStorage {
     const items: TurnSummary[] = pageRows.map((row) => {
       const meta = this.#projectTurnMetadata(row);
       const deferred = this.#pendingDeferredSettlements.get(meta.turnId);
+      const resultBlobHash = optStr(row, "result_blob_hash");
+      const resultBlobPresent = optStr(row, "result_blob_present");
+      if (
+        deferred === undefined &&
+        resultBlobHash !== undefined &&
+        resultBlobPresent === undefined
+      ) {
+        const readGap: ObservationGap = {
+          scope: "reply",
+          code: "reply_read_failed",
+          message: READ_FAILED_REPLY_DETAIL,
+        };
+        const mergedGaps = mergeObservationGaps(meta.observationGaps, [
+          readGap,
+        ]);
+        return {
+          ...meta,
+          replyDeliveryStatus: "delivery_failed",
+          replyDeliveryDetail: READ_FAILED_REPLY_DETAIL,
+          hasTranscriptGap: true,
+          ...(mergedGaps !== undefined ? { observationGaps: mergedGaps } : {}),
+          hasPromptText: reqNum(row, "prompt_byte_length") > 0,
+          hasResultText: false,
+        };
+      }
       return {
         ...meta,
         hasPromptText: reqNum(row, "prompt_byte_length") > 0,

@@ -47,6 +47,7 @@ import type {
   ModelsResponse,
   NodeSetupAction,
   NodeSetupResult,
+  ObservationGap,
   ObservedTarget,
   QuotaRefreshOutcome,
   QuotaResponse,
@@ -54,6 +55,7 @@ import type {
   QuotaWindow,
   QuotaWindowScope,
   ReclaimedWorktreeEntry,
+  ReplyDeliveryStatus,
   RetainedWorktreeEntry,
   SessionArchiveSyncStatus,
   SessionListResponse,
@@ -141,6 +143,7 @@ export type {
   ModelsResponse,
   NodeSetupAction,
   NodeSetupResult,
+  ObservationGap,
   ObservedTarget,
   QuotaRefreshOutcome,
   QuotaResponse,
@@ -148,6 +151,7 @@ export type {
   QuotaWindow,
   QuotaWindowScope,
   ReclaimedWorktreeEntry,
+  ReplyDeliveryStatus,
   RetainedWorktreeEntry,
   SessionArchiveSyncStatus,
   SessionListResponse,
@@ -435,6 +439,7 @@ export type SendTurnAndWaitResult = {
   readonly turn: Turn;
   readonly reused: boolean;
   readonly wait: WaitResponse;
+  readonly archiveSync?: SessionArchiveSyncStatus;
 };
 
 /** Input for atomically creating a session and dispatching its first turn. */
@@ -455,6 +460,7 @@ export type InvokeResult = {
   readonly session: AgentSession;
   readonly turn: Turn;
   readonly reused: boolean;
+  readonly archiveSync?: SessionArchiveSyncStatus;
 };
 
 /** Input for creating a session, dispatching its first turn, and waiting for settlement. */
@@ -475,6 +481,7 @@ export type InvokeAndWaitResult = {
   readonly turn: Turn;
   readonly reused: boolean;
   readonly wait: WaitResponse;
+  readonly archiveSync?: SessionArchiveSyncStatus;
 };
 
 /** Target scope for `StarClient.subscribeMilestones`. */

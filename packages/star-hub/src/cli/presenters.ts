@@ -150,7 +150,15 @@ function formatTurnTargetAndErrorLines(
 }
 
 function formatTurnDetailLines(turn: Turn): string[] {
-  const lines = formatTurnTargetAndErrorLines(turn, "");
+  const lines = [
+    `ReplyDelivery: ${turn.replyDeliveryStatus}${turn.replyDeliveryDetail !== undefined ? ` - ${toSingleSafeLine(turn.replyDeliveryDetail, turn.replyDeliveryDetail)}` : ""}`,
+    ...formatTurnTargetAndErrorLines(turn, ""),
+  ];
+  if (turn.observationGaps !== undefined && turn.observationGaps.length > 0) {
+    lines.push(
+      `ObservationGaps: ${turn.observationGaps.map((g) => `${g.scope}:${g.code}(${toSingleSafeLine(g.message, g.code)})`).join("; ")}`,
+    );
+  }
   if (turn.promptText !== undefined) {
     for (const line of toSafeTextLines(turn.promptText, "(empty prompt)")) {
       lines.push(`Prompt: ${line}`);
@@ -167,6 +175,7 @@ function formatTurnDetailLines(turn: Turn): string[] {
 function formatLatestTurnSummaryLines(turn: TurnSummary): string[] {
   return [
     `LatestTurn: #${String(turn.turnSeq)} ${turn.turnId} status=${turn.status} gap=${String(turn.hasTranscriptGap)} prompt=${turn.hasPromptText ? "yes" : "no"} result=${turn.hasResultText ? "yes" : "no"} startedAt=${turn.startedAt} endedAt=${turn.endedAt ?? "-"}`,
+    `  ReplyDelivery: ${turn.replyDeliveryStatus}${turn.replyDeliveryDetail !== undefined ? ` - ${toSingleSafeLine(turn.replyDeliveryDetail, turn.replyDeliveryDetail)}` : ""}`,
     ...formatTurnTargetAndErrorLines(turn, "  "),
   ];
 }
@@ -546,6 +555,7 @@ export function presentTurnsText(payload: TurnsPageResponse) {
       const parts: string[] = [
         `#${String(t.turnSeq)} ${t.turnId}`,
         `status=${t.status}`,
+        `ReplyDelivery: ${t.replyDeliveryStatus}`,
         `startedAt=${t.startedAt}`,
         `endedAt=${t.endedAt ?? "-"}`,
         `gap=${String(t.hasTranscriptGap)}`,

@@ -185,11 +185,107 @@ export const targetDivergenceSchema = z.object({
 });
 export type TargetDivergence = z.output<typeof targetDivergenceSchema>;
 
+export const replyDeliveryStatusSchema = z.enum([
+  "pending",
+  "delivered",
+  "no_reply_body",
+  "delivery_failed",
+  "unknown",
+]);
+export type ReplyDeliveryStatus = z.output<typeof replyDeliveryStatusSchema>;
+
+export const observationGapSchema = z.object({
+  scope: z.enum(["transcript", "reply", "history", "usage"]),
+  code: z.string().min(1),
+  message: z.string().min(1),
+  omittedBytes: z.number().int().nonnegative().optional(),
+});
+export type ObservationGap = z.output<typeof observationGapSchema>;
+
+/**
+ * Classifies turn reply delivery independently from execution status and
+ * transcript completeness per ADR-0022.
+ */
+export function deriveReplyDeliveryStatus(input: {
+  readonly status: TurnStatus;
+  readonly hasReplyBody: boolean;
+  readonly replyStorageFailed?: boolean | undefined;
+  readonly hasTranscriptGap: boolean;
+  readonly errorCode?: TurnErrorCode | undefined;
+}): ReplyDeliveryStatus {
+  if (!isTerminalTurnStatus(input.status)) {
+    return "pending";
+  }
+  if (input.replyStorageFailed === true) {
+    return "delivery_failed";
+  }
+  if (input.hasReplyBody) {
+    return "delivered";
+  }
+  if (input.status === "lost" || input.hasTranscriptGap) {
+    return "unknown";
+  }
+  if (
+    input.status === "failed" &&
+    (input.errorCode === undefined ||
+      input.errorCode === "process_crashed" ||
+      input.errorCode === "unknown")
+  ) {
+    return "unknown";
+  }
+  return "no_reply_body";
+}
+
+/**
+ * Deduplicates observation gaps idempotently by `(scope, code, message, omittedBytes)`
+ * while preserving insertion order. Returns `undefined` when empty.
+ */
+export function mergeObservationGaps(
+  ...lists: readonly (readonly ObservationGap[] | undefined)[]
+): ObservationGap[] | undefined {
+  const seen = new Set<string>();
+  const out: ObservationGap[] = [];
+  for (const list of lists) {
+    if (list === undefined) {
+      continue;
+    }
+    for (const gap of list) {
+      const key = JSON.stringify([
+        gap.scope,
+        gap.code,
+        gap.message,
+        gap.omittedBytes ?? null,
+      ]);
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      out.push(
+        gap.omittedBytes !== undefined
+          ? {
+              scope: gap.scope,
+              code: gap.code,
+              message: gap.message,
+              omittedBytes: gap.omittedBytes,
+            }
+          : {
+              scope: gap.scope,
+              code: gap.code,
+              message: gap.message,
+            },
+      );
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 export const turnSchema = z.object({
   turnId: turnIdSchema,
   sessionId: sessionIdSchema,
   turnSeq: z.number().int().positive(),
   status: turnStatusSchema,
+  replyDeliveryStatus: replyDeliveryStatusSchema,
+  replyDeliveryDetail: z.string().min(1).optional(),
   requestedTarget: executionTargetSchema,
   effortSelection: effortSelectionSchema,
   observedTarget: observedTargetSchema.optional(),
@@ -198,6 +294,7 @@ export const turnSchema = z.object({
   resultText: z.string().optional(),
   error: turnErrorSchema.optional(),
   hasTranscriptGap: z.boolean(),
+  observationGaps: z.array(observationGapSchema).optional(),
   startedAt: isoTimestampSchema,
   endedAt: isoTimestampSchema.optional(),
 });
@@ -219,6 +316,10 @@ export function toTurnSummary(turn: Turn): TurnSummary {
     sessionId: turn.sessionId,
     turnSeq: turn.turnSeq,
     status: turn.status,
+    replyDeliveryStatus: turn.replyDeliveryStatus,
+    ...(turn.replyDeliveryDetail !== undefined
+      ? { replyDeliveryDetail: turn.replyDeliveryDetail }
+      : {}),
     requestedTarget: turn.requestedTarget,
     effortSelection: turn.effortSelection,
     ...(turn.observedTarget !== undefined
@@ -229,6 +330,9 @@ export function toTurnSummary(turn: Turn): TurnSummary {
       : {}),
     ...(turn.error !== undefined ? { error: turn.error } : {}),
     hasTranscriptGap: turn.hasTranscriptGap,
+    ...(turn.observationGaps !== undefined
+      ? { observationGaps: turn.observationGaps }
+      : {}),
     startedAt: turn.startedAt,
     ...(turn.endedAt !== undefined ? { endedAt: turn.endedAt } : {}),
     hasPromptText: turn.promptText !== undefined && turn.promptText.length > 0,

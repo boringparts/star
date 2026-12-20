@@ -878,7 +878,7 @@ export function presentLocalExportText(payload: ExportSessionResult) {
 /** Formats a paginated turn summary list without prompt/result bodies. */
 export function presentLocalTurnsText(payload: TurnsPageResponse) {
   const lines: [string, ...string[]] = [
-    `Turns: session=${payload.sessionId} count=${String(payload.items.length)}`,
+    `Turns: session=${payload.sessionId} count=${String(payload.items.length)}${payload.archiveSync !== undefined ? ` archiveSync=${payload.archiveSync.state}(pending=${String(payload.archiveSync.pendingCount)})` : ""}`,
   ];
   if (payload.items.length === 0) {
     lines.push("  No turns recorded for this session.");
@@ -910,6 +910,14 @@ export function presentLocalTurnsText(payload: TurnsPageResponse) {
         );
       }
       lines.push(parts.join("  "));
+      lines.push(
+        `  ReplyDelivery: ${t.replyDeliveryStatus}${t.replyDeliveryDetail !== undefined ? ` - ${toSingleSafeLine(t.replyDeliveryDetail, t.replyDeliveryDetail)}` : ""}`,
+      );
+      if (t.observationGaps !== undefined && t.observationGaps.length > 0) {
+        lines.push(
+          `  ObservationGaps: ${t.observationGaps.map((g) => `${g.scope}:${g.code}(${toSingleSafeLine(g.message, g.code)}${g.omittedBytes !== undefined ? `, omittedBytes=${String(g.omittedBytes)}` : ""})`).join("; ")}`,
+        );
+      }
     }
   }
   if (payload.nextCursor !== undefined) {

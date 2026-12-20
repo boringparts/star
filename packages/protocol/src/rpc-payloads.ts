@@ -165,11 +165,30 @@ export const invokeRequestSchema = z.strictObject({
 });
 export type InvokeRequest = z.output<typeof invokeRequestSchema>;
 
+export const sessionArchiveSyncStatusSchema = z.object({
+  scope: z.literal("session").default("session"),
+  archiveMode: archiveModeSchema,
+  archiveHubUrl: z.string().min(1).optional(),
+  state: z.enum(["local_only", "pending", "confirmed"]),
+  authState: hubOutboxAuthStateSchema.optional(),
+  pendingCount: z.number().int().nonnegative(),
+  pendingBytes: z.number().int().nonnegative(),
+  lastFactAckAt: isoTimestampSchema.optional(),
+  lastHeartbeatAt: isoTimestampSchema.optional(),
+  lastSyncAt: isoTimestampSchema.optional(),
+  lastNodeContactAt: isoTimestampSchema.optional(),
+  lastSyncError: z.string().min(1).optional(),
+});
+export type SessionArchiveSyncStatus = z.output<
+  typeof sessionArchiveSyncStatusSchema
+>;
+
 export const invokeResponseSchema = z.object({
   session: agentSessionSchema,
   turn: turnSchema,
   idempotentReplay: z.boolean(),
   reused: z.boolean().optional(),
+  archiveSync: sessionArchiveSyncStatusSchema.optional(),
 });
 export type InvokeResponse = z.output<typeof invokeResponseSchema>;
 
@@ -234,6 +253,7 @@ export const turnsPageResponseSchema = z.object({
   sessionId: sessionIdSchema,
   items: z.array(turnSummarySchema),
   nextCursor: z.string().min(1).optional(),
+  archiveSync: sessionArchiveSyncStatusSchema.optional(),
 });
 export type TurnsPageResponse = z.output<typeof turnsPageResponseSchema>;
 
@@ -286,6 +306,9 @@ export const waitResponseSchema = z.object({
   pendingTurnIds: z.array(turnIdSchema),
   blockedByUnknown: z.boolean(),
   timedOut: z.boolean(),
+  archiveSyncBySessionId: z
+    .record(sessionIdSchema, sessionArchiveSyncStatusSchema)
+    .optional(),
 });
 export type WaitResponse = z.output<typeof waitResponseSchema>;
 
@@ -396,24 +419,6 @@ export const gcResponseSchema = z.object({
   reclaimedWorktrees: z.array(reclaimedWorktreeEntrySchema),
 });
 export type GcResponse = z.output<typeof gcResponseSchema>;
-
-export const sessionArchiveSyncStatusSchema = z.object({
-  scope: z.literal("session").default("session"),
-  archiveMode: archiveModeSchema,
-  archiveHubUrl: z.string().min(1).optional(),
-  state: z.enum(["local_only", "pending", "confirmed"]),
-  authState: hubOutboxAuthStateSchema.optional(),
-  pendingCount: z.number().int().nonnegative(),
-  pendingBytes: z.number().int().nonnegative(),
-  lastFactAckAt: isoTimestampSchema.optional(),
-  lastHeartbeatAt: isoTimestampSchema.optional(),
-  lastSyncAt: isoTimestampSchema.optional(),
-  lastNodeContactAt: isoTimestampSchema.optional(),
-  lastSyncError: z.string().min(1).optional(),
-});
-export type SessionArchiveSyncStatus = z.output<
-  typeof sessionArchiveSyncStatusSchema
->;
 
 export const sessionStatusResponseSchema = z.object({
   kind: z.literal("session"),

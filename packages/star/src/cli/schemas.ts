@@ -27,9 +27,11 @@ import {
   modelsResponseSchema,
   nodeIdSchema,
   nodeSetupResultSchema,
+  observationGapSchema,
   observedTargetSchema,
   quotaResponseSchema,
   reclaimedWorktreeEntrySchema,
+  replyDeliveryStatusSchema,
   requestIdSchema,
   retainedWorktreeEntrySchema,
   sessionArchiveSyncStatusSchema,
@@ -120,6 +122,10 @@ export const invokeAcceptedOutputSchema = z.object({
   sessionId: sessionIdSchema,
   turnId: turnIdSchema,
   status: turnStatusSchema,
+  replyDeliveryStatus: replyDeliveryStatusSchema,
+  replyDeliveryDetail: z.string().min(1).optional(),
+  hasTranscriptGap: z.boolean(),
+  observationGaps: z.array(observationGapSchema).optional(),
   executionTarget: executionTargetSchema,
   effortSelection: effortSelectionSchema,
   workspace: workspaceSchema,
@@ -127,6 +133,7 @@ export const invokeAcceptedOutputSchema = z.object({
   targetDivergence: targetDivergenceSchema.optional(),
   archiveMode: archiveModeSchema,
   archiveHubUrl: z.string().min(1).optional(),
+  archiveSync: sessionArchiveSyncStatusSchema.optional(),
   idempotentReplay: z.boolean(),
   reused: z.boolean(),
 });
@@ -135,6 +142,10 @@ export const invokeCompletedOutputSchema = z.object({
   sessionId: sessionIdSchema,
   turnId: turnIdSchema,
   status: z.literal("completed"),
+  replyDeliveryStatus: replyDeliveryStatusSchema,
+  replyDeliveryDetail: z.string().min(1).optional(),
+  hasTranscriptGap: z.boolean(),
+  observationGaps: z.array(observationGapSchema).optional(),
   executionTarget: executionTargetSchema,
   effortSelection: effortSelectionSchema,
   workspace: workspaceSchema,
@@ -143,6 +154,7 @@ export const invokeCompletedOutputSchema = z.object({
   resultText: z.string().optional(),
   archiveMode: archiveModeSchema,
   archiveHubUrl: z.string().min(1).optional(),
+  archiveSync: sessionArchiveSyncStatusSchema.optional(),
   idempotentReplay: z.boolean(),
   reused: z.boolean(),
 });
@@ -181,6 +193,9 @@ export const waitOutputSchema = z.object({
   pendingTurnIds: z.array(turnIdSchema),
   blockedByUnknown: z.boolean(),
   timedOut: z.boolean(),
+  archiveSyncBySessionId: z
+    .record(sessionIdSchema, sessionArchiveSyncStatusSchema)
+    .optional(),
 });
 
 export const statusInputSchema = z.object({
@@ -321,6 +336,11 @@ export const cliFailurePayloadSchema = z.object({
   sessionId: sessionIdSchema.optional(),
   turnId: turnIdSchema.optional(),
   status: turnStatusSchema.optional(),
+  replyDeliveryStatus: replyDeliveryStatusSchema.optional(),
+  replyDeliveryDetail: z.string().min(1).optional(),
+  hasTranscriptGap: z.boolean().optional(),
+  observationGaps: z.array(observationGapSchema).optional(),
+  archiveSync: sessionArchiveSyncStatusSchema.optional(),
   observedTarget: observedTargetSchema.optional(),
   targetDivergence: targetDivergenceSchema.optional(),
   error: turnErrorSchema.optional(),

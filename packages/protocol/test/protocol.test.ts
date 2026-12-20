@@ -82,12 +82,15 @@ import {
   milestonesQuerySchema,
   nodeIdParamSchema,
   nodeIdSchema,
+  deriveReplyDeliveryStatus,
   nodeSetupResultSchema,
+  observationGapSchema,
   paginationQuerySchema,
   planTranscriptFinalFold,
   quotaSnapshotSchema,
   rawCatalogSchema,
   reclaimedWorktreeEntrySchema,
+  replyDeliveryStatusSchema,
   sendTurnRequestSchema,
   sendTurnResponseSchema,
   sessionIdSchema,
@@ -298,6 +301,7 @@ void describe("@star/protocol domain contracts", () => {
       sessionId: "ses_1",
       turnSeq: 1,
       status: "lost",
+      replyDeliveryStatus: "unknown",
       requestedTarget: { harness: "codex", model: "gpt-5-codex" },
       effortSelection: "harness_default",
       hasTranscriptGap: true,
@@ -698,6 +702,7 @@ void describe("@star/protocol domain contracts", () => {
         sessionId: "ses_c1",
         turnSeq: 1,
         status: "running",
+        replyDeliveryStatus: "pending",
         requestedTarget: { harness: "codex", model: "gpt-5-codex" },
         effortSelection: "harness_default",
         hasTranscriptGap: false,
@@ -1005,6 +1010,7 @@ void describe("@star/protocol domain contracts", () => {
       sessionId: "ses_hub_1",
       turnSeq: 1,
       status: "completed" as const,
+      replyDeliveryStatus: "no_reply_body" as const,
       requestedTarget: session.executionTarget,
       effortSelection: "explicit" as const,
       observedTarget: session.observedTarget,
@@ -1479,6 +1485,7 @@ void describe("@star/protocol domain contracts", () => {
       sessionId: "ses_1",
       turnSeq: 1,
       status: "completed",
+      replyDeliveryStatus: "no_reply_body",
       requestedTarget: {
         harness: "codex",
         model: "model-a",
@@ -2145,6 +2152,7 @@ void describe("@star/protocol domain contracts", () => {
       sessionId: "ses_local_1",
       turnSeq: 1,
       status: "failed" as const,
+      replyDeliveryStatus: "no_reply_body" as const,
       requestedTarget: { harness: "codex", model: "gpt-5", effort: "high" },
       effortSelection: "explicit" as const,
       observedTarget: { model: "gpt-5-codex", effort: "low" },
@@ -3196,6 +3204,7 @@ void describe("@star/protocol domain contracts", () => {
       sessionId: "ses_summary_1",
       turnSeq: 30,
       status: "failed",
+      replyDeliveryStatus: "delivered",
       requestedTarget: {
         harness: "codex",
         model: "gpt-5-codex",
@@ -3246,6 +3255,7 @@ void describe("@star/protocol domain contracts", () => {
       sessionId: "ses_summary_1",
       turnSeq: 31,
       status: "interrupted",
+      replyDeliveryStatus: "no_reply_body",
       requestedTarget: { harness: "codex", model: "gpt-5-codex" },
       effortSelection: "harness_default",
       promptText: "",
@@ -3284,5 +3294,157 @@ void describe("@star/protocol domain contracts", () => {
     });
     assert.equal(nonEmptyPage.items.length, 2);
     assert.equal(nonEmptyPage.nextCursor, "cur_next");
+  });
+
+  void it("validates replyDeliveryStatusSchema, observationGapSchema, deriveReplyDeliveryStatus, and requires replyDeliveryStatus on Turn and TurnSummary", () => {
+    for (const status of [
+      "pending",
+      "delivered",
+      "no_reply_body",
+      "delivery_failed",
+      "unknown",
+    ] as const) {
+      assert.equal(replyDeliveryStatusSchema.parse(status), status);
+    }
+    assert.equal(replyDeliveryStatusSchema.safeParse("missing").success, false);
+
+    const gap = observationGapSchema.parse({
+      scope: "reply",
+      code: "reply_write_failed",
+      message: "Disk full while saving final reply.",
+      omittedBytes: 512,
+    });
+    assert.equal(gap.scope, "reply");
+    assert.equal(
+      observationGapSchema.safeParse({
+        scope: "invalid_scope",
+        code: "x",
+        message: "y",
+      }).success,
+      false,
+    );
+    assert.equal(
+      observationGapSchema.safeParse({
+        scope: "transcript",
+        code: "x",
+        message: "y",
+        omittedBytes: -1,
+      }).success,
+      false,
+    );
+
+    assert.equal(
+      deriveReplyDeliveryStatus({
+        status: "running",
+        hasReplyBody: false,
+        hasTranscriptGap: false,
+      }),
+      "pending",
+    );
+    assert.equal(
+      deriveReplyDeliveryStatus({
+        status: "unknown",
+        hasReplyBody: false,
+        hasTranscriptGap: true,
+      }),
+      "pending",
+    );
+    assert.equal(
+      deriveReplyDeliveryStatus({
+        status: "completed",
+        hasReplyBody: true,
+        hasTranscriptGap: true,
+      }),
+      "delivered",
+    );
+    assert.equal(
+      deriveReplyDeliveryStatus({
+        status: "completed",
+        hasReplyBody: false,
+        hasTranscriptGap: false,
+      }),
+      "no_reply_body",
+    );
+    assert.equal(
+      deriveReplyDeliveryStatus({
+        status: "failed",
+        hasReplyBody: false,
+        hasTranscriptGap: false,
+        errorCode: "spawn_failed",
+      }),
+      "no_reply_body",
+    );
+    assert.equal(
+      deriveReplyDeliveryStatus({
+        status: "failed",
+        hasReplyBody: false,
+        hasTranscriptGap: false,
+        errorCode: "process_crashed",
+      }),
+      "unknown",
+    );
+    assert.equal(
+      deriveReplyDeliveryStatus({
+        status: "completed",
+        hasReplyBody: false,
+        hasTranscriptGap: true,
+      }),
+      "unknown",
+    );
+    assert.equal(
+      deriveReplyDeliveryStatus({
+        status: "lost",
+        hasReplyBody: false,
+        hasTranscriptGap: true,
+      }),
+      "unknown",
+    );
+    assert.equal(
+      deriveReplyDeliveryStatus({
+        status: "completed",
+        hasReplyBody: false,
+        replyStorageFailed: true,
+        hasTranscriptGap: true,
+      }),
+      "delivery_failed",
+    );
+
+    // Missing replyDeliveryStatus must be rejected by turnSchema and turnSummarySchema.
+    assert.equal(
+      turnSchema.safeParse({
+        turnId: "trn_missing_delivery",
+        sessionId: "ses_1",
+        turnSeq: 1,
+        status: "completed",
+        requestedTarget: { harness: "mcode", model: "acme/shared-model" },
+        effortSelection: "harness_default",
+        hasTranscriptGap: false,
+        startedAt: "2026-12-20T00:00:00.000Z",
+        endedAt: "2026-12-20T00:00:01.000Z",
+      }).success,
+      false,
+    );
+
+    const failedDeliveryTurn = turnSchema.parse({
+      turnId: "trn_delivery_failed",
+      sessionId: "ses_1",
+      turnSeq: 2,
+      status: "completed",
+      replyDeliveryStatus: "delivery_failed",
+      replyDeliveryDetail: "SQLITE_FULL while persisting final reply.",
+      observationGaps: [gap],
+      requestedTarget: { harness: "mcode", model: "acme/shared-model" },
+      effortSelection: "harness_default",
+      hasTranscriptGap: true,
+      startedAt: "2026-12-20T00:00:00.000Z",
+      endedAt: "2026-12-20T00:00:01.000Z",
+    });
+    const summary = turnSummarySchema.parse(toTurnSummary(failedDeliveryTurn));
+    assert.equal(summary.replyDeliveryStatus, "delivery_failed");
+    assert.equal(
+      summary.replyDeliveryDetail,
+      "SQLITE_FULL while persisting final reply.",
+    );
+    assert.deepStrictEqual(summary.observationGaps, [gap]);
   });
 });
