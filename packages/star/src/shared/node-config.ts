@@ -27,6 +27,7 @@ import {
   type DoctorConfigReport,
   type DoctorEffectiveConfigSummary,
   type DoctorPersistedConfigSummary,
+  type HubWorkSummary,
 } from "@star/protocol";
 import { z } from "zod";
 
@@ -84,73 +85,44 @@ export interface EffectiveArchiveSnapshot {
   readonly configDigest?: string;
   readonly archiveMode: "local_only" | "hub";
   readonly archiveHubUrl?: string;
+  readonly paused: boolean;
   readonly effectiveSource: "persisted" | "ephemeral_env" | "none";
-  readonly configuredHubUrls: readonly string[];
 }
 
-export const persistedHubCredentialSchema = z.strictObject({
-  ingestToken: z.string().min(1).refine(isValidIngestToken, {
-    message:
-      "Ingest token must not contain whitespace, newlines, or control characters.",
-  }),
-  updatedAt: z.string().min(1),
-});
-export type PersistedHubCredential = z.output<
-  typeof persistedHubCredentialSchema
->;
-
-export const persistedNodeConfigSchema = z
+export const persistedHubConfigSchema = z
   .strictObject({
-    schemaVersion: z.literal(2),
-    nodeId: nodeIdSchema.optional(),
-    defaultHubUrl: z.string().min(1).nullable(),
-    hubs: z.record(z.string(), persistedHubCredentialSchema),
+    url: z.string().min(1),
+    ingestToken: z.string().min(1).refine(isValidIngestToken, {
+      message:
+        "Ingest token must not contain whitespace, newlines, or control characters.",
+    }),
     updatedAt: z.string().min(1),
   })
-  .superRefine((cfg, ctx) => {
-    for (const url of Object.keys(cfg.hubs)) {
-      const normalized = normalizeHubUrl(url);
-      if (!normalized.ok) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["hubs", "<invalid-url>"],
-          message: normalized.message,
-        });
-      } else if (normalized.hubUrl !== url) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["hubs", url],
-          message: `Hub key '${url}' must be canonicalized as '${normalized.hubUrl}'.`,
-        });
-      }
-    }
-    if (cfg.defaultHubUrl !== null) {
-      const normalized = normalizeHubUrl(cfg.defaultHubUrl);
-      if (!normalized.ok) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["defaultHubUrl"],
-          message: normalized.message,
-        });
-      } else {
-        if (normalized.hubUrl !== cfg.defaultHubUrl) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["defaultHubUrl"],
-            message: `defaultHubUrl '${cfg.defaultHubUrl}' must be canonicalized as '${normalized.hubUrl}'.`,
-          });
-        }
-        const cred = cfg.hubs[cfg.defaultHubUrl];
-        if (cred === undefined || cred.ingestToken.trim().length === 0) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["defaultHubUrl"],
-            message: `defaultHubUrl '${cfg.defaultHubUrl}' requires a non-empty ingestToken in hubs.`,
-          });
-        }
-      }
+  .superRefine((hub, ctx) => {
+    const normalized = normalizeHubUrl(hub.url);
+    if (!normalized.ok) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["url"],
+        message: normalized.message,
+      });
+    } else if (normalized.hubUrl !== hub.url) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["url"],
+        message: `Hub URL '${hub.url}' must be canonicalized as '${normalized.hubUrl}'.`,
+      });
     }
   });
+export type PersistedHubConfig = z.output<typeof persistedHubConfigSchema>;
+
+export const persistedNodeConfigSchema = z.strictObject({
+  schemaVersion: z.literal(2),
+  nodeId: nodeIdSchema.optional(),
+  hub: persistedHubConfigSchema.nullable(),
+  paused: z.boolean(),
+  updatedAt: z.string().min(1),
+});
 export type PersistedNodeConfig = z.output<typeof persistedNodeConfigSchema>;
 
 export type NodeNameEnvValidation =
@@ -244,20 +216,21 @@ export function fingerprintToken(token: string): string {
 export function computePersistedConfigDigest(
   config: PersistedNodeConfig,
 ): string {
-  const hubFingerprints: Record<string, string> = {};
-  for (const url of Object.keys(config.hubs).toSorted()) {
-    const entry = config.hubs[url];
-    if (entry !== undefined) {
-      hubFingerprints[url] = fingerprintToken(entry.ingestToken);
-    }
-  }
   return createHash("sha256")
     .update(
       JSON.stringify({
         schemaVersion: config.schemaVersion,
         nodeId: config.nodeId ?? null,
-        defaultHubUrl: config.defaultHubUrl,
-        hubs: hubFingerprints,
+        hub:
+          config.hub !== null
+            ? {
+                url: config.hub.url,
+                ingestTokenFingerprint: fingerprintToken(
+                  config.hub.ingestToken,
+                ),
+              }
+            : null,
+        paused: config.paused,
       }),
       "utf8",
     )
@@ -340,18 +313,7 @@ function formatValidationIssuePath(issuePath: readonly PropertyKey[]): string {
   if (issuePath.length === 0) {
     return "";
   }
-  const parts: string[] = [];
-  for (let i = 0; i < issuePath.length; i += 1) {
-    const segment = String(issuePath[i]);
-    if (i === 1 && issuePath[0] === "hubs") {
-      if (segment === "<invalid-url>" || !normalizeHubUrl(segment).ok) {
-        parts[0] = "hubs[<invalid-url>]";
-        continue;
-      }
-    }
-    parts.push(segment);
-  }
-  return `${parts.join(".")}: `;
+  return `${issuePath.map(String).join(".")}: `;
 }
 
 function readStrictJsonFile<TSchema extends z.ZodType>(options: {
@@ -732,8 +694,8 @@ export function ensurePersistedNodeId(
   const initial: PersistedNodeConfig = {
     schemaVersion: 2,
     nodeId,
-    defaultHubUrl: null,
-    hubs: {},
+    hub: null,
+    paused: false,
     updatedAt: new Date().toISOString(),
   };
   writeNodeConfigAtomic(stateDirRealpath, initial);
@@ -762,10 +724,14 @@ export function summarizeDaemonConfig(options: {
   let archiveHubUrl: string | undefined;
   let archiveConfigError: string | undefined;
   let effectiveSource: "persisted" | "ephemeral_env" | "none" = "none";
+  const paused = disk.kind === "ok" ? disk.config.paused : false;
 
-  if (disk.kind === "ok" && disk.config.defaultHubUrl !== null) {
+  if (disk.kind === "ok" && disk.config.paused) {
+    archiveMode = "local_only";
+    effectiveSource = "none";
+  } else if (disk.kind === "ok" && disk.config.hub !== null) {
     archiveMode = "hub";
-    archiveHubUrl = disk.config.defaultHubUrl;
+    archiveHubUrl = disk.config.hub.url;
     effectiveSource = "persisted";
   } else if (!envArchive.ok) {
     archiveConfigError = envArchive.message;
@@ -789,6 +755,7 @@ export function summarizeDaemonConfig(options: {
     ...(disk.kind === "corrupt" ? { configError: disk.error } : {}),
     archiveMode,
     ...(archiveHubUrl !== undefined ? { archiveHubUrl } : {}),
+    paused,
     ...(archiveConfigError !== undefined ? { archiveConfigError } : {}),
     effectiveSource,
     hasPendingConfigChanges,
@@ -1031,28 +998,19 @@ function summarizePersistedConfigForDoctor(
       state: disk.kind,
       ...(disk.kind === "corrupt" ? { error: disk.error } : {}),
       archiveMode: "local_only",
-      configuredHubUrls: [],
-      configuredHubs: [],
+      hasIngestToken: false,
+      paused: false,
     };
   }
-  const hubUrls = Object.keys(disk.config.hubs).toSorted();
+  const hub = disk.config.hub;
+  const hasIngestToken = hub !== null && hub.ingestToken.trim().length > 0;
   return {
     configPath: disk.configPath,
     state: "ok",
-    archiveMode: disk.config.defaultHubUrl !== null ? "hub" : "local_only",
-    ...(disk.config.defaultHubUrl !== null
-      ? { defaultHubUrl: disk.config.defaultHubUrl }
-      : {}),
-    configuredHubUrls: hubUrls,
-    configuredHubs: hubUrls.map((hubUrl) => {
-      const entry = disk.config.hubs[hubUrl];
-      return {
-        hubUrl,
-        isDefault: disk.config.defaultHubUrl === hubUrl,
-        hasIngestToken:
-          entry !== undefined && entry.ingestToken.trim().length > 0,
-      };
-    }),
+    archiveMode: !disk.config.paused && hub !== null ? "hub" : "local_only",
+    ...(hub !== null ? { hubUrl: hub.url } : {}),
+    hasIngestToken,
+    paused: disk.config.paused,
     ...(disk.config.nodeId !== undefined ? { nodeId: disk.config.nodeId } : {}),
     digest: disk.digest,
   };
@@ -1164,5 +1122,133 @@ export function buildDoctorConfigReport(options: {
     ...(identityPermissionsMode !== undefined
       ? { identityPermissionsMode }
       : {}),
+  };
+}
+
+export interface HubPauseSummaryFields {
+  readonly retainedHubUrl?: string;
+  readonly pendingOutboxCount: number;
+  readonly activeArchivedSessionIds: readonly string[];
+  readonly retainedArchivedWorktreeSessionIds: readonly string[];
+}
+
+export function hasPendingHubWork(summary: HubWorkSummary): boolean {
+  return (
+    summary.pendingOutboxCount > 0 ||
+    summary.openSessionIds.length > 0 ||
+    summary.pendingWorktreeSessionIds.length > 0
+  );
+}
+
+/**
+ * Finds the first hub with unfinished work that differs from `requestedHubUrl`,
+ * prioritizing `preferredHubUrl` when provided.
+ */
+export function findHubSwitchBlocker(
+  summaries: readonly HubWorkSummary[],
+  requestedHubUrl: string,
+  preferredHubUrl?: string,
+): HubWorkSummary | undefined {
+  const normalizedRequested = normalizeHubUrl(requestedHubUrl);
+  const target = normalizedRequested.ok
+    ? normalizedRequested.hubUrl
+    : requestedHubUrl.trim();
+  const normalizedPreferred =
+    preferredHubUrl !== undefined
+      ? normalizeHubUrl(preferredHubUrl)
+      : undefined;
+  const preferred =
+    normalizedPreferred !== undefined && normalizedPreferred.ok
+      ? normalizedPreferred.hubUrl
+      : preferredHubUrl?.trim();
+
+  if (preferred !== undefined && preferred !== target) {
+    const match = summaries.find(
+      (summary) => summary.hubUrl === preferred && hasPendingHubWork(summary),
+    );
+    if (match !== undefined) {
+      return match;
+    }
+  }
+  return summaries.find(
+    (summary) => summary.hubUrl !== target && hasPendingHubWork(summary),
+  );
+}
+
+export function formatHubSwitchBlockedMessage(
+  blocker: HubWorkSummary,
+  requestedHubUrl: string,
+): string {
+  const reasons: string[] = [];
+  if (blocker.pendingOutboxCount > 0) {
+    reasons.push(
+      `${String(blocker.pendingOutboxCount)} pending outbox entr${blocker.pendingOutboxCount === 1 ? "y" : "ies"}`,
+    );
+  }
+  if (blocker.openSessionIds.length > 0) {
+    reasons.push(
+      `open archived session(s): ${blocker.openSessionIds.join(", ")}`,
+    );
+  }
+  if (blocker.pendingWorktreeSessionIds.length > 0) {
+    reasons.push(
+      `unreclaimed archived worktree creator session(s): ${blocker.pendingWorktreeSessionIds.join(", ")}`,
+    );
+  }
+  return `Cannot switch Hub from '${blocker.hubUrl}' to '${requestedHubUrl}' while unfinished work remains for '${blocker.hubUrl}' (${reasons.join("; ")}). Pausing with --no-hub does not bypass this check; finish, close, reclaim, and drain the original Hub first (or update the token for '${blocker.hubUrl}' directly).`;
+}
+
+export function buildHubSwitchBlockedDetails(
+  blocker: HubWorkSummary,
+  requestedHubUrl: string,
+  extra?: Readonly<Record<string, unknown>>,
+): Readonly<Record<string, unknown>> {
+  return {
+    lockedHubUrl: blocker.hubUrl,
+    requestedHubUrl,
+    pendingOutboxCount: blocker.pendingOutboxCount,
+    openSessionIds: [...blocker.openSessionIds],
+    pendingWorktreeSessionIds: [...blocker.pendingWorktreeSessionIds],
+    ...extra,
+  };
+}
+
+/**
+ * Selects the hub pause summary returned when reporting is paused (`--no-hub`
+ * or `--apply` on a paused config), preferring `preferredHubUrl` when unfinished.
+ */
+export function selectHubPauseSummary(
+  summaries: readonly HubWorkSummary[],
+  preferredHubUrl?: string,
+): HubPauseSummaryFields {
+  const normalizedPreferred =
+    preferredHubUrl !== undefined
+      ? normalizeHubUrl(preferredHubUrl)
+      : undefined;
+  const preferred =
+    normalizedPreferred !== undefined && normalizedPreferred.ok
+      ? normalizedPreferred.hubUrl
+      : preferredHubUrl?.trim();
+
+  const chosen =
+    (preferred !== undefined
+      ? summaries.find(
+          (summary) =>
+            summary.hubUrl === preferred && hasPendingHubWork(summary),
+        )
+      : undefined) ?? summaries.find(hasPendingHubWork);
+
+  if (chosen === undefined) {
+    return {
+      pendingOutboxCount: 0,
+      activeArchivedSessionIds: [],
+      retainedArchivedWorktreeSessionIds: [],
+    };
+  }
+  return {
+    retainedHubUrl: chosen.hubUrl,
+    pendingOutboxCount: chosen.pendingOutboxCount,
+    activeArchivedSessionIds: [...chosen.openSessionIds],
+    retainedArchivedWorktreeSessionIds: [...chosen.pendingWorktreeSessionIds],
   };
 }

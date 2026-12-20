@@ -53,6 +53,7 @@ import type {
   HarnessWorkerEvictionResult,
   HarnessWorkerHandle,
   HarnessWorkerPoolStats,
+  ManagedWorkerLifecycleCallbacks,
 } from "./types.ts";
 
 export type CodexAdapterOptions = {
@@ -64,6 +65,7 @@ export type CodexAdapterOptions = {
   readonly configOverrides?: readonly string[] | undefined;
   readonly allowMultiplexIfSessionOwned?: boolean | undefined;
   readonly dispatchAckTimeoutMs?: number | undefined;
+  readonly managedWorkerCallbacks?: ManagedWorkerLifecycleCallbacks | undefined;
 };
 
 type ActiveCodexTurnState = {
@@ -218,6 +220,9 @@ export class CodexAdapter implements HarnessAdapter {
   readonly #configOverrides: readonly string[];
   readonly #allowMultiplexIfSessionOwned: boolean;
   readonly #dispatchAckTimeoutMs: number;
+  readonly #managedWorkerCallbacks?:
+    | ManagedWorkerLifecycleCallbacks
+    | undefined;
   readonly #activeTurnsByWorker = new WeakMap<
     PooledWorker,
     Map<string, ActiveCodexTurnState>
@@ -259,6 +264,7 @@ export class CodexAdapter implements HarnessAdapter {
       options.dispatchAckTimeoutMs > 0
         ? options.dispatchAckTimeoutMs
         : 15_000;
+    this.#managedWorkerCallbacks = options.managedWorkerCallbacks;
   }
 
   /**
@@ -735,21 +741,44 @@ export class CodexAdapter implements HarnessAdapter {
       };
     }
 
+    const exclusiveSessionId =
+      request.allowNestedDispatch === true ? request.sessionId : undefined;
     let acquired: { readonly worker: PooledWorker; readonly cacheHit: boolean };
     try {
       acquired = await this.#pool.acquireWorker({
         harness: this.harness,
         sessionId: request.sessionId,
         turnId: request.turnId,
+        ...(exclusiveSessionId !== undefined ? { exclusiveSessionId } : {}),
         // Codex app-server holds process-scoped writer locks (`thread-writer-locks`) until exit,
         // so routing follow-up turns to the owning worker avoids `already has an active writer`.
         allowMultiplexIfSessionOwned: this.#allowMultiplexIfSessionOwned,
-        spawnWorker: async () => {
+        ...(this.#managedWorkerCallbacks?.onWorkerClosed !== undefined
+          ? { onWorkerClosed: this.#managedWorkerCallbacks.onWorkerClosed }
+          : {}),
+        spawnWorker: async (workerId) => {
+          const workerReg = this.#managedWorkerCallbacks?.onWorkerCreated?.({
+            workerId,
+            harness: this.harness,
+            ...(exclusiveSessionId !== undefined ? { exclusiveSessionId } : {}),
+          });
+          const extraManagedEnv: Record<string, string> = {
+            ...workerReg?.env,
+            ...(exclusiveSessionId !== undefined &&
+            request.managedCallerEnv !== undefined
+              ? {
+                  STAR_MANAGED_SESSION_ID: request.managedCallerEnv.sessionId,
+                  STAR_MANAGED_CALLER_TOKEN:
+                    request.managedCallerEnv.callerToken,
+                  STAR_MANAGED_NESTED_DISPATCH: "1",
+                }
+              : {}),
+          };
           const client = new JsonRpcStdioClient({
             command,
             args: this.buildSpawnArgs(),
             cwd: resolvePooledWorkerCwd(this.#daemonEnv, request.cwd),
-            env: buildManagedHarnessEnv(this.#daemonEnv),
+            env: buildManagedHarnessEnv(this.#daemonEnv, extraManagedEnv),
           });
           try {
             const init = await this.#initializeClient(client);
@@ -777,6 +806,11 @@ export class CodexAdapter implements HarnessAdapter {
     }
 
     const { worker } = acquired;
+    this.#managedWorkerCallbacks?.onWorkerAttached?.({
+      workerId: worker.workerId,
+      harness: this.harness,
+      sessionId: request.sessionId,
+    });
     const previousLatestWorker = this.#latestWorkerBySession.get(
       request.sessionId,
     );

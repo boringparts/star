@@ -56,6 +56,7 @@ import type {
   HarnessWorkerEvictionResult,
   HarnessWorkerHandle,
   HarnessWorkerPoolStats,
+  ManagedWorkerLifecycleCallbacks,
 } from "./types.ts";
 
 const execFileAsync = promisify(execFile);
@@ -80,6 +81,8 @@ export type AcpAdapterOptions = {
   readonly sessionRestoreMethod?: "resume" | "load" | undefined;
   readonly dispatchAckTimeoutMs?: number | undefined;
   readonly promptTimeoutMs?: number | undefined;
+  readonly managedWorkerCallbacks?: ManagedWorkerLifecycleCallbacks | undefined;
+  readonly supportsPerSessionEnvIdentity?: boolean | undefined;
 };
 
 type CachedAcpSessionState = {
@@ -210,6 +213,11 @@ export class AcpAdapter implements HarnessAdapter {
   readonly #sessionRestoreMethod: "resume" | "load";
   readonly #dispatchAckTimeoutMs: number;
   readonly #promptTimeoutMs: number;
+  readonly #managedWorkerCallbacks?:
+    | ManagedWorkerLifecycleCallbacks
+    | undefined;
+  readonly #supportsPerSessionEnvIdentity: boolean;
+  #perSessionEnvIdentitySupported = false;
   readonly #workerMeta = new WeakMap<PooledWorker, WorkerMetadata>();
   readonly #initByClient = new WeakMap<JsonRpcStdioClient, AcpInitializeInfo>();
   readonly #latestWorkerBySession = new Map<string, PooledWorker>();
@@ -238,6 +246,9 @@ export class AcpAdapter implements HarnessAdapter {
       options.dispatchAckTimeoutMs > 0
         ? options.dispatchAckTimeoutMs
         : ACP_DISPATCH_ACK_TIMEOUT_MS;
+    this.#managedWorkerCallbacks = options.managedWorkerCallbacks;
+    this.#supportsPerSessionEnvIdentity =
+      options.supportsPerSessionEnvIdentity === true;
     this.#promptTimeoutMs =
       options.promptTimeoutMs !== undefined &&
       Number.isSafeInteger(options.promptTimeoutMs) &&
@@ -312,6 +323,8 @@ export class AcpAdapter implements HarnessAdapter {
       ACP_CONTROL_RPC_TIMEOUT_MS,
     );
     const parsed = parseAcpInitializeResult(rawInit);
+    this.#perSessionEnvIdentitySupported =
+      parsed.capabilities.perSessionEnvIdentity === true;
     if (parsed.harnessVersion !== undefined || cliVersion === undefined) {
       return parsed;
     }
@@ -901,6 +914,13 @@ export class AcpAdapter implements HarnessAdapter {
     });
     this.#inflightTurnsBySession.set(request.sessionId, sessionFlightPromise);
 
+    const shareByPerSessionEnv =
+      this.#supportsPerSessionEnvIdentity ||
+      this.#perSessionEnvIdentitySupported;
+    const exclusiveSessionId =
+      request.allowNestedDispatch === true && !shareByPerSessionEnv
+        ? request.sessionId
+        : undefined;
     let acquired: { readonly worker: PooledWorker; readonly cacheHit: boolean };
     try {
       try {
@@ -908,9 +928,35 @@ export class AcpAdapter implements HarnessAdapter {
           harness: this.harness,
           sessionId: request.sessionId,
           turnId: request.turnId,
+          ...(exclusiveSessionId !== undefined ? { exclusiveSessionId } : {}),
           allowMultiplexIfSessionOwned: true,
           allowConcurrentSessions: true,
-          spawnWorker: async () => {
+          ...(this.#managedWorkerCallbacks?.onWorkerClosed !== undefined
+            ? { onWorkerClosed: this.#managedWorkerCallbacks.onWorkerClosed }
+            : {}),
+          spawnWorker: async (workerId) => {
+            const workerReg = this.#managedWorkerCallbacks?.onWorkerCreated?.({
+              workerId,
+              harness: this.harness,
+              ...(exclusiveSessionId !== undefined
+                ? { exclusiveSessionId }
+                : {}),
+              ...(shareByPerSessionEnv
+                ? { supportsPerSessionEnvIdentity: true }
+                : {}),
+            });
+            const extraManagedEnv: Record<string, string> = {
+              ...workerReg?.env,
+              ...(exclusiveSessionId !== undefined &&
+              request.managedCallerEnv !== undefined
+                ? {
+                    STAR_MANAGED_SESSION_ID: request.managedCallerEnv.sessionId,
+                    STAR_MANAGED_CALLER_TOKEN:
+                      request.managedCallerEnv.callerToken,
+                    STAR_MANAGED_NESTED_DISPATCH: "1",
+                  }
+                : {}),
+            };
             const cliVersion = await this.#readVerifiedVersion(
               command,
               resolvePooledWorkerCwd(this.#daemonEnv, request.cwd),
@@ -919,7 +965,7 @@ export class AcpAdapter implements HarnessAdapter {
               command,
               args: this.buildSpawnArgs(),
               cwd: resolvePooledWorkerCwd(this.#daemonEnv, request.cwd),
-              env: buildManagedHarnessEnv(this.#daemonEnv),
+              env: buildManagedHarnessEnv(this.#daemonEnv, extraManagedEnv),
             });
             try {
               const init = await this.#initializeClient(client, cliVersion);
@@ -948,6 +994,11 @@ export class AcpAdapter implements HarnessAdapter {
       }
 
       const { worker } = acquired;
+      this.#managedWorkerCallbacks?.onWorkerAttached?.({
+        workerId: worker.workerId,
+        harness: this.harness,
+        sessionId: request.sessionId,
+      });
       if (!this.#workerMeta.has(worker)) {
         const storedInit = this.#initByClient.get(worker.client);
         this.#workerMeta.set(worker, {

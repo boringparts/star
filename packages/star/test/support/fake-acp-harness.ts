@@ -56,12 +56,24 @@ export type FakeAcpTurnRule = {
   readonly resultText?: string | undefined;
   readonly emitResultAsDelta?: boolean | undefined;
   readonly appendHistoryToResult?: boolean | undefined;
+  readonly runCommands?:
+    | readonly {
+        readonly bin: string;
+        readonly args: readonly string[];
+        readonly outputFile: string;
+        readonly cwd?: string | undefined;
+        readonly extraEnv?: Readonly<Record<string, string>> | undefined;
+        readonly injectNativeSessionEnv?: boolean | undefined;
+      }[]
+    | undefined;
 };
 
 export type FakeAcpConfig = {
   readonly harnessVersion?: string | undefined;
   readonly recordEnvPath?: string | undefined;
+  readonly recordEnvLogPath?: string | undefined;
   readonly turnExecLogPath?: string | undefined;
+  readonly perSessionEnvIdentity?: boolean | undefined;
   readonly versionExitCode?: number | undefined;
   readonly versionStderr?: string | undefined;
   readonly acpExitCode?: number | undefined;
@@ -87,6 +99,7 @@ function buildFakeAcpScript(
 ): string {
   return `#!${process.execPath}
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
 import path from "node:path";
 import { createInterface } from "node:readline";
 
@@ -330,6 +343,14 @@ rl.on("line", (line) => {
       mkdirSync(path.dirname(cfg.recordEnvPath), { recursive: true });
       writeFileSync(cfg.recordEnvPath, JSON.stringify(process.env, null, 2), "utf8");
     }
+    if (cfg.recordEnvLogPath) {
+      mkdirSync(path.dirname(cfg.recordEnvLogPath), { recursive: true });
+      appendFileSync(
+        cfg.recordEnvLogPath,
+        JSON.stringify({ pid: process.pid, env: process.env }) + "\\n",
+        "utf8",
+      );
+    }
     const fallbackVer = COMMAND_NAME === "agy" ? "1.5.30" : "0.8.8";
     reply(msg.id, {
       protocolVersion: 1,
@@ -337,6 +358,9 @@ rl.on("line", (line) => {
       agentCapabilities: {
         loadSession: true,
         sessionCapabilities: { resume: {}, close: {}, list: {}, fork: {} },
+        ...(cfg.perSessionEnvIdentity
+          ? { _meta: { starPerSessionEnvIdentity: true } }
+          : {}),
       },
       authMethods: cfg.authenticated === false ? [{ id: "oauth", name: "OAuth" }] : [],
     });
@@ -533,6 +557,58 @@ rl.on("line", (line) => {
           const targetPath = path.resolve(state.cwd || process.cwd(), rule.writeFile.relativePath);
           mkdirSync(path.dirname(targetPath), { recursive: true });
           writeFileSync(targetPath, rule.writeFile.content, "utf8");
+        }
+        if (Array.isArray(rule.runCommands)) {
+          for (const cmd of rule.runCommands) {
+            const childEnv = {
+              ...process.env,
+              ...(cmd.injectNativeSessionEnv ? { MCODE_SESSION_ID: sid } : {}),
+              ...(cmd.extraEnv ?? {}),
+            };
+            const res = await new Promise((resolveCmd) => {
+              let stdout = "";
+              let stderr = "";
+              const child = spawn(cmd.bin, cmd.args || [], {
+                cwd: cmd.cwd || state.cwd || process.cwd(),
+                env: childEnv,
+                stdio: ["ignore", "pipe", "pipe"],
+              });
+              child.stdout.setEncoding("utf8");
+              child.stderr.setEncoding("utf8");
+              child.stdout.on("data", (c) => { stdout += c; });
+              child.stderr.on("data", (c) => { stderr += c; });
+              child.once("close", (status) => {
+                resolveCmd({
+                  status,
+                  stdout,
+                  stderr,
+                  workerPid: process.pid,
+                  nativeSessionId: sid,
+                  hasCallerToken: Boolean(process.env.STAR_MANAGED_CALLER_TOKEN),
+                  hasSessionIdEnv: Boolean(process.env.STAR_MANAGED_SESSION_ID),
+                  hasNestedHintEnv: Boolean(process.env.STAR_MANAGED_NESTED_DISPATCH),
+                  hasWorkerToken: Boolean(process.env.STAR_MANAGED_WORKER_TOKEN),
+                  hubVars: Object.keys(process.env).filter((k) => k.startsWith("STAR_HUB_")),
+                });
+              });
+              child.once("error", (err) => {
+                resolveCmd({
+                  status: -1,
+                  stdout,
+                  stderr: String(err),
+                  workerPid: process.pid,
+                  nativeSessionId: sid,
+                  hasCallerToken: Boolean(process.env.STAR_MANAGED_CALLER_TOKEN),
+                  hasSessionIdEnv: Boolean(process.env.STAR_MANAGED_SESSION_ID),
+                  hasNestedHintEnv: Boolean(process.env.STAR_MANAGED_NESTED_DISPATCH),
+                  hasWorkerToken: Boolean(process.env.STAR_MANAGED_WORKER_TOKEN),
+                  hubVars: Object.keys(process.env).filter((k) => k.startsWith("STAR_HUB_")),
+                });
+              });
+            });
+            mkdirSync(path.dirname(cmd.outputFile), { recursive: true });
+            writeFileSync(cmd.outputFile, JSON.stringify(res, null, 2), "utf8");
+          }
         }
         if (Array.isArray(rule.updates)) {
           for (const u of rule.updates) {

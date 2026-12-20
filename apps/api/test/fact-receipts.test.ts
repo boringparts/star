@@ -42,7 +42,7 @@ function makeFact(
   return {
     ...input,
     contentSha256: computeArchiveFactContentSha256(input),
-  } as ArchiveFact;
+  };
 }
 
 void describe("Hub v2 ArchiveFact per-fact receipts and isolation", () => {
@@ -80,6 +80,7 @@ void describe("Hub v2 ArchiveFact per-fact receipts and isolation", () => {
           effortSelection: "harness_default",
           workspace,
           archiveMode: "hub",
+          allowNestedDispatch: false,
           nativeContextRecoverable: false,
           turnCount: 1,
           latestTurnId: "trn_r1",
@@ -100,6 +101,7 @@ void describe("Hub v2 ArchiveFact per-fact receipts and isolation", () => {
           sessionId: "ses_r1",
           turnSeq: 1,
           status: "completed",
+          replyDeliveryStatus: "delivered",
           requestedTarget: target,
           effortSelection: "harness_default",
           resultText: "final answer",
@@ -119,6 +121,7 @@ void describe("Hub v2 ArchiveFact per-fact receipts and isolation", () => {
           sessionId: "ses_r1",
           turnSeq: 1,
           status: "running",
+          replyDeliveryStatus: "pending",
           requestedTarget: target,
           effortSelection: "harness_default",
           promptText: "original prompt",
@@ -282,6 +285,7 @@ void describe("Hub v2 ArchiveFact per-fact receipts and isolation", () => {
           sessionId: "ses_r1",
           turnSeq: 1,
           status: "failed",
+          replyDeliveryStatus: "unknown",
           requestedTarget: target,
           effortSelection: "harness_default",
           error: { code: "harness_error", message: "tampered" },
@@ -321,6 +325,7 @@ void describe("Hub v2 ArchiveFact per-fact receipts and isolation", () => {
           sessionId: "ses_r1",
           turnSeq: 1,
           status: "failed",
+          replyDeliveryStatus: "unknown",
           requestedTarget: target,
           effortSelection: "harness_default",
           error: { code: "harness_error", message: "conflicting terminal" },
@@ -458,19 +463,20 @@ void describe("Hub v2 ArchiveFact per-fact receipts and isolation", () => {
         assert.deepStrictEqual(
           obsRows.map((row) => ({ ...row })),
           [
-          {
-            fact_id: turnRunningLateFact.factId,
-            turn_id: "trn_r1",
-            status: "running",
-            content_sha256: turnRunningLateFact.contentSha256,
-          },
-          {
-            fact_id: turnCompletedFact.factId,
-            turn_id: "trn_r1",
-            status: "completed",
-            content_sha256: turnCompletedFact.contentSha256,
-          },
-        ]);
+            {
+              fact_id: turnRunningLateFact.factId,
+              turn_id: "trn_r1",
+              status: "running",
+              content_sha256: turnRunningLateFact.contentSha256,
+            },
+            {
+              fact_id: turnCompletedFact.factId,
+              turn_id: "trn_r1",
+              status: "completed",
+              content_sha256: turnCompletedFact.contentSha256,
+            },
+          ],
+        );
         const factIds = (
           probe
             .prepare("SELECT fact_id FROM hub_facts ORDER BY fact_id ASC")

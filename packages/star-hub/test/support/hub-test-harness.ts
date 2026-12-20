@@ -32,6 +32,10 @@ import {
 } from "@star/protocol";
 import { hc } from "hono/client";
 
+export type TestSessionInput = Omit<AgentSession, "allowNestedDispatch"> & {
+  readonly allowNestedDispatch?: boolean;
+};
+
 export type TestBatchInput = {
   readonly nodeId: string;
   readonly sentAt: string;
@@ -41,7 +45,7 @@ export type TestBatchInput = {
     readonly factId?: string;
     readonly factHash?: string;
     readonly observedAt?: string;
-    readonly session: AgentSession;
+    readonly session: TestSessionInput;
   }[];
   readonly turns?: readonly {
     readonly factId?: string;
@@ -98,23 +102,29 @@ function makeFact(options: {
       subject,
       payload,
     }).slice(0, 24)}`;
+  const placeholderSha256 =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+  const normalized = archiveFactSchema.parse({
+    factId,
+    factType: options.factType,
+    nodeId: options.nodeId,
+    observedAt: options.observedAt,
+    contentSha256: placeholderSha256,
+    subject,
+    payload,
+  });
   const contentSha256 = computeArchiveFactContentSha256({
-    factId,
-    factType: options.factType,
-    nodeId: options.nodeId,
-    observedAt: options.observedAt,
-    subject,
-    payload,
+    factId: normalized.factId,
+    factType: normalized.factType,
+    nodeId: normalized.nodeId,
+    observedAt: normalized.observedAt,
+    subject: normalized.subject,
+    payload: normalized.payload,
   });
-  return archiveFactSchema.parse({
-    factId,
-    factType: options.factType,
-    nodeId: options.nodeId,
-    observedAt: options.observedAt,
+  return {
+    ...normalized,
     contentSha256,
-    subject,
-    payload,
-  });
+  };
 }
 
 export function buildTestBatch(input: TestBatchInput): HubIngestBatchRequest {
@@ -130,7 +140,7 @@ export function buildTestBatch(input: TestBatchInput): HubIngestBatchRequest {
           ...(att.turnId !== undefined ? { turnId: att.turnId } : {}),
           attachmentId: att.attachmentId,
         },
-        payload: att as unknown as Record<string, unknown>,
+        payload: att,
       }),
     );
   }
@@ -142,7 +152,7 @@ export function buildTestBatch(input: TestBatchInput): HubIngestBatchRequest {
         nodeId: input.nodeId,
         observedAt: item.observedAt ?? item.session.updatedAt,
         subject: { sessionId: item.session.sessionId },
-        payload: item.session as unknown as Record<string, unknown>,
+        payload: item.session,
       }),
     );
   }
@@ -164,7 +174,7 @@ export function buildTestBatch(input: TestBatchInput): HubIngestBatchRequest {
         nodeId: input.nodeId,
         observedAt: item.observedAt ?? turn.endedAt ?? turn.startedAt,
         subject: { sessionId: turn.sessionId, turnId: turn.turnId },
-        payload: turn as unknown as Record<string, unknown>,
+        payload: turn,
       }),
     );
   }
@@ -181,7 +191,7 @@ export function buildTestBatch(input: TestBatchInput): HubIngestBatchRequest {
           turnId: item.toolCall.turnId,
           toolCallId: item.toolCall.toolCallId,
         },
-        payload: item.toolCall as unknown as Record<string, unknown>,
+        payload: item.toolCall,
       }),
     );
   }
@@ -199,7 +209,7 @@ export function buildTestBatch(input: TestBatchInput): HubIngestBatchRequest {
             : {}),
           entryId: item.entry.entryId,
         },
-        payload: item.entry as unknown as Record<string, unknown>,
+        payload: item.entry,
       }),
     );
   }
@@ -217,7 +227,7 @@ export function buildTestBatch(input: TestBatchInput): HubIngestBatchRequest {
             : {}),
           milestoneId: item.milestone.milestoneId,
         },
-        payload: item.milestone as unknown as Record<string, unknown>,
+        payload: item.milestone,
       }),
     );
   }
@@ -233,7 +243,7 @@ export function buildTestBatch(input: TestBatchInput): HubIngestBatchRequest {
           turnId: item.entry.turnId,
           ledgerId: item.entry.ledgerId,
         },
-        payload: item.entry as unknown as Record<string, unknown>,
+        payload: item.entry,
       }),
     );
   }
@@ -247,7 +257,7 @@ export function buildTestBatch(input: TestBatchInput): HubIngestBatchRequest {
           snapshotId: snap.snapshotId,
           harness: snap.harness,
         },
-        payload: snap as unknown as Record<string, unknown>,
+        payload: snap,
       }),
     );
   }
@@ -796,6 +806,7 @@ export async function seedPrimaryHubDataset(options: {
           },
           promptText: LARGE_SECRET_BODY,
           resultText: LARGE_SECRET_BODY,
+          replyDeliveryStatus: "delivered",
           hasTranscriptGap: false,
           startedAt: t0,
           endedAt: t1,
@@ -818,6 +829,7 @@ export async function seedPrimaryHubDataset(options: {
             code: "process_crashed",
             message: "Worker group exited unexpectedly",
           },
+          replyDeliveryStatus: "unknown",
           hasTranscriptGap: true,
           startedAt: t1,
           endedAt: t2,
@@ -840,6 +852,7 @@ export async function seedPrimaryHubDataset(options: {
             model: "gpt-5-codex-rerouted",
             effort: "medium",
           },
+          replyDeliveryStatus: "pending",
           hasTranscriptGap: false,
           startedAt: t1,
         },
@@ -856,6 +869,7 @@ export async function seedPrimaryHubDataset(options: {
             model: "gpt-5-codex",
           },
           effortSelection: "harness_default",
+          replyDeliveryStatus: "no_reply_body",
           hasTranscriptGap: false,
           startedAt: t2,
           endedAt: t4,
@@ -1284,6 +1298,7 @@ export async function seedPrimaryHubDataset(options: {
             model: "minimax/m2",
           },
           effortSelection: "harness_default",
+          replyDeliveryStatus: "no_reply_body",
           hasTranscriptGap: false,
           startedAt: t3,
           endedAt: t5,

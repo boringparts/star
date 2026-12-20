@@ -432,15 +432,25 @@ import {
   createTicketsClient,
   isStarTicketsError,
   StarTicketsError,
+  type BatchCreateTicketEntryInput,
+  type BatchCreateTicketFileState,
+  type BatchCreateTicketItemResult,
+  type BatchCreateTicketsInput,
+  type BatchCreateTicketsResult,
   type CheckTicketGraphResult,
   type CreateTicketResult,
   type InitTicketGraphResult,
+  type ListTicketHistoryResult,
   type ListTicketsResult,
   type ShowTicketResult,
   type StarTicketsClient,
+  type TicketBatchIssue,
   type TicketGraphIssue,
+  type TicketHistoryGap,
+  type TicketHistoryObservation,
   type TicketListFilter,
   type UpdateTicketDepsResult,
+  type UpdateTicketStatusFileState,
   type UpdateTicketStatusResult,
 } from "@boringparts/star/tickets";
 
@@ -581,6 +591,13 @@ async function exerciseTypes(): Promise<void> {
     const firstTurnSummary: TurnSummary | undefined = turnsPage.items[0];
     void firstTurnSummary?.hasPromptText;
     void firstTurnSummary?.hasResultText;
+    void firstTurnSummary?.replyDeliveryStatus;
+    void firstTurnSummary?.replyDeliveryDetail;
+    void firstTurnSummary?.observationGaps;
+    void turnsPage.archiveSync;
+    void invokedAndWaited.archiveSync;
+    void invokedAndWaited.turn.replyDeliveryStatus;
+    void invokedAndWaited.turn.observationGaps;
     if (ss.latestTurn !== undefined) {
       const ts: TurnStatusResponse = await client.getTurnStatus({
         turnId: ss.latestTurn.turnId,
@@ -696,6 +713,27 @@ async function exerciseTypes(): Promise<void> {
     body: "# Ticket\\n",
   });
   void createdTicket.ticket.filePath;
+  const batchEntry: BatchCreateTicketEntryInput = {
+    ref: "backfill",
+    status: "open",
+    blockedBy: ["01"],
+    body: "# Backfill\\n",
+  };
+  const batchInput: BatchCreateTicketsInput = { tickets: [batchEntry] };
+  const batchResult: BatchCreateTicketsResult =
+    await ticketsClient.batchCreateTickets(batchInput);
+  const firstBatchItem: BatchCreateTicketItemResult | undefined =
+    batchResult.items[0];
+  const batchFileState: BatchCreateTicketFileState | undefined =
+    firstBatchItem?.fileState;
+  void batchFileState;
+  void batchResult.refToTicketId;
+  const batchIssueExample: TicketBatchIssue = {
+    code: "DEPENDENCY_CYCLE",
+    message: "cycle",
+    cyclePath: ["01", "02", "01"],
+  };
+  void batchIssueExample;
   const shownTicket: ShowTicketResult = await ticketsClient.showTicket({
     ticketId: "01",
   });
@@ -712,6 +750,10 @@ async function exerciseTypes(): Promise<void> {
       ticketIds: ["01"],
       status: "resolved",
     });
+  const statusFileState: UpdateTicketStatusFileState | undefined =
+    statusUpdated.items[0]?.fileState;
+  void statusFileState;
+  void statusUpdated.items[0]?.error;
   void statusUpdated.items[0]?.completed;
   const depsUpdated: UpdateTicketDepsResult =
     await ticketsClient.updateTicketDeps({
@@ -719,6 +761,17 @@ async function exerciseTypes(): Promise<void> {
       blockedBy: [],
     });
   void depsUpdated.afterBlockedBy;
+  void depsUpdated.historyRecorded;
+  const maybeGap: TicketHistoryGap | undefined = depsUpdated.historyGap;
+  void maybeGap;
+  const historyPage: ListTicketHistoryResult = await ticketsClient.listHistory({
+    graphId: initializedGraph.ticketGraphId,
+    ticketId: "01",
+    includeContent: true,
+    limit: 10,
+  });
+  const firstObs: TicketHistoryObservation | undefined = historyPage.items[0];
+  void firstObs?.factId;
   try {
     await ticketsClient.showTicket({ ticketId: "missing" });
   } catch (error) {
@@ -739,8 +792,6 @@ void client.listTurns({ sessionId: "ses_1", limit: "10" });
 void client.gc({ idleMs: "0" });
 // @ts-expect-error sendTurn forbids overriding target model or harness
 void client.sendTurn({ sessionId: "ses_1", prompt: "hi", model: "other" });
-// @ts-expect-error sendTurn forbids overriding localOnly on an existing session
-void client.sendTurn({ sessionId: "ses_1", prompt: "hi", localOnly: true });
 // @ts-expect-error sendTurn forbids overriding archiveMode on an existing session
 void client.sendTurn({ sessionId: "ses_1", prompt: "hi", archiveMode: "local_only" });
 // @ts-expect-error createSession requires valid workspace mode
@@ -755,10 +806,15 @@ void client.subscribeMilestones({});
 void client.waitForTurns({ ids: ["ses_1"], mode: "some" });
 // @ts-expect-error sendTurnAndWait forbids overriding target model or harness
 void client.sendTurnAndWait({ sessionId: "ses_1", prompt: "hi", model: "other" });
-// Positive compile-time checks for localOnly option without leaking internal types:
+// Removed per-session localOnly and authOnly options must fail typechecking:
+// @ts-expect-error localOnly was removed from CreateSessionInput
 void client.createSession({ harness: "mcode", model: "m", workspace: "inherit", localOnly: true });
+// @ts-expect-error localOnly was removed from InvokeInput
 void client.invoke({ harness: "mcode", model: "m", workspace: "inherit", prompt: "hi", localOnly: true });
+// @ts-expect-error localOnly was removed from InvokeAndWaitInput
 void client.invokeAndWait({ harness: "mcode", model: "m", workspace: "inherit", prompt: "hi", localOnly: true });
+// @ts-expect-error authOnly was removed from NodeSetupInput
+void client.configureNode({ hubUrl: "http://127.0.0.1:4310", ingestToken: "tok", authOnly: true });
 `,
         "utf8",
       );
@@ -1010,7 +1066,7 @@ void client.invokeAndWait({ harness: "mcode", model: "m", workspace: "inherit", 
           path.join(consumerDir, "verify-runtime.mjs"),
           `import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 
@@ -1111,8 +1167,9 @@ for (const cmd of ["create", "invoke"] ) {
   const h = execFileSync(packedBin, [cmd, "--help"], { cwd: repoDir, encoding: "utf8" });
   assert.equal(h.includes("Examples"), true);
   assert.equal(h.includes("HEAD"), true);
+  assert.equal(h.includes("--local-only"), false);
   const s = JSON.parse(execFileSync(packedBin, [cmd, "--schema=input"], { cwd: repoDir, encoding: "utf8" }));
-  assert.equal(s.input.inputSchema.properties.localOnly.default, false);
+  assert.equal("localOnly" in s.input.inputSchema.properties, false);
 }
 
 const sendFailures = JSON.parse(execFileSync(packedBin, ["send", "--schema=failures:structured"], { cwd: repoDir, encoding: "utf8" }));
@@ -1125,11 +1182,15 @@ assert.equal(exportSchema.input.inputSchema.properties.strict.default, false);
 
 const setupHelpOut = execFileSync(packedBin, ["setup", "--help"], { cwd: repoDir, encoding: "utf8" });
 assert.equal(setupHelpOut.includes("Examples"), true);
+assert.equal(setupHelpOut.includes("--auth-only"), false);
+const setupSchema = JSON.parse(execFileSync(packedBin, ["setup", "--schema=input"], { cwd: repoDir, encoding: "utf8" }));
+assert.equal("authOnly" in setupSchema.input.inputSchema.properties, false);
 
 // A3. Pure local ticket graph alternating CLI and @boringparts/star/tickets SDK without node config, daemon, harnesses, or Hub.
+const ticketStateDir = path.join(path.dirname(repoDir), "packed-tickets-state");
 const ticketEnv = {
   ...process.env,
-  STAR_STATE_DIR: untouchedStateDir,
+  STAR_STATE_DIR: ticketStateDir,
   STAR_SOCKET_PATH: untouchedSocketPath,
 };
 const ticketProjectDir = path.join(path.dirname(repoDir), "packed-tickets-project");
@@ -1142,6 +1203,7 @@ const ticketInitOut = JSON.parse(
   ),
 );
 assert.equal(ticketInitOut.kind, "data");
+assert.equal(ticketInitOut.data.historyRecorded, true);
 assert.match(ticketInitOut.data.ticketGraphId, /^tg_[0-9a-f]{24}$/u);
 
 const ticketsSdk = createTicketsClient({ cwd: ticketProjectDir, env: ticketEnv });
@@ -1244,8 +1306,48 @@ await assert.rejects(
 );
 assert.equal(readFileSync(sdkTicket.ticket.filePath, "utf8"), editedTicketText);
 
+const packedHistoryCli = JSON.parse(
+  execFileSync(
+    packedBin,
+    ["tickets", "history", "--ticket", "01", "--include-content"],
+    { cwd: ticketProjectDir, env: ticketEnv, encoding: "utf8" },
+  ),
+);
+const packedHistorySdk = await ticketsSdk.listHistory({
+  ticketId: "01",
+  includeContent: true,
+});
+assert.deepStrictEqual(packedHistoryCli.data, packedHistorySdk);
+assert.deepStrictEqual(
+  packedHistorySdk.items.map((obs) => obs.operation),
+  ["status", "status", "create"],
+);
+rmSync(ticketProjectDir, { recursive: true, force: true });
+const packedHistoryAfterDelete = JSON.parse(
+  execFileSync(
+    packedBin,
+    ["tickets", "history", "--graph-id", ticketInitOut.data.ticketGraphId],
+    { cwd: repoDir, env: ticketEnv, encoding: "utf8" },
+  ),
+);
+assert.equal(
+  packedHistoryAfterDelete.data.ticketGraphId,
+  ticketInitOut.data.ticketGraphId,
+);
+assert.equal(packedHistoryAfterDelete.data.items.length, 7);
+assert.equal(existsSync(path.join(ticketStateDir, "tickets.sqlite")), true);
+assert.equal(
+  readdirSync(ticketStateDir).some(
+    (name) =>
+      name === "star.sqlite" ||
+      name === "node-identity.json" ||
+      name === "config.json",
+  ),
+  false,
+);
+
 const ticketsHelpOut = execFileSync(packedBin, ["tickets", "--help"], {
-  cwd: ticketProjectDir,
+  cwd: repoDir,
   env: ticketEnv,
   encoding: "utf8",
 });
@@ -1256,6 +1358,7 @@ assert.equal(ticketsHelpOut.includes("show"), true);
 assert.equal(ticketsHelpOut.includes("list"), true);
 assert.equal(ticketsHelpOut.includes("status"), true);
 assert.equal(ticketsHelpOut.includes("deps"), true);
+assert.equal(ticketsHelpOut.includes("history"), true);
 assert.equal(existsSync(untouchedStateDir), false);
 assert.equal(existsSync(untouchedSocketPath), false);
 
@@ -1272,7 +1375,7 @@ assert.equal(localSetupRes.data.saved, true);
 assert.equal(localSetupRes.data.daemonRunning, false);
 assert.equal(localSetupRes.data.archiveMode, "local_only");
 assert.equal(localSetupRes.data.archiveHubUrl, undefined);
-assert.deepStrictEqual(localSetupRes.data.configuredHubUrls, []);
+assert.equal(localSetupRes.data.paused, false);
 assert.equal(existsSync(path.join(process.env.STAR_STATE_DIR, "star.sqlite")), false);
 
 const sdk = createRootClient({ cwd: repoDir });

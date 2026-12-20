@@ -107,6 +107,11 @@ export const daemonErrorBodySchema = z.object({
   blockingTurns: z.array(daemonStopBlockerSchema).optional(),
   ignoredLegacyUnknownTurnIds: z.array(turnIdSchema).optional(),
   ignoredLegacyUnknownTurns: z.array(ignoredLegacyUnknownTurnSchema).optional(),
+  lockedHubUrl: z.string().min(1).optional(),
+  requestedHubUrl: z.string().min(1).optional(),
+  pendingOutboxCount: z.number().int().nonnegative().optional(),
+  openSessionIds: z.array(sessionIdSchema).optional(),
+  pendingWorktreeSessionIds: z.array(sessionIdSchema).optional(),
 });
 export type DaemonErrorBody = z.output<typeof daemonErrorBodySchema>;
 
@@ -128,14 +133,23 @@ export const callerArchiveIntentSchema = z.strictObject({
 
 export type CallerArchiveIntent = z.infer<typeof callerArchiveIntentSchema>;
 
+export const archiveNoticeSchema = z.strictObject({
+  code: z.literal("ARCHIVE_DESTINATION_CONFLICT"),
+  message: z.string().min(1),
+  queued: z.literal(false),
+  callerHubUrl: z.string().min(1).optional(),
+  nodeHubUrl: z.string().min(1).optional(),
+});
+export type ArchiveNotice = z.output<typeof archiveNoticeSchema>;
+
 export const createSessionRequestSchema = z.strictObject({
   harness: harnessSchema,
   model: modelSchema,
   effort: effortSchema.optional(),
   workspace: workspaceModeSchema,
   cwd: z.string().min(1),
+  allowNestedDispatch: z.boolean().optional(),
   requestId: requestIdSchema.optional(),
-  localOnly: z.boolean().optional(),
   callerArchiveIntent: callerArchiveIntentSchema.optional(),
 });
 export type CreateSessionRequest = z.output<typeof createSessionRequestSchema>;
@@ -144,6 +158,7 @@ export const createSessionResponseSchema = z.object({
   session: agentSessionSchema,
   idempotentReplay: z.boolean(),
   reused: z.boolean().optional(),
+  archiveNotice: archiveNoticeSchema.optional(),
 });
 export type CreateSessionResponse = z.output<
   typeof createSessionResponseSchema
@@ -162,17 +177,37 @@ export const invokeRequestSchema = z.strictObject({
   workspace: workspaceModeSchema,
   cwd: z.string().min(1),
   prompt: z.string().min(1),
+  allowNestedDispatch: z.boolean().optional(),
   requestId: requestIdSchema.optional(),
-  localOnly: z.boolean().optional(),
   callerArchiveIntent: callerArchiveIntentSchema.optional(),
 });
 export type InvokeRequest = z.output<typeof invokeRequestSchema>;
+
+export const sessionArchiveSyncStatusSchema = z.object({
+  scope: z.literal("session").default("session"),
+  archiveMode: archiveModeSchema,
+  archiveHubUrl: z.string().min(1).optional(),
+  state: z.enum(["local_only", "pending", "confirmed"]),
+  authState: hubOutboxAuthStateSchema.optional(),
+  pendingCount: z.number().int().nonnegative(),
+  pendingBytes: z.number().int().nonnegative(),
+  lastFactAckAt: isoTimestampSchema.optional(),
+  lastHeartbeatAt: isoTimestampSchema.optional(),
+  lastSyncAt: isoTimestampSchema.optional(),
+  lastNodeContactAt: isoTimestampSchema.optional(),
+  lastSyncError: z.string().min(1).optional(),
+});
+export type SessionArchiveSyncStatus = z.output<
+  typeof sessionArchiveSyncStatusSchema
+>;
 
 export const invokeResponseSchema = z.object({
   session: agentSessionSchema,
   turn: turnSchema,
   idempotentReplay: z.boolean(),
   reused: z.boolean().optional(),
+  archiveSync: sessionArchiveSyncStatusSchema.optional(),
+  archiveNotice: archiveNoticeSchema.optional(),
 });
 export type InvokeResponse = z.output<typeof invokeResponseSchema>;
 
@@ -237,6 +272,7 @@ export const turnsPageResponseSchema = z.object({
   sessionId: sessionIdSchema,
   items: z.array(turnSummarySchema),
   nextCursor: z.string().min(1).optional(),
+  archiveSync: sessionArchiveSyncStatusSchema.optional(),
 });
 export type TurnsPageResponse = z.output<typeof turnsPageResponseSchema>;
 
@@ -289,6 +325,9 @@ export const waitResponseSchema = z.object({
   pendingTurnIds: z.array(turnIdSchema),
   blockedByUnknown: z.boolean(),
   timedOut: z.boolean(),
+  archiveSyncBySessionId: z
+    .record(sessionIdSchema, sessionArchiveSyncStatusSchema)
+    .optional(),
 });
 export type WaitResponse = z.output<typeof waitResponseSchema>;
 
@@ -399,24 +438,6 @@ export const gcResponseSchema = z.object({
   reclaimedWorktrees: z.array(reclaimedWorktreeEntrySchema),
 });
 export type GcResponse = z.output<typeof gcResponseSchema>;
-
-export const sessionArchiveSyncStatusSchema = z.object({
-  scope: z.literal("session").default("session"),
-  archiveMode: archiveModeSchema,
-  archiveHubUrl: z.string().min(1).optional(),
-  state: z.enum(["local_only", "pending", "confirmed"]),
-  authState: hubOutboxAuthStateSchema.optional(),
-  pendingCount: z.number().int().nonnegative(),
-  pendingBytes: z.number().int().nonnegative(),
-  lastFactAckAt: isoTimestampSchema.optional(),
-  lastHeartbeatAt: isoTimestampSchema.optional(),
-  lastSyncAt: isoTimestampSchema.optional(),
-  lastNodeContactAt: isoTimestampSchema.optional(),
-  lastSyncError: z.string().min(1).optional(),
-});
-export type SessionArchiveSyncStatus = z.output<
-  typeof sessionArchiveSyncStatusSchema
->;
 
 export const sessionStatusResponseSchema = z.object({
   kind: z.literal("session"),
@@ -792,12 +813,21 @@ export type HubExportJsonlQuery = z.output<typeof hubExportJsonlQuerySchema>;
 export const hubExportRecordSchema = portableExportRecordSchema;
 export type HubExportRecord = PortableExportRecord;
 
+export const hubWorkSummarySchema = z.strictObject({
+  hubUrl: z.string().min(1),
+  pendingOutboxCount: z.number().int().nonnegative(),
+  openSessionIds: z.array(sessionIdSchema),
+  pendingWorktreeSessionIds: z.array(sessionIdSchema),
+});
+export type HubWorkSummary = z.output<typeof hubWorkSummarySchema>;
+
+export const hubWorkResponseSchema = z.strictObject({
+  hubs: z.array(hubWorkSummarySchema),
+});
+export type HubWorkResponse = z.output<typeof hubWorkResponseSchema>;
+
 export const configApplyRequestSchema = z.strictObject({
-  preserveHubUrls: z.array(z.string().min(1)).optional(),
-  pruneUnreferencedHubs: z.boolean().optional(),
   clearEphemeralDefault: z.boolean().optional(),
-  mergeReferencedInMemoryHubs: z.boolean().optional(),
-  preserveInMemoryDefaultHub: z.boolean().optional(),
 });
 export type ConfigApplyRequest = z.output<typeof configApplyRequestSchema>;
 
@@ -811,8 +841,11 @@ export const configApplyResponseSchema = z.strictObject({
   archiveMode: archiveModeSchema,
   archiveHubUrl: z.string().min(1).optional(),
   effectiveSource: effectiveArchiveSourceSchema,
-  configuredHubUrls: z.array(z.string().min(1)),
-  prunedHubUrls: z.array(z.string().min(1)),
+  paused: z.boolean(),
+  retainedHubUrl: z.string().min(1).optional(),
+  pendingOutboxCount: z.number().int().nonnegative().optional(),
+  activeArchivedSessionIds: z.array(sessionIdSchema).optional(),
+  retainedArchivedWorktreeSessionIds: z.array(sessionIdSchema).optional(),
 });
 export type ConfigApplyResponse = z.output<typeof configApplyResponseSchema>;
 
@@ -833,7 +866,34 @@ export const nodeSetupResultSchema = z.strictObject({
   archiveMode: archiveModeSchema,
   archiveHubUrl: z.string().min(1).optional(),
   effectiveSource: effectiveArchiveSourceSchema,
-  configuredHubUrls: z.array(z.string().min(1)),
-  prunedHubUrls: z.array(z.string().min(1)).optional(),
+  paused: z.boolean(),
+  retainedHubUrl: z.string().min(1).optional(),
+  pendingOutboxCount: z.number().int().nonnegative().optional(),
+  activeArchivedSessionIds: z.array(sessionIdSchema).optional(),
+  retainedArchivedWorktreeSessionIds: z.array(sessionIdSchema).optional(),
 });
 export type NodeSetupResult = z.output<typeof nodeSetupResultSchema>;
+
+export const managedWriteOriginSchema = z.strictObject({
+  sessionId: sessionIdSchema,
+  turnId: turnIdSchema.optional(),
+  archiveMode: archiveModeSchema,
+  archiveHubUrl: z.string().min(1).optional(),
+});
+export type ManagedWriteOrigin = z.output<typeof managedWriteOriginSchema>;
+
+export const resolveWriteOriginResponseSchema = z.discriminatedUnion(
+  "resolved",
+  [
+    z.strictObject({
+      resolved: z.literal(false),
+    }),
+    z.strictObject({
+      resolved: z.literal(true),
+      origin: managedWriteOriginSchema,
+    }),
+  ],
+);
+export type ResolveWriteOriginResponse = z.output<
+  typeof resolveWriteOriginResponseSchema
+>;

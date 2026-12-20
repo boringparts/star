@@ -221,6 +221,7 @@ void describe("Standalone Hub Compose deployment", () => {
         },
         archiveMode: "hub" as const,
         archiveHubUrl: primaryHub.baseUrl,
+        allowNestedDispatch: false,
         nativeContextRecoverable: true,
         turnCount: 1,
         latestTurnId: turnId,
@@ -234,6 +235,7 @@ void describe("Standalone Hub Compose deployment", () => {
         sessionId,
         turnSeq: 1,
         status: "completed" as const,
+        replyDeliveryStatus: "delivered" as const,
         requestedTarget: {
           harness: "mcode" as const,
           model: FAKE_ACP_MODEL,
@@ -273,11 +275,10 @@ void describe("Standalone Hub Compose deployment", () => {
               Extract<ArchiveFact, { factType: "transcript_entry" }>,
               "contentSha256"
             >,
-      ): ArchiveFact =>
-        ({
-          ...fact,
-          contentSha256: computeArchiveFactContentSha256(fact),
-        }) as ArchiveFact;
+      ): ArchiveFact => ({
+        ...fact,
+        contentSha256: computeArchiveFactContentSha256(fact),
+      });
 
       const batch: HubIngestBatchRequest = {
         nodeId,

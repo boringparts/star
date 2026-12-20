@@ -1,39 +1,79 @@
 import type {
+  BatchCreateTicketFileState,
+  BatchCreateTicketItemResult,
+  BatchCreateTicketsResult,
   CheckTicketGraphResult,
   CreateTicketResult,
   InitTicketGraphResult,
+  ListTicketHistoryResult,
   ListTicketsResult,
   ShowTicketResult,
+  TicketBatchIssue,
+  TicketBatchIssueCode,
+  TicketBatchRef,
   TicketGraphConfig,
   TicketGraphId,
   TicketGraphIssue,
   TicketGraphIssueCode,
+  TicketHistoryError,
+  TicketHistoryFileState,
+  TicketHistoryGap,
+  TicketHistoryItem,
+  TicketHistoryItemMetadata,
+  TicketHistoryObservation,
+  TicketHistoryState,
   TicketId,
   TicketListFilter,
+  TicketObservationCompleteness,
+  TicketObservationDetails,
+  TicketObservationId,
+  TicketObservationOperation,
+  TicketObservationResultStatus,
   TicketRecord,
   TicketStatus,
   TicketSummary,
   UpdateTicketDepsResult,
+  UpdateTicketStatusFileState,
   UpdateTicketStatusItemResult,
   UpdateTicketStatusResult,
 } from "@star/protocol";
 
 export type {
+  BatchCreateTicketFileState,
+  BatchCreateTicketItemResult,
+  BatchCreateTicketsResult,
   CheckTicketGraphResult,
   CreateTicketResult,
   InitTicketGraphResult,
+  ListTicketHistoryResult,
   ListTicketsResult,
   ShowTicketResult,
+  TicketBatchIssue,
+  TicketBatchIssueCode,
+  TicketBatchRef,
   TicketGraphConfig,
   TicketGraphId,
   TicketGraphIssue,
   TicketGraphIssueCode,
+  TicketHistoryError,
+  TicketHistoryFileState,
+  TicketHistoryGap,
+  TicketHistoryItem,
+  TicketHistoryItemMetadata,
+  TicketHistoryObservation,
+  TicketHistoryState,
   TicketId,
   TicketListFilter,
+  TicketObservationCompleteness,
+  TicketObservationDetails,
+  TicketObservationId,
+  TicketObservationOperation,
+  TicketObservationResultStatus,
   TicketRecord,
   TicketStatus,
   TicketSummary,
   UpdateTicketDepsResult,
+  UpdateTicketStatusFileState,
   UpdateTicketStatusItemResult,
   UpdateTicketStatusResult,
 };
@@ -63,6 +103,20 @@ export type CreateTicketInput = {
   readonly filename?: string | undefined;
 };
 
+export type BatchCreateTicketEntryInput = {
+  readonly ref?: string | undefined;
+  readonly id?: string | undefined;
+  readonly status: string;
+  readonly blockedBy?: readonly string[] | undefined;
+  readonly body: string;
+  readonly filename?: string | undefined;
+};
+
+export type BatchCreateTicketsInput = {
+  readonly configPath?: string | undefined;
+  readonly tickets: readonly BatchCreateTicketEntryInput[];
+};
+
 export type ShowTicketInput = {
   readonly configPath?: string | undefined;
   readonly ticketId: string;
@@ -86,10 +140,22 @@ export type UpdateTicketDepsInput = {
   readonly blockedBy: readonly string[];
 };
 
+export type ListTicketHistoryInput = {
+  readonly configPath?: string | undefined;
+  readonly graphId?: string | undefined;
+  readonly ticketId?: string | undefined;
+  readonly includeContent?: boolean | undefined;
+  readonly limit?: number | undefined;
+  readonly cursor?: string | undefined;
+};
+
 export interface StarTicketsClient {
   initGraph(input: InitTicketGraphInput): Promise<InitTicketGraphResult>;
   checkGraph(input?: CheckTicketGraphInput): Promise<CheckTicketGraphResult>;
   createTicket(input: CreateTicketInput): Promise<CreateTicketResult>;
+  batchCreateTickets(
+    input: BatchCreateTicketsInput,
+  ): Promise<BatchCreateTicketsResult>;
   showTicket(input: ShowTicketInput): Promise<ShowTicketResult>;
   listTickets(input?: ListTicketsInput): Promise<ListTicketsResult>;
   updateTicketStatus(
@@ -98,4 +164,5 @@ export interface StarTicketsClient {
   updateTicketDeps(
     input: UpdateTicketDepsInput,
   ): Promise<UpdateTicketDepsResult>;
+  listHistory(input?: ListTicketHistoryInput): Promise<ListTicketHistoryResult>;
 }

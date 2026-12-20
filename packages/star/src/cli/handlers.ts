@@ -1,7 +1,11 @@
+import { readFileSync, statSync } from "node:fs";
+import path from "node:path";
+
 import {
   transcriptAttachmentRefSchema,
   type AgentSession,
   type AgentSessionSummaryStatus,
+  type ArchiveNotice,
   type DaemonStatusResult,
   type DaemonStopResult,
   type DoctorResponse,
@@ -38,9 +42,12 @@ import { parseIngestTokenFromStdin } from "../shared/node-config.ts";
 import {
   createTicketsClient,
   isStarTicketsError,
+  type BatchCreateTicketEntryInput,
+  type BatchCreateTicketsResult,
   type CheckTicketGraphResult,
   type CreateTicketResult,
   type InitTicketGraphResult,
+  type ListTicketHistoryResult,
   type ListTicketsResult,
   type ShowTicketResult,
   type StarTicketsErrorCategory,
@@ -189,6 +196,7 @@ export type CreateCommandResult =
       readonly kind: "created";
       readonly session: AgentSession;
       readonly idempotentReplay: boolean;
+      readonly archiveNotice?: ArchiveNotice;
     }
   | RejectionResult;
 
@@ -200,8 +208,8 @@ export async function executeCreateCommand(
     readonly effort?: string | undefined;
     readonly workspace: "worktree" | "inherit";
     readonly cwd?: string | undefined;
+    readonly allowNestedDispatch?: boolean | undefined;
     readonly requestId?: string | undefined;
-    readonly localOnly?: boolean | undefined;
   },
 ): Promise<CreateCommandResult> {
   try {
@@ -213,11 +221,11 @@ export async function executeCreateCommand(
         ...(input.effort !== undefined ? { effort: input.effort } : {}),
         workspace: input.workspace,
         ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+        ...(input.allowNestedDispatch !== undefined
+          ? { allowNestedDispatch: input.allowNestedDispatch }
+          : {}),
         ...(input.requestId !== undefined
           ? { requestId: input.requestId }
-          : {}),
-        ...(input.localOnly !== undefined
-          ? { localOnly: input.localOnly }
           : {}),
       },
       deps.signal !== undefined ? { signal: deps.signal } : undefined,
@@ -226,6 +234,9 @@ export async function executeCreateCommand(
       kind: "created",
       session: created.session,
       idempotentReplay: created.reused,
+      ...(created.archiveNotice !== undefined
+        ? { archiveNotice: created.archiveNotice }
+        : {}),
     };
   } catch (error) {
     if (isStarClientError(error)) {
@@ -241,12 +252,16 @@ export type InvokeCommandResult =
       readonly session: AgentSession;
       readonly turn: Turn;
       readonly idempotentReplay: boolean;
+      readonly archiveSync?: SessionArchiveSyncStatus;
+      readonly archiveNotice?: ArchiveNotice;
     }
   | {
       readonly kind: "completed";
       readonly session: AgentSession;
       readonly turn: Turn;
       readonly idempotentReplay: boolean;
+      readonly archiveSync?: SessionArchiveSyncStatus;
+      readonly archiveNotice?: ArchiveNotice;
     }
   | RejectionResult
   | AbortedCommandResult
@@ -254,6 +269,8 @@ export type InvokeCommandResult =
       readonly kind: "turn_not_completed";
       readonly session: AgentSession;
       readonly turn: Turn;
+      readonly archiveSync?: SessionArchiveSyncStatus;
+      readonly archiveNotice?: ArchiveNotice;
     };
 
 async function runDispatchCommand(options: {
@@ -264,11 +281,15 @@ async function runDispatchCommand(options: {
     readonly session: AgentSession;
     readonly turn: Turn;
     readonly reused: boolean;
+    readonly archiveSync?: SessionArchiveSyncStatus;
+    readonly archiveNotice?: ArchiveNotice;
   }>;
   readonly onWait: (client: ReturnType<typeof createStarClient>) => Promise<{
     readonly session: AgentSession;
     readonly turn: Turn;
     readonly reused: boolean;
+    readonly archiveSync?: SessionArchiveSyncStatus;
+    readonly archiveNotice?: ArchiveNotice;
   }>;
 }): Promise<InvokeCommandResult> {
   try {
@@ -285,6 +306,12 @@ async function runDispatchCommand(options: {
         session: accepted.session,
         turn: accepted.turn,
         idempotentReplay: accepted.reused,
+        ...(accepted.archiveSync !== undefined
+          ? { archiveSync: accepted.archiveSync }
+          : {}),
+        ...(accepted.archiveNotice !== undefined
+          ? { archiveNotice: accepted.archiveNotice }
+          : {}),
       };
     }
     const settled = await options.onWait(client);
@@ -294,12 +321,24 @@ async function runDispatchCommand(options: {
         session: settled.session,
         turn: settled.turn,
         idempotentReplay: settled.reused,
+        ...(settled.archiveSync !== undefined
+          ? { archiveSync: settled.archiveSync }
+          : {}),
+        ...(settled.archiveNotice !== undefined
+          ? { archiveNotice: settled.archiveNotice }
+          : {}),
       };
     }
     return {
       kind: "turn_not_completed",
       session: settled.session,
       turn: settled.turn,
+      ...(settled.archiveSync !== undefined
+        ? { archiveSync: settled.archiveSync }
+        : {}),
+      ...(settled.archiveNotice !== undefined
+        ? { archiveNotice: settled.archiveNotice }
+        : {}),
     };
   } catch (error) {
     if (isStarClientError(error)) {
@@ -445,8 +484,8 @@ export async function executeInvokeCommand(
     readonly prompt?: string | undefined;
     readonly promptStdin?: boolean | undefined;
     readonly detach: boolean;
+    readonly allowNestedDispatch?: boolean | undefined;
     readonly requestId?: string | undefined;
-    readonly localOnly?: boolean | undefined;
   },
 ): Promise<InvokeCommandResult> {
   const resolved = await resolveDispatchPrompt(deps, input);
@@ -460,8 +499,10 @@ export async function executeInvokeCommand(
     workspace: input.workspace,
     ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
     prompt: resolved.prompt,
+    ...(input.allowNestedDispatch !== undefined
+      ? { allowNestedDispatch: input.allowNestedDispatch }
+      : {}),
     ...(input.requestId !== undefined ? { requestId: input.requestId } : {}),
-    ...(input.localOnly !== undefined ? { localOnly: input.localOnly } : {}),
   };
   return await runDispatchCommand({
     deps,
@@ -1386,7 +1427,6 @@ export async function executeSetupCommand(
     readonly hubUrl?: string | undefined;
     readonly tokenStdin: boolean;
     readonly noHub: boolean;
-    readonly authOnly: boolean;
     readonly apply: boolean;
   },
 ): Promise<SetupCommandResult> {
@@ -1411,7 +1451,6 @@ export async function executeSetupCommand(
         ...(input.hubUrl !== undefined ? { hubUrl: input.hubUrl } : {}),
         ...(ingestToken !== undefined ? { ingestToken } : {}),
         noHub: input.noHub,
-        authOnly: input.authOnly,
         applyOnly: input.apply,
       },
       deps.signal !== undefined ? { signal: deps.signal } : undefined,
@@ -2087,6 +2126,217 @@ export async function executeTicketsCreateCommand(
   );
 }
 
+async function readTicketBatchJsonFromStdin(
+  stdin: string | AsyncIterable<string | Uint8Array> | undefined,
+  signal: AbortSignal | undefined,
+): Promise<
+  | { readonly ok: true; readonly raw: string }
+  | {
+      readonly ok: false;
+      readonly code: "INVALID_ARGUMENT" | "OPERATION_ABORTED";
+      readonly message: string;
+    }
+> {
+  const res = await readRawStdin(stdin, signal, {
+    maxBytes: MAX_STDIN_PROMPT_BYTES,
+    errorCode: "INVALID_ARGUMENT",
+    subject: "ticket batch input",
+    ttyMessage:
+      "Batch ticket JSON must be piped or redirected via stdin when --input-stdin is specified; interactive input is not supported.",
+    tooLargeMessage: `Batch ticket JSON read from stdin exceeds maximum size (${String(MAX_STDIN_PROMPT_BYTES)} bytes).`,
+  });
+  if (!res.ok) {
+    return res;
+  }
+  if (res.raw.trim().length === 0) {
+    return {
+      ok: false,
+      code: "INVALID_ARGUMENT",
+      message: "Batch ticket JSON read from stdin must not be empty.",
+    };
+  }
+  return { ok: true, raw: res.raw };
+}
+
+function readTicketBatchJsonFromFile(
+  cwd: string,
+  fileArg: string,
+):
+  | { readonly ok: true; readonly raw: string }
+  | { readonly ok: false; readonly failure: TicketsCliFailure } {
+  const resolvedPath = path.resolve(cwd, fileArg);
+  let stats;
+  try {
+    stats = statSync(resolvedPath);
+  } catch (error) {
+    const code =
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      typeof error.code === "string"
+        ? error.code
+        : undefined;
+    const isMissing = code === "ENOENT" || code === "ENOTDIR";
+    return {
+      ok: false,
+      failure: {
+        kind: "failure",
+        category: isMissing ? "not_found" : "storage_error",
+        code: isMissing ? "INPUT_FILE_NOT_FOUND" : "TICKET_STORAGE_ERROR",
+        message: isMissing
+          ? `Batch ticket input file not found at '${resolvedPath}'.`
+          : `Failed to inspect batch ticket input file '${resolvedPath}'.`,
+        details: { filePath: resolvedPath },
+      },
+    };
+  }
+  if (!stats.isFile()) {
+    return {
+      ok: false,
+      failure: {
+        kind: "failure",
+        category: "invalid_argument",
+        code: "INVALID_ARGUMENT",
+        message: `Batch ticket input path '${resolvedPath}' is not a regular file.`,
+        details: { filePath: resolvedPath, field: "input" },
+      },
+    };
+  }
+  if (stats.size > MAX_STDIN_PROMPT_BYTES) {
+    return {
+      ok: false,
+      failure: {
+        kind: "failure",
+        category: "invalid_argument",
+        code: "INVALID_ARGUMENT",
+        message: `Batch ticket input file '${resolvedPath}' exceeds maximum size (${String(MAX_STDIN_PROMPT_BYTES)} bytes).`,
+        details: { filePath: resolvedPath, field: "input" },
+      },
+    };
+  }
+  try {
+    return { ok: true, raw: readFileSync(resolvedPath, "utf8") };
+  } catch (error) {
+    return {
+      ok: false,
+      failure: {
+        kind: "failure",
+        category: "storage_error",
+        code: "TICKET_STORAGE_ERROR",
+        message: `Failed to read batch ticket input file '${resolvedPath}': ${error instanceof Error ? error.message : String(error)}`,
+        details: { filePath: resolvedPath },
+      },
+    };
+  }
+}
+
+export async function executeTicketsBatchCommand(
+  deps: StarCliDependencies,
+  input: {
+    readonly config?: string | undefined;
+    readonly input?: string | undefined;
+    readonly inputStdin?: boolean | undefined;
+  },
+): Promise<
+  | TicketsCliResult<BatchCreateTicketsResult>
+  | {
+      readonly kind: "aborted";
+      readonly code: string;
+      readonly message: string;
+    }
+> {
+  let rawJson: string;
+  if (input.inputStdin === true) {
+    const stdinResult = await readTicketBatchJsonFromStdin(
+      deps.stdin,
+      deps.signal,
+    );
+    if (!stdinResult.ok) {
+      if (stdinResult.code === "OPERATION_ABORTED") {
+        return {
+          kind: "aborted",
+          code: stdinResult.code,
+          message: stdinResult.message,
+        };
+      }
+      return {
+        kind: "failure",
+        category: "invalid_argument",
+        code: stdinResult.code,
+        message: stdinResult.message,
+      };
+    }
+    rawJson = stdinResult.raw;
+  } else if (input.input !== undefined) {
+    const fileResult = readTicketBatchJsonFromFile(deps.cwd, input.input);
+    if (!fileResult.ok) {
+      return fileResult.failure;
+    }
+    rawJson = fileResult.raw;
+  } else {
+    return {
+      kind: "failure",
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: "Specify either --input <file> or --input-stdin.",
+      details: { field: "input" },
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch (error) {
+    return {
+      kind: "failure",
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: `Invalid JSON in batch ticket input: ${error instanceof Error ? error.message : String(error)}`,
+      details: { field: "input" },
+    };
+  }
+
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return {
+      kind: "failure",
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message:
+        "Batch ticket input must be a JSON object with a 'tickets' array.",
+      details: { field: "tickets" },
+    };
+  }
+  const rootRecord = parsed as Record<string, unknown>;
+  for (const key of Object.keys(rootRecord)) {
+    if (key !== "tickets") {
+      return {
+        kind: "failure",
+        category: "invalid_argument",
+        code: "INVALID_ARGUMENT",
+        message: `Unknown top-level field '${key}' in batch ticket input; expected only 'tickets'.`,
+        details: { field: key },
+      };
+    }
+  }
+  if (!Array.isArray(rootRecord.tickets)) {
+    return {
+      kind: "failure",
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message:
+        "Batch ticket input must contain a 'tickets' array with at least one entry.",
+      details: { field: "tickets" },
+    };
+  }
+
+  return runTicketsSdkCall(deps, (client) =>
+    client.batchCreateTickets({
+      ...(input.config !== undefined ? { configPath: input.config } : {}),
+      tickets: rootRecord.tickets as readonly BatchCreateTicketEntryInput[],
+    }),
+  );
+}
+
 export function executeTicketsShowCommand(
   deps: StarCliDependencies,
   input: {
@@ -2163,6 +2413,33 @@ export function executeTicketsDepsCommand(
       ...(input.config !== undefined ? { configPath: input.config } : {}),
       ticketId: input.ticketId,
       blockedBy: input.clear ? [] : input.set,
+    }),
+  );
+}
+
+export function executeTicketsHistoryCommand(
+  deps: StarCliDependencies,
+  input: {
+    readonly config?: string | undefined;
+    readonly graphId?: string | undefined;
+    readonly ticket?: string | undefined;
+    readonly includeContent?: boolean | undefined;
+    readonly limit?: string | undefined;
+    readonly cursor?: string | undefined;
+  },
+): Promise<TicketsCliResult<ListTicketHistoryResult>> {
+  const limit =
+    input.limit !== undefined ? Number.parseInt(input.limit, 10) : undefined;
+  return runTicketsSdkCall(deps, (client) =>
+    client.listHistory({
+      ...(input.config !== undefined ? { configPath: input.config } : {}),
+      ...(input.graphId !== undefined ? { graphId: input.graphId } : {}),
+      ...(input.ticket !== undefined ? { ticketId: input.ticket } : {}),
+      ...(input.includeContent !== undefined
+        ? { includeContent: input.includeContent }
+        : {}),
+      ...(limit !== undefined ? { limit } : {}),
+      ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
     }),
   );
 }

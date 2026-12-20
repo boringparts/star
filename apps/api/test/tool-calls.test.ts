@@ -17,7 +17,10 @@ import {
 
 import { createHubApp } from "../src/runtime.ts";
 import { HubStorage } from "../src/storage.ts";
-import { buildTestBatch, type TestBatchInput } from "./support/archive-facts.ts";
+import {
+  buildTestBatch,
+  type TestBatchInput,
+} from "./support/archive-facts.ts";
 
 const INGEST_TOKEN = "ingest-secret-token";
 const READ_TOKEN = "read-secret-token";
@@ -43,6 +46,7 @@ function makeSession(sessionId: string, now: string): AgentSession {
     },
     archiveMode: "hub",
     archiveHubUrl: "http://127.0.0.1:4310",
+    allowNestedDispatch: false,
     nativeContextRecoverable: true,
     turnCount: 1,
     createdAt: now,
@@ -63,15 +67,14 @@ function makeTurn(
     status: "completed",
     requestedTarget: { harness: "mcode", model: "fake/model" },
     effortSelection: "harness_default",
+    replyDeliveryStatus: "no_reply_body",
     hasTranscriptGap: false,
     startedAt,
     endedAt: startedAt,
   };
 }
 
-function makeBatch(
-  overrides: Partial<TestBatchInput>,
-): HubIngestBatchRequest {
+function makeBatch(overrides: Partial<TestBatchInput>): HubIngestBatchRequest {
   return buildTestBatch({
     nodeId: "node-tools-test",
     sentAt: "2026-12-16T00:00:00.000Z",

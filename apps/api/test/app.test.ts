@@ -33,7 +33,10 @@ import { hc } from "hono/client";
 
 import { createHubApp } from "../src/runtime.ts";
 import { HubStorage } from "../src/storage.ts";
-import { buildTestBatch, type TestBatchInput } from "./support/archive-facts.ts";
+import {
+  buildTestBatch,
+  type TestBatchInput,
+} from "./support/archive-facts.ts";
 
 const INGEST_TOKEN = "ingest-secret-token";
 const READ_TOKEN = "read-secret-token";
@@ -777,6 +780,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
               observedTarget: sessionBase.observedTarget,
               promptText: "First turn prompt",
               resultText: "First turn completed",
+              replyDeliveryStatus: "delivered",
               hasTranscriptGap: false,
               startedAt: t0,
               endedAt: t1,
@@ -798,6 +802,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                 message: "Provider quota exhausted",
                 retryableByCaller: true,
               },
+              replyDeliveryStatus: "unknown",
               hasTranscriptGap: true,
               startedAt: t1,
               endedAt: t2,
@@ -1574,6 +1579,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                   requestedTarget: target,
                   effortSelection: "harness_default",
                   resultText: "final completed result",
+                  replyDeliveryStatus: "delivered",
                   hasTranscriptGap: false,
                   startedAt: tOlder,
                   endedAt: tNewer,
@@ -1588,6 +1594,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                   status: "running",
                   requestedTarget: target,
                   effortSelection: "harness_default",
+                  replyDeliveryStatus: "pending",
                   hasTranscriptGap: false,
                   startedAt: tNewer,
                 },
@@ -1686,6 +1693,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                   status: "running",
                   requestedTarget: target,
                   effortSelection: "harness_default",
+                  replyDeliveryStatus: "pending",
                   hasTranscriptGap: false,
                   startedAt: tOlder,
                 },
@@ -1785,6 +1793,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                   status: "unknown",
                   requestedTarget: target,
                   effortSelection: "harness_default",
+                  replyDeliveryStatus: "pending",
                   hasTranscriptGap: true,
                   startedAt: tNewer,
                 },
@@ -1819,6 +1828,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                   status: "stopping",
                   requestedTarget: target,
                   effortSelection: "harness_default",
+                  replyDeliveryStatus: "pending",
                   hasTranscriptGap: false,
                   startedAt: tNewer,
                 },
@@ -2115,6 +2125,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                     nativeSessionId: "thr_reroute",
                   },
                   promptText: "Start task",
+                  replyDeliveryStatus: "pending",
                   hasTranscriptGap: false,
                   startedAt: t0,
                 },
@@ -2157,6 +2168,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                     nativeSessionId: "thr_reroute",
                   },
                   promptText: "Start task",
+                  replyDeliveryStatus: "pending",
                   hasTranscriptGap: false,
                   startedAt: t0,
                 },
@@ -2205,6 +2217,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                   requestedTarget,
                   effortSelection: "explicit",
                   resultText: "Rerouted completion",
+                  replyDeliveryStatus: "delivered",
                   hasTranscriptGap: false,
                   startedAt: t0,
                   endedAt: t1,
@@ -2268,6 +2281,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                   },
                   promptText: "Start task",
                   resultText: "Rerouted completion",
+                  replyDeliveryStatus: "delivered",
                   hasTranscriptGap: false,
                   startedAt: t0,
                   endedAt: t1,
@@ -2345,6 +2359,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                     model: "other/model",
                   },
                   effortSelection: "harness_default",
+                  replyDeliveryStatus: "pending",
                   hasTranscriptGap: false,
                   startedAt: t2,
                 },
@@ -2539,6 +2554,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                   status: "running",
                   requestedTarget,
                   effortSelection: "explicit",
+                  replyDeliveryStatus: "pending",
                   hasTranscriptGap: false,
                   startedAt: t1,
                 },
@@ -2573,6 +2589,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                   status: "running",
                   requestedTarget: { harness: "codex", model: "gpt-5.4" },
                   effortSelection: "explicit",
+                  replyDeliveryStatus: "pending",
                   hasTranscriptGap: false,
                   startedAt: t1,
                 },
@@ -2616,6 +2633,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                   },
                   promptText: "Start task",
                   resultText: "TAMPERED completion",
+                  replyDeliveryStatus: "delivered",
                   hasTranscriptGap: false,
                   startedAt: t0,
                   endedAt: t1,
@@ -2651,6 +2669,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                   status: "running",
                   requestedTarget,
                   effortSelection: "explicit",
+                  replyDeliveryStatus: "pending",
                   hasTranscriptGap: false,
                   startedAt: t3,
                 },
@@ -2686,6 +2705,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                   status: "running",
                   requestedTarget,
                   effortSelection: "explicit",
+                  replyDeliveryStatus: "pending",
                   hasTranscriptGap: false,
                   startedAt: t3,
                 },
@@ -3202,6 +3222,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
               },
               promptText: largeBody,
               resultText: largeBody,
+              replyDeliveryStatus: "delivered",
               hasTranscriptGap: false,
               startedAt: t0,
               endedAt: t1,
@@ -3224,6 +3245,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                 code: "process_crashed",
                 message: "Worker crashed mid-turn",
               },
+              replyDeliveryStatus: "unknown",
               hasTranscriptGap: true,
               startedAt: t1,
               endedAt: t2,
@@ -3248,6 +3270,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
               },
               promptText: "Run codex task",
               resultText: "Codex done",
+              replyDeliveryStatus: "delivered",
               hasTranscriptGap: false,
               startedAt: t1,
               endedAt: t3,
@@ -3552,116 +3575,117 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       ): HubIngestBatchRequest =>
         buildTestBatch({
           nodeId,
-        sentAt: createdAt,
-        blobs: [],
-        attachments: [],
-        sessions: [
-          {
-            factHash: sha256Hex(sessionId),
-            session: {
-              sessionId,
+          sentAt: createdAt,
+          blobs: [],
+          attachments: [],
+          sessions: [
+            {
+              factHash: sha256Hex(sessionId),
+              session: {
+                sessionId,
+                nodeId,
+                lifecycle: "open",
+                summaryStatus: "unknown",
+                executionTarget: { harness: "mcode", model },
+                effortSelection: "harness_default",
+                observedTarget: {
+                  harnessVersion: "0.8.8",
+                  provider: "minimax",
+                  model,
+                },
+                workspace: {
+                  mode: "inherit",
+                  requestedCwd: "/repo",
+                  effectiveCwd: "/repo",
+                  keepWorktree: false,
+                  worktreeRetained: false,
+                },
+                archiveMode: "hub",
+                nativeContextRecoverable: false,
+                turnCount: 1,
+                latestTurnId: turnId,
+                latestTurnStatus: "unknown",
+                createdAt,
+                updatedAt: createdAt,
+              },
+            },
+          ],
+          turns: [
+            {
+              factHash: sha256Hex(turnId),
+              turn: {
+                turnId,
+                sessionId,
+                turnSeq: 1,
+                status: "unknown",
+                requestedTarget: { harness: "mcode", model },
+                effortSelection: "harness_default",
+                replyDeliveryStatus: "pending",
+                hasTranscriptGap: false,
+                startedAt: createdAt,
+              },
+            },
+          ],
+          toolCalls: [],
+          transcriptEntries: [
+            {
+              factHash: sha256Hex(entryId),
+              entry: {
+                entryId,
+                sessionId,
+                sequence: 1,
+                turnId,
+                observedAt: createdAt,
+                source: "star",
+                kind: "user_prompt",
+                role: "standalone",
+                contentText: `Prompt on ${nodeId}`,
+                byteLength: Buffer.byteLength(`Prompt on ${nodeId}`),
+                completeness: "complete",
+              },
+            },
+          ],
+          milestones: [],
+          usageLedger: [],
+          quotaSnapshots: [
+            {
+              snapshotId: `qsn_${nodeId}`,
               nodeId,
-              lifecycle: "open",
-              summaryStatus: "unknown",
-              executionTarget: { harness: "mcode", model },
-              effortSelection: "harness_default",
-              observedTarget: {
-                harnessVersion: "0.8.8",
-                provider: "minimax",
-                model,
-              },
-              workspace: {
-                mode: "inherit",
-                requestedCwd: "/repo",
-                effectiveCwd: "/repo",
-                keepWorktree: false,
-                worktreeRetained: false,
-              },
-              archiveMode: "hub",
-              nativeContextRecoverable: false,
-              turnCount: 1,
-              latestTurnId: turnId,
-              latestTurnStatus: "unknown",
-              createdAt,
-              updatedAt: createdAt,
-            },
-          },
-        ],
-        turns: [
-          {
-            factHash: sha256Hex(turnId),
-            turn: {
-              turnId,
-              sessionId,
-              turnSeq: 1,
-              status: "unknown",
-              requestedTarget: { harness: "mcode", model },
-              effortSelection: "harness_default",
-              hasTranscriptGap: false,
-              startedAt: createdAt,
-            },
-          },
-        ],
-        toolCalls: [],
-        transcriptEntries: [
-          {
-            factHash: sha256Hex(entryId),
-            entry: {
-              entryId,
-              sessionId,
-              sequence: 1,
-              turnId,
-              observedAt: createdAt,
-              source: "star",
-              kind: "user_prompt",
-              role: "standalone",
-              contentText: `Prompt on ${nodeId}`,
-              byteLength: Buffer.byteLength(`Prompt on ${nodeId}`),
-              completeness: "complete",
-            },
-          },
-        ],
-        milestones: [],
-        usageLedger: [],
-        quotaSnapshots: [
-          {
-            snapshotId: `qsn_${nodeId}`,
-            nodeId,
-            harness: "agy",
-            observedAt: createdAt,
-            authError: "OAuth expired on node",
-            windows: [],
-          },
-        ],
-        catalog: {
-          nodeId,
-          observedAt: createdAt,
-          harnesses: [
-            {
-              harness: "mcode",
-              status: "ready",
-              version: "0.8.8",
-              observedAt: createdAt,
-            },
-            {
               harness: "agy",
-              status: "auth_failed",
-              message: "OAuth expired on node",
               observedAt: createdAt,
+              authError: "OAuth expired on node",
+              windows: [],
             },
           ],
-          models: [
-            {
-              harness: "mcode",
-              model,
-              provider: "minimax",
-              supportedEfforts: [],
-              enabled: true,
-              observedAt: createdAt,
-            },
-          ],
-        },
-      });
+          catalog: {
+            nodeId,
+            observedAt: createdAt,
+            harnesses: [
+              {
+                harness: "mcode",
+                status: "ready",
+                version: "0.8.8",
+                observedAt: createdAt,
+              },
+              {
+                harness: "agy",
+                status: "auth_failed",
+                message: "OAuth expired on node",
+                observedAt: createdAt,
+              },
+            ],
+            models: [
+              {
+                harness: "mcode",
+                model,
+                provider: "minimax",
+                supportedEfforts: [],
+                enabled: true,
+                observedAt: createdAt,
+              },
+            ],
+          },
+        });
 
       const batchB = makeSimpleNodeBatch(
         "node-beta",
@@ -4012,6 +4036,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                 status: "completed" as const,
                 requestedTarget: target,
                 effortSelection: "harness_default" as const,
+                replyDeliveryStatus: "no_reply_body" as const,
                 hasTranscriptGap: false,
                 startedAt: t0,
                 endedAt: t0,
@@ -4185,6 +4210,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                   status: "completed",
                   requestedTarget: target,
                   effortSelection: "harness_default",
+                  replyDeliveryStatus: "no_reply_body",
                   hasTranscriptGap: false,
                   startedAt: t0,
                   endedAt: t0,
@@ -4199,6 +4225,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                   status: "running",
                   requestedTarget: target,
                   effortSelection: "harness_default",
+                  replyDeliveryStatus: "pending",
                   hasTranscriptGap: false,
                   startedAt: t0,
                 },
@@ -4289,6 +4316,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                   status: "completed",
                   requestedTarget: target,
                   effortSelection: "harness_default",
+                  replyDeliveryStatus: "no_reply_body",
                   hasTranscriptGap: false,
                   startedAt: t1,
                   endedAt: t1,
@@ -4393,6 +4421,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                   status: "completed",
                   requestedTarget: target,
                   effortSelection: "harness_default",
+                  replyDeliveryStatus: "no_reply_body",
                   hasTranscriptGap: false,
                   startedAt: "2026-12-13T18:00:00+08:00",
                   endedAt: "2026-12-13T19:00:00+08:00",
@@ -4695,6 +4724,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         observedTarget: divergedObserved,
         targetDivergence: divergence,
         resultText: "done",
+        replyDeliveryStatus: "delivered" as const,
         hasTranscriptGap: false,
         startedAt: ts,
         endedAt: ts,
@@ -5176,6 +5206,12 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                 },
               }
             : {}),
+        replyDeliveryStatus:
+          resultText !== undefined
+            ? ("delivered" as const)
+            : isInterrupted || isFailed
+              ? ("unknown" as const)
+              : ("no_reply_body" as const),
         hasTranscriptGap: isInterrupted || isFailed,
         startedAt,
         endedAt,
@@ -5194,6 +5230,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         effortSelection: "harness_default" as const,
         promptText: `Other prompt ${String(seq)}`,
         resultText: `Other result ${String(seq)}`,
+        replyDeliveryStatus: "delivered" as const,
         hasTranscriptGap: false,
         startedAt: new Date(Date.UTC(2026, 11, 16, 0, 2, seq)).toISOString(),
         endedAt: new Date(Date.UTC(2026, 11, 16, 0, 2, seq, 500)).toISOString(),
@@ -5488,6 +5525,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                 effortSelection: "harness_default",
                 promptText: "SECRET_PROMPT_TEXT",
                 resultText: "SECRET_RESULT_TEXT",
+                replyDeliveryStatus: "delivered",
                 hasTranscriptGap: false,
                 startedAt: t0,
                 endedAt: t0,
@@ -5502,6 +5540,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                 status: "completed",
                 requestedTarget: { harness: "mcode", model: "acme/model" },
                 effortSelection: "harness_default",
+                replyDeliveryStatus: "no_reply_body",
                 hasTranscriptGap: false,
                 startedAt: t0,
                 endedAt: t0,
@@ -5865,6 +5904,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                   effortSelection: "harness_default",
                   promptText: turn1Prompt,
                   resultText: turn1Reply,
+                  replyDeliveryStatus: "delivered",
                   hasTranscriptGap: false,
                   startedAt: t0,
                   endedAt: t0,
@@ -5982,11 +6022,15 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       const largeHash = sha256Hex(largeBuf);
       const tLater = "2026-12-16T02:00:00.000Z";
       const extraTurns: NonNullable<TestBatchInput["turns"]>[number][] = [];
-      const extraEntries: NonNullable<TestBatchInput["transcriptEntries"]>[number][] =
-        [];
+      const extraEntries: NonNullable<
+        TestBatchInput["transcriptEntries"]
+      >[number][] = [];
       const extraTools: NonNullable<TestBatchInput["toolCalls"]>[number][] = [];
-      const extraMilestones: NonNullable<TestBatchInput["milestones"]>[number][] = [];
-      const extraLedger: NonNullable<TestBatchInput["usageLedger"]>[number][] = [];
+      const extraMilestones: NonNullable<
+        TestBatchInput["milestones"]
+      >[number][] = [];
+      const extraLedger: NonNullable<TestBatchInput["usageLedger"]>[number][] =
+        [];
       let seqCounter = 2;
       let milSeqCounter = 3;
 
@@ -6016,6 +6060,9 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                 },
               }
             : {}),
+          replyDeliveryStatus: isLast
+            ? ("unknown" as const)
+            : ("delivered" as const),
           hasTranscriptGap: isLast,
           startedAt: tLater,
           endedAt: tLater,
@@ -6325,6 +6372,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       status: "completed" as const,
       requestedTarget: target,
       effortSelection: "harness_default" as const,
+      replyDeliveryStatus: "unknown" as const,
       hasTranscriptGap: true,
       startedAt: now,
       endedAt: now,
@@ -6598,6 +6646,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             sessionId: "ses_v2_hdr",
             turnSeq: 1,
             status: "completed",
+            replyDeliveryStatus: "no_reply_body",
             requestedTarget: { harness: "codex", model: "gpt-5-codex" },
             effortSelection: "harness_default",
             hasTranscriptGap: false,
@@ -6612,6 +6661,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             sessionId: "ses_v2_hdr",
             turnSeq: 2,
             status: "completed",
+            replyDeliveryStatus: "no_reply_body",
             requestedTarget: { harness: "codex", model: "gpt-5-codex" },
             effortSelection: "harness_default",
             hasTranscriptGap: false,
@@ -6659,18 +6709,20 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         ...makeAuthHeaders(INGEST_TOKEN),
         "content-type": "application/json",
       },
-      body: JSON.stringify(buildTestBatch({
-        ...seedPayload,
-        sessions: [
-          {
-            factHash: sha256Hex("ses_v2_hdr_conflicting"),
-            session: {
-              ...seedPayload.sessions![0]!.session,
-              executionTarget: { harness: "opencode", model: "other-model" },
+      body: JSON.stringify(
+        buildTestBatch({
+          ...seedPayload,
+          sessions: [
+            {
+              factHash: sha256Hex("ses_v2_hdr_conflicting"),
+              session: {
+                ...seedPayload.sessions![0]!.session,
+                executionTarget: { harness: "opencode", model: "other-model" },
+              },
             },
-          },
-        ],
-      })),
+          ],
+        }),
+      ),
     });
     assert.equal(conflictRes.status, 409);
     assertV2Header(conflictRes, "409 POST /api/v2/ingest/batch");

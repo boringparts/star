@@ -17,7 +17,10 @@ import { z } from "zod";
 
 import { createHubApp } from "../src/runtime.ts";
 import { HubStorage } from "../src/storage.ts";
-import { buildTestBatch, type TestBatchInput } from "./support/archive-facts.ts";
+import {
+  buildTestBatch,
+  type TestBatchInput,
+} from "./support/archive-facts.ts";
 
 const errorCodeBodySchema = z.object({ code: z.string() });
 
@@ -45,6 +48,7 @@ function makeSession(sessionId: string, now: string): AgentSession {
     },
     archiveMode: "hub",
     archiveHubUrl: "http://127.0.0.1:4310",
+    allowNestedDispatch: false,
     nativeContextRecoverable: true,
     turnCount: 3,
     createdAt: now,
@@ -65,15 +69,14 @@ function makeTurn(
     status: "completed",
     requestedTarget: { harness: "opencode", model: "fake/model" },
     effortSelection: "harness_default",
+    replyDeliveryStatus: "no_reply_body",
     hasTranscriptGap: false,
     startedAt,
     endedAt: startedAt,
   };
 }
 
-function makeBatch(
-  overrides: Partial<TestBatchInput>,
-): HubIngestBatchRequest {
+function makeBatch(overrides: Partial<TestBatchInput>): HubIngestBatchRequest {
   return buildTestBatch({
     nodeId: "node-ledger-test",
     sentAt: "2026-12-16T00:00:00.000Z",

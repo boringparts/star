@@ -17,18 +17,14 @@ export function normalizeDispatchCwd(rawCwd: string): string {
   return path.resolve(rawCwd);
 }
 
-/**
- * Computes the canonical deduplication fingerprint for a `create` request.
- * Includes `localOnly` as a normalized boolean so archive-intent overrides
- * share the same single-source fingerprint contract.
- */
+/** Computes the canonical deduplication fingerprint for a `create` request. */
 export function computeCreateRequestFingerprint(input: {
   readonly harness: string;
   readonly model: string;
   readonly effort?: string | undefined;
   readonly workspace: WorkspaceMode;
   readonly cwd: string;
-  readonly localOnly?: boolean | undefined;
+  readonly allowNestedDispatch?: boolean | undefined;
 }): string {
   return sha256Json({
     operation: "create",
@@ -37,7 +33,7 @@ export function computeCreateRequestFingerprint(input: {
     effort: input.effort ?? null,
     workspace: input.workspace,
     cwd: normalizeDispatchCwd(input.cwd),
-    localOnly: Boolean(input.localOnly),
+    allowNestedDispatch: input.allowNestedDispatch === true,
   });
 }
 
@@ -55,11 +51,7 @@ export function computeSendRequestFingerprint(
   });
 }
 
-/**
- * Computes the canonical deduplication fingerprint for an atomic `invoke` request.
- * Includes `localOnly` as a normalized boolean so archive-intent overrides
- * share the same single-source fingerprint contract.
- */
+/** Computes the canonical deduplication fingerprint for an atomic `invoke` request. */
 export function computeInvokeRequestFingerprint(input: {
   readonly harness: string;
   readonly model: string;
@@ -67,7 +59,7 @@ export function computeInvokeRequestFingerprint(input: {
   readonly workspace: WorkspaceMode;
   readonly cwd: string;
   readonly prompt: string;
-  readonly localOnly?: boolean | undefined;
+  readonly allowNestedDispatch?: boolean | undefined;
 }): string {
   return sha256Json({
     operation: "invoke",
@@ -77,7 +69,7 @@ export function computeInvokeRequestFingerprint(input: {
     workspace: input.workspace,
     cwd: normalizeDispatchCwd(input.cwd),
     prompt: input.prompt,
-    localOnly: Boolean(input.localOnly),
+    allowNestedDispatch: input.allowNestedDispatch === true,
   });
 }
 

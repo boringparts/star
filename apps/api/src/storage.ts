@@ -25,6 +25,7 @@ import {
   DEFAULT_MILESTONES_TAIL,
   DEFAULT_PAGE_LIMIT,
   deriveAgentSessionSummary,
+  deriveReplyDeliveryStatus,
   effortSelectionSchema,
   executionTargetSchema,
   executionTargetsEqual,
@@ -34,10 +35,13 @@ import {
   MAX_MILESTONES_TAIL,
   MAX_PAGE_LIMIT,
   mergeNodeHarnesses,
+  mergeObservationGaps,
   mergeObservedTargetsForExport,
   milestoneKindSchema,
+  observationGapSchema,
   quotaWindowSchema,
   rawCatalogSchema,
+  replyDeliveryStatusSchema,
   sanitizeExtraRecordFields,
   sessionIdSchema,
   targetDivergenceSchema,
@@ -726,14 +730,11 @@ export function inspectHubStorageGeneration(
   dbPath: string,
 ): HubStorageGenerationInspection {
   let dbStat;
-  let dbExists = true;
   try {
     dbStat = lstatSync(dbPath);
   } catch (error) {
     const code = getFsErrnoCode(error);
-    if (code === "ENOENT" || code === "ENOTDIR") {
-      dbExists = false;
-    } else {
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
       throw new HubStorageError(
         "HUB_STORAGE_INVALID_PATH",
         `Failed inspecting Hub database path '${dbPath}': ${error instanceof Error ? error.message : String(error)}`,
@@ -745,7 +746,7 @@ export function inspectHubStorageGeneration(
   const walPath = `${dbPath}-wal`;
   const shmPath = `${dbPath}-shm`;
 
-  if (!dbExists) {
+  if (dbStat === undefined) {
     if (pathExistsNoFollow(walPath) || pathExistsNoFollow(shmPath)) {
       throw new HubStorageError(
         "HUB_STORAGE_INCOMPLETE_WAL",
@@ -755,14 +756,14 @@ export function inspectHubStorageGeneration(
     return { status: "fresh" };
   }
 
-  if (dbStat!.isSymbolicLink() || !dbStat!.isFile()) {
+  if (dbStat.isSymbolicLink() || !dbStat.isFile()) {
     throw new HubStorageError(
       "HUB_STORAGE_INVALID_PATH",
       `Refusing to open Hub database '${dbPath}': target must be a regular file (symbolic links and directories are not allowed).`,
     );
   }
 
-  if (dbStat!.size === 0) {
+  if (dbStat.size === 0) {
     if (pathExistsNoFollow(walPath) || pathExistsNoFollow(shmPath)) {
       throw new HubStorageError(
         "HUB_STORAGE_INCOMPLETE_WAL",
@@ -969,6 +970,8 @@ export class HubStorage {
         session_id TEXT NOT NULL,
         turn_seq INTEGER NOT NULL,
         status TEXT NOT NULL,
+        reply_delivery_status TEXT NOT NULL DEFAULT 'pending',
+        reply_delivery_detail TEXT,
         requested_target_json TEXT NOT NULL,
         effort_selection TEXT NOT NULL,
         observed_harness_version TEXT,
@@ -981,6 +984,7 @@ export class HubStorage {
         result_blob_hash TEXT REFERENCES hub_blobs(blob_hash),
         error_json TEXT,
         has_transcript_gap INTEGER NOT NULL,
+        observation_gaps_json TEXT,
         started_at TEXT NOT NULL,
         ended_at TEXT,
         UNIQUE (session_id, turn_seq)
@@ -1143,6 +1147,13 @@ export class HubStorage {
     this.#ensureColumn("hub_sessions", "reclaimed_commit_hash", "TEXT");
     this.#ensureColumn("hub_sessions", "preserved_git_ref", "TEXT");
     this.#ensureColumn("hub_turns", "target_divergence_json", "TEXT");
+    this.#ensureColumn(
+      "hub_turns",
+      "reply_delivery_status",
+      "TEXT NOT NULL DEFAULT 'pending'",
+    );
+    this.#ensureColumn("hub_turns", "reply_delivery_detail", "TEXT");
+    this.#ensureColumn("hub_turns", "observation_gaps_json", "TEXT");
     this.#ensureColumn(
       "hub_transcript_entries",
       "has_content_text",
@@ -2465,13 +2476,14 @@ export class HubStorage {
         .prepare(
           `INSERT INTO hub_turns (
             turn_id, source_fact_id, fact_hash, session_id, turn_seq, status,
+            reply_delivery_status, reply_delivery_detail,
             requested_target_json, effort_selection,
             observed_harness_version, observed_provider, observed_model,
             observed_effort, observed_native_session_id,
             target_divergence_json,
             prompt_blob_hash, result_blob_hash, error_json,
-            has_transcript_gap, started_at, ended_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            has_transcript_gap, observation_gaps_json, started_at, ended_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           turn.turnId,
@@ -2480,6 +2492,8 @@ export class HubStorage {
           turn.sessionId,
           turn.turnSeq,
           turn.status,
+          turn.replyDeliveryStatus,
+          turn.replyDeliveryDetail ?? null,
           JSON.stringify(turn.requestedTarget),
           turn.effortSelection,
           incomingObserved?.harnessVersion ?? null,
@@ -2494,6 +2508,9 @@ export class HubStorage {
           resultBlobHash ?? null,
           turn.error !== undefined ? JSON.stringify(turn.error) : null,
           turn.hasTranscriptGap ? 1 : 0,
+          turn.observationGaps !== undefined && turn.observationGaps.length > 0
+            ? JSON.stringify(turn.observationGaps)
+            : null,
           turn.startedAt,
           turn.endedAt ?? null,
         );
@@ -2556,6 +2573,9 @@ export class HubStorage {
 
       const terminalCompatible =
         existingTurn.status === turn.status &&
+        existingTurn.replyDeliveryStatus === turn.replyDeliveryStatus &&
+        (existingTurn.replyDeliveryDetail ?? undefined) ===
+          (turn.replyDeliveryDetail ?? undefined) &&
         (existingTurn.endedAt ?? undefined) === (turn.endedAt ?? undefined) &&
         (existingTurn.resultText ?? undefined) ===
           (turn.resultText ?? undefined) &&
@@ -2585,18 +2605,35 @@ export class HubStorage {
         turn.promptText !== undefined
           ? this.#ensureInternalTextBlobInTx(turn.promptText, receivedAt)
           : undefined;
+      const mergedGaps = mergeObservationGaps(
+        existingTurn.observationGaps,
+        turn.observationGaps,
+      );
+      const gapsChanged = !canonicalJsonEqual(
+        existingTurn.observationGaps,
+        mergedGaps,
+      );
       if (
         promptBlobHash !== undefined ||
-        (turn.hasTranscriptGap && !existingTurn.hasTranscriptGap)
+        (turn.hasTranscriptGap && !existingTurn.hasTranscriptGap) ||
+        gapsChanged
       ) {
         this.#db
           .prepare(
             `UPDATE hub_turns SET
               prompt_blob_hash = COALESCE(prompt_blob_hash, ?),
-              has_transcript_gap = CASE WHEN ? = 1 THEN 1 ELSE has_transcript_gap END
+              has_transcript_gap = CASE WHEN ? = 1 THEN 1 ELSE has_transcript_gap END,
+              observation_gaps_json = ?
              WHERE turn_id = ?`,
           )
-          .run(promptBlobHash ?? null, turn.hasTranscriptGap ? 1 : 0, turn.turnId);
+          .run(
+            promptBlobHash ?? null,
+            turn.hasTranscriptGap ? 1 : 0,
+            mergedGaps !== undefined && mergedGaps.length > 0
+              ? JSON.stringify(mergedGaps)
+              : null,
+            turn.turnId,
+          );
       }
       return undefined;
     }
@@ -2638,6 +2675,16 @@ export class HubStorage {
     const nextTargetDivergence =
       turn.targetDivergence ?? existingTurn.targetDivergence;
     const nextHasGap = existingTurn.hasTranscriptGap || turn.hasTranscriptGap;
+    const nextObservationGaps = mergeObservationGaps(
+      existingTurn.observationGaps,
+      turn.observationGaps,
+    );
+    const nextReplyDeliveryStatus = isTerminalTurnStatus(turn.status)
+      ? turn.replyDeliveryStatus
+      : existingTurn.replyDeliveryStatus;
+    const nextReplyDeliveryDetail = isTerminalTurnStatus(turn.status)
+      ? (turn.replyDeliveryDetail ?? existingTurn.replyDeliveryDetail)
+      : existingTurn.replyDeliveryDetail;
 
     this.#db
       .prepare(
@@ -2645,6 +2692,8 @@ export class HubStorage {
           source_fact_id = ?,
           fact_hash = ?,
           status = ?,
+          reply_delivery_status = ?,
+          reply_delivery_detail = ?,
           observed_harness_version = ?,
           observed_provider = ?,
           observed_model = ?,
@@ -2655,6 +2704,7 @@ export class HubStorage {
           result_blob_hash = ?,
           error_json = COALESCE(error_json, ?),
           has_transcript_gap = CASE WHEN ? = 1 THEN 1 ELSE has_transcript_gap END,
+          observation_gaps_json = ?,
           ended_at = COALESCE(ended_at, ?)
          WHERE turn_id = ?`,
       )
@@ -2662,6 +2712,8 @@ export class HubStorage {
         factId,
         contentSha256,
         turn.status,
+        nextReplyDeliveryStatus,
+        nextReplyDeliveryDetail ?? null,
         mergedObserved?.harnessVersion ?? null,
         mergedObserved?.provider ?? null,
         mergedObserved?.model ?? null,
@@ -2674,6 +2726,9 @@ export class HubStorage {
         resultBlobHash ?? null,
         turn.error !== undefined ? JSON.stringify(turn.error) : null,
         nextHasGap ? 1 : 0,
+        nextObservationGaps !== undefined
+          ? JSON.stringify(nextObservationGaps)
+          : null,
         turn.endedAt ?? null,
         turn.turnId,
       );
@@ -3318,6 +3373,8 @@ export class HubStorage {
           t.session_id,
           t.turn_seq,
           t.status,
+          t.reply_delivery_status,
+          t.reply_delivery_detail,
           t.requested_target_json,
           t.effort_selection,
           t.observed_harness_version,
@@ -3328,6 +3385,7 @@ export class HubStorage {
           t.target_divergence_json,
           t.error_json,
           t.has_transcript_gap,
+          t.observation_gaps_json,
           t.started_at,
           t.ended_at,
           COALESCE(pb.raw_byte_length, 0) AS prompt_byte_length,
@@ -4381,6 +4439,8 @@ export class HubStorage {
           t.session_id,
           t.turn_seq,
           t.status,
+          t.reply_delivery_status,
+          t.reply_delivery_detail,
           t.requested_target_json,
           t.effort_selection,
           t.observed_harness_version,
@@ -4391,6 +4451,7 @@ export class HubStorage {
           t.target_divergence_json,
           t.error_json,
           t.has_transcript_gap,
+          t.observation_gaps_json,
           t.started_at,
           t.ended_at,
           COALESCE(pb.raw_byte_length, 0) AS prompt_byte_length,
@@ -4607,12 +4668,43 @@ export class HubStorage {
       turnErrorSchema,
     );
     const endedAt = optStr(row, "ended_at");
+    const status = turnStatusSchema.parse(reqStr(row, "status"));
+    const hasTranscriptGap = reqBool(row, "has_transcript_gap");
+    const storedReplyDelivery = optStr(row, "reply_delivery_status");
+    const resultByteLength =
+      typeof row.result_byte_length === "number"
+        ? row.result_byte_length
+        : undefined;
+    const hasReplyBody =
+      resultByteLength !== undefined
+        ? resultByteLength > 0
+        : optStr(row, "result_blob_hash") !== undefined;
+    const parsedReplyDelivery =
+      storedReplyDelivery !== undefined
+        ? replyDeliveryStatusSchema.parse(storedReplyDelivery)
+        : "pending";
+    const replyDeliveryStatus =
+      isTerminalTurnStatus(status) && parsedReplyDelivery === "pending"
+        ? deriveReplyDeliveryStatus({
+            status,
+            hasReplyBody,
+            hasTranscriptGap,
+            errorCode: error?.code,
+          })
+        : parsedReplyDelivery;
+    const replyDeliveryDetail = optStr(row, "reply_delivery_detail");
+    const observationGaps = parseJsonWithSchema(
+      optStr(row, "observation_gaps_json"),
+      z.array(observationGapSchema),
+    );
 
     return {
       turnId: reqStr(row, "turn_id"),
       sessionId: reqStr(row, "session_id"),
       turnSeq: reqNum(row, "turn_seq"),
-      status: turnStatusSchema.parse(reqStr(row, "status")),
+      status,
+      replyDeliveryStatus,
+      ...(replyDeliveryDetail !== undefined ? { replyDeliveryDetail } : {}),
       requestedTarget,
       effortSelection: effortSelectionSchema.parse(
         reqStr(row, "effort_selection"),
@@ -4620,7 +4712,10 @@ export class HubStorage {
       ...(observedTarget !== undefined ? { observedTarget } : {}),
       ...(targetDivergence !== undefined ? { targetDivergence } : {}),
       ...(error !== undefined ? { error } : {}),
-      hasTranscriptGap: reqBool(row, "has_transcript_gap"),
+      hasTranscriptGap,
+      ...(observationGaps !== undefined && observationGaps.length > 0
+        ? { observationGaps }
+        : {}),
       startedAt: reqStr(row, "started_at"),
       ...(endedAt !== undefined ? { endedAt } : {}),
     };
@@ -4894,6 +4989,7 @@ export class HubStorage {
       workspace,
       archiveMode: archiveModeSchema.parse(reqStr(row, "archive_mode")),
       ...(archiveHubUrl !== undefined ? { archiveHubUrl } : {}),
+      allowNestedDispatch: false,
       nativeContextRecoverable: reqBool(row, "native_context_recoverable"),
       turnCount: reportedTurnCount,
       ...(latestTurnId !== undefined ? { latestTurnId } : {}),
@@ -5016,6 +5112,7 @@ export class HubStorage {
       workspace,
       archiveMode: archiveModeSchema.parse(reqStr(row, "archive_mode")),
       ...(archiveHubUrl !== undefined ? { archiveHubUrl } : {}),
+      allowNestedDispatch: false,
       nativeContextRecoverable: reqBool(row, "native_context_recoverable"),
       turnCount,
       ...(latestTurnId !== undefined ? { latestTurnId } : {}),

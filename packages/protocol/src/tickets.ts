@@ -1,6 +1,12 @@
 import { z } from "zod";
 
-import { urlSafeIdSchema } from "./identifiers.ts";
+import {
+  isoTimestampSchema,
+  sessionIdSchema,
+  turnIdSchema,
+  urlSafeIdSchema,
+} from "./identifiers.ts";
+import { archiveModeSchema } from "./session.ts";
 
 export const DEFAULT_TICKET_GRAPH_CONFIG_FILENAME = "star-tickets.json";
 export const TICKET_GRAPH_FORMAT = "star-ticket-graph";
@@ -71,6 +77,15 @@ export type TicketGraphId = z.output<typeof ticketGraphIdSchema>;
 export const ticketIdSchema = urlSafeIdSchema;
 export type TicketId = z.output<typeof ticketIdSchema>;
 
+export const ticketBatchRefSchema = z
+  .string()
+  .min(1, "Ticket ref must not be empty.")
+  .refine(
+    (value) => value.trim() === value && !/[\0\r\n]/u.test(value),
+    "Ticket ref must be a single-line string without leading or trailing whitespace.",
+  );
+export type TicketBatchRef = z.output<typeof ticketBatchRefSchema>;
+
 export const ticketStatusSchema = z
   .string()
   .min(1, "Ticket status must not be empty.")
@@ -140,6 +155,33 @@ export const ticketGraphIssueSchema = z.object({
 });
 export type TicketGraphIssue = z.output<typeof ticketGraphIssueSchema>;
 
+export const ticketBatchIssueCodeSchema = z.enum([
+  "INVALID_ARGUMENT",
+  "DUPLICATE_TICKET_REF",
+  "DUPLICATE_TICKET_ID",
+  "TICKET_ID_ALREADY_EXISTS",
+  "TICKET_FILE_EXISTS",
+  "MISSING_PREREQUISITE",
+  "SELF_DEPENDENCY",
+  "DEPENDENCY_CYCLE",
+  "TICKET_FILE_INVALID",
+  "UNSUPPORTED_LEGACY_TICKET_FORMAT",
+  "TICKET_STORAGE_ERROR",
+]);
+export type TicketBatchIssueCode = z.output<typeof ticketBatchIssueCodeSchema>;
+
+export const ticketBatchIssueSchema = z.object({
+  code: ticketBatchIssueCodeSchema,
+  message: z.string().min(1),
+  index: z.number().int().nonnegative().optional(),
+  ref: ticketBatchRefSchema.optional(),
+  ticketId: ticketIdSchema.optional(),
+  filePath: z.string().min(1).optional(),
+  field: z.string().min(1).optional(),
+  cyclePath: z.array(ticketIdSchema).min(2).optional(),
+});
+export type TicketBatchIssue = z.output<typeof ticketBatchIssueSchema>;
+
 export const ticketSummarySchema = z.object({
   id: ticketIdSchema,
   status: ticketStatusSchema,
@@ -156,11 +198,159 @@ export const ticketRecordSchema = ticketSummarySchema.extend({
 });
 export type TicketRecord = z.output<typeof ticketRecordSchema>;
 
+export const ticketObservationIdSchema = z
+  .string()
+  .regex(
+    /^obs_[A-Za-z0-9._-]+$/u,
+    "Ticket observation ID must start with 'obs_' followed by URL-safe [A-Za-z0-9._-] characters.",
+  );
+export type TicketObservationId = z.output<typeof ticketObservationIdSchema>;
+
+export const ticketObservationOperationSchema = z.enum([
+  "init",
+  "create",
+  "batch",
+  "status",
+  "deps",
+  "fork_id",
+  "sync",
+]);
+export type TicketObservationOperation = z.output<
+  typeof ticketObservationOperationSchema
+>;
+
+export const ticketObservationCompletenessSchema = z.enum([
+  "partial",
+  "complete",
+  "incomplete",
+]);
+export type TicketObservationCompleteness = z.output<
+  typeof ticketObservationCompletenessSchema
+>;
+
+export const ticketObservationResultStatusSchema = z.enum([
+  "succeeded",
+  "partial",
+  "failed",
+]);
+export type TicketObservationResultStatus = z.output<
+  typeof ticketObservationResultStatusSchema
+>;
+
+export const ticketHistoryFileStateSchema = z.enum([
+  "written",
+  "unchanged",
+  "failed",
+  "not_attempted",
+  "observed",
+]);
+export type TicketHistoryFileState = z.output<
+  typeof ticketHistoryFileStateSchema
+>;
+
+export const ticketHistoryStateSchema = z.enum([
+  "recorded",
+  "failed",
+  "not_attempted",
+]);
+export type TicketHistoryState = z.output<typeof ticketHistoryStateSchema>;
+
+export const ticketHistoryGapSchema = z.object({
+  code: z.string().min(1),
+  message: z.string().min(1),
+});
+export type TicketHistoryGap = z.output<typeof ticketHistoryGapSchema>;
+
+export const ticketHistoryErrorSchema = z.object({
+  code: z.string().min(1),
+  message: z.string().min(1),
+  field: z.string().min(1).optional(),
+  cyclePath: z.array(ticketIdSchema).min(2).optional(),
+});
+export type TicketHistoryError = z.output<typeof ticketHistoryErrorSchema>;
+
+export const ticketHistoryItemMetadataSchema = z.object({
+  title: z.string().min(1).optional(),
+  status: ticketStatusSchema.optional(),
+  completed: z.boolean().optional(),
+  blockedBy: z.array(ticketIdSchema).optional(),
+});
+export type TicketHistoryItemMetadata = z.output<
+  typeof ticketHistoryItemMetadataSchema
+>;
+
+export const ticketObservationDetailsSchema = z.object({
+  ticketsDir: ticketRelativeDirSchema.optional(),
+  completedStatuses: ticketCompletedStatusesSchema.optional(),
+  targetStatus: ticketStatusSchema.optional(),
+  previousTicketGraphId: ticketGraphIdSchema.optional(),
+  ticketIds: z.array(ticketIdSchema).optional(),
+  refToTicketId: z.record(z.string(), ticketIdSchema).optional(),
+  error: ticketHistoryErrorSchema.optional(),
+});
+export type TicketObservationDetails = z.output<
+  typeof ticketObservationDetailsSchema
+>;
+
+export const ticketHistoryItemSchema = z.object({
+  seq: z.number().int().nonnegative(),
+  ticketId: ticketIdSchema,
+  filePath: z.string().min(1).optional(),
+  fileState: ticketHistoryFileStateSchema,
+  historyState: ticketHistoryStateSchema,
+  statusBefore: ticketStatusSchema.optional(),
+  statusAfter: ticketStatusSchema.optional(),
+  blockedByBefore: z.array(ticketIdSchema).optional(),
+  blockedByAfter: z.array(ticketIdSchema).optional(),
+  contentHash: z.string().min(1).optional(),
+  contentByteLength: z.number().int().nonnegative().optional(),
+  content: z.string().optional(),
+  metadata: ticketHistoryItemMetadataSchema.optional(),
+  error: ticketHistoryErrorSchema.optional(),
+});
+export type TicketHistoryItem = z.output<typeof ticketHistoryItemSchema>;
+
+export const ticketHistoryObservationSchema = z.object({
+  observationId: ticketObservationIdSchema,
+  factId: ticketObservationIdSchema,
+  ticketGraphId: ticketGraphIdSchema,
+  operation: ticketObservationOperationSchema,
+  copyRoot: z.string().min(1),
+  configPath: z.string().min(1),
+  observedAt: isoTimestampSchema,
+  completeness: ticketObservationCompletenessSchema,
+  gaps: z.array(ticketHistoryGapSchema).optional(),
+  originSessionId: sessionIdSchema.optional(),
+  originTurnId: turnIdSchema.optional(),
+  originArchiveMode: archiveModeSchema.optional(),
+  archiveMode: archiveModeSchema,
+  archiveHubUrl: z.string().min(1).optional(),
+  archiveConflictReason: z.string().min(1).optional(),
+  resultStatus: ticketObservationResultStatusSchema,
+  details: ticketObservationDetailsSchema.optional(),
+  items: z.array(ticketHistoryItemSchema),
+});
+export type TicketHistoryObservation = z.output<
+  typeof ticketHistoryObservationSchema
+>;
+
+export const listTicketHistoryResultSchema = z.object({
+  ticketGraphId: ticketGraphIdSchema.optional(),
+  ticketId: ticketIdSchema.optional(),
+  items: z.array(ticketHistoryObservationSchema),
+  nextCursor: z.string().min(1).optional(),
+});
+export type ListTicketHistoryResult = z.output<
+  typeof listTicketHistoryResultSchema
+>;
+
 export const initTicketGraphResultSchema = z.object({
   configPath: z.string().min(1),
   ticketGraphId: ticketGraphIdSchema,
   ticketsDir: ticketRelativeDirSchema,
   completedStatuses: ticketCompletedStatusesSchema,
+  historyRecorded: z.boolean(),
+  historyGap: ticketHistoryGapSchema.optional(),
 });
 export type InitTicketGraphResult = z.output<
   typeof initTicketGraphResultSchema
@@ -182,6 +372,8 @@ export const createTicketResultSchema = z.object({
   configPath: z.string().min(1),
   ticket: ticketRecordSchema,
   fileWritten: z.literal(true),
+  historyRecorded: z.boolean(),
+  historyGap: ticketHistoryGapSchema.optional(),
 });
 export type CreateTicketResult = z.output<typeof createTicketResultSchema>;
 
@@ -200,6 +392,50 @@ export const listTicketsResultSchema = z.object({
 });
 export type ListTicketsResult = z.output<typeof listTicketsResultSchema>;
 
+export const batchCreateTicketFileStateSchema = z.enum([
+  "written",
+  "failed",
+  "not_attempted",
+]);
+export type BatchCreateTicketFileState = z.output<
+  typeof batchCreateTicketFileStateSchema
+>;
+
+export const batchCreateTicketItemResultSchema = z.object({
+  ref: ticketBatchRefSchema.optional(),
+  ticketId: ticketIdSchema,
+  filePath: z.string().min(1).optional(),
+  fileState: batchCreateTicketFileStateSchema,
+  historyState: ticketHistoryStateSchema,
+  error: ticketHistoryErrorSchema.optional(),
+  historyGap: ticketHistoryGapSchema.optional(),
+});
+export type BatchCreateTicketItemResult = z.output<
+  typeof batchCreateTicketItemResultSchema
+>;
+
+export const batchCreateTicketsResultSchema = z.object({
+  ticketGraphId: ticketGraphIdSchema,
+  configPath: z.string().min(1),
+  refToTicketId: z.record(z.string(), ticketIdSchema),
+  historyRecorded: z.boolean(),
+  historyGap: ticketHistoryGapSchema.optional(),
+  items: z.array(batchCreateTicketItemResultSchema).min(1),
+});
+export type BatchCreateTicketsResult = z.output<
+  typeof batchCreateTicketsResultSchema
+>;
+
+export const updateTicketStatusFileStateSchema = z.enum([
+  "written",
+  "unchanged",
+  "failed",
+  "not_attempted",
+]);
+export type UpdateTicketStatusFileState = z.output<
+  typeof updateTicketStatusFileStateSchema
+>;
+
 export const updateTicketStatusItemResultSchema = z.object({
   ticketId: ticketIdSchema,
   filePath: z.string().min(1),
@@ -207,6 +443,10 @@ export const updateTicketStatusItemResultSchema = z.object({
   afterStatus: ticketStatusSchema,
   completed: z.boolean(),
   fileWritten: z.boolean(),
+  fileState: updateTicketStatusFileStateSchema,
+  historyState: ticketHistoryStateSchema,
+  error: ticketHistoryErrorSchema.optional(),
+  historyGap: ticketHistoryGapSchema.optional(),
 });
 export type UpdateTicketStatusItemResult = z.output<
   typeof updateTicketStatusItemResultSchema
@@ -216,6 +456,8 @@ export const updateTicketStatusResultSchema = z.object({
   ticketGraphId: ticketGraphIdSchema,
   configPath: z.string().min(1),
   status: ticketStatusSchema,
+  historyRecorded: z.boolean(),
+  historyGap: ticketHistoryGapSchema.optional(),
   items: z.array(updateTicketStatusItemResultSchema).min(1),
 });
 export type UpdateTicketStatusResult = z.output<
@@ -230,6 +472,8 @@ export const updateTicketDepsResultSchema = z.object({
   beforeBlockedBy: z.array(ticketIdSchema),
   afterBlockedBy: z.array(ticketIdSchema),
   fileWritten: z.boolean(),
+  historyRecorded: z.boolean(),
+  historyGap: ticketHistoryGapSchema.optional(),
 });
 export type UpdateTicketDepsResult = z.output<
   typeof updateTicketDepsResultSchema

@@ -19,7 +19,10 @@ import {
 
 import { createHubApp } from "../src/runtime.ts";
 import { HubStorage } from "../src/storage.ts";
-import { buildTestBatch, type TestBatchInput } from "./support/archive-facts.ts";
+import {
+  buildTestBatch,
+  type TestBatchInput,
+} from "./support/archive-facts.ts";
 
 function sha256Hex(input: string | Uint8Array): string {
   return createHash("sha256").update(input).digest("hex");
@@ -49,6 +52,7 @@ function makeSession(sessionId: string, now: string): AgentSession {
     },
     archiveMode: "hub",
     archiveHubUrl: "http://127.0.0.1:4310",
+    allowNestedDispatch: false,
     nativeContextRecoverable: true,
     turnCount: 2,
     createdAt: now,
@@ -69,15 +73,14 @@ function makeTurn(
     status: "completed",
     requestedTarget: { harness: "codex", model: "gpt-5.3-codex" },
     effortSelection: "harness_default",
+    replyDeliveryStatus: "no_reply_body",
     hasTranscriptGap: false,
     startedAt,
     endedAt: startedAt,
   };
 }
 
-function makeBatch(
-  overrides: Partial<TestBatchInput>,
-): HubIngestBatchRequest {
+function makeBatch(overrides: Partial<TestBatchInput>): HubIngestBatchRequest {
   return buildTestBatch({
     nodeId: "node-tx-test",
     sentAt: "2026-12-16T00:00:00.000Z",

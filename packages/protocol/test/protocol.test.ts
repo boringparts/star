@@ -42,6 +42,7 @@ import {
   doctorOverallStatusSchema,
   ignoredLegacyUnknownTurnSchema,
   deriveAgentSessionSummary,
+  dispatchOriginSchema,
   executionTargetSchema,
   factIdSchema,
   formatManagedSubagentCliFailure,
@@ -89,12 +90,16 @@ import {
   milestonesQuerySchema,
   nodeIdParamSchema,
   nodeIdSchema,
+  deriveReplyDeliveryStatus,
   nodeSetupResultSchema,
+  observationGapSchema,
   paginationQuerySchema,
   planTranscriptFinalFold,
   quotaSnapshotSchema,
   rawCatalogSchema,
   reclaimedWorktreeEntrySchema,
+  replyDeliveryStatusSchema,
+  resolveWriteOriginResponseSchema,
   sendTurnRequestSchema,
   sendTurnResponseSchema,
   sha256HexSchema,
@@ -307,6 +312,7 @@ void describe("@star/protocol domain contracts", () => {
       sessionId: "ses_1",
       turnSeq: 1,
       status: "lost",
+      replyDeliveryStatus: "unknown",
       requestedTarget: { harness: "codex", model: "gpt-5-codex" },
       effortSelection: "harness_default",
       hasTranscriptGap: true,
@@ -536,14 +542,22 @@ void describe("@star/protocol domain contracts", () => {
       workspace: "worktree",
       cwd: "/tmp/repo",
       requestId: "req-create-1",
-      localOnly: true,
       callerArchiveIntent: {
         hubUrlPresent: false,
         ingestTokenPresent: false,
       },
     });
     assert.equal(createReq.workspace, "worktree");
-    assert.equal(createReq.localOnly, true);
+    assert.equal(
+      createSessionRequestSchema.safeParse({
+        harness: "codex",
+        model: "gpt-5-codex",
+        workspace: "worktree",
+        cwd: "/tmp/repo",
+        localOnly: true,
+      }).success,
+      false,
+    );
 
     assert.equal(
       createSessionRequestSchema.safeParse({
@@ -562,7 +576,6 @@ void describe("@star/protocol domain contracts", () => {
       workspace: "inherit",
       cwd: "/tmp/repo",
       prompt: "run once",
-      localOnly: false,
       callerArchiveIntent: {
         hubUrlPresent: true,
         hubUrl: "http://127.0.0.1:4310",
@@ -570,7 +583,18 @@ void describe("@star/protocol domain contracts", () => {
         ingestTokenFingerprint: "0123456789abcdef",
       },
     });
-    assert.equal(invokeReq.localOnly, false);
+    assert.equal(invokeReq.prompt, "run once");
+    assert.equal(
+      invokeRequestSchema.safeParse({
+        harness: "codex",
+        model: "gpt-5-codex",
+        workspace: "inherit",
+        cwd: "/tmp/repo",
+        prompt: "run once",
+        localOnly: true,
+      }).success,
+      false,
+    );
     assert.equal(
       callerArchiveIntentSchema.safeParse({
         hubUrlPresent: true,
@@ -707,6 +731,7 @@ void describe("@star/protocol domain contracts", () => {
         sessionId: "ses_c1",
         turnSeq: 1,
         status: "running",
+        replyDeliveryStatus: "pending",
         requestedTarget: { harness: "codex", model: "gpt-5-codex" },
         effortSelection: "harness_default",
         hasTranscriptGap: false,
@@ -1014,6 +1039,7 @@ void describe("@star/protocol domain contracts", () => {
       sessionId: "ses_hub_1",
       turnSeq: 1,
       status: "completed" as const,
+      replyDeliveryStatus: "no_reply_body" as const,
       requestedTarget: session.executionTarget,
       effortSelection: "explicit" as const,
       observedTarget: session.observedTarget,
@@ -1070,10 +1096,16 @@ void describe("@star/protocol domain contracts", () => {
       contentSha256: computeArchiveFactContentSha256(fact),
     });
 
-    assert.equal(factIdSchema.safeParse("fct_0123456789abcdef01234567").success, true);
+    assert.equal(
+      factIdSchema.safeParse("fct_0123456789abcdef01234567").success,
+      true,
+    );
     assert.equal(factIdSchema.safeParse("..").success, false);
     assert.equal(sha256HexSchema.safeParse(blobHash).success, true);
-    assert.equal(sha256HexSchema.safeParse(blobHash.toUpperCase()).success, false);
+    assert.equal(
+      sha256HexSchema.safeParse(blobHash.toUpperCase()).success,
+      false,
+    );
     assert.deepStrictEqual(archiveFactTypeValues, [
       "session_state",
       "turn_observation",
@@ -1084,7 +1116,10 @@ void describe("@star/protocol domain contracts", () => {
       "usage_ledger",
       "quota_snapshot",
     ]);
-    assert.equal(archiveFactTypeSchema.safeParse("turn_observation").success, true);
+    assert.equal(
+      archiveFactTypeSchema.safeParse("turn_observation").success,
+      true,
+    );
     assert.equal(archiveFactTypeSchema.safeParse("turn").success, false);
 
     const sesFact = makeFact({
@@ -1616,6 +1651,7 @@ void describe("@star/protocol domain contracts", () => {
       sessionId: "ses_1",
       turnSeq: 1,
       status: "completed",
+      replyDeliveryStatus: "no_reply_body",
       requestedTarget: {
         harness: "codex",
         model: "model-a",
@@ -2103,11 +2139,21 @@ void describe("@star/protocol domain contracts", () => {
     assert.equal(stoppedStatus.running, false);
 
     const applyReq = configApplyRequestSchema.parse({
-      preserveHubUrls: ["http://127.0.0.1:4310"],
-      pruneUnreferencedHubs: true,
       clearEphemeralDefault: false,
     });
-    assert.equal(applyReq.pruneUnreferencedHubs, true);
+    assert.equal(applyReq.clearEphemeralDefault, false);
+    assert.equal(
+      configApplyRequestSchema.safeParse({
+        preserveHubUrls: ["http://127.0.0.1:4310"],
+      }).success,
+      false,
+    );
+    assert.equal(
+      configApplyRequestSchema.safeParse({
+        pruneUnreferencedHubs: true,
+      }).success,
+      false,
+    );
     assert.equal(
       configApplyRequestSchema.safeParse({ extraField: 1 }).success,
       false,
@@ -2123,10 +2169,10 @@ void describe("@star/protocol domain contracts", () => {
       archiveMode: "hub",
       archiveHubUrl: "http://127.0.0.1:4310",
       effectiveSource: "persisted",
-      configuredHubUrls: ["http://127.0.0.1:4310"],
-      prunedHubUrls: [],
+      paused: false,
     });
     assert.equal(applyRes.applied, true);
+    assert.equal(applyRes.paused, false);
 
     const setupRes = nodeSetupResultSchema.parse({
       action: "configured",
@@ -2137,9 +2183,10 @@ void describe("@star/protocol domain contracts", () => {
       configDigest: "0123456789abcdef",
       archiveMode: "local_only",
       effectiveSource: "none",
-      configuredHubUrls: [],
+      paused: true,
     });
     assert.equal(setupRes.saved, true);
+    assert.equal(setupRes.paused, true);
 
     const stopBlocker = daemonStopBlockerSchema.parse({
       sessionId: "sess_abc123",
@@ -2270,6 +2317,7 @@ void describe("@star/protocol domain contracts", () => {
         worktreeRetained: false,
       },
       archiveMode: "local_only" as const,
+      allowNestedDispatch: false,
       nativeContextRecoverable: true,
       turnCount: 1,
       latestTurnId: "trn_1",
@@ -2282,6 +2330,7 @@ void describe("@star/protocol domain contracts", () => {
       sessionId: "ses_local_1",
       turnSeq: 1,
       status: "failed" as const,
+      replyDeliveryStatus: "no_reply_body" as const,
       requestedTarget: { harness: "codex", model: "gpt-5", effort: "high" },
       effortSelection: "explicit" as const,
       observedTarget: { model: "gpt-5-codex", effort: "low" },
@@ -3333,6 +3382,7 @@ void describe("@star/protocol domain contracts", () => {
       sessionId: "ses_summary_1",
       turnSeq: 30,
       status: "failed",
+      replyDeliveryStatus: "delivered",
       requestedTarget: {
         harness: "codex",
         model: "gpt-5-codex",
@@ -3383,6 +3433,7 @@ void describe("@star/protocol domain contracts", () => {
       sessionId: "ses_summary_1",
       turnSeq: 31,
       status: "interrupted",
+      replyDeliveryStatus: "no_reply_body",
       requestedTarget: { harness: "codex", model: "gpt-5-codex" },
       effortSelection: "harness_default",
       promptText: "",
@@ -3421,6 +3472,158 @@ void describe("@star/protocol domain contracts", () => {
     });
     assert.equal(nonEmptyPage.items.length, 2);
     assert.equal(nonEmptyPage.nextCursor, "cur_next");
+  });
+
+  void it("validates replyDeliveryStatusSchema, observationGapSchema, deriveReplyDeliveryStatus, and requires replyDeliveryStatus on Turn and TurnSummary", () => {
+    for (const status of [
+      "pending",
+      "delivered",
+      "no_reply_body",
+      "delivery_failed",
+      "unknown",
+    ] as const) {
+      assert.equal(replyDeliveryStatusSchema.parse(status), status);
+    }
+    assert.equal(replyDeliveryStatusSchema.safeParse("missing").success, false);
+
+    const gap = observationGapSchema.parse({
+      scope: "reply",
+      code: "reply_write_failed",
+      message: "Disk full while saving final reply.",
+      omittedBytes: 512,
+    });
+    assert.equal(gap.scope, "reply");
+    assert.equal(
+      observationGapSchema.safeParse({
+        scope: "invalid_scope",
+        code: "x",
+        message: "y",
+      }).success,
+      false,
+    );
+    assert.equal(
+      observationGapSchema.safeParse({
+        scope: "transcript",
+        code: "x",
+        message: "y",
+        omittedBytes: -1,
+      }).success,
+      false,
+    );
+
+    assert.equal(
+      deriveReplyDeliveryStatus({
+        status: "running",
+        hasReplyBody: false,
+        hasTranscriptGap: false,
+      }),
+      "pending",
+    );
+    assert.equal(
+      deriveReplyDeliveryStatus({
+        status: "unknown",
+        hasReplyBody: false,
+        hasTranscriptGap: true,
+      }),
+      "pending",
+    );
+    assert.equal(
+      deriveReplyDeliveryStatus({
+        status: "completed",
+        hasReplyBody: true,
+        hasTranscriptGap: true,
+      }),
+      "delivered",
+    );
+    assert.equal(
+      deriveReplyDeliveryStatus({
+        status: "completed",
+        hasReplyBody: false,
+        hasTranscriptGap: false,
+      }),
+      "no_reply_body",
+    );
+    assert.equal(
+      deriveReplyDeliveryStatus({
+        status: "failed",
+        hasReplyBody: false,
+        hasTranscriptGap: false,
+        errorCode: "spawn_failed",
+      }),
+      "no_reply_body",
+    );
+    assert.equal(
+      deriveReplyDeliveryStatus({
+        status: "failed",
+        hasReplyBody: false,
+        hasTranscriptGap: false,
+        errorCode: "process_crashed",
+      }),
+      "unknown",
+    );
+    assert.equal(
+      deriveReplyDeliveryStatus({
+        status: "completed",
+        hasReplyBody: false,
+        hasTranscriptGap: true,
+      }),
+      "unknown",
+    );
+    assert.equal(
+      deriveReplyDeliveryStatus({
+        status: "lost",
+        hasReplyBody: false,
+        hasTranscriptGap: true,
+      }),
+      "unknown",
+    );
+    assert.equal(
+      deriveReplyDeliveryStatus({
+        status: "completed",
+        hasReplyBody: false,
+        replyStorageFailed: true,
+        hasTranscriptGap: true,
+      }),
+      "delivery_failed",
+    );
+
+    // Missing replyDeliveryStatus must be rejected by turnSchema and turnSummarySchema.
+    assert.equal(
+      turnSchema.safeParse({
+        turnId: "trn_missing_delivery",
+        sessionId: "ses_1",
+        turnSeq: 1,
+        status: "completed",
+        requestedTarget: { harness: "mcode", model: "acme/shared-model" },
+        effortSelection: "harness_default",
+        hasTranscriptGap: false,
+        startedAt: "2026-12-20T00:00:00.000Z",
+        endedAt: "2026-12-20T00:00:01.000Z",
+      }).success,
+      false,
+    );
+
+    const failedDeliveryTurn = turnSchema.parse({
+      turnId: "trn_delivery_failed",
+      sessionId: "ses_1",
+      turnSeq: 2,
+      status: "completed",
+      replyDeliveryStatus: "delivery_failed",
+      replyDeliveryDetail: "SQLITE_FULL while persisting final reply.",
+      observationGaps: [gap],
+      requestedTarget: { harness: "mcode", model: "acme/shared-model" },
+      effortSelection: "harness_default",
+      hasTranscriptGap: true,
+      startedAt: "2026-12-20T00:00:00.000Z",
+      endedAt: "2026-12-20T00:00:01.000Z",
+    });
+    const summary = turnSummarySchema.parse(toTurnSummary(failedDeliveryTurn));
+    assert.equal(summary.replyDeliveryStatus, "delivery_failed");
+    assert.equal(
+      summary.replyDeliveryDetail,
+      "SQLITE_FULL while persisting final reply.",
+    );
+    assert.deepStrictEqual(summary.observationGaps, [gap]);
   });
 
   void it("verifies the X-Star-Archive-Protocol v2 header strictly and distinguishes missing from mismatch", () => {
@@ -3492,5 +3695,127 @@ void describe("@star/protocol domain contracts", () => {
         assert.match(result.message, /upgrade/iu);
       }
     }
+  });
+
+  void it("supports nested dispatch authorization and dispatchOrigin on sessions, turns, and RPC payloads", () => {
+    assert.deepStrictEqual(
+      dispatchOriginSchema.parse({ sessionId: "ses_parent" }),
+      { sessionId: "ses_parent" },
+    );
+    assert.deepStrictEqual(
+      dispatchOriginSchema.parse({
+        sessionId: "ses_parent",
+        turnId: "trn_parent",
+      }),
+      { sessionId: "ses_parent", turnId: "trn_parent" },
+    );
+    assert.equal(dispatchOriginSchema.safeParse({}).success, false);
+
+    const baseSession = {
+      sessionId: "ses_child",
+      nodeId: "node_1",
+      lifecycle: "open",
+      summaryStatus: "created",
+      executionTarget: { harness: "codex", model: "gpt-5" },
+      effortSelection: "harness_default",
+      workspace: {
+        mode: "inherit",
+        requestedCwd: "/tmp/repo",
+        effectiveCwd: "/tmp/repo",
+        keepWorktree: false,
+        worktreeRetained: false,
+      },
+      archiveMode: "local_only",
+      nativeContextRecoverable: false,
+      turnCount: 0,
+      createdAt: "2026-12-20T00:00:00.000Z",
+      updatedAt: "2026-12-20T00:00:00.000Z",
+    };
+
+    const defaultSession = agentSessionSchema.parse(baseSession);
+    assert.equal(defaultSession.allowNestedDispatch, false);
+    assert.equal(defaultSession.dispatchOrigin, undefined);
+
+    const authorizedSession = agentSessionSchema.parse({
+      ...baseSession,
+      allowNestedDispatch: true,
+      dispatchOrigin: { sessionId: "ses_parent", turnId: "trn_parent" },
+    });
+    assert.equal(authorizedSession.allowNestedDispatch, true);
+    assert.deepStrictEqual(authorizedSession.dispatchOrigin, {
+      sessionId: "ses_parent",
+      turnId: "trn_parent",
+    });
+
+    const turn = turnSchema.parse({
+      turnId: "trn_child",
+      sessionId: "ses_child",
+      turnSeq: 1,
+      status: "running",
+      replyDeliveryStatus: "pending",
+      requestedTarget: { harness: "codex", model: "gpt-5" },
+      effortSelection: "harness_default",
+      dispatchOrigin: { sessionId: "ses_parent" },
+      hasTranscriptGap: false,
+      startedAt: "2026-12-20T00:00:00.000Z",
+    });
+    assert.deepStrictEqual(turn.dispatchOrigin, { sessionId: "ses_parent" });
+    assert.deepStrictEqual(toTurnSummary(turn).dispatchOrigin, {
+      sessionId: "ses_parent",
+    });
+
+    assert.equal(
+      createSessionRequestSchema.parse({
+        harness: "codex",
+        model: "gpt-5",
+        workspace: "inherit",
+        cwd: "/tmp/repo",
+        allowNestedDispatch: true,
+      }).allowNestedDispatch,
+      true,
+    );
+    assert.equal(
+      invokeRequestSchema.parse({
+        harness: "codex",
+        model: "gpt-5",
+        workspace: "inherit",
+        cwd: "/tmp/repo",
+        prompt: "hi",
+        allowNestedDispatch: false,
+      }).allowNestedDispatch,
+      false,
+    );
+    assert.equal(
+      sendTurnRequestSchema.safeParse({
+        prompt: "hi",
+        allowNestedDispatch: true,
+      }).success,
+      false,
+    );
+
+    assert.deepStrictEqual(
+      resolveWriteOriginResponseSchema.parse({ resolved: false }),
+      { resolved: false },
+    );
+    assert.deepStrictEqual(
+      resolveWriteOriginResponseSchema.parse({
+        resolved: true,
+        origin: {
+          sessionId: "ses_1",
+          turnId: "trn_1",
+          archiveMode: "hub",
+          archiveHubUrl: "https://hub.example.com",
+        },
+      }),
+      {
+        resolved: true,
+        origin: {
+          sessionId: "ses_1",
+          turnId: "trn_1",
+          archiveMode: "hub",
+          archiveHubUrl: "https://hub.example.com",
+        },
+      },
+    );
   });
 });

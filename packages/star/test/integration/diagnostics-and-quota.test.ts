@@ -1081,11 +1081,10 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
           let seenAck = false;
           while (Date.now() < deadline) {
             const doc = await sdk.doctor({ refresh: false });
-            const stA = doc.archiveSummary?.hubs.find(
-              (h) => h.hubUrl === hubA.baseUrl,
-            );
+            const stA = doc.archiveSummary?.sync;
             if (
-              stA?.lastFactAckAt !== undefined &&
+              stA?.hubUrl === hubA.baseUrl &&
+              stA.lastFactAckAt !== undefined &&
               stA.lastHeartbeatAt !== undefined &&
               stA.pendingCount === 0
             ) {
@@ -1100,7 +1099,7 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
             "Expected Hub A to confirm turn 1 and record timestamps",
           );
 
-          // Bring Hub A down, queue turn 2 backlog + error, then switch default Hub to healthy Hub B.
+          // Bring Hub A down, queue turn 2 backlog + error, verify doctor reports Hub A sync error while paused=false.
           hubA.setDown(true);
           const invA2 = await runSourceCliCommand({
             args: [
@@ -1124,43 +1123,36 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
           const waitErrDeadline = Date.now() + 8000;
           while (Date.now() < waitErrDeadline) {
             const doc = await sdk.doctor({ refresh: false });
-            const stA = doc.archiveSummary?.hubs.find(
-              (h) => h.hubUrl === hubA.baseUrl,
-            );
-            if (stA?.lastSyncError !== undefined && stA.pendingCount > 0) {
+            const stA = doc.archiveSummary?.sync;
+            if (
+              stA?.hubUrl === hubA.baseUrl &&
+              stA.lastSyncError !== undefined &&
+              stA.pendingCount > 0
+            ) {
               break;
             }
             await new Promise((r) => setTimeout(r, 40));
           }
-
-          const setupB = await runSourceCliCommand({
-            args: ["setup", "--hub-url", hubB.baseUrl, "--token-stdin"],
-            cwd: envCtx.repoDir,
-            env: envCtx.env,
-            stdin: `${tokenB}\n`,
-          });
-          assert.equal(setupB.exitCode, 0, setupB.stderr);
 
           // Simulate unapplied manual edit + overly broad 0644 permissions on config.json.
           const configPath = path.join(envCtx.stateDir, "config.json");
           const parsedCfg = JSON.parse(readFileSync(configPath, "utf8")) as {
             readonly schemaVersion: 2;
             readonly nodeId?: string;
-            readonly defaultHubUrl: string | null;
-            readonly hubs: Record<
-              string,
-              { ingestToken: string; updatedAt: string }
-            >;
+            readonly hub: {
+              url: string;
+              ingestToken: string;
+              updatedAt: string;
+            } | null;
+            readonly paused: boolean;
             readonly updatedAt: string;
           };
           const editedCfg = {
             ...parsedCfg,
-            hubs: {
-              ...parsedCfg.hubs,
-              "http://127.0.0.1:65431": {
-                ingestToken: tokenB,
-                updatedAt: new Date().toISOString(),
-              },
+            hub: {
+              url: "http://127.0.0.1:65431",
+              ingestToken: tokenB,
+              updatedAt: new Date().toISOString(),
             },
           };
           writeFileSync(
@@ -1211,7 +1203,8 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
             readonly configReport: {
               readonly persisted: {
                 readonly state: string;
-                readonly configuredHubUrls: readonly string[];
+                readonly hubUrl?: string;
+                readonly paused?: boolean;
               };
               readonly callerEnv: {
                 readonly hubUrl?: string;
@@ -1221,20 +1214,21 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
               readonly effective: {
                 readonly source: string;
                 readonly archiveHubUrl?: string;
+                readonly paused?: boolean;
               };
               readonly hasPendingConfigChanges: boolean;
             };
             readonly archiveSummary: {
-              readonly defaultHubUrl?: string;
-              readonly hubs: readonly {
+              readonly hubUrl?: string;
+              readonly paused?: boolean;
+              readonly sync?: {
                 readonly hubUrl: string;
-                readonly isDefault?: boolean;
                 readonly authState: string;
                 readonly pendingCount: number;
                 readonly lastFactAckAt?: string;
                 readonly lastHeartbeatAt?: string;
                 readonly lastSyncError?: string;
-              }[];
+              };
             };
           }>(docJsonRes.stdout).data;
 
@@ -1247,11 +1241,10 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
           );
           assert.equal(report.configReport.hasPendingConfigChanges, true);
           assert.equal(
-            report.configReport.persisted.configuredHubUrls.includes(
-              "http://127.0.0.1:65431",
-            ),
-            true,
+            report.configReport.persisted.hubUrl,
+            "http://127.0.0.1:65431",
           );
+          assert.equal(report.configReport.persisted.paused, false);
           assert.equal(
             report.configReport.callerEnv.hubUrl,
             "http://127.0.0.1:5999",
@@ -1266,42 +1259,34 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
           assert.equal(report.configReport.effective.source, "persisted");
           assert.equal(
             report.configReport.effective.archiveHubUrl,
-            hubB.baseUrl,
+            hubA.baseUrl,
           );
 
-          const hubStateA = report.archiveSummary.hubs.find(
-            (h) => h.hubUrl === hubA.baseUrl,
-          );
-          const hubStateB = report.archiveSummary.hubs.find(
-            (h) => h.hubUrl === hubB.baseUrl,
-          );
-          assert.equal(report.archiveSummary.defaultHubUrl, hubB.baseUrl);
-          assert.equal(hubStateA?.isDefault, false);
+          const hubStateA = report.archiveSummary.sync;
+          assert.equal(report.archiveSummary.hubUrl, hubA.baseUrl);
+          assert.equal(report.archiveSummary.paused, false);
+          assert.equal(hubStateA?.hubUrl, hubA.baseUrl);
           assert.ok((hubStateA?.pendingCount ?? 0) > 0);
           assert.ok(hubStateA?.lastFactAckAt !== undefined);
           assert.ok(hubStateA?.lastHeartbeatAt !== undefined);
           assert.ok(hubStateA?.lastSyncError !== undefined);
-          assert.equal(hubStateB?.isDefault, true);
-          assert.equal(hubStateB?.authState, "ok");
-          assert.equal(hubStateB?.pendingCount, 0);
-          assert.equal(hubStateB?.lastSyncError, undefined);
 
           assert.ok(docTextRes.stdout.includes("Warning:"));
           assert.ok(docTextRes.stdout.includes("ConfigPersisted:"));
           assert.ok(docTextRes.stdout.includes("ConfigCallerEnv:"));
           assert.ok(docTextRes.stdout.includes("ConfigEffective:"));
-          assert.ok(docTextRes.stdout.includes("OutboxHub:"));
+          assert.ok(docTextRes.stdout.includes("OutboxSync:"));
           assert.ok(docTextRes.stdout.includes("ArchiveScope:"));
 
           await sdk.closeSession({ sessionId: sidA1 });
           await sdk.closeSession({ sessionId: sidA2 });
           await sdk.gc({ idleMs: 0 });
 
-          // Corrupt config.json (bare-token JSON syntax error & embedded credentials in hubs key) must never leak secrets.
+          // Corrupt config.json (bare-token JSON syntax error & embedded credentials in hub.url) must never leak secrets.
           const bareSyntaxSecret = "TOP_SECRET_SYNTAX_9911";
           writeFileSync(
             configPath,
-            `{"schemaVersion":2,"defaultHubUrl":null,"hubs":{"http://127.0.0.1:4310":{"ingestToken":${bareSyntaxSecret},"updatedAt":"2026-01-01T00:00:00.000Z"}},"updatedAt":"2026-01-01T00:00:00.000Z"}`,
+            `{"schemaVersion":2,"hub":{"url":"http://127.0.0.1:4310","ingestToken":${bareSyntaxSecret},"updatedAt":"2026-01-01T00:00:00.000Z"},"paused":false,"updatedAt":"2026-01-01T00:00:00.000Z"}`,
             "utf8",
           );
           for (const args of [
@@ -1327,13 +1312,12 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
             JSON.stringify(
               {
                 schemaVersion: 2,
-                defaultHubUrl: null,
-                hubs: {
-                  [badHubUrlKey]: {
-                    ingestToken: "tok_hidden_embedded",
-                    updatedAt: "2026-01-01T00:00:00.000Z",
-                  },
+                hub: {
+                  url: badHubUrlKey,
+                  ingestToken: "tok_hidden_embedded",
+                  updatedAt: "2026-01-01T00:00:00.000Z",
                 },
+                paused: false,
                 updatedAt: "2026-01-01T00:00:00.000Z",
               },
               null,
@@ -1355,7 +1339,7 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
             assert.equal(res.stdout.includes(embeddedSecret), false);
             assert.equal(res.stdout.includes(badHubUrlKey), false);
             assert.equal(res.stdout.includes("tok_hidden_embedded"), false);
-            assert.ok(res.stdout.includes("hubs[<invalid-url>]"));
+            assert.ok(res.stdout.includes("hub.url:"));
           }
         } finally {
           await envCtx.stopDaemonGracefully();
@@ -1658,9 +1642,10 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
             while (Date.now() < deadline) {
               const doc = await sdk.doctor({ refresh: false });
               const diagnostics = doc.diagnostics;
-              const hubEntry = diagnostics?.outbox.hubs?.find(
-                (h) => h.hubUrl.replace(/\/+$/u, "") === hubKey,
-              );
+              const hubEntry =
+                diagnostics?.outbox.sync?.hubUrl.replace(/\/+$/u, "") === hubKey
+                  ? diagnostics.outbox.sync
+                  : undefined;
               if (
                 diagnostics !== undefined &&
                 hubEntry !== undefined &&
@@ -1718,9 +1703,11 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
           while (Date.now() < heartbeatDeadline && distinctHeartbeatTicks < 3) {
             await new Promise((r) => setTimeout(r, 90));
             const doc = await sdk.doctor({ refresh: false });
-            const hubEntry = doc.diagnostics?.outbox.hubs?.find(
-              (h) => h.hubUrl.replace(/\/+$/u, "") === hubKey,
-            );
+            const hubEntry =
+              doc.diagnostics?.outbox.sync?.hubUrl.replace(/\/+$/u, "") ===
+              hubKey
+                ? doc.diagnostics.outbox.sync
+                : undefined;
             assert.equal(
               hubEntry?.lastSyncError,
               undefined,

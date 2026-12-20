@@ -70,7 +70,9 @@ void describe("Node outbox independent factId and strict receipt verification", 
       assert.ok(wholeBatch !== undefined);
 
       const turnFactsWhole = wholeBatch.request.facts.filter(
-        (fact): fact is Extract<ArchiveFact, { factType: "turn_observation" }> =>
+        (
+          fact,
+        ): fact is Extract<ArchiveFact, { factType: "turn_observation" }> =>
           fact.factType === "turn_observation" &&
           fact.subject.turnId === turnId,
       );
@@ -170,7 +172,7 @@ void describe("Node outbox independent factId and strict receipt verification", 
         fetchImpl: async (_url, init) => {
           pass += 1;
           const body = hubIngestBatchRequestSchema.parse(
-            JSON.parse(String(init?.body ?? "{}")),
+            JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
           );
           const ack: HubIngestBatchAck =
             pass === 1
@@ -227,14 +229,14 @@ void describe("Node outbox independent factId and strict receipt verification", 
         targetHubUrl: hubUrl,
       });
       assert.equal(remainingAfter409, undefined);
-      const syncCtx = storage.listHubSyncContexts();
-      assert.equal(syncCtx[0]?.status.pendingCount, 1);
+      const syncCtx = storage.getHubSyncContext(hubUrl);
+      assert.equal(syncCtx?.status.pendingCount, 1);
       assert.match(
-        syncCtx[0]?.conflictError ?? "",
+        syncCtx?.conflictError ?? "",
         new RegExp(completedFact.factId, "u"),
       );
       assert.doesNotMatch(
-        syncCtx[0]?.conflictError ?? "",
+        syncCtx?.conflictError ?? "",
         new RegExp(runningFact.factId, "u"),
       );
       await syncer.stop();
@@ -288,7 +290,7 @@ void describe("Node outbox independent factId and strict receipt verification", 
         fetchImpl: async (_url, init) => {
           requests += 1;
           const body = hubIngestBatchRequestSchema.parse(
-            JSON.parse(String(init?.body ?? "{}")),
+            JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
           );
           const ack: HubIngestBatchAck = {
             ackedBlobs: body.blobs.map((b) => ({

@@ -1,11 +1,13 @@
 import { text } from "@boringparts/cli-contract";
 import {
   transcriptRecordSchema,
+  type BatchCreateTicketsResult,
   type CheckTicketGraphResult,
   type CreateTicketResult,
   type DoctorResponse,
   type InitTicketGraphResult,
   type LedgerPageResponse,
+  type ListTicketHistoryResult,
   type ListTicketsResult,
   type MilestoneEvent,
   type ModelsResponse,
@@ -13,6 +15,9 @@ import {
   type QuotaSnapshot,
   type QuotaWindow,
   type ShowTicketResult,
+  type TicketBatchIssue,
+  type TicketHistoryError,
+  type TicketHistoryGap,
   type ToolCallDetailResponse,
   type ToolCallSection,
   type ToolsPageResponse,
@@ -777,20 +782,22 @@ export function presentDoctorText(payload: DoctorResponse) {
   if (payload.configReport !== undefined) {
     const cr = payload.configReport;
     lines.push(
-      `ConfigPersisted: state=${cr.persisted.state} mode=${cr.persisted.archiveMode}${cr.persisted.defaultHubUrl !== undefined ? ` defaultHub=${cr.persisted.defaultHubUrl}` : ""} hubs=[${cr.persisted.configuredHubUrls.join(",")}]${cr.persisted.error !== undefined ? ` error=${toSingleSafeLine(cr.persisted.error, cr.persisted.error)}` : ""}`,
+      `ConfigPersisted: state=${cr.persisted.state} mode=${cr.persisted.archiveMode}${cr.persisted.hubUrl !== undefined ? ` hub=${cr.persisted.hubUrl}` : ""} paused=${String(cr.persisted.paused ?? false)}${cr.persisted.error !== undefined ? ` error=${toSingleSafeLine(cr.persisted.error, cr.persisted.error)}` : ""}`,
     );
     lines.push(
       `ConfigCallerEnv: mode=${cr.callerEnv.archiveMode}${cr.callerEnv.hubUrl !== undefined ? ` hub=${cr.callerEnv.hubUrl}` : ""} hasIngestToken=${String(cr.callerEnv.hasIngestToken)} differsFromEffective=${String(cr.callerEnv.differsFromEffective)}${cr.callerEnv.diffReasons.length > 0 ? ` reasons=${toSingleSafeLine(cr.callerEnv.diffReasons.join("; "), "")}` : ""}`,
     );
     lines.push(
-      `ConfigEffective: source=${cr.effective.source} mode=${cr.effective.archiveMode}${cr.effective.archiveHubUrl !== undefined ? ` hub=${cr.effective.archiveHubUrl}` : ""} pendingChanges=${String(cr.hasPendingConfigChanges)}`,
+      `ConfigEffective: source=${cr.effective.source} mode=${cr.effective.archiveMode}${cr.effective.archiveHubUrl !== undefined ? ` hub=${cr.effective.archiveHubUrl}` : ""} paused=${String(cr.effective.paused ?? false)} pendingChanges=${String(cr.hasPendingConfigChanges)}`,
     );
   }
+  const outboxPaused =
+    diagnostics?.outbox.paused ?? payload.archiveSummary?.paused ?? false;
   if (diagnostics !== undefined) {
     const outboxHub =
       diagnostics.outbox.configuredHubUrl !== undefined
-        ? ` defaultHub=${diagnostics.outbox.configuredHubUrl}`
-        : " defaultHub=local_only";
+        ? ` hub=${diagnostics.outbox.configuredHubUrl}`
+        : " hub=local_only";
     const outboxSynced =
       diagnostics.outbox.lastSyncAt !== undefined
         ? ` lastSyncAt=${diagnostics.outbox.lastSyncAt}`
@@ -803,33 +810,33 @@ export function presentDoctorText(payload: DoctorResponse) {
       ? "Outbox:"
       : "Outbox (persisted snapshot):";
     lines.push(
-      `${outboxPrefix}${outboxHub} totalPendingCount=${String(diagnostics.outbox.pendingCount)} totalPendingBytes=${String(diagnostics.outbox.pendingBytes)} totalAckedCount=${String(diagnostics.outbox.ackedCount)}${outboxSynced}${outboxErr}`,
+      `${outboxPrefix}${outboxHub} paused=${String(outboxPaused)} pendingCount=${String(diagnostics.outbox.pendingCount)} pendingBytes=${String(diagnostics.outbox.pendingBytes)} ackedCount=${String(diagnostics.outbox.ackedCount)}${outboxSynced}${outboxErr}`,
     );
   } else {
-    const defHub = payload.archiveSummary?.defaultHubUrl ?? "local_only";
-    lines.push(`Outbox: defaultHub=${defHub} totalPendingCount=0`);
-  }
-  const hubs = payload.archiveSummary?.hubs ?? diagnostics?.outbox.hubs ?? [];
-  for (const hub of hubs) {
-    const rolePart =
-      hub.isDefault === true ? " default=true" : " default=false";
-    const factAckPart =
-      hub.lastFactAckAt !== undefined
-        ? ` lastFactAckAt=${hub.lastFactAckAt}`
-        : "";
-    const heartbeatPart =
-      hub.lastHeartbeatAt !== undefined
-        ? ` lastHeartbeatAt=${hub.lastHeartbeatAt}`
-        : "";
-    const hubErrPart =
-      hub.lastSyncError !== undefined
-        ? ` lastSyncError=${toSingleSafeLine(hub.lastSyncError, hub.lastSyncError)}`
-        : "";
+    const hubLabel = payload.archiveSummary?.hubUrl ?? "local_only";
     lines.push(
-      `OutboxHub: url=${hub.hubUrl}${rolePart} auth=${hub.authState} pendingCount=${String(hub.pendingCount)} pendingBytes=${String(hub.pendingBytes)} ackedCount=${String(hub.ackedCount)}${factAckPart}${heartbeatPart}${hubErrPart}`,
+      `Outbox: hub=${hubLabel} paused=${String(outboxPaused)} pendingCount=0`,
     );
   }
-  if (hubs.length > 0 && payload.archiveSummary?.scopeNote !== undefined) {
+  const sync = payload.archiveSummary?.sync ?? diagnostics?.outbox.sync;
+  if (sync !== undefined) {
+    const factAckPart =
+      sync.lastFactAckAt !== undefined
+        ? ` lastFactAckAt=${sync.lastFactAckAt}`
+        : "";
+    const heartbeatPart =
+      sync.lastHeartbeatAt !== undefined
+        ? ` lastHeartbeatAt=${sync.lastHeartbeatAt}`
+        : "";
+    const hubErrPart =
+      sync.lastSyncError !== undefined
+        ? ` lastSyncError=${toSingleSafeLine(sync.lastSyncError, sync.lastSyncError)}`
+        : "";
+    lines.push(
+      `OutboxSync: url=${sync.hubUrl} auth=${sync.authState} pendingCount=${String(sync.pendingCount)} pendingBytes=${String(sync.pendingBytes)} ackedCount=${String(sync.ackedCount)}${factAckPart}${heartbeatPart}${hubErrPart}`,
+    );
+  }
+  if (sync !== undefined && payload.archiveSummary?.scopeNote !== undefined) {
     lines.push(
       `ArchiveScope: ${toSingleSafeLine(payload.archiveSummary.scopeNote, payload.archiveSummary.scopeNote)}`,
     );
@@ -878,7 +885,7 @@ export function presentLocalExportText(payload: ExportSessionResult) {
 /** Formats a paginated turn summary list without prompt/result bodies. */
 export function presentLocalTurnsText(payload: TurnsPageResponse) {
   const lines: [string, ...string[]] = [
-    `Turns: session=${payload.sessionId} count=${String(payload.items.length)}`,
+    `Turns: session=${payload.sessionId} count=${String(payload.items.length)}${payload.archiveSync !== undefined ? ` archiveSync=${payload.archiveSync.state}(pending=${String(payload.archiveSync.pendingCount)})` : ""}`,
   ];
   if (payload.items.length === 0) {
     lines.push("  No turns recorded for this session.");
@@ -893,6 +900,13 @@ export function presentLocalTurnsText(payload: TurnsPageResponse) {
         `prompt=${t.hasPromptText ? "yes" : "no"}`,
         `result=${t.hasResultText ? "yes" : "no"}`,
       ];
+      if (t.dispatchOrigin !== undefined) {
+        const originLabel =
+          t.dispatchOrigin.turnId !== undefined
+            ? `${t.dispatchOrigin.sessionId}/${t.dispatchOrigin.turnId}`
+            : t.dispatchOrigin.sessionId;
+        parts.push(`origin=${originLabel}`);
+      }
       if (t.targetDivergence !== undefined) {
         const obs = t.targetDivergence.observed;
         const obsParts = [
@@ -910,6 +924,14 @@ export function presentLocalTurnsText(payload: TurnsPageResponse) {
         );
       }
       lines.push(parts.join("  "));
+      lines.push(
+        `  ReplyDelivery: ${t.replyDeliveryStatus}${t.replyDeliveryDetail !== undefined ? ` - ${toSingleSafeLine(t.replyDeliveryDetail, t.replyDeliveryDetail)}` : ""}`,
+      );
+      if (t.observationGaps !== undefined && t.observationGaps.length > 0) {
+        lines.push(
+          `  ObservationGaps: ${t.observationGaps.map((g) => `${g.scope}:${g.code}(${toSingleSafeLine(g.message, g.code)}${g.omittedBytes !== undefined ? `, omittedBytes=${String(g.omittedBytes)}` : ""})`).join("; ")}`,
+        );
+      }
     }
   }
   if (payload.nextCursor !== undefined) {
@@ -918,13 +940,34 @@ export function presentLocalTurnsText(payload: TurnsPageResponse) {
   return text.lines(lines);
 }
 
+function appendTicketHistoryStatusLines(
+  lines: string[],
+  historyRecorded: boolean,
+  historyGap?: TicketHistoryGap,
+): void {
+  if (!historyRecorded || historyGap !== undefined) {
+    lines.push(`HistoryRecorded: ${String(historyRecorded)}`);
+  }
+  if (historyGap !== undefined) {
+    lines.push(
+      `HistoryGap: [${toSingleSafeLine(historyGap.code, "HISTORY_GAP")}] ${toSingleSafeLine(historyGap.message, "-")}`,
+    );
+  }
+}
+
 export function presentTicketsInitText(payload: InitTicketGraphResult) {
-  return text.lines([
+  const lines: [string, ...string[]] = [
     `TicketGraph: ${payload.ticketGraphId}`,
     `Config: ${toSingleSafeLine(payload.configPath, "star-tickets.json")}`,
     `TicketsDir: ${toSingleSafeLine(payload.ticketsDir, "issues")}`,
     `CompletedStatuses: ${payload.completedStatuses.map((status) => toSingleSafeLine(status, "-")).join(", ")}`,
-  ]);
+  ];
+  appendTicketHistoryStatusLines(
+    lines,
+    payload.historyRecorded,
+    payload.historyGap,
+  );
+  return text.lines(lines);
 }
 
 export function presentTicketsCreateText(payload: CreateTicketResult) {
@@ -932,12 +975,144 @@ export function presentTicketsCreateText(payload: CreateTicketResult) {
     payload.ticket.blockedBy.length > 0
       ? payload.ticket.blockedBy.join(", ")
       : "none";
-  return text.lines([
+  const lines: [string, ...string[]] = [
     `TicketGraph: ${payload.ticketGraphId}`,
     `Ticket: ${payload.ticket.id} status=${toSingleSafeLine(payload.ticket.status, "-")} completed=${String(payload.ticket.completed)}`,
     `BlockedBy: ${toSingleSafeLine(blocked, "none")}`,
     `File: ${toSingleSafeLine(payload.ticket.filePath, "-")}`,
-  ]);
+  ];
+  appendTicketHistoryStatusLines(
+    lines,
+    payload.historyRecorded,
+    payload.historyGap,
+  );
+  return text.lines(lines);
+}
+
+export function presentTicketsBatchText(payload: BatchCreateTicketsResult) {
+  const lines: [string, ...string[]] = [
+    `TicketGraph: ${payload.ticketGraphId} count=${String(payload.items.length)}`,
+    `Config: ${toSingleSafeLine(payload.configPath, "star-tickets.json")}`,
+  ];
+  const refEntries = Object.entries(payload.refToTicketId);
+  if (refEntries.length > 0) {
+    lines.push(
+      `RefToTicketId: ${refEntries.map(([ref, id]) => `${toSingleSafeLine(ref, "-")}=${id}`).join(", ")}`,
+    );
+  }
+  for (const item of payload.items) {
+    const refPart =
+      item.ref !== undefined ? `  ref=${toSingleSafeLine(item.ref, "-")}` : "";
+    const filePart =
+      item.filePath !== undefined
+        ? `  file=${toSingleSafeLine(item.filePath, "-")}`
+        : "";
+    const gapPart =
+      item.historyGap !== undefined
+        ? `  historyGap=[${toSingleSafeLine(item.historyGap.code, "HISTORY_GAP")}]`
+        : "";
+    lines.push(
+      `  ${item.ticketId}${refPart}  fileState=${item.fileState}  historyState=${item.historyState}${gapPart}${filePart}`,
+    );
+  }
+  appendTicketHistoryStatusLines(
+    lines,
+    payload.historyRecorded,
+    payload.historyGap,
+  );
+  return text.lines(lines);
+}
+
+export function formatTicketFailureText(
+  headline: string,
+  payload: {
+    readonly historyRecorded?: boolean | undefined;
+    readonly historyGap?: TicketHistoryGap | undefined;
+    readonly refToTicketId?: Readonly<Record<string, string>> | undefined;
+    readonly issues?: readonly TicketBatchIssue[] | undefined;
+    readonly items?:
+      | ReadonlyArray<{
+          readonly ref?: string | undefined;
+          readonly ticketId: string;
+          readonly filePath?: string | undefined;
+          readonly fileState: string;
+          readonly historyState: string;
+          readonly error?: TicketHistoryError | undefined;
+          readonly historyGap?: TicketHistoryGap | undefined;
+        }>
+      | undefined;
+  },
+) {
+  const lines: [string, ...string[]] = [headline];
+  if (payload.refToTicketId !== undefined) {
+    const refEntries = Object.entries(payload.refToTicketId);
+    if (refEntries.length > 0) {
+      lines.push(
+        `RefToTicketId: ${refEntries.map(([ref, id]) => `${toSingleSafeLine(ref, "-")}=${id}`).join(", ")}`,
+      );
+    }
+  }
+  if (payload.historyRecorded === false) {
+    lines.push("HistoryRecorded: false");
+  }
+  if (payload.historyGap !== undefined) {
+    lines.push(
+      `HistoryGap: [${toSingleSafeLine(payload.historyGap.code, "HISTORY_GAP")}] ${toSingleSafeLine(payload.historyGap.message, "-")}`,
+    );
+  }
+  if (payload.issues !== undefined) {
+    for (const issue of payload.issues) {
+      const locParts: string[] = [];
+      if (issue.index !== undefined) {
+        locParts.push(`index=${String(issue.index)}`);
+      }
+      if (issue.ref !== undefined) {
+        locParts.push(`ref=${toSingleSafeLine(issue.ref, "-")}`);
+      }
+      if (issue.ticketId !== undefined) {
+        locParts.push(`ticket=${toSingleSafeLine(issue.ticketId, "-")}`);
+      }
+      if (issue.field !== undefined) {
+        locParts.push(`field=${toSingleSafeLine(issue.field, "-")}`);
+      }
+      if (issue.cyclePath !== undefined && issue.cyclePath.length > 0) {
+        locParts.push(
+          `cycle=${toSingleSafeLine(issue.cyclePath.join(" -> "), "-")}`,
+        );
+      }
+      if (issue.filePath !== undefined) {
+        locParts.push(`file=${toSingleSafeLine(issue.filePath, "-")}`);
+      }
+      const loc = locParts.length > 0 ? ` (${locParts.join(" ")})` : "";
+      lines.push(
+        `  [${issue.code}]${loc} ${toSingleSafeLine(issue.message, "-")}`,
+      );
+    }
+  }
+  if (payload.items !== undefined) {
+    for (const item of payload.items) {
+      const refPart =
+        item.ref !== undefined
+          ? `  ref=${toSingleSafeLine(item.ref, "-")}`
+          : "";
+      const errPart =
+        item.error !== undefined
+          ? `  error=[${toSingleSafeLine(item.error.code, "ERROR")}]`
+          : "";
+      const gapPart =
+        item.historyGap !== undefined
+          ? `  historyGap=[${toSingleSafeLine(item.historyGap.code, "HISTORY_GAP")}]`
+          : "";
+      const filePart =
+        item.filePath !== undefined
+          ? `  file=${toSingleSafeLine(item.filePath, "-")}`
+          : "";
+      lines.push(
+        `  ${item.ticketId}${refPart}  fileState=${item.fileState}  historyState=${item.historyState}${errPart}${gapPart}${filePart}`,
+      );
+    }
+  }
+  return lines.length === 1 ? text.line(headline) : text.lines(lines);
 }
 
 export function presentTicketsCheckText(payload: CheckTicketGraphResult) {
@@ -1032,10 +1207,23 @@ export function presentTicketsStatusText(payload: UpdateTicketStatusResult) {
     `TicketGraph: ${payload.ticketGraphId} status=${toSingleSafeLine(payload.status, "-")} count=${String(payload.items.length)}`,
   ];
   for (const item of payload.items) {
+    const errSuffix =
+      item.error !== undefined
+        ? `  error=[${toSingleSafeLine(item.error.code, "ERROR")}]`
+        : "";
+    const gapSuffix =
+      item.historyGap !== undefined
+        ? `  historyGap=[${toSingleSafeLine(item.historyGap.code, "HISTORY_GAP")}]`
+        : "";
     lines.push(
-      `  ${item.ticketId}  ${toSingleSafeLine(item.beforeStatus, "-")} -> ${toSingleSafeLine(item.afterStatus, "-")}  completed=${String(item.completed)}  fileWritten=${String(item.fileWritten)}  file=${toSingleSafeLine(item.filePath, "-")}`,
+      `  ${item.ticketId}  ${toSingleSafeLine(item.beforeStatus, "-")} -> ${toSingleSafeLine(item.afterStatus, "-")}  completed=${String(item.completed)}  fileWritten=${String(item.fileWritten)}  fileState=${item.fileState}  historyState=${item.historyState}${errSuffix}${gapSuffix}  file=${toSingleSafeLine(item.filePath, "-")}`,
     );
   }
+  appendTicketHistoryStatusLines(
+    lines,
+    payload.historyRecorded,
+    payload.historyGap,
+  );
   return text.lines(lines);
 }
 
@@ -1048,11 +1236,99 @@ export function presentTicketsDepsText(payload: UpdateTicketDepsResult) {
     payload.afterBlockedBy.length > 0
       ? payload.afterBlockedBy.join(", ")
       : "none";
-  return text.lines([
+  const lines: [string, ...string[]] = [
     `TicketGraph: ${payload.ticketGraphId}`,
     `Ticket: ${payload.ticketId} fileWritten=${String(payload.fileWritten)}`,
     `BeforeBlockedBy: ${toSingleSafeLine(before, "none")}`,
     `AfterBlockedBy: ${toSingleSafeLine(after, "none")}`,
     `File: ${toSingleSafeLine(payload.filePath, "-")}`,
-  ]);
+  ];
+  appendTicketHistoryStatusLines(
+    lines,
+    payload.historyRecorded,
+    payload.historyGap,
+  );
+  return text.lines(lines);
+}
+
+export function presentTicketsHistoryText(payload: ListTicketHistoryResult) {
+  const scopeParts: string[] = [];
+  if (payload.ticketGraphId !== undefined) {
+    scopeParts.push(`graph=${payload.ticketGraphId}`);
+  }
+  if (payload.ticketId !== undefined) {
+    scopeParts.push(`ticket=${toSingleSafeLine(payload.ticketId, "-")}`);
+  }
+  scopeParts.push(`count=${String(payload.items.length)}`);
+  const lines: [string, ...string[]] = [
+    `TicketHistory: ${scopeParts.join(" ")}`,
+  ];
+  if (payload.items.length === 0) {
+    lines.push("  No history observations found.");
+  } else {
+    for (const obs of payload.items) {
+      lines.push(
+        `  ${obs.observationId}  ${obs.observedAt}  op=${obs.operation}  result=${obs.resultStatus}  completeness=${obs.completeness}  archive=${obs.archiveMode}`,
+      );
+      lines.push(
+        `    CopyRoot: ${toSingleSafeLine(obs.copyRoot, "-")}  Config: ${toSingleSafeLine(obs.configPath, "-")}`,
+      );
+      if (obs.gaps !== undefined && obs.gaps.length > 0) {
+        for (const gap of obs.gaps) {
+          lines.push(
+            `    Gap: [${toSingleSafeLine(gap.code, "GAP")}] ${toSingleSafeLine(gap.message, "-")}`,
+          );
+        }
+      }
+      if (obs.details?.error !== undefined) {
+        lines.push(
+          `    Error: [${toSingleSafeLine(obs.details.error.code, "ERROR")}] ${toSingleSafeLine(obs.details.error.message, "-")}`,
+        );
+      }
+      for (const item of obs.items) {
+        const changes: string[] = [];
+        if (item.statusBefore !== undefined || item.statusAfter !== undefined) {
+          changes.push(
+            `status=${toSingleSafeLine(item.statusBefore ?? "none", "none")} -> ${toSingleSafeLine(item.statusAfter ?? "none", "none")}`,
+          );
+        }
+        if (
+          item.blockedByBefore !== undefined ||
+          item.blockedByAfter !== undefined
+        ) {
+          const before =
+            item.blockedByBefore !== undefined &&
+            item.blockedByBefore.length > 0
+              ? item.blockedByBefore.join(",")
+              : "none";
+          const after =
+            item.blockedByAfter !== undefined && item.blockedByAfter.length > 0
+              ? item.blockedByAfter.join(",")
+              : "none";
+          changes.push(
+            `blockedBy=${toSingleSafeLine(before, "none")} -> ${toSingleSafeLine(after, "none")}`,
+          );
+        }
+        const changeText = changes.length > 0 ? `  ${changes.join("  ")}` : "";
+        lines.push(
+          `    - ${item.ticketId}  fileState=${item.fileState}  historyState=${item.historyState}${changeText}`,
+        );
+        if (item.error !== undefined) {
+          lines.push(
+            `      Error: [${toSingleSafeLine(item.error.code, "ERROR")}] ${toSingleSafeLine(item.error.message, "-")}`,
+          );
+        }
+        if (item.content !== undefined && item.content.length > 0) {
+          lines.push("      ---");
+          for (const contentLine of toSafeTextLines(item.content, "")) {
+            lines.push(`      ${contentLine}`);
+          }
+        }
+      }
+    }
+  }
+  if (payload.nextCursor !== undefined) {
+    lines.push(`NextCursor: ${payload.nextCursor}`);
+  }
+  return text.lines(lines);
 }

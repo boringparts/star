@@ -1,19 +1,31 @@
+import { readFileSync, rmSync } from "node:fs";
+
+import type { HubWorkSummary } from "@star/protocol";
+
 import {
   applyRunningDaemonConfig,
+  fetchRunningDaemonHubWork,
   inspectNodeInitialization,
   probeDaemonStatus,
 } from "../rpc/ensure-daemon.ts";
 import {
+  buildHubSwitchBlockedDetails,
+  findHubSwitchBlocker,
+  formatHubSwitchBlockedMessage,
+  hasPendingHubWork,
   normalizeHubUrl,
   readNodeConfig,
+  selectHubPauseSummary,
   summarizeDaemonConfig,
   validateIngestToken,
   validateNodeIdFormat,
   writeNodeConfigAtomic,
+  writeTextFile0600Atomic,
   type PersistedNodeConfig,
 } from "../shared/node-config.ts";
 import {
   assertSupportedStateDirGeneration,
+  inspectHubWorkReadOnly,
   StateGenerationError,
 } from "../shared/state-generation.ts";
 import { isStarClientError, StarClientError } from "./errors.ts";
@@ -29,7 +41,6 @@ interface ValidatedSetupOperation {
   readonly hubUrl: string | undefined;
   readonly ingestToken: string | undefined;
   readonly noHub: boolean;
-  readonly authOnly: boolean;
 }
 
 function validateNodeSetupInput(
@@ -39,17 +50,9 @@ function validateNodeSetupInput(
   const hasHubUrl = input.hubUrl !== undefined;
   const hasToken = input.ingestToken !== undefined;
   const noHub = input.noHub === true;
-  const authOnly = input.authOnly === true;
   const applyOnly = input.applyOnly === true;
 
-  if (
-    !applyOnly &&
-    !hasNodeName &&
-    !hasHubUrl &&
-    !hasToken &&
-    !noHub &&
-    !authOnly
-  ) {
+  if (!applyOnly && !hasNodeName && !hasHubUrl && !hasToken && !noHub) {
     throw new StarClientError({
       category: "invalid_argument",
       code: "EMPTY_SETUP_OPTIONS",
@@ -59,10 +62,7 @@ function validateNodeSetupInput(
     });
   }
 
-  if (
-    applyOnly &&
-    (hasNodeName || hasHubUrl || hasToken || noHub || authOnly)
-  ) {
+  if (applyOnly && (hasNodeName || hasHubUrl || hasToken || noHub)) {
     throw new StarClientError({
       category: "invalid_argument",
       code: "CONFLICTING_SETUP_OPTIONS",
@@ -72,21 +72,11 @@ function validateNodeSetupInput(
     });
   }
 
-  if (noHub && (hasHubUrl || hasToken || authOnly)) {
+  if (noHub && (hasHubUrl || hasToken)) {
     throw new StarClientError({
       category: "invalid_argument",
       code: "CONFLICTING_SETUP_OPTIONS",
-      message:
-        "noHub cannot be combined with hubUrl, ingestToken, or authOnly.",
-      retryable: false,
-    });
-  }
-
-  if (authOnly && (!hasHubUrl || !hasToken)) {
-    throw new StarClientError({
-      category: "invalid_argument",
-      code: "INVALID_AUTH_ONLY_USAGE",
-      message: "authOnly requires both hubUrl and ingestToken.",
+      message: "noHub cannot be combined with hubUrl or ingestToken.",
       retryable: false,
     });
   }
@@ -148,8 +138,97 @@ function validateNodeSetupInput(
     hubUrl: canonicalHubUrl,
     ingestToken: validatedToken,
     noHub,
-    authOnly,
   };
+}
+
+function pickPauseSummaryFields(source: {
+  readonly retainedHubUrl?: string | undefined;
+  readonly pendingOutboxCount?: number | undefined;
+  readonly activeArchivedSessionIds?: readonly string[] | undefined;
+  readonly retainedArchivedWorktreeSessionIds?: readonly string[] | undefined;
+}): {
+  readonly retainedHubUrl?: string;
+  readonly pendingOutboxCount?: number;
+  readonly activeArchivedSessionIds?: string[];
+  readonly retainedArchivedWorktreeSessionIds?: string[];
+} {
+  return {
+    ...(source.retainedHubUrl !== undefined
+      ? { retainedHubUrl: source.retainedHubUrl }
+      : {}),
+    ...(source.pendingOutboxCount !== undefined
+      ? { pendingOutboxCount: source.pendingOutboxCount }
+      : {}),
+    ...(source.activeArchivedSessionIds !== undefined
+      ? { activeArchivedSessionIds: [...source.activeArchivedSessionIds] }
+      : {}),
+    ...(source.retainedArchivedWorktreeSessionIds !== undefined
+      ? {
+          retainedArchivedWorktreeSessionIds: [
+            ...source.retainedArchivedWorktreeSessionIds,
+          ],
+        }
+      : {}),
+  };
+}
+
+function throwHubSwitchBlocked(options: {
+  readonly blocker: HubWorkSummary;
+  readonly requestedHubUrl: string;
+  readonly configPath: string;
+}): never {
+  throw new StarClientError({
+    category: "config_conflict",
+    code: "HUB_SWITCH_BLOCKED",
+    status: 409,
+    message: formatHubSwitchBlockedMessage(
+      options.blocker,
+      options.requestedHubUrl,
+    ),
+    details: buildHubSwitchBlockedDetails(
+      options.blocker,
+      options.requestedHubUrl,
+      {
+        saved: false,
+        appliedToDaemon: false,
+        configPath: options.configPath,
+      },
+    ),
+    retryable: false,
+  });
+}
+
+function readPreviousConfigRaw(
+  existingDisk: ReturnType<typeof readNodeConfig>,
+):
+  | { readonly exists: false; readonly configPath: string }
+  | {
+      readonly exists: true;
+      readonly configPath: string;
+      readonly raw: string;
+    } {
+  if (existingDisk.kind === "missing") {
+    return { exists: false, configPath: existingDisk.configPath };
+  }
+  return {
+    exists: true,
+    configPath: existingDisk.configPath,
+    raw: readFileSync(existingDisk.configPath, "utf8"),
+  };
+}
+
+function restorePreviousConfigRaw(
+  snapshot: ReturnType<typeof readPreviousConfigRaw>,
+): void {
+  try {
+    if (snapshot.exists) {
+      writeTextFile0600Atomic(snapshot.configPath, snapshot.raw, "node config");
+    } else {
+      rmSync(snapshot.configPath, { force: true });
+    }
+  } catch {
+    // Best-effort rollback on racing HUB_SWITCH_BLOCKED rejection.
+  }
 }
 
 /**
@@ -233,6 +312,13 @@ export async function executeConfigureNode(options: {
           : {}),
       });
 
+      const coldPauseSummary = disk.config.paused
+        ? selectHubPauseSummary(
+            inspectHubWorkReadOnly(status.stateDirRealpath),
+            disk.config.hub?.url,
+          )
+        : undefined;
+
       return {
         action: "applied",
         saved: false,
@@ -250,7 +336,10 @@ export async function executeConfigureNode(options: {
           ? { archiveHubUrl: summary.archiveHubUrl }
           : {}),
         effectiveSource: summary.effectiveSource,
-        configuredHubUrls: Object.keys(disk.config.hubs).toSorted(),
+        paused: disk.config.paused,
+        ...(coldPauseSummary !== undefined
+          ? pickPauseSummaryFields(coldPauseSummary)
+          : {}),
       };
     }
 
@@ -289,8 +378,8 @@ export async function executeConfigureNode(options: {
         ? { archiveHubUrl: applied.response.archiveHubUrl }
         : {}),
       effectiveSource: applied.response.effectiveSource,
-      configuredHubUrls: applied.response.configuredHubUrls,
-      prunedHubUrls: applied.response.prunedHubUrls,
+      paused: applied.response.paused,
+      ...pickPauseSummaryFields(applied.response),
     };
   }
 
@@ -358,36 +447,93 @@ export async function executeConfigureNode(options: {
       ? existingDisk.config
       : {
           schemaVersion: 2,
-          defaultHubUrl: null,
-          hubs: {},
+          hub: null,
+          paused: false,
           updatedAt: nowIso,
         };
 
   const nextNodeId = initializedNodeId ?? op.nodeName ?? baseConfig.nodeId;
-  const nextHubs: Record<string, PersistedNodeConfig["hubs"][string]> = {
-    ...baseConfig.hubs,
-  };
-  let nextDefaultHubUrl = baseConfig.defaultHubUrl;
+  let nextHub = baseConfig.hub;
+  let nextPaused = baseConfig.paused;
+  let coldWorkSummaries: readonly HubWorkSummary[] | undefined;
+
+  if (!status.running) {
+    if (op.hubUrl !== undefined || op.noHub) {
+      coldWorkSummaries = inspectHubWorkReadOnly(status.stateDirRealpath);
+    }
+    if (op.hubUrl !== undefined) {
+      const blocker = findHubSwitchBlocker(
+        coldWorkSummaries ?? [],
+        op.hubUrl,
+        baseConfig.hub?.url,
+      );
+      if (blocker !== undefined) {
+        throwHubSwitchBlocked({
+          blocker,
+          requestedHubUrl: op.hubUrl,
+          configPath: existingDisk.configPath,
+        });
+      }
+    }
+  } else if (op.hubUrl !== undefined || op.noHub) {
+    const hotWork = await fetchRunningDaemonHubWork({
+      env: options.env,
+      status,
+      ...(signal !== undefined ? { signal } : {}),
+    }).catch((error: unknown) => {
+      throw options.mapRpcError(error, signal);
+    });
+    const hotSummaries = hotWork.available
+      ? hotWork.response.hubs
+      : inspectHubWorkReadOnly(status.stateDirRealpath);
+    if (op.hubUrl !== undefined) {
+      const blocker = findHubSwitchBlocker(
+        hotSummaries,
+        op.hubUrl,
+        baseConfig.hub?.url,
+      );
+      if (blocker !== undefined) {
+        throwHubSwitchBlocked({
+          blocker,
+          requestedHubUrl: op.hubUrl,
+          configPath: existingDisk.configPath,
+        });
+      }
+    } else if (op.noHub) {
+      coldWorkSummaries = hotSummaries;
+    }
+  }
 
   if (op.noHub) {
-    nextDefaultHubUrl = null;
+    const retainCurrentHub =
+      baseConfig.hub !== null &&
+      (coldWorkSummaries ?? []).some(
+        (summary) =>
+          summary.hubUrl === baseConfig.hub?.url && hasPendingHubWork(summary),
+      );
+    nextHub = retainCurrentHub ? baseConfig.hub : null;
+    nextPaused = true;
   } else if (op.hubUrl !== undefined && op.ingestToken !== undefined) {
-    nextHubs[op.hubUrl] = {
+    nextHub = {
+      url: op.hubUrl,
       ingestToken: op.ingestToken,
       updatedAt: nowIso,
     };
-    if (!op.authOnly) {
-      nextDefaultHubUrl = op.hubUrl;
-    }
+    nextPaused = false;
   }
 
   const nextConfig: PersistedNodeConfig = {
     schemaVersion: 2,
     ...(nextNodeId !== undefined ? { nodeId: nextNodeId } : {}),
-    defaultHubUrl: nextDefaultHubUrl,
-    hubs: nextHubs,
+    hub: nextHub,
+    paused: nextPaused,
     updatedAt: nowIso,
   };
+
+  const previousRawSnapshot =
+    status.running && (op.hubUrl !== undefined || op.noHub)
+      ? readPreviousConfigRaw(existingDisk)
+      : undefined;
 
   let saved: ReturnType<typeof writeNodeConfigAtomic>;
   try {
@@ -418,6 +564,12 @@ export async function executeConfigureNode(options: {
         ? { expectedNodeId: initializedNodeId }
         : {}),
     });
+    const pauseSummary = nextConfig.paused
+      ? selectHubPauseSummary(
+          coldWorkSummaries ?? inspectHubWorkReadOnly(status.stateDirRealpath),
+          baseConfig.hub?.url,
+        )
+      : undefined;
 
     return {
       action: "configured",
@@ -436,29 +588,19 @@ export async function executeConfigureNode(options: {
         ? { archiveHubUrl: summary.archiveHubUrl }
         : {}),
       effectiveSource: summary.effectiveSource,
-      configuredHubUrls: Object.keys(nextConfig.hubs).toSorted(),
+      paused: nextConfig.paused,
+      ...(pauseSummary !== undefined
+        ? pickPauseSummaryFields(pauseSummary)
+        : {}),
     };
   }
 
   try {
-    const shouldPrune = !op.authOnly && (op.noHub || op.hubUrl !== undefined);
-    const diskLostPriorState = existingDisk.kind !== "ok";
-    const preserveInMemoryDefaultHub =
-      diskLostPriorState &&
-      (op.authOnly || (!op.noHub && op.hubUrl === undefined));
-    const applied = await applyRunningDaemonConfig({
+    let applied = await applyRunningDaemonConfig({
       env: options.env,
       status,
       request: {
-        pruneUnreferencedHubs: shouldPrune,
-        ...(op.authOnly && op.hubUrl !== undefined
-          ? { preserveHubUrls: [op.hubUrl] }
-          : {}),
         clearEphemeralDefault: op.noHub,
-        ...(diskLostPriorState ? { mergeReferencedInMemoryHubs: true } : {}),
-        ...(preserveInMemoryDefaultHub
-          ? { preserveInMemoryDefaultHub: true }
-          : {}),
       },
       ...(signal !== undefined ? { signal } : {}),
     });
@@ -478,6 +620,33 @@ export async function executeConfigureNode(options: {
       });
     }
 
+    // Close the narrow race where a hub session started between GET /hub-work
+    // and POST /config/apply during --no-hub: persist the retained Hub lock so
+    // disk config stays aligned with daemon memory.
+    if (
+      op.noHub &&
+      nextHub === null &&
+      baseConfig.hub !== null &&
+      applied.response.retainedHubUrl === baseConfig.hub.url
+    ) {
+      const alignedConfig: PersistedNodeConfig = {
+        ...nextConfig,
+        hub: baseConfig.hub,
+      };
+      saved = writeNodeConfigAtomic(status.stateDirRealpath, alignedConfig);
+      const reapplied = await applyRunningDaemonConfig({
+        env: options.env,
+        status,
+        request: {
+          clearEphemeralDefault: true,
+        },
+        ...(signal !== undefined ? { signal } : {}),
+      });
+      if (reapplied.applied) {
+        applied = reapplied;
+      }
+    }
+
     return {
       action: "configured",
       saved: true,
@@ -493,13 +662,33 @@ export async function executeConfigureNode(options: {
         ? { archiveHubUrl: applied.response.archiveHubUrl }
         : {}),
       effectiveSource: applied.response.effectiveSource,
-      configuredHubUrls: applied.response.configuredHubUrls,
-      prunedHubUrls: applied.response.prunedHubUrls,
+      paused: applied.response.paused,
+      ...pickPauseSummaryFields(applied.response),
     };
   } catch (error) {
     const mapped = isStarClientError(error)
       ? error
       : options.mapRpcError(error, signal);
+    if (
+      mapped.code === "HUB_SWITCH_BLOCKED" &&
+      previousRawSnapshot !== undefined
+    ) {
+      restorePreviousConfigRaw(previousRawSnapshot);
+      throw new StarClientError({
+        category: mapped.category,
+        code: mapped.code,
+        message: mapped.message,
+        ...(mapped.status !== undefined ? { status: mapped.status } : {}),
+        details: {
+          ...mapped.details,
+          saved: false,
+          appliedToDaemon: false,
+          configPath: saved.configPath,
+        },
+        retryable: false,
+        cause: mapped,
+      });
+    }
     throw new StarClientError({
       category: mapped.category,
       code: mapped.code,

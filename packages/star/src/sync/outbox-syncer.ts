@@ -35,7 +35,8 @@ export type OutboxSyncerOptions = {
   readonly storage: StarStorage;
   readonly getArchiveConfig: () => ResolvedArchiveConfig;
   readonly resolveHubAuth?: HubAuthResolver;
-  readonly getDefaultHubUrl?: () => string | undefined;
+  readonly getTargetHubUrl?: () => string | undefined;
+  readonly isPaused?: () => boolean;
   readonly getTelemetry?: () => Promise<OutboxTelemetryPayload | undefined>;
   readonly getTelemetrySnapshot?: () => OutboxTelemetryPayload | undefined;
   readonly warmTelemetry?: () => Promise<void>;
@@ -52,7 +53,8 @@ export type OutboxSyncerOptions = {
   }) => void;
 };
 
-type HubRetryState = {
+type SingleHubRetryState = {
+  readonly targetHubUrl: string;
   consecutiveFailures: number;
   nextAttemptAtMs: number;
   lastError?: string;
@@ -110,14 +112,15 @@ const defaultMissingAuthResolver: HubAuthResolver = () => ({
 });
 
 /**
- * Asynchronous per-hub Outbox batch syncer consuming `@star/api/rpc` via Hono's
+ * Asynchronous single-hub Outbox batch syncer consuming `@star/api/rpc` via Hono's
  * type-safe `hc<HubApi>` client without adding any runtime `@star/api` dependency.
  */
 export class OutboxSyncer {
   readonly #storage: StarStorage;
   readonly #getArchiveConfig: () => ResolvedArchiveConfig;
   readonly #resolveHubAuth: HubAuthResolver;
-  readonly #getDefaultHubUrl: (() => string | undefined) | undefined;
+  readonly #getTargetHubUrl: (() => string | undefined) | undefined;
+  readonly #isPaused: (() => boolean) | undefined;
   readonly #getTelemetry:
     | (() => Promise<OutboxTelemetryPayload | undefined>)
     | undefined;
@@ -139,8 +142,8 @@ export class OutboxSyncer {
       }) => void)
     | undefined;
 
-  readonly #retryStateByHub = new Map<string, HubRetryState>();
-  readonly #missingTokenRecorded = new Set<string>();
+  #retryState: SingleHubRetryState | undefined;
+  #missingTokenRecordedForHub: string | undefined;
   readonly #stopController = new AbortController();
 
   #stopped = false;
@@ -158,7 +161,8 @@ export class OutboxSyncer {
     this.#storage = options.storage;
     this.#getArchiveConfig = options.getArchiveConfig;
     this.#resolveHubAuth = options.resolveHubAuth ?? defaultMissingAuthResolver;
-    this.#getDefaultHubUrl = options.getDefaultHubUrl;
+    this.#getTargetHubUrl = options.getTargetHubUrl;
+    this.#isPaused = options.isPaused;
     this.#getTelemetry = options.getTelemetry;
     this.#getTelemetrySnapshot = options.getTelemetrySnapshot;
     this.#warmTelemetry = options.warmTelemetry;
@@ -184,9 +188,19 @@ export class OutboxSyncer {
     return { token: trimmed, source: resolved.source };
   }
 
-  #getEffectiveDefaultHubUrl(): string | undefined {
-    if (this.#getDefaultHubUrl !== undefined) {
-      const url = this.#getDefaultHubUrl();
+  #isSuspended(): boolean {
+    if (this.#isConfigCorrupt()) {
+      return true;
+    }
+    return this.#isPaused?.() === true;
+  }
+
+  #getEffectiveTargetHubUrl(): string | undefined {
+    if (this.#isSuspended()) {
+      return undefined;
+    }
+    if (this.#getTargetHubUrl !== undefined) {
+      const url = this.#getTargetHubUrl();
       return url !== undefined ? canonicalizeHubKey(url) : undefined;
     }
     const archive = this.#getArchiveConfig();
@@ -206,35 +220,36 @@ export class OutboxSyncer {
     }
     this.#started = true;
     this.#heartbeatTimer = setInterval(() => {
-      if (this.#stopped || this.#isConfigCorrupt()) {
+      if (this.#stopped || this.#isSuspended()) {
         return;
       }
-      const hasHub = this.#getEffectiveDefaultHubUrl() !== undefined;
-      const hasPending = this.#storage.listPendingHubUrls().length > 0;
-      if (hasHub) {
+      if (this.#getEffectiveTargetHubUrl() !== undefined) {
         this.#telemetryDirty = true;
-      }
-      if (hasHub || hasPending) {
         this.#scheduleWake(0);
       }
     }, this.#heartbeatIntervalMs);
     this.#heartbeatTimer.unref();
 
-    if (this.#isConfigCorrupt()) {
+    if (this.#isSuspended()) {
       return;
     }
-    const hasHub = this.#getEffectiveDefaultHubUrl() !== undefined;
-    const hasPending = this.#storage.listPendingHubUrls().length > 0;
-    if (hasHub || hasPending) {
-      if (hasHub) {
-        this.#telemetryDirty = true;
-      }
+    if (this.#getEffectiveTargetHubUrl() !== undefined) {
+      this.#telemetryDirty = true;
       this.#scheduleWake(0);
     }
   }
 
+  /** Cancels any pending wake timer without discarding queued outbox entries. */
+  pause(): void {
+    this.#rekickRequested = false;
+    if (this.#wakeTimer !== undefined) {
+      clearTimeout(this.#wakeTimer);
+      this.#wakeTimer = undefined;
+    }
+  }
+
   kick(options?: { readonly telemetryDirty?: boolean }): void {
-    if (this.#stopped || this.#isConfigCorrupt()) {
+    if (this.#stopped || this.#isSuspended()) {
       return;
     }
     if (options?.telemetryDirty === true) {
@@ -248,31 +263,21 @@ export class OutboxSyncer {
   }
 
   /**
-   * Clears cached auth-pause and error backoff state when credentials for a
-   * Hub change in memory or config, then schedules an immediate flush.
+   * Clears cached auth-pause and error backoff state when the active Hub
+   * destination or credential changes, then schedules an immediate flush if active.
    */
-  notifyAuthUpdated(hubUrl?: string): void {
-    if (this.#stopped || this.#isConfigCorrupt()) {
+  notifyAuthUpdated(): void {
+    this.#retryState = undefined;
+    this.#missingTokenRecordedForHub = undefined;
+    if (this.#stopped || this.#isSuspended()) {
       return;
     }
-    if (hubUrl !== undefined) {
-      const key = canonicalizeHubKey(hubUrl);
-      this.#retryStateByHub.delete(key);
-      this.#missingTokenRecorded.delete(key);
-      if (this.#resolveNormalizedAuth(key).token !== null) {
-        this.#storage.clearMissingTokenState(key);
-      }
-    } else {
-      this.#retryStateByHub.clear();
-      this.#missingTokenRecorded.clear();
-      for (const state of this.#storage.listHubSyncStates()) {
-        if (
-          state.authState === "missing_token" &&
-          this.#resolveNormalizedAuth(state.hubUrl).token !== null
-        ) {
-          this.#storage.clearMissingTokenState(state.hubUrl);
-        }
-      }
+    const targetHubUrl = this.#getEffectiveTargetHubUrl();
+    if (
+      targetHubUrl !== undefined &&
+      this.#resolveNormalizedAuth(targetHubUrl).token !== null
+    ) {
+      this.#storage.clearMissingTokenState(targetHubUrl);
     }
     this.kick();
   }
@@ -350,7 +355,7 @@ export class OutboxSyncer {
       // Errors are captured per-hub in storage and retry state.
     }
 
-    if (this.#stopped || this.#isConfigCorrupt()) {
+    if (this.#stopped || this.#isSuspended()) {
       return;
     }
     if (this.#rekickRequested) {
@@ -359,32 +364,30 @@ export class OutboxSyncer {
       return;
     }
 
+    const targetHubUrl = this.#getEffectiveTargetHubUrl();
+    if (
+      targetHubUrl === undefined ||
+      this.#resolveNormalizedAuth(targetHubUrl).token === null ||
+      !this.#storage.hasPendingOutboxForHub(targetHubUrl)
+    ) {
+      return;
+    }
     const nowMs = Date.now();
-    const pendingHubs = this.#storage.listPendingHubUrls();
-    let earliestRetryMs: number | undefined;
-    for (const hubUrl of pendingHubs) {
-      // Do not tight-loop on hubs paused for missing credentials; they wake on
-      // explicit kick(), flushOnce(), or periodic heartbeat recheck.
-      if (this.#resolveNormalizedAuth(hubUrl).token === null) {
-        continue;
-      }
-      const state = this.#retryStateByHub.get(hubUrl);
-      const nextAt = state?.nextAttemptAtMs ?? nowMs;
-      if (earliestRetryMs === undefined || nextAt < earliestRetryMs) {
-        earliestRetryMs = nextAt;
-      }
-    }
-    if (earliestRetryMs !== undefined) {
-      this.#scheduleWake(Math.max(10, earliestRetryMs - nowMs));
-    }
+    const nextAt =
+      this.#retryState?.targetHubUrl === targetHubUrl
+        ? this.#retryState.nextAttemptAtMs
+        : nowMs;
+    this.#scheduleWake(Math.max(10, nextAt - nowMs));
   }
 
   #recordMissingToken(targetHubUrl: string, forceWrite: boolean): void {
-    this.#retryStateByHub.delete(targetHubUrl);
-    if (!forceWrite && this.#missingTokenRecorded.has(targetHubUrl)) {
+    if (this.#retryState?.targetHubUrl === targetHubUrl) {
+      this.#retryState = undefined;
+    }
+    if (!forceWrite && this.#missingTokenRecordedForHub === targetHubUrl) {
       return;
     }
-    this.#missingTokenRecorded.add(targetHubUrl);
+    this.#missingTokenRecordedForHub = targetHubUrl;
     this.#storage.recordHubSyncError(
       targetHubUrl,
       formatMissingHubTokenError(targetHubUrl),
@@ -396,28 +399,40 @@ export class OutboxSyncer {
     readonly includeTelemetry: boolean;
     readonly respectBackoff: boolean;
   }): Promise<void> {
-    if (this.#isConfigCorrupt()) {
+    if (this.#isSuspended()) {
       // Suspend all outbox uploads, telemetry, and missing_token writes while
-      // node configuration is corrupt so unverified env tokens never leak and
-      // existing hub_sync_state rows remain intact until repair.
+      // node configuration is corrupt or paused so existing outbox entries and
+      // hub_sync_state rows remain intact until resumed or repaired.
       return;
     }
-    const defaultHubUrl = this.#getEffectiveDefaultHubUrl();
-    const targetHubs = new Set<string>(this.#storage.listPendingHubUrls());
-    if (defaultHubUrl !== undefined) {
-      targetHubs.add(defaultHubUrl);
+    const targetHubUrl = this.#getEffectiveTargetHubUrl();
+    if (targetHubUrl === undefined) {
+      return;
     }
 
-    const defaultHubHasToken =
-      defaultHubUrl !== undefined &&
-      this.#resolveNormalizedAuth(defaultHubUrl).token !== null;
+    const auth = this.#resolveNormalizedAuth(targetHubUrl);
+    if (auth.token === null) {
+      this.#recordMissingToken(targetHubUrl, !options.respectBackoff);
+      return;
+    }
+    if (this.#missingTokenRecordedForHub === targetHubUrl) {
+      this.#missingTokenRecordedForHub = undefined;
+    }
+    this.#storage.clearMissingTokenState(targetHubUrl);
+
+    if (
+      options.respectBackoff &&
+      this.#retryState?.targetHubUrl === targetHubUrl &&
+      Date.now() < this.#retryState.nextAttemptAtMs
+    ) {
+      return;
+    }
 
     let telemetry: OutboxTelemetryPayload | undefined;
     const telemetryWanted =
-      defaultHubHasToken &&
-      (options.includeTelemetry ||
-        this.#telemetryDirty ||
-        Date.now() - this.#lastTelemetrySentAtMs >= this.#heartbeatIntervalMs);
+      options.includeTelemetry ||
+      this.#telemetryDirty ||
+      Date.now() - this.#lastTelemetrySentAtMs >= this.#heartbeatIntervalMs;
     if (telemetryWanted) {
       if (
         this.#warmTelemetry !== undefined &&
@@ -450,29 +465,7 @@ export class OutboxSyncer {
       }
     }
 
-    for (const targetHubUrl of targetHubs) {
-      if (this.#stopped) {
-        return;
-      }
-      const auth = this.#resolveNormalizedAuth(targetHubUrl);
-      if (auth.token === null) {
-        this.#recordMissingToken(targetHubUrl, !options.respectBackoff);
-        continue;
-      }
-      this.#missingTokenRecorded.delete(targetHubUrl);
-      this.#storage.clearMissingTokenState(targetHubUrl);
-
-      if (options.respectBackoff) {
-        const retry = this.#retryStateByHub.get(targetHubUrl);
-        if (retry !== undefined && Date.now() < retry.nextAttemptAtMs) {
-          continue;
-        }
-      }
-
-      const attachTelemetryHere =
-        targetHubUrl === defaultHubUrl ? telemetry : undefined;
-      await this.#flushSingleHub(targetHubUrl, attachTelemetryHere);
-    }
+    await this.#flushSingleHub(targetHubUrl, telemetry);
   }
 
   async #flushSingleHub(
@@ -482,13 +475,18 @@ export class OutboxSyncer {
     let pendingTelemetry = telemetry;
     let consecutiveStalls = 0;
 
-    while (!this.#stopped && !this.#isConfigCorrupt()) {
+    while (!this.#stopped && !this.#isSuspended()) {
+      if (this.#getEffectiveTargetHubUrl() !== targetHubUrl) {
+        return;
+      }
       const auth = this.#resolveNormalizedAuth(targetHubUrl);
       if (auth.token === null) {
         this.#recordMissingToken(targetHubUrl, true);
         return;
       }
-      this.#missingTokenRecorded.delete(targetHubUrl);
+      if (this.#missingTokenRecordedForHub === targetHubUrl) {
+        this.#missingTokenRecordedForHub = undefined;
+      }
       this.#storage.clearMissingTokenState(targetHubUrl);
 
       const batch = this.#storage.readPendingOutboxBatch({
@@ -754,17 +752,21 @@ export class OutboxSyncer {
   }
 
   #recordBackoffOnly(targetHubUrl: string, errorMessage?: string): void {
-    const prev = this.#retryStateByHub.get(targetHubUrl);
+    const prev =
+      this.#retryState?.targetHubUrl === targetHubUrl
+        ? this.#retryState
+        : undefined;
     const consecutiveFailures = (prev?.consecutiveFailures ?? 0) + 1;
     const delay = Math.min(
       this.#retryMaxDelayMs,
       this.#retryBaseDelayMs * 2 ** Math.min(consecutiveFailures - 1, 10),
     );
-    this.#retryStateByHub.set(targetHubUrl, {
+    this.#retryState = {
+      targetHubUrl,
       consecutiveFailures,
       nextAttemptAtMs: Date.now() + delay,
       ...(errorMessage !== undefined ? { lastError: errorMessage } : {}),
-    });
+    };
   }
 
   #recordFailure(
@@ -777,6 +779,8 @@ export class OutboxSyncer {
   }
 
   #clearBackoff(targetHubUrl: string): void {
-    this.#retryStateByHub.delete(targetHubUrl);
+    if (this.#retryState?.targetHubUrl === targetHubUrl) {
+      this.#retryState = undefined;
+    }
   }
 }

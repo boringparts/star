@@ -10,7 +10,10 @@ import { hc } from "hono/client";
 import { cliCommandIdentity } from "../../src/cli-command-identity.ts";
 import { runCli, type CliRuntime } from "../../src/main.ts";
 import {
-  buildTestBatch, sha256Hex, startBuiltHubServer } from "../support/hub-test-harness.ts";
+  buildTestBatch,
+  sha256Hex,
+  startBuiltHubServer,
+} from "../support/hub-test-harness.ts";
 
 const identity = cliCommandIdentity(
   createRequire(import.meta.url)("../../package.json"),
@@ -93,6 +96,7 @@ void describe("star-hub CLI --output text behavior and structured parity", () =>
                   status: "completed",
                   requestedTarget: { harness: "codex", model: "gpt-5.4" },
                   effortSelection: "harness_default",
+                  replyDeliveryStatus: "no_reply_body",
                   hasTranscriptGap: false,
                   startedAt: t0,
                   endedAt: t0,
@@ -304,6 +308,7 @@ void describe("star-hub CLI --output text behavior and structured parity", () =>
                             model: "gpt-model-1",
                           },
                           effortSelection: "harness_default",
+                          replyDeliveryStatus: "no_reply_body",
                           hasTranscriptGap: false,
                           startedAt: t0,
                           endedAt: t0,
@@ -321,6 +326,7 @@ void describe("star-hub CLI --output text behavior and structured parity", () =>
                             model: "gpt-model-1",
                           },
                           effortSelection: "harness_default",
+                          replyDeliveryStatus: "no_reply_body",
                           hasTranscriptGap: false,
                           startedAt: t1,
                           endedAt: t1,
@@ -340,6 +346,7 @@ void describe("star-hub CLI --output text behavior and structured parity", () =>
                             model: "gpt-model-2",
                           },
                           effortSelection: "harness_default",
+                          replyDeliveryStatus: "no_reply_body",
                           hasTranscriptGap: false,
                           startedAt: t1,
                           endedAt: t1,

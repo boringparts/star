@@ -829,7 +829,7 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
           assert.equal(help.exitCode, 0);
           assert.match(help.stdout, /HEAD/u);
           assert.match(help.stdout, /inherit/u);
-          assert.match(help.stdout, /--local-only.*default: false/iu);
+          assert.doesNotMatch(help.stdout, /--local-only/u);
           assert.match(help.stdout, /--request-id/u);
           assert.match(help.stdout, /Examples/u);
           if (cmd === "invoke") {
@@ -845,14 +845,12 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
           const parsedInput = JSON.parse(schemaInput.stdout) as {
             readonly input: {
               readonly inputSchema: {
-                readonly properties: {
-                  readonly localOnly: { readonly default?: unknown };
-                };
+                readonly properties: Record<string, unknown>;
               };
             };
           };
           assert.equal(
-            parsedInput.input.inputSchema.properties.localOnly.default,
+            "localOnly" in parsedInput.input.inputSchema.properties,
             false,
           );
         }
@@ -986,7 +984,8 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
         );
 
         // Query-only / legacy Hub env vars do not interfere with unconfigured create;
-        // incomplete STAR_HUB_INGEST_URL without STAR_HUB_INGEST_TOKEN is rejected unless --local-only is passed.
+        // incomplete STAR_HUB_INGEST_URL without STAR_HUB_INGEST_TOKEN is rejected,
+        // and removed `--local-only` / `--auth-only` flags fail with usageFailure (exit 2).
         const conflictCreate = await runSourceCliCommand({
           args: [
             "create",
@@ -1011,8 +1010,9 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
         }>(conflictCreate.stderr);
         assert.equal(conflictErr.data.code, "INCOMPLETE_HUB_ENV_PAIR");
         assert.match(conflictErr.data.message, /--token-stdin/u);
+        assert.doesNotMatch(conflictErr.data.message, /--local-only/u);
 
-        const localOverrideCreate = await runSourceCliCommand({
+        const removedLocalOnly = await runSourceCliCommand({
           args: [
             "create",
             "--harness",
@@ -1024,11 +1024,46 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
             "--local-only",
           ],
           cwd: envCtx.repoDir,
-          env: {
-            ...envCtx.env,
-            STAR_HUB_INGEST_URL: "http://127.0.0.1:4399",
-            STAR_HUB_READ_TOKEN: "tok_read_wrong",
-          },
+          env: envCtx.env,
+        });
+        assert.equal(removedLocalOnly.exitCode, 2);
+        assert.equal(
+          (JSON.parse(removedLocalOnly.stderr) as { readonly kind: string })
+            .kind,
+          "usageFailure",
+        );
+
+        const removedAuthOnly = await runSourceCliCommand({
+          args: [
+            "setup",
+            "--auth-only",
+            "--hub-url",
+            "http://127.0.0.1:4399",
+            "--token-stdin",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+          stdin: "tok\n",
+        });
+        assert.equal(removedAuthOnly.exitCode, 2);
+        assert.equal(
+          (JSON.parse(removedAuthOnly.stderr) as { readonly kind: string })
+            .kind,
+          "usageFailure",
+        );
+
+        const localOverrideCreate = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
         });
         assert.equal(
           localOverrideCreate.exitCode,
@@ -1571,7 +1606,7 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
           /(sqlite|hono|ipc|outbox|config\.json|defaultHubUrl|local node service)/iu,
         );
 
-        // `setup --help` documents `--no-hub` retaining credentials only for open sessions / pending archive uploads and pruning unreferenced retired hubs.
+        // `setup --help` documents `--no-hub` pausing reporting while keeping queued uploads and immutable destinations until resumed.
         const setupHelp = await runSourceCliCommand({
           args: ["setup", "--help"],
           cwd: envCtx.repoDir,
@@ -1579,9 +1614,11 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
         });
         assert.equal(setupHelp.exitCode, 0);
         assert.match(setupHelp.stdout, /--no-hub/u);
-        assert.match(setupHelp.stdout, /open sessions/iu);
-        assert.match(setupHelp.stdout, /pending Hub archive uploads/iu);
-        assert.match(setupHelp.stdout, /prun/iu);
+        assert.match(setupHelp.stdout, /pauses reporting/iu);
+        assert.match(setupHelp.stdout, /local_only/u);
+        assert.match(setupHelp.stdout, /queued outbox items/iu);
+        assert.match(setupHelp.stdout, /retainedHubUrl/u);
+        assert.match(setupHelp.stdout, /HUB_SWITCH_BLOCKED/u);
 
         // 2. `status --help` omits `queued` and matches `--schema=wire:structured` status enum, plus `unknown` resolution docs.
         const statusHelp = await runSourceCliCommand({
@@ -1693,7 +1730,7 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
         assert.doesNotMatch(turnSchemaDesc, /rejected when positional/iu);
         assert.match(turnSchemaDesc, /TARGET_MISMATCH/u);
 
-        // 4. Root, create, invoke, send help remove "Transient Hub overrides" and document precedence & fingerprint tuples.
+        // 4. Root, create, invoke, send help document single-hub reporting and conflict degradation.
         const rootHelp = await runSourceCliCommand({
           args: ["--help"],
           cwd: envCtx.repoDir,
@@ -1702,10 +1739,10 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
         assert.equal(rootHelp.exitCode, 0);
         assert.doesNotMatch(rootHelp.stdout, /Transient Hub overrides/iu);
         assert.doesNotMatch(rootHelp.stdout, /(config\.json|defaultHubUrl)/iu);
-        assert.match(rootHelp.stdout, /persisted Hub/iu);
-        assert.match(rootHelp.stdout, /ARCHIVE_DESTINATION_CONFLICT/u);
-        assert.match(rootHelp.stdout, /INCOMPLETE_HUB_ENV_PAIR/u);
-        assert.match(rootHelp.stdout, /--local-only/u);
+        assert.match(rootHelp.stdout, /at most one ingest Hub/iu);
+        assert.match(rootHelp.stdout, /archiveNotice/u);
+        assert.match(rootHelp.stdout, /STAR_HUB_READ_URL/u);
+        assert.doesNotMatch(rootHelp.stdout, /--local-only/u);
 
         for (const cmd of ["create", "invoke"] as const) {
           const cmdHelp = await runSourceCliCommand({
@@ -1715,7 +1752,8 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
           });
           assert.equal(cmdHelp.exitCode, 0);
           assert.doesNotMatch(cmdHelp.stdout, /(config\.json|defaultHubUrl)/iu);
-          assert.match(cmdHelp.stdout, /persisted Hub configuration/iu);
+          assert.doesNotMatch(cmdHelp.stdout, /--local-only/u);
+          assert.match(cmdHelp.stdout, /persisted node configuration/iu);
         }
 
         const sendHelp = await runSourceCliCommand({
@@ -1822,7 +1860,7 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
         });
 
         // 6. Runtime parity: foreground `invoke` (without `--detach`) followed by `--detach` replay with same `--request-id`
-        // succeeds even after advancing `HEAD`, while changing `--local-only` causes `IDEMPOTENCY_CONFLICT`.
+        // succeeds even after advancing `HEAD`, while changing `prompt` causes `IDEMPOTENCY_CONFLICT`.
         const fgInvoke = await runSourceCliCommand({
           args: [
             "invoke",
@@ -1898,7 +1936,7 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
         assert.equal(detachInvokeReplayParsed.data.idempotentReplay, true);
         assert.equal(detachInvokeReplayParsed.data.reused, true);
 
-        const localOnlyConflict = await runSourceCliCommand({
+        const promptConflict = await runSourceCliCommand({
           args: [
             "invoke",
             "--harness",
@@ -1908,19 +1946,18 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
             "--workspace",
             "worktree",
             "-p",
-            "fg-invoke-replay",
+            "fg-invoke-replay-different-prompt",
             "--request-id",
             "req-fg-invoke-1",
-            "--local-only",
             "--detach",
           ],
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
-        assert.equal(localOnlyConflict.exitCode, 1);
+        assert.equal(promptConflict.exitCode, 1);
         assert.equal(
-          parseJsonStderr<{ readonly code: string }>(localOnlyConflict.stderr)
-            .data.code,
+          parseJsonStderr<{ readonly code: string }>(promptConflict.stderr).data
+            .code,
           "IDEMPOTENCY_CONFLICT",
         );
 
@@ -2251,17 +2288,33 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
             STAR_HUB_INGEST_TOKEN: "tok_pair_123",
           },
         });
-        assert.equal(callerVsLocalDaemon.exitCode, 1);
-        const callerVsLocalErr = parseJsonStderr<{ readonly code: string }>(
+        assert.equal(
+          callerVsLocalDaemon.exitCode,
+          0,
           callerVsLocalDaemon.stderr,
         );
-        assert.equal(callerVsLocalErr.variant, "conflict");
+        const callerVsLocalData = parseJsonStdout<{
+          readonly sessionId: string;
+          readonly archiveMode: string;
+          readonly archiveNotice?: {
+            readonly code: string;
+            readonly queued: boolean;
+            readonly callerHubUrl?: string;
+          };
+        }>(callerVsLocalDaemon.stdout).data;
+        assert.equal(callerVsLocalData.archiveMode, "local_only");
         assert.equal(
-          callerVsLocalErr.data.code,
+          callerVsLocalData.archiveNotice?.code,
           "ARCHIVE_DESTINATION_CONFLICT",
         );
+        assert.equal(callerVsLocalData.archiveNotice?.queued, false);
+        await runSourceCliCommand({
+          args: ["close", callerVsLocalData.sessionId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
 
-        // Ephemeral-env daemon vs omitted or mismatched caller env, and persisted `defaultHubUrl` precedence.
+        // Ephemeral-env daemon vs omitted or mismatched caller env, and persisted single-hub precedence.
         const ephStateDir = path.join(envCtx.rootDir, "eph-archive-state");
         const ephSockDir = mkdtempSync(path.join(tmpdir(), "ea-"));
         const ephSocketPath = path.join(ephSockDir, "d.sock");
@@ -2292,7 +2345,7 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
             "ephemeral_env",
           );
 
-          // Caller omits env against ephemeral-env daemon -> ARCHIVE_DESTINATION_CONFLICT.
+          // Caller omits env against ephemeral-env daemon -> degrades to local_only with archiveNotice.
           const omittedEnvConflict = await runSourceCliCommand({
             args: [
               "create",
@@ -2302,19 +2355,23 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
               "acme/shared-model",
               "--workspace",
               "inherit",
+              "--output",
+              "text",
             ],
             cwd: envCtx.repoDir,
             env: ephBaseEnv,
           });
-          assert.equal(omittedEnvConflict.exitCode, 1);
           assert.equal(
-            parseJsonStderr<{ readonly code: string }>(
-              omittedEnvConflict.stderr,
-            ).data.code,
-            "ARCHIVE_DESTINATION_CONFLICT",
+            omittedEnvConflict.exitCode,
+            0,
+            omittedEnvConflict.stderr,
+          );
+          assert.match(
+            omittedEnvConflict.stdout,
+            /ArchiveNotice: \[ARCHIVE_DESTINATION_CONFLICT\] queued=false/u,
           );
 
-          // Caller sets mismatched Hub URL against ephemeral-env daemon -> ARCHIVE_DESTINATION_CONFLICT.
+          // Caller sets mismatched Hub URL against ephemeral-env daemon -> degrades to local_only with archiveNotice.
           const mismatchedHubConflict = await runSourceCliCommand({
             args: [
               "create",
@@ -2332,42 +2389,42 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
               STAR_HUB_INGEST_TOKEN: "tok_eph_4420",
             },
           });
-          assert.equal(mismatchedHubConflict.exitCode, 1);
           assert.equal(
-            parseJsonStderr<{ readonly code: string }>(
-              mismatchedHubConflict.stderr,
-            ).data.code,
-            "ARCHIVE_DESTINATION_CONFLICT",
+            mismatchedHubConflict.exitCode,
+            0,
+            mismatchedHubConflict.stderr,
           );
-
-          // `--local-only` overrides archival conflicts on that session.
-          const ephLocalOnly = await runSourceCliCommand({
-            args: [
-              "create",
-              "--harness",
-              "mcode",
-              "--model",
-              "acme/shared-model",
-              "--workspace",
-              "inherit",
-              "--local-only",
-            ],
-            cwd: envCtx.repoDir,
-            env: ephBaseEnv,
-          });
-          assert.equal(ephLocalOnly.exitCode, 0, ephLocalOnly.stderr);
-          const ephLocalOnlyData = parseJsonStdout<{
+          const mismatchedData = parseJsonStdout<{
             readonly sessionId: string;
             readonly archiveMode: string;
-          }>(ephLocalOnly.stdout).data;
-          assert.equal(ephLocalOnlyData.archiveMode, "local_only");
+            readonly archiveNotice?: {
+              readonly code: string;
+              readonly queued: boolean;
+              readonly callerHubUrl?: string;
+              readonly nodeHubUrl?: string;
+            };
+          }>(mismatchedHubConflict.stdout).data;
+          assert.equal(mismatchedData.archiveMode, "local_only");
+          assert.equal(
+            mismatchedData.archiveNotice?.code,
+            "ARCHIVE_DESTINATION_CONFLICT",
+          );
+          assert.equal(mismatchedData.archiveNotice?.queued, false);
+          assert.equal(
+            mismatchedData.archiveNotice?.callerHubUrl,
+            "http://127.0.0.1:4499",
+          );
+          assert.equal(
+            mismatchedData.archiveNotice?.nodeHubUrl,
+            "http://127.0.0.1:4420",
+          );
           await runSourceCliCommand({
-            args: ["close", ephLocalOnlyData.sessionId],
+            args: ["close", mismatchedData.sessionId],
             cwd: envCtx.repoDir,
             env: ephBaseEnv,
           });
 
-          // Persisted `defaultHubUrl` takes precedence over daemon env vars and overrides ephemeral_env.
+          // Persisted single hub takes precedence over daemon env vars and overrides ephemeral_env.
           const setupPersisted = await runSourceCliCommand({
             args: [
               "setup",
@@ -2383,12 +2440,14 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
           const setupPersistedData = parseJsonStdout<{
             readonly effectiveSource: string;
             readonly archiveHubUrl?: string;
+            readonly paused: boolean;
           }>(setupPersisted.stdout).data;
           assert.equal(setupPersistedData.effectiveSource, "persisted");
           assert.equal(
             setupPersistedData.archiveHubUrl,
             "http://127.0.0.1:4425",
           );
+          assert.equal(setupPersistedData.paused, false);
 
           const persistedCreate = await runSourceCliCommand({
             args: [
@@ -2408,14 +2467,16 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
             readonly sessionId: string;
             readonly archiveMode: string;
             readonly archiveHubUrl?: string;
+            readonly archiveNotice?: unknown;
           }>(persistedCreate.stdout).data;
           assert.equal(persistedCreateData.archiveMode, "hub");
           assert.equal(
             persistedCreateData.archiveHubUrl,
             "http://127.0.0.1:4425",
           );
+          assert.equal(persistedCreateData.archiveNotice, undefined);
 
-          // Caller env targeting the old ephemeral Hub conflicts with persisted Hub.
+          // Caller env targeting the old ephemeral Hub conflicts with persisted Hub -> degrades to local_only.
           const callerVsPersisted = await runSourceCliCommand({
             args: [
               "create",
@@ -2429,32 +2490,34 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
             cwd: envCtx.repoDir,
             env: ephHubEnv,
           });
-          assert.equal(callerVsPersisted.exitCode, 1);
+          assert.equal(callerVsPersisted.exitCode, 0, callerVsPersisted.stderr);
+          const callerVsPersistedData = parseJsonStdout<{
+            readonly sessionId: string;
+            readonly archiveMode: string;
+            readonly archiveNotice?: {
+              readonly code: string;
+              readonly queued: boolean;
+            };
+          }>(callerVsPersisted.stdout).data;
+          assert.equal(callerVsPersistedData.archiveMode, "local_only");
           assert.equal(
-            parseJsonStderr<{ readonly code: string }>(callerVsPersisted.stderr)
-              .data.code,
+            callerVsPersistedData.archiveNotice?.code,
             "ARCHIVE_DESTINATION_CONFLICT",
           );
+          assert.equal(callerVsPersistedData.archiveNotice?.queued, false);
 
           await runSourceCliCommand({
             args: ["close", persistedCreateData.sessionId],
             cwd: envCtx.repoDir,
             env: ephBaseEnv,
           });
-
-          // `setup --no-hub` retains credentials still referenced by pending outbox (`4425`) and prunes unreferenced retired hubs (`4426`).
-          const setupUnusedHub = await runSourceCliCommand({
-            args: [
-              "setup",
-              "--hub-url",
-              "http://127.0.0.1:4426",
-              "--token-stdin",
-            ],
+          await runSourceCliCommand({
+            args: ["close", callerVsPersistedData.sessionId],
             cwd: envCtx.repoDir,
             env: ephBaseEnv,
-            stdin: "tok_unused_4426\n",
           });
-          assert.equal(setupUnusedHub.exitCode, 0, setupUnusedHub.stderr);
+
+          // `setup --no-hub` pauses reporting immediately.
           const setupNoHubPrune = await runSourceCliCommand({
             args: ["setup", "--no-hub"],
             cwd: envCtx.repoDir,
@@ -2463,18 +2526,10 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
           assert.equal(setupNoHubPrune.exitCode, 0, setupNoHubPrune.stderr);
           const setupNoHubData = parseJsonStdout<{
             readonly archiveMode: string;
-            readonly configuredHubUrls: readonly string[];
-            readonly prunedHubUrls?: readonly string[];
+            readonly paused: boolean;
           }>(setupNoHubPrune.stdout).data;
           assert.equal(setupNoHubData.archiveMode, "local_only");
-          assert.equal(
-            setupNoHubData.configuredHubUrls.includes("http://127.0.0.1:4425"),
-            true,
-          );
-          assert.equal(
-            setupNoHubData.prunedHubUrls?.includes("http://127.0.0.1:4426"),
-            true,
-          );
+          assert.equal(setupNoHubData.paused, true);
 
           await runSourceCliCommand({
             args: ["daemon", "stop"],

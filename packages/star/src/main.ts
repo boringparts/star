@@ -13,15 +13,18 @@ import { isNodeBrokenPipe } from "@boringparts/cli-contract/node";
 import {
   DEFAULT_MILESTONES_TAIL,
   formatManagedSubagentCliFailure,
-  isManagedSubagentEnv,
   isTerminalTurnStatus,
   MAX_MILESTONES_TAIL,
   type AgentSession,
+  type ArchiveNotice,
   type DaemonStatusResult,
   type DaemonStopBlocker,
   type DaemonStopResult,
+  type DispatchOrigin,
   type ExecutionTarget,
+  type ObservationGap,
   type ObservedTarget,
+  type ReplyDeliveryStatus,
   type SessionArchiveSyncStatus,
   type TargetDivergence,
   type Turn,
@@ -52,9 +55,11 @@ import {
   executeSendCommand,
   executeSetupCommand,
   executeStatusCommand,
+  executeTicketsBatchCommand,
   executeTicketsCheckCommand,
   executeTicketsCreateCommand,
   executeTicketsDepsCommand,
+  executeTicketsHistoryCommand,
   executeTicketsInitCommand,
   executeTicketsListCommand,
   executeTicketsShowCommand,
@@ -73,6 +78,7 @@ import {
   type TicketsCliFailure,
 } from "./cli/handlers.ts";
 import {
+  formatTicketFailureText,
   presentDoctorText,
   presentLocalAttachmentFailureText,
   presentLocalAttachmentText,
@@ -86,9 +92,11 @@ import {
   presentMilestoneLine,
   presentModelsText,
   presentQuotaText,
+  presentTicketsBatchText,
   presentTicketsCheckText,
   presentTicketsCreateText,
   presentTicketsDepsText,
+  presentTicketsHistoryText,
   presentTicketsInitText,
   presentTicketsListText,
   presentTicketsShowText,
@@ -142,13 +150,18 @@ import {
   setupInputSchema,
   setupOutputSchema,
   statusInputSchema,
+  ticketBatchFailurePayloadSchema,
   ticketFailurePayloadSchema,
+  ticketsBatchInputSchema,
+  ticketsBatchOutputSchema,
   ticketsCheckInputSchema,
   ticketsCheckOutputSchema,
   ticketsCreateInputSchema,
   ticketsCreateOutputSchema,
   ticketsDepsInputSchema,
   ticketsDepsOutputSchema,
+  ticketsHistoryInputSchema,
+  ticketsHistoryOutputSchema,
   ticketsInitInputSchema,
   ticketsInitOutputSchema,
   ticketsListInputSchema,
@@ -175,6 +188,48 @@ import {
   type NodeSetupResult,
   type StarClientError,
 } from "./client/index.ts";
+import { inspectManagedCallerEnv } from "./shared/env.ts";
+
+function formatDispatchOriginLabel(origin: DispatchOrigin): string {
+  return origin.turnId !== undefined
+    ? `${origin.sessionId}/${origin.turnId}`
+    : `${origin.sessionId} (turn unknown)`;
+}
+
+function formatDispatchOriginLines(
+  origin: DispatchOrigin | undefined,
+  label = "DispatchOrigin",
+): string[] {
+  return origin !== undefined
+    ? [`${label}: ${formatDispatchOriginLabel(origin)}`]
+    : [];
+}
+
+function extractTopLevelCommandToken(
+  args: readonly string[],
+): string | undefined {
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i]!;
+    if (token === "--") {
+      return args[i + 1];
+    }
+    if (token === "--output") {
+      i += 1;
+      continue;
+    }
+    if (token.startsWith("-")) {
+      continue;
+    }
+    return token;
+  }
+  return undefined;
+}
+
+function isRestrictedManagedCommand(command: string): boolean {
+  return (
+    command === "setup" || command === "daemon" || /^daemon[A-Z]/u.test(command)
+  );
+}
 
 function formatRequestedTargetSummary(
   target: ExecutionTarget,
@@ -278,6 +333,8 @@ const STAR_FAILURE_NEXT_STEPS: Readonly<Record<string, string>> = {
     "Run 'star setup --hub-url <url> --token-stdin' (or 'star setup --node-name <name>' / 'star setup --no-hub') to initialize config.json.",
   NODE_CONFIG_CORRUPT:
     "Fix or re-write config.json via 'star setup --hub-url <url> --token-stdin' (or '--no-hub'), then run 'star setup --apply'.",
+  HUB_SWITCH_BLOCKED:
+    "Close all open archived sessions, reclaim retained archived worktrees, and resume/drain pending outbox entries to the original Hub before switching (or update the token for the original Hub directly).",
   UNAPPLIED_NODE_CONFIG:
     "Run 'star setup --apply' or 'star daemon restart' to activate the updated config.json.",
   NODE_ALREADY_INITIALIZED:
@@ -286,8 +343,6 @@ const STAR_FAILURE_NEXT_STEPS: Readonly<Record<string, string>> = {
     "Pass '--hub-url <url> --token-stdin', '--no-hub', '--node-name <name>', or '--apply' (run 'star setup --help' for examples).",
   CONFLICTING_SETUP_OPTIONS:
     "Run 'star setup --help' and separate mutually exclusive flags (`--apply`, `--no-hub`, `--hub-url`).",
-  INVALID_AUTH_ONLY_USAGE:
-    "Pass '--auth-only' together with '--hub-url <url> --token-stdin'.",
   MISSING_HUB_AUTH_PAIR: "Pass '--hub-url <url>' and '--token-stdin' together.",
   INCOMPLETE_HUB_ENV_PAIR:
     "Export both STAR_HUB_INGEST_URL and STAR_HUB_INGEST_TOKEN together (or unset both to use persisted config / local_only).",
@@ -298,7 +353,7 @@ const STAR_FAILURE_NEXT_STEPS: Readonly<Record<string, string>> = {
   INVALID_HUB_INGEST_TOKEN:
     "Provide a valid non-empty ingest token in STAR_HUB_INGEST_TOKEN.",
   ARCHIVE_DESTINATION_CONFLICT:
-    "Align or unset conflicting STAR_HUB_INGEST_URL / STAR_HUB_INGEST_TOKEN, pass '--local-only' for an isolated session, or run 'star setup' and 'star setup --apply'.",
+    "Align or unset conflicting STAR_HUB_INGEST_URL / STAR_HUB_INGEST_TOKEN, or run 'star setup' and 'star setup --apply'.",
   HARNESS_NOT_FOUND:
     "Run 'star doctor' and 'star models' to inspect installed harnesses on this node.",
   MODEL_NOT_FOUND:
@@ -431,28 +486,94 @@ function createStarNotFoundTextFormatter(hint: string) {
   };
 }
 
+function formatReplyDeliveryLine(
+  replyDeliveryStatus: ReplyDeliveryStatus,
+  replyDeliveryDetail?: string,
+): string {
+  return replyDeliveryDetail !== undefined
+    ? `ReplyDelivery: ${replyDeliveryStatus} - ${toSingleSafeLine(replyDeliveryDetail, replyDeliveryDetail)}`
+    : `ReplyDelivery: ${replyDeliveryStatus}`;
+}
+
+function formatTranscriptGapLine(
+  hasTranscriptGap: boolean,
+  observationGaps?: readonly ObservationGap[],
+): string {
+  if (observationGaps === undefined || observationGaps.length === 0) {
+    return `TranscriptGap: ${String(hasTranscriptGap)}`;
+  }
+  const summary = observationGaps
+    .map(
+      (g) =>
+        `${g.scope}:${g.code}(${toSingleSafeLine(g.message, g.code)}${g.omittedBytes !== undefined ? `, omittedBytes=${String(g.omittedBytes)}` : ""})`,
+    )
+    .join("; ");
+  return `TranscriptGap: ${String(hasTranscriptGap)} (${summary})`;
+}
+
+function formatArchiveNoticeLines(archiveNotice?: ArchiveNotice): string[] {
+  if (archiveNotice === undefined) {
+    return [];
+  }
+  return [
+    `ArchiveNotice: [${archiveNotice.code}] queued=${String(archiveNotice.queued)} ${toSingleSafeLine(archiveNotice.message, archiveNotice.message)}`,
+  ];
+}
+
 function formatTurnOutcomeFailureText(payload: {
   readonly sessionId?: string | undefined;
   readonly turnId?: string | undefined;
   readonly status?: string | undefined;
+  readonly replyDeliveryStatus?: ReplyDeliveryStatus | undefined;
+  readonly replyDeliveryDetail?: string | undefined;
+  readonly hasTranscriptGap?: boolean | undefined;
+  readonly observationGaps?: readonly ObservationGap[] | undefined;
+  readonly archiveMode?: AgentSession["archiveMode"] | undefined;
+  readonly archiveSync?: SessionArchiveSyncStatus | undefined;
   readonly observedTarget?: ObservedTarget | undefined;
   readonly targetDivergence?: TargetDivergence | undefined;
+  readonly archiveNotice?: ArchiveNotice | undefined;
   readonly message: string;
 }) {
   const turnTarget = payload.turnId ?? "<turnId>";
   const sessionSuffix =
     payload.sessionId !== undefined ? ` (session ${payload.sessionId})` : "";
-  return text.lines([
+  const lines: [string, ...string[]] = [
     toSingleSafeLine(
       `Turn ${payload.turnId ?? ""} (${payload.status ?? "failed"}): ${payload.message}`,
       "Turn failed.",
     ),
+  ];
+  if (payload.replyDeliveryStatus !== undefined) {
+    lines.push(
+      formatReplyDeliveryLine(
+        payload.replyDeliveryStatus,
+        payload.replyDeliveryDetail,
+      ),
+    );
+  }
+  if (payload.hasTranscriptGap !== undefined) {
+    lines.push(
+      formatTranscriptGapLine(
+        payload.hasTranscriptGap,
+        payload.observationGaps,
+      ),
+    );
+  }
+  if (payload.archiveSync !== undefined) {
+    lines.push(
+      `ArchiveSync: ${formatSessionArchiveSyncSummary(payload.archiveMode ?? payload.archiveSync.archiveMode, payload.archiveSync)}`,
+    );
+  }
+  lines.push(
+    ...formatArchiveNoticeLines(payload.archiveNotice),
     ...formatTargetObservationLines({
       observedTarget: payload.observedTarget,
       targetDivergence: payload.targetDivergence,
     }),
     `Next: Inspect diagnostics with 'star status ${turnTarget}' or 'star logs ${turnTarget}'${sessionSuffix}.`,
-  ]);
+  );
+  return text.lines(lines);
 }
 
 function buildWorkspaceStatusLines(
@@ -530,12 +651,27 @@ function formatFailureTextString(payload: {
   );
 }
 
+function toStringRecord(value: unknown): Record<string, string> | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return undefined;
+  }
+  const result: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (typeof entry !== "string") {
+      return undefined;
+    }
+    result[key] = entry;
+  }
+  return result;
+}
+
 function buildTicketFailurePayload(failure: {
   readonly code: string;
   readonly message: string;
   readonly details?: Readonly<Record<string, unknown>>;
 }) {
   const details = failure.details ?? {};
+  const refToTicketId = toStringRecord(details.refToTicketId);
   return {
     code: failure.code,
     message: failure.message,
@@ -557,6 +693,28 @@ function buildTicketFailurePayload(failure: {
     details.cyclePath.every((entry) => typeof entry === "string")
       ? { cyclePath: details.cyclePath }
       : {}),
+    ...(typeof details.fileWritten === "boolean"
+      ? { fileWritten: details.fileWritten }
+      : {}),
+    ...(typeof details.historyRecorded === "boolean"
+      ? { historyRecorded: details.historyRecorded }
+      : {}),
+    ...(typeof details.historyGap === "object" &&
+    details.historyGap !== null &&
+    "code" in details.historyGap &&
+    typeof details.historyGap.code === "string" &&
+    "message" in details.historyGap &&
+    typeof details.historyGap.message === "string"
+      ? {
+          historyGap: {
+            code: details.historyGap.code,
+            message: details.historyGap.message,
+          },
+        }
+      : {}),
+    ...(refToTicketId !== undefined ? { refToTicketId } : {}),
+    ...(Array.isArray(details.items) ? { items: details.items } : {}),
+    ...(Array.isArray(details.issues) ? { issues: details.issues } : {}),
   };
 }
 
@@ -613,6 +771,13 @@ function mapTicketCommandFailure<
     case "invalid_argument":
       return outcome.failure.rejected(payload);
   }
+}
+
+function formatTicketFailurePayloadText(
+  payload: Parameters<typeof formatFailureTextString>[0] &
+    Parameters<typeof formatTicketFailureText>[1],
+) {
+  return formatTicketFailureText(formatFailureTextString(payload), payload);
 }
 
 function formatFailureTextLine(payload: {
@@ -966,6 +1131,29 @@ function buildSetupFailurePayload(
     ...(typeof details.requestedNodeId === "string"
       ? { requestedNodeId: details.requestedNodeId }
       : {}),
+    ...(typeof details.lockedHubUrl === "string"
+      ? { lockedHubUrl: details.lockedHubUrl }
+      : {}),
+    ...(typeof details.requestedHubUrl === "string"
+      ? { requestedHubUrl: details.requestedHubUrl }
+      : {}),
+    ...(typeof details.pendingOutboxCount === "number"
+      ? { pendingOutboxCount: details.pendingOutboxCount }
+      : {}),
+    ...(Array.isArray(details.openSessionIds)
+      ? {
+          openSessionIds: details.openSessionIds.filter(
+            (item): item is string => typeof item === "string",
+          ),
+        }
+      : {}),
+    ...(Array.isArray(details.pendingWorktreeSessionIds)
+      ? {
+          pendingWorktreeSessionIds: details.pendingWorktreeSessionIds.filter(
+            (item): item is string => typeof item === "string",
+          ),
+        }
+      : {}),
   };
 }
 
@@ -1023,7 +1211,7 @@ function formatSetupResultText(result: NodeSetupResult) {
       ? `hub (${result.archiveHubUrl ?? "configured"})`
       : "local_only";
   const lines: [string, ...string[]] = [
-    `Node setup ${result.action} (archive=${archiveSummary}, source=${result.effectiveSource}).`,
+    `Node setup ${result.action} (archive=${archiveSummary}, source=${result.effectiveSource}, paused=${String(result.paused)}).`,
     `Config: ${result.configPath} (saved=${String(result.saved)}, applied=${String(result.appliedToDaemon)})`,
   ];
   if (result.nodeId !== undefined) {
@@ -1031,17 +1219,29 @@ function formatSetupResultText(result: NodeSetupResult) {
   } else if (result.preConfiguredNodeId !== undefined) {
     lines.push(`Pre-configured Node ID: ${result.preConfiguredNodeId}`);
   }
+  if (result.paused) {
+    if (result.retainedHubUrl !== undefined) {
+      lines.push(`RetainedHub: ${result.retainedHubUrl}`);
+    }
+    if (result.pendingOutboxCount !== undefined) {
+      lines.push(`PendingOutbox: ${String(result.pendingOutboxCount)}`);
+    }
+    if (result.activeArchivedSessionIds !== undefined) {
+      lines.push(
+        `ActiveArchivedSessions: ${result.activeArchivedSessionIds.length > 0 ? result.activeArchivedSessionIds.join(", ") : "none"}`,
+      );
+    }
+    if (result.retainedArchivedWorktreeSessionIds !== undefined) {
+      lines.push(
+        `RetainedArchivedWorktreeSessions: ${result.retainedArchivedWorktreeSessionIds.length > 0 ? result.retainedArchivedWorktreeSessionIds.join(", ") : "none"}`,
+      );
+    }
+  }
   lines.push(
     result.daemonRunning
       ? `Daemon: running (pid=${String(result.pid ?? "")})`
       : "Daemon: not running (not started)",
   );
-  lines.push(
-    `Configured Hubs (${String(result.configuredHubUrls.length)}): ${result.configuredHubUrls.join(", ") || "none"}`,
-  );
-  if ((result.prunedHubUrls?.length ?? 0) > 0) {
-    lines.push(`Pruned Retired Hubs: ${result.prunedHubUrls!.join(", ")}`);
-  }
   return text.lines(lines);
 }
 
@@ -1055,7 +1255,7 @@ function formatDaemonStatusText(payload: DaemonStatusResult) {
       `Daemon: not running`,
       `Node: ${payload.nodeId ?? "(uninitialized)"}`,
       `StateDir: ${payload.stateDirRealpath}`,
-      `Config: state=${payload.config.configState} archive=${archiveLabel} source=${payload.config.effectiveSource}`,
+      `Config: state=${payload.config.configState} archive=${archiveLabel} paused=${String(payload.config.paused ?? false)} source=${payload.config.effectiveSource}`,
     ];
     if (payload.config.configError !== undefined) {
       lines.push(
@@ -1082,7 +1282,7 @@ function formatDaemonStatusText(payload: DaemonStatusResult) {
     `Daemon: ${startState} pid=${String(payload.pid ?? "unknown")} instance=${payload.daemonInstanceId ?? "unknown"} protocol=${String(payload.protocolVersion ?? "unknown")}`,
     `Node: ${payload.nodeId ?? "unknown"}`,
     `StateDir: ${payload.stateDirRealpath}`,
-    `Config: state=${payload.config.configState} archive=${archiveLabel} source=${payload.config.effectiveSource} pendingChanges=${String(payload.config.hasPendingConfigChanges)}`,
+    `Config: state=${payload.config.configState} archive=${archiveLabel} paused=${String(payload.config.paused ?? false)} source=${payload.config.effectiveSource} pendingChanges=${String(payload.config.hasPendingConfigChanges)}`,
   ];
   if (payload.config.configError !== undefined) {
     lines.push(
@@ -1194,55 +1394,99 @@ function buildAcceptedTurnText(payload: {
   readonly sessionId: string;
   readonly turnId: string;
   readonly status: string;
+  readonly replyDeliveryStatus: ReplyDeliveryStatus;
+  readonly replyDeliveryDetail?: string | undefined;
+  readonly hasTranscriptGap: boolean;
+  readonly observationGaps?: readonly ObservationGap[] | undefined;
   readonly executionTarget: ExecutionTarget;
   readonly effortSelection: string;
   readonly workspace: Workspace;
   readonly observedTarget?: ObservedTarget | undefined;
   readonly targetDivergence?: TargetDivergence | undefined;
-  readonly archiveMode: string;
+  readonly archiveMode: AgentSession["archiveMode"];
   readonly archiveHubUrl?: string | undefined;
+  readonly archiveSync?: SessionArchiveSyncStatus | undefined;
+  readonly archiveNotice?: ArchiveNotice | undefined;
+  readonly allowNestedDispatch?: boolean | undefined;
+  readonly dispatchOrigin?: DispatchOrigin | undefined;
 }) {
-  return text.lines([
+  const nestedLabel =
+    payload.allowNestedDispatch !== undefined
+      ? ` | NestedDispatch: ${String(payload.allowNestedDispatch)}`
+      : "";
+  const lines: [string, ...string[]] = [
     `Session: ${payload.sessionId} | Turn: ${payload.turnId} | Status: ${payload.status}`,
-    `RequestedTarget: ${formatRequestedTargetSummary(payload.executionTarget, payload.effortSelection)} | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)}`,
+    formatReplyDeliveryLine(
+      payload.replyDeliveryStatus,
+      payload.replyDeliveryDetail,
+    ),
+    formatTranscriptGapLine(payload.hasTranscriptGap, payload.observationGaps),
+    `RequestedTarget: ${formatRequestedTargetSummary(payload.executionTarget, payload.effortSelection)} | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)} | ArchiveSync: ${formatSessionArchiveSyncSummary(payload.archiveMode, payload.archiveSync)}${nestedLabel}`,
+    ...formatDispatchOriginLines(payload.dispatchOrigin),
+    ...formatArchiveNoticeLines(payload.archiveNotice),
     ...formatTargetObservationLines({
       observedTarget: payload.observedTarget,
       targetDivergence: payload.targetDivergence,
     }),
     ...buildWorkspaceStatusLines(payload.workspace),
-  ]);
+  ];
+  return text.lines(lines);
 }
 
 function buildCompletedTurnText(payload: {
   readonly sessionId: string;
   readonly turnId: string;
+  readonly replyDeliveryStatus: ReplyDeliveryStatus;
+  readonly replyDeliveryDetail?: string | undefined;
+  readonly hasTranscriptGap: boolean;
+  readonly observationGaps?: readonly ObservationGap[] | undefined;
   readonly executionTarget: ExecutionTarget;
   readonly effortSelection?: string | undefined;
   readonly workspace: Workspace;
   readonly observedTarget?: ObservedTarget | undefined;
   readonly targetDivergence?: TargetDivergence | undefined;
   readonly resultText?: string | undefined;
-  readonly archiveMode: string;
+  readonly archiveMode: AgentSession["archiveMode"];
   readonly archiveHubUrl?: string | undefined;
+  readonly archiveSync?: SessionArchiveSyncStatus | undefined;
+  readonly archiveNotice?: ArchiveNotice | undefined;
+  readonly allowNestedDispatch?: boolean | undefined;
+  readonly dispatchOrigin?: DispatchOrigin | undefined;
 }) {
-  const header = `Session: ${payload.sessionId} | Turn: ${payload.turnId} | Status: completed | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)}`;
+  const nestedLabel =
+    payload.allowNestedDispatch !== undefined
+      ? ` | NestedDispatch: ${String(payload.allowNestedDispatch)}`
+      : "";
+  const header = `Session: ${payload.sessionId} | Turn: ${payload.turnId} | Status: completed | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)} | ArchiveSync: ${formatSessionArchiveSyncSummary(payload.archiveMode, payload.archiveSync)}${nestedLabel}`;
   const requestedLine =
     payload.effortSelection !== undefined
       ? [
           `RequestedTarget: ${formatRequestedTargetSummary(payload.executionTarget, payload.effortSelection)}`,
         ]
       : [];
+  const originLines = formatDispatchOriginLines(payload.dispatchOrigin);
+  const noticeLines = formatArchiveNoticeLines(payload.archiveNotice);
   const observationLines = formatTargetObservationLines({
     observedTarget: payload.observedTarget,
     targetDivergence: payload.targetDivergence,
   });
   const workspaceLines = buildWorkspaceStatusLines(payload.workspace);
-  const replyLines = toSafeTextLines(
-    payload.resultText,
-    "(No text result returned.)",
-  );
+  const emptyFallback =
+    payload.replyDeliveryStatus === "delivery_failed"
+      ? "(Reply delivery failed; see ReplyDelivery detail above.)"
+      : payload.replyDeliveryStatus === "unknown"
+        ? "(Reply delivery status is unknown; cannot confirm whether harness returned a reply body.)"
+        : "(No reply body returned by harness.)";
+  const replyLines = toSafeTextLines(payload.resultText, emptyFallback);
   return text.lines([
     header,
+    formatReplyDeliveryLine(
+      payload.replyDeliveryStatus,
+      payload.replyDeliveryDetail,
+    ),
+    formatTranscriptGapLine(payload.hasTranscriptGap, payload.observationGaps),
+    ...originLines,
+    ...noticeLines,
     ...requestedLine,
     ...observationLines,
     ...workspaceLines,
@@ -1266,6 +1510,10 @@ function presentInvokeOrSendResult<
         readonly sessionId: string;
         readonly turnId: string;
         readonly status: TurnStatus;
+        readonly replyDeliveryStatus: ReplyDeliveryStatus;
+        readonly replyDeliveryDetail?: string;
+        readonly hasTranscriptGap: boolean;
+        readonly observationGaps?: ObservationGap[];
         readonly executionTarget: ExecutionTarget;
         readonly effortSelection: AgentSession["effortSelection"];
         readonly workspace: Workspace;
@@ -1273,6 +1521,10 @@ function presentInvokeOrSendResult<
         readonly targetDivergence?: TargetDivergence;
         readonly archiveMode: AgentSession["archiveMode"];
         readonly archiveHubUrl?: string;
+        readonly archiveSync?: SessionArchiveSyncStatus;
+        readonly archiveNotice?: ArchiveNotice;
+        readonly allowNestedDispatch: boolean;
+        readonly dispatchOrigin?: DispatchOrigin;
         readonly idempotentReplay: boolean;
         readonly reused: boolean;
       }) => TAccepted;
@@ -1280,6 +1532,10 @@ function presentInvokeOrSendResult<
         readonly sessionId: string;
         readonly turnId: string;
         readonly status: "completed";
+        readonly replyDeliveryStatus: ReplyDeliveryStatus;
+        readonly replyDeliveryDetail?: string;
+        readonly hasTranscriptGap: boolean;
+        readonly observationGaps?: ObservationGap[];
         readonly executionTarget: ExecutionTarget;
         readonly effortSelection: AgentSession["effortSelection"];
         readonly workspace: Workspace;
@@ -1288,6 +1544,10 @@ function presentInvokeOrSendResult<
         readonly resultText?: string;
         readonly archiveMode: AgentSession["archiveMode"];
         readonly archiveHubUrl?: string;
+        readonly archiveSync?: SessionArchiveSyncStatus;
+        readonly archiveNotice?: ArchiveNotice;
+        readonly allowNestedDispatch: boolean;
+        readonly dispatchOrigin?: DispatchOrigin;
         readonly idempotentReplay: boolean;
         readonly reused: boolean;
       }) => TCompleted;
@@ -1321,8 +1581,14 @@ function presentInvokeOrSendResult<
         readonly sessionId: string;
         readonly turnId: string;
         readonly status: TurnStatus;
+        readonly replyDeliveryStatus: ReplyDeliveryStatus;
+        readonly replyDeliveryDetail?: string;
+        readonly hasTranscriptGap: boolean;
+        readonly observationGaps?: ObservationGap[];
+        readonly archiveSync?: SessionArchiveSyncStatus;
         readonly observedTarget?: ObservedTarget;
         readonly targetDivergence?: TargetDivergence;
+        readonly archiveNotice?: ArchiveNotice;
         readonly error?: TurnError;
       }) => TTurnFailed;
     };
@@ -1391,6 +1657,14 @@ function presentInvokeOrSendResult<
       sessionId: result.session.sessionId,
       turnId: result.turn.turnId,
       status: result.turn.status,
+      replyDeliveryStatus: result.turn.replyDeliveryStatus,
+      ...(result.turn.replyDeliveryDetail !== undefined
+        ? { replyDeliveryDetail: result.turn.replyDeliveryDetail }
+        : {}),
+      hasTranscriptGap: result.turn.hasTranscriptGap,
+      ...(result.turn.observationGaps !== undefined
+        ? { observationGaps: [...result.turn.observationGaps] }
+        : {}),
       executionTarget: result.session.executionTarget,
       effortSelection: result.session.effortSelection,
       workspace: result.session.workspace,
@@ -1404,6 +1678,16 @@ function presentInvokeOrSendResult<
       ...(result.session.archiveHubUrl !== undefined
         ? { archiveHubUrl: result.session.archiveHubUrl }
         : {}),
+      ...(result.archiveSync !== undefined
+        ? { archiveSync: result.archiveSync }
+        : {}),
+      ...(result.archiveNotice !== undefined
+        ? { archiveNotice: result.archiveNotice }
+        : {}),
+      allowNestedDispatch: result.session.allowNestedDispatch,
+      ...(result.turn.dispatchOrigin !== undefined
+        ? { dispatchOrigin: result.turn.dispatchOrigin }
+        : {}),
       idempotentReplay: result.idempotentReplay,
       reused: result.idempotentReplay,
     });
@@ -1414,6 +1698,14 @@ function presentInvokeOrSendResult<
       sessionId: result.session.sessionId,
       turnId: result.turn.turnId,
       status: "completed",
+      replyDeliveryStatus: result.turn.replyDeliveryStatus,
+      ...(result.turn.replyDeliveryDetail !== undefined
+        ? { replyDeliveryDetail: result.turn.replyDeliveryDetail }
+        : {}),
+      hasTranscriptGap: result.turn.hasTranscriptGap,
+      ...(result.turn.observationGaps !== undefined
+        ? { observationGaps: [...result.turn.observationGaps] }
+        : {}),
       executionTarget: result.session.executionTarget,
       effortSelection: result.session.effortSelection,
       workspace: result.session.workspace,
@@ -1429,6 +1721,16 @@ function presentInvokeOrSendResult<
       archiveMode: result.session.archiveMode,
       ...(result.session.archiveHubUrl !== undefined
         ? { archiveHubUrl: result.session.archiveHubUrl }
+        : {}),
+      ...(result.archiveSync !== undefined
+        ? { archiveSync: result.archiveSync }
+        : {}),
+      ...(result.archiveNotice !== undefined
+        ? { archiveNotice: result.archiveNotice }
+        : {}),
+      allowNestedDispatch: result.session.allowNestedDispatch,
+      ...(result.turn.dispatchOrigin !== undefined
+        ? { dispatchOrigin: result.turn.dispatchOrigin }
         : {}),
       idempotentReplay: result.idempotentReplay,
       reused: result.idempotentReplay,
@@ -1448,11 +1750,25 @@ function presentInvokeOrSendResult<
     sessionId: result.session.sessionId,
     turnId: result.turn.turnId,
     status: result.turn.status,
+    replyDeliveryStatus: result.turn.replyDeliveryStatus,
+    ...(result.turn.replyDeliveryDetail !== undefined
+      ? { replyDeliveryDetail: result.turn.replyDeliveryDetail }
+      : {}),
+    hasTranscriptGap: result.turn.hasTranscriptGap,
+    ...(result.turn.observationGaps !== undefined
+      ? { observationGaps: [...result.turn.observationGaps] }
+      : {}),
+    ...(result.archiveSync !== undefined
+      ? { archiveSync: result.archiveSync }
+      : {}),
     ...(result.turn.observedTarget !== undefined
       ? { observedTarget: result.turn.observedTarget }
       : {}),
     ...(result.turn.targetDivergence !== undefined
       ? { targetDivergence: result.turn.targetDivergence }
+      : {}),
+    ...(result.archiveNotice !== undefined
+      ? { archiveNotice: result.archiveNotice }
       : {}),
     ...(result.turn.error !== undefined ? { error: result.turn.error } : {}),
   });
@@ -1532,7 +1848,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "",
           "Environment, output & error layering:",
           "  Node path/identity overrides: `STAR_STATE_DIR`, `STAR_WORKTREES_DIR`, `STAR_SOCKET_PATH`, `STAR_NODE_NAME`.",
-          "  Archive precedence & env: persisted Hub URL configured via `star setup` takes precedence over env vars. Without a persisted Hub, starting the daemon with paired `STAR_HUB_INGEST_URL` + `STAR_HUB_INGEST_TOKEN` enables ephemeral env archiving; with neither set, sessions default to `local_only`. Caller env vars never override a running daemon or persisted Hub—they must appear as a valid pair matching the daemon's active archive config or fail with conflict (`INCOMPLETE_HUB_ENV_PAIR` / `ARCHIVE_DESTINATION_CONFLICT`); `--local-only` is the sole per-session switch for local retention.",
+          "  Archive precedence & env: each node configures at most one ingest Hub via `star setup --hub-url <url> --token-stdin` (or pauses reporting with `star setup --no-hub`). Without a persisted Hub or pause flag, starting the daemon with paired `STAR_HUB_INGEST_URL` + `STAR_HUB_INGEST_TOKEN` enables ephemeral env archiving; with neither set, new sessions stay `local_only`. `STAR_HUB_READ_URL` / `STAR_HUB_READ_TOKEN` are completely isolated for `star-hub` queries and never affect node reporting. When caller `STAR_HUB_INGEST_*` env conflicts with the active node setting, new sessions proceed as `local_only` with an explicit `archiveNotice` (`queued: false`, never backfilled).",
           '  Output & errors: defaults to structured JSON (`--output structured`); pass `--output text` for human-readable output (business errors follow the active `--output` mode on stderr and exit 1, with actionable `Next:` steps in text mode). Invalid flags/arguments emit structured `usageFailure` JSON (`schemaVersion: "3"`) on stderr and exit 2 even when `--output text` is passed.',
           "  Schema discovery: root `star --schema` (or group `star daemon --schema`) returns a command directory; `star <cmd> --schema` returns a command summary; pass `--schema=input`, `--schema=success:structured`, `--schema=failures:structured`, or `--schema=wire:structured` to inspect exact JSON schemas. For streaming `logs`, `--schema=success:structured` describes stream delivery only—use `--schema=records:structured` for record items and `--schema=wire:structured` for full line-delimited JSON stream frames.",
         ]),
@@ -1655,18 +1971,18 @@ function createStarCliContract(identity: CliCommandIdentity) {
             description:
               "Working directory for the session (defaults to current directory; 'worktree' requires a Git repo whose HEAD contains any relative subdir).",
           },
+          allowNestedDispatch: {
+            kind: "flag",
+            longOption: "--allow-nested-dispatch",
+            description:
+              "Explicitly authorize this new session to perform nested Star session calls (defaults to false; child sessions still default to false and `star send` cannot change it).",
+          },
           requestId: {
             kind: "valueOption",
             longOption: "--request-id",
             placeholder: "id",
             description:
-              "Optional idempotency key retained across restarts, close, and gc; canonically scoped to {harness, model, effort, workspace, resolved cwd, localOnly}.",
-          },
-          localOnly: {
-            kind: "flag",
-            longOption: "--local-only",
-            description:
-              "Sole per-session switch to keep this session strictly local (`local_only`), overriding persisted/env Hub settings and archival conflicts.",
+              "Optional idempotency key retained across restarts, close, and gc; canonically scoped to {harness, model, effort, workspace, resolved cwd, allowNestedDispatch}.",
           },
         },
         helpSupplement: text.lines([
@@ -1674,11 +1990,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "  'worktree' checks out committed HEAD into a managed worktree (excluding uncommitted files; any `--cwd` subdirectory inside the repository must exist in HEAD). 'inherit' shares the directory in place and is never deleted by close, kill, or gc.",
           "",
           "Archive destination & configuration:",
-          "  Binds an immutable archive destination at creation (later `star setup` changes never alter existing sessions). Precedence: persisted Hub configuration from `star setup` > paired `STAR_HUB_INGEST_URL` + `STAR_HUB_INGEST_TOKEN` active at daemon startup (ephemeral env archiving) > `local_only` when neither is configured.",
-          "  Caller env vars never override a running daemon or persisted Hub: they must be paired and match the running daemon's active archive config or fail with conflict (`INCOMPLETE_HUB_ENV_PAIR` / `ARCHIVE_DESTINATION_CONFLICT`), or fail on unapplied/corrupt config. `--local-only` is the sole per-session switch for `local_only`.",
+          "  Binds an immutable archive destination at creation from the node's single ingest setting (later `star setup` changes never alter existing sessions). Precedence: persisted node configuration from `star setup` (`--hub-url` or `--no-hub` pause) > paired `STAR_HUB_INGEST_URL` + `STAR_HUB_INGEST_TOKEN` active at daemon startup (ephemeral env archiving) > `local_only` when neither is configured. `STAR_HUB_READ_*` query variables never affect reporting.",
+          "  When a caller's valid `STAR_HUB_INGEST_*` pair conflicts with the active node setting (or is omitted against an ephemeral-env daemon), session creation proceeds strictly as `local_only` with an explicit `archiveNotice` (`queued: false`, never backfilled). Invalid/incomplete pairs or unapplied/corrupt config still fail.",
           "",
           "Idempotency & boundary:",
-          "  `--request-id` receipts are preserved permanently on the node across restarts, `close`, and `gc`, fingerprinted by `{harness, model, effort, workspace, resolved cwd, localOnly}` (excluding Git `HEAD` and caller env). Replays matching that tuple return the existing session (`reused: true`), whereas cross-operation reuse or mismatched tuple arguments fail with `IDEMPOTENCY_CONFLICT`. Rejected under `STAR_MANAGED`.",
+          "  `--request-id` receipts are preserved permanently on the node across restarts, `close`, and `gc`, fingerprinted by `{harness, model, effort, workspace, resolved cwd}` (excluding Git `HEAD` and caller env). Replays matching that tuple return the existing session (`reused: true`), whereas cross-operation reuse or mismatched tuple arguments fail with `IDEMPOTENCY_CONFLICT`. Rejected under `STAR_MANAGED`.",
         ]),
         examples: [
           {
@@ -1695,7 +2011,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
               harness: "agy",
               model: "gemini-2.5-pro",
               workspace: "inherit",
-              localOnly: true,
             },
           },
         ],
@@ -1768,6 +2083,13 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 ...(res.session.archiveHubUrl !== undefined
                   ? { archiveHubUrl: res.session.archiveHubUrl }
                   : {}),
+                ...(res.archiveNotice !== undefined
+                  ? { archiveNotice: res.archiveNotice }
+                  : {}),
+                allowNestedDispatch: res.session.allowNestedDispatch,
+                ...(res.session.dispatchOrigin !== undefined
+                  ? { dispatchOrigin: res.session.dispatchOrigin }
+                  : {}),
                 turnCount: res.session.turnCount,
                 idempotentReplay: res.idempotentReplay,
                 reused: res.idempotentReplay,
@@ -1786,7 +2108,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 success: {
                   created: (payload) =>
                     text.lines([
-                      `Session: ${payload.sessionId} | Status: ${payload.summaryStatus} | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)}`,
+                      `Session: ${payload.sessionId} | Status: ${payload.summaryStatus} | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)} | NestedDispatch: ${String(payload.allowNestedDispatch)}`,
+                      ...formatDispatchOriginLines(payload.dispatchOrigin),
+                      ...formatArchiveNoticeLines(payload.archiveNotice),
                       `RequestedTarget: ${formatRequestedTargetSummary(payload.executionTarget, payload.effortSelection)}`,
                       ...buildWorkspaceStatusLines(payload.workspace),
                     ]),
@@ -2018,18 +2342,18 @@ function createStarCliContract(identity: CliCommandIdentity) {
             description:
               "Return immediately after durable dispatch acceptance (`sessionId`, `turnId`) instead of waiting for completion; excluded from `--request-id` fingerprint.",
           },
+          allowNestedDispatch: {
+            kind: "flag",
+            longOption: "--allow-nested-dispatch",
+            description:
+              "Explicitly authorize this new session to perform nested Star session calls (defaults to false; child sessions still default to false and `star send` cannot change it).",
+          },
           requestId: {
             kind: "valueOption",
             longOption: "--request-id",
             placeholder: "id",
             description:
-              "Optional idempotency key retained across restarts, close, and gc; canonically scoped to {harness, model, effort, workspace, resolved cwd, prompt, localOnly} (excludes --detach and HEAD).",
-          },
-          localOnly: {
-            kind: "flag",
-            longOption: "--local-only",
-            description:
-              "Sole per-session switch to keep this session strictly local (`local_only`), overriding persisted/env Hub settings and archival conflicts.",
+              "Optional idempotency key retained across restarts, close, and gc; canonically scoped to {harness, model, effort, workspace, resolved cwd, prompt, allowNestedDispatch} (excludes --detach and HEAD).",
           },
         },
         usageConstraints: [
@@ -2043,12 +2367,12 @@ function createStarCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Workspace & archive destination:",
           "  'worktree' checks out committed HEAD into a managed worktree (excluding uncommitted files; any `--cwd` subdirectory inside the repository must exist in HEAD). 'inherit' shares the directory in place and is never deleted by close, kill, or gc.",
-          "  Binds an immutable archive destination at creation (later `star setup` changes never alter existing sessions). Precedence: persisted Hub configuration from `star setup` > paired `STAR_HUB_INGEST_URL` + `STAR_HUB_INGEST_TOKEN` active at daemon startup (ephemeral env archiving) > `local_only` when neither is configured. Caller env vars never override a running daemon or persisted Hub: they must be paired and match the daemon's active archive config or fail with conflict (`INCOMPLETE_HUB_ENV_PAIR` / `ARCHIVE_DESTINATION_CONFLICT`), or fail on unapplied/corrupt config; `--local-only` is the sole per-session switch for `local_only`.",
+          "  Binds an immutable archive destination at creation from the node's single ingest setting (later `star setup` changes never alter existing sessions). Precedence: persisted node configuration from `star setup` (`--hub-url` or `--no-hub` pause) > paired `STAR_HUB_INGEST_URL` + `STAR_HUB_INGEST_TOKEN` active at daemon startup (ephemeral env archiving) > `local_only` when neither is configured. `STAR_HUB_READ_*` query variables never affect reporting. When caller `STAR_HUB_INGEST_*` env conflicts with the active node setting (or is omitted against an ephemeral-env daemon), the session proceeds strictly as `local_only` with an explicit `archiveNotice` (`queued: false`, never backfilled); invalid/incomplete pairs or unapplied/corrupt config still fail.",
           "",
           "Prompt input, acceptance & idempotency:",
           "  Specify exactly one of `--prompt`/`-p` or `--prompt-stdin`. `--prompt-stdin` reads raw UTF-8 text verbatim (preserving leading/trailing whitespace and trailing newlines) and rejects empty or interactive TTY stdin.",
           "  Without `--detach`, waits in the foreground and exits 0 only when the turn reaches `completed` (failing on non-completed settlement or local abort signal). With `--detach`, exits 0 on durable dispatch acceptance (`sessionId`, `turnId`); retrieve settlement via `star wait <turnId>` or `star status <turnId>`.",
-          "  `--request-id` receipts are preserved permanently on the node across restarts, `close`, and `gc`, fingerprinted by `{harness, model, effort, workspace, resolved cwd, prompt, localOnly}` (excluding `--detach`, Git `HEAD`, caller env, and input source). If a foreground `invoke` loses its receipt, replaying the exact same `--request-id` and canonical tuple WITH `--detach` (switching freely between `--prompt` and `--prompt-stdin`) safely retrieves the existing `{sessionId, turnId, status}` (`reused: true`) without starting a duplicate turn; mismatched tuple fields or cross-operation reuse fail with `IDEMPOTENCY_CONFLICT`. Rejected under `STAR_MANAGED`.",
+          "  `--request-id` receipts are preserved permanently on the node across restarts, `close`, and `gc`, fingerprinted by `{harness, model, effort, workspace, resolved cwd, prompt}` (excluding `--detach`, Git `HEAD`, caller env, and input source). If a foreground `invoke` loses its receipt, replaying the exact same `--request-id` and canonical tuple WITH `--detach` (switching freely between `--prompt` and `--prompt-stdin`) safely retrieves the existing `{sessionId, turnId, status}` (`reused: true`) without starting a duplicate turn; mismatched tuple fields or cross-operation reuse fail with `IDEMPOTENCY_CONFLICT`. Rejected under `STAR_MANAGED`.",
         ]),
         examples: [
           {
@@ -2068,7 +2392,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
               model: "gemini-2.5-pro",
               workspace: "inherit",
               prompt: "Summarize repository layout",
-              localOnly: true,
             },
           },
           {
@@ -2448,6 +2771,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
             readonly blockedByUnknown?: boolean | undefined;
             readonly timedOut?: boolean | undefined;
             readonly turns: readonly Turn[];
+            readonly archiveSyncBySessionId?:
+              | Readonly<Record<string, SessionArchiveSyncStatus>>
+              | undefined;
           }) => {
             const counts: Record<string, number> = {
               completed: 0,
@@ -2502,6 +2828,19 @@ function createStarCliContract(identity: CliCommandIdentity) {
               lines.push(
                 `${turn.turnId} (${turn.sessionId}): ${turn.status}${suffix}`,
               );
+              lines.push(
+                `  ${formatReplyDeliveryLine(turn.replyDeliveryStatus, turn.replyDeliveryDetail)}`,
+              );
+              lines.push(
+                `  ${formatTranscriptGapLine(turn.hasTranscriptGap, turn.observationGaps)}`,
+              );
+              const sessionSync =
+                payload.archiveSyncBySessionId?.[turn.sessionId];
+              if (sessionSync !== undefined) {
+                lines.push(
+                  `  ArchiveSync: ${formatSessionArchiveSyncSummary(sessionSync.archiveMode, sessionSync)}`,
+                );
+              }
               lines.push(
                 ...formatTargetObservationLines({
                   observedTarget: turn.observedTarget,
@@ -2653,7 +2992,10 @@ function createStarCliContract(identity: CliCommandIdentity) {
                         ? `${payload.session.latestTurnStatus}(${payload.session.latestTurnId ?? "-"})`
                         : "none";
                     const lines: [string, ...string[]] = [
-                      `Session ${payload.session.sessionId}: summary=${payload.session.summaryStatus} open=${String(isOpen)} lifecycle=${payload.session.lifecycle} activeTurn=${activeTurnLabel} latestTurnStatus=${payload.session.latestTurnStatus ?? "none"} turns=${String(payload.session.turnCount)} archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)} sessionSync=${syncSummary}`,
+                      `Session ${payload.session.sessionId}: summary=${payload.session.summaryStatus} open=${String(isOpen)} lifecycle=${payload.session.lifecycle} activeTurn=${activeTurnLabel} latestTurnStatus=${payload.session.latestTurnStatus ?? "none"} turns=${String(payload.session.turnCount)} archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)} nestedDispatch=${String(payload.session.allowNestedDispatch)} sessionSync=${syncSummary}`,
+                      ...formatDispatchOriginLines(
+                        payload.session.dispatchOrigin,
+                      ),
                       formatSessionFollowUpLine(payload.session),
                       `RequestedTarget: ${formatRequestedTargetSummary(payload.session.executionTarget, payload.session.effortSelection)}`,
                       ...formatTargetObservationLines({
@@ -2679,6 +3021,24 @@ function createStarCliContract(identity: CliCommandIdentity) {
                     if (payload.latestTurn !== undefined) {
                       lines.push(
                         `Latest Turn ${payload.latestTurn.turnId}: ${payload.latestTurn.status}`,
+                      );
+                      lines.push(
+                        formatReplyDeliveryLine(
+                          payload.latestTurn.replyDeliveryStatus,
+                          payload.latestTurn.replyDeliveryDetail,
+                        ),
+                      );
+                      lines.push(
+                        formatTranscriptGapLine(
+                          payload.latestTurn.hasTranscriptGap,
+                          payload.latestTurn.observationGaps,
+                        ),
+                      );
+                      lines.push(
+                        ...formatDispatchOriginLines(
+                          payload.latestTurn.dispatchOrigin,
+                          "LatestTurnDispatchOrigin",
+                        ),
                       );
                       if (
                         payload.latestTurn.status === "unknown" &&
@@ -2721,7 +3081,20 @@ function createStarCliContract(identity: CliCommandIdentity) {
                         ? `${payload.session.latestTurnStatus}(${payload.session.latestTurnId ?? "-"})`
                         : "none";
                     const lines: [string, ...string[]] = [
-                      `Turn ${payload.turn.turnId} (session ${payload.session.sessionId}): status=${payload.turn.status} open=${String(isOpen)} lifecycle=${payload.session.lifecycle} activeTurn=${activeTurnLabel} turnCount=${String(payload.session.turnCount)} archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)} sessionSync=${syncSummary}`,
+                      `Turn ${payload.turn.turnId} (session ${payload.session.sessionId}): status=${payload.turn.status} open=${String(isOpen)} lifecycle=${payload.session.lifecycle} activeTurn=${activeTurnLabel} turnCount=${String(payload.session.turnCount)} archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)} nestedDispatch=${String(payload.session.allowNestedDispatch)} sessionSync=${syncSummary}`,
+                      ...formatDispatchOriginLines(payload.turn.dispatchOrigin),
+                      ...formatDispatchOriginLines(
+                        payload.session.dispatchOrigin,
+                        "SessionDispatchOrigin",
+                      ),
+                      formatReplyDeliveryLine(
+                        payload.turn.replyDeliveryStatus,
+                        payload.turn.replyDeliveryDetail,
+                      ),
+                      formatTranscriptGapLine(
+                        payload.turn.hasTranscriptGap,
+                        payload.turn.observationGaps,
+                      ),
                       formatSessionFollowUpLine(payload.session),
                       `RequestedTarget: ${formatRequestedTargetSummary(payload.turn.requestedTarget, payload.turn.effortSelection)}`,
                       ...formatTargetObservationLines({
@@ -2977,7 +3350,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
                               ws.reclamation !== undefined
                                 ? `  reclamationHistory(reclaimedAt=${ws.reclamation.reclaimedAt},commit=${ws.reclamation.commitHash},ref=${ws.reclamation.preservedGitRef})`
                                 : "";
-                            return `${s.sessionId}  summary=${s.summaryStatus} latestTurn=${s.latestTurnStatus ?? "none"}${turnPart}  ${s.executionTarget.harness}/${s.executionTarget.model}  turns=${String(s.turnCount)}  archive=${formatArchiveLabel(s.archiveMode, s.archiveHubUrl)}  workspace=${ws.mode}  cwd=${ws.effectiveCwd}${worktreePart}${basePart}  worktreeRetained=${String(ws.worktreeRetained)}${reclamationPart}`;
+                            const originPart =
+                              s.dispatchOrigin !== undefined
+                                ? `  origin=${s.dispatchOrigin.turnId !== undefined ? `${s.dispatchOrigin.sessionId}/${s.dispatchOrigin.turnId}` : s.dispatchOrigin.sessionId}`
+                                : "";
+                            return `${s.sessionId}  summary=${s.summaryStatus} latestTurn=${s.latestTurnStatus ?? "none"}${turnPart}  ${s.executionTarget.harness}/${s.executionTarget.model}  turns=${String(s.turnCount)}  archive=${formatArchiveLabel(s.archiveMode, s.archiveHubUrl)}  nestedDispatch=${String(s.allowNestedDispatch)}${originPart}  workspace=${ws.mode}  cwd=${ws.effectiveCwd}${worktreePart}${basePart}  worktreeRetained=${String(ws.worktreeRetained)}${reclamationPart}`;
                           });
                     if (payload.nextCursor !== undefined) {
                       lines.push(`NextCursor: ${payload.nextCursor}`);
@@ -3104,6 +3481,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 items: [...res.data.items],
                 ...(res.data.nextCursor !== undefined
                   ? { nextCursor: res.data.nextCursor }
+                  : {}),
+                ...(res.data.archiveSync !== undefined
+                  ? { archiveSync: res.data.archiveSync }
                   : {}),
               });
             },
@@ -5280,20 +5660,13 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "Save, validate, or hot-apply non-interactive node settings.",
         helpSupplement: text.lines([
           "Passive node configuration:",
-          "  Atomically updates node configuration on disk and hot-reloads an already-running daemon without ever starting a stopped daemon.",
-          "  `--no-hub` clears the default Hub for NEW sessions (and suppresses startup env defaults on a running daemon) while preserving each existing session's immutable archive destination; when hot-applied to a running daemon, it retains stored credentials only for Hubs still needed by open sessions, retained worktrees, or pending Hub archive uploads and prunes unreferenced retired Hub credentials.",
+          "  Atomically updates single-hub node configuration on disk and hot-reloads an already-running daemon without ever starting a stopped daemon.",
+          "  `--no-hub` immediately pauses reporting and heartbeats (new sessions stay `local_only`) while retaining queued outbox items, preserving existing sessions' immutable archive destinations, and reporting `retainedHubUrl`, `pendingOutboxCount`, `activeArchivedSessionIds`, and `retainedArchivedWorktreeSessionIds`. While unfinished work remains for the original Hub, switching to a different `--hub-url` fails with `HUB_SWITCH_BLOCKED` even when paused; updating the token for the same `--hub-url` succeeds immediately.",
           "  `--apply` validates on-disk config.json and applies it if a daemon is running (validating silently on disk when stopped). Rejected under `STAR_MANAGED`.",
         ]),
         examples: [
           {
             input: {
-              hubUrl: "https://hub.example.com",
-              tokenStdin: true,
-            },
-          },
-          {
-            input: {
-              authOnly: true,
               hubUrl: "https://hub.example.com",
               tokenStdin: true,
             },
@@ -5334,13 +5707,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             kind: "flag",
             longOption: "--no-hub",
             description:
-              "Clear the default archive hub for new sessions, retaining credentials only where still needed by open sessions or pending Hub archive uploads and pruning unreferenced retired credentials when hot-applied.",
-          },
-          authOnly: {
-            kind: "flag",
-            longOption: "--auth-only",
-            description:
-              "Update credentials for --hub-url without changing the default archive hub.",
+              "Pause node reporting and heartbeats immediately (new sessions stay `local_only`), keeping queued uploads and the original Hub lock while unfinished work remains, and reporting pending counts and session IDs.",
           },
           apply: {
             kind: "flag",
@@ -5352,14 +5719,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         usageConstraints: [
           {
             kind: "count",
-            fields: [
-              "nodeName",
-              "hubUrl",
-              "tokenStdin",
-              "noHub",
-              "authOnly",
-              "apply",
-            ],
+            fields: ["nodeName", "hubUrl", "tokenStdin", "noHub", "apply"],
             min: 1,
           },
           {
@@ -5374,19 +5734,14 @@ function createStarCliContract(identity: CliCommandIdentity) {
           },
           {
             kind: "when",
-            all: [{ kind: "present", field: "authOnly" }],
-            onMatch: { require: ["hubUrl", "tokenStdin"] },
-          },
-          {
-            kind: "when",
             all: [{ kind: "present", field: "noHub" }],
-            onMatch: { forbid: ["hubUrl", "tokenStdin", "authOnly"] },
+            onMatch: { forbid: ["hubUrl", "tokenStdin"] },
           },
           {
             kind: "when",
             all: [{ kind: "present", field: "apply" }],
             onMatch: {
-              forbid: ["nodeName", "hubUrl", "tokenStdin", "noHub", "authOnly"],
+              forbid: ["nodeName", "hubUrl", "tokenStdin", "noHub"],
             },
           },
         ],
@@ -5405,7 +5760,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             },
             configConflict: {
               description:
-                "Node configuration file is corrupt or missing on disk",
+                "Node configuration file is corrupt or missing on disk, or Hub switching is blocked by unfinished work",
               exitCode: 1,
               schema: setupFailurePayloadSchema,
             },
@@ -5482,10 +5837,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
         parent: "star",
         name: "tickets",
         description:
-          "Initialize, check, create, inspect, list, and update local Markdown ticket graphs.",
+          "Initialize, check, create, inspect, list, update, and query local history for Markdown ticket graphs.",
         helpSupplement: text.lines([
           "Local-only operation:",
-          "  All `star tickets` subcommands read and write only the graph configuration (`star-tickets.json` by default) and Markdown ticket files inside `ticketsDir`. They never require node setup, a running daemon, harnesses, or a Hub.",
+          "  All `star tickets` subcommands read and write the graph configuration (`star-tickets.json` by default) and Markdown ticket files inside `ticketsDir`, storing local operation history outside the project in `<stateDir>/tickets.sqlite`. They never require node setup, a running daemon, harnesses, or a Hub.",
+          "  Queries (`check`, `list`, `show`, `history`) are strictly read-only and never add history observations.",
           "  Ticket IDs are preserved verbatim as strings (leading zeros matter: `01` and `1` are distinct tickets). References inside ticket bodies (paths, URLs, commit hashes) are preserved unchanged and never accessed.",
           "  Legacy Tickets 2.0 configurations and ticket files lacking `id` are rejected with `UNSUPPORTED_LEGACY_TICKET_FORMAT` without modifying original files.",
           "  Run `star tickets --schema` for this group directory or `star tickets <subcommand> --schema` for a command summary.",
@@ -5925,6 +6281,155 @@ function createStarCliContract(identity: CliCommandIdentity) {
         },
       }),
 
+      ...define.command("ticketsBatch")({
+        kind: "command",
+        parent: "tickets",
+        name: "batch",
+        description:
+          "Create or backfill multiple tickets in one pre-checked batch with temporary refs.",
+        helpSupplement: text.lines([
+          "Reads a JSON object `{ tickets: [{ ref?, id?, status, blockedBy?, body, filename? }] }` from `--input <file>` or `--input-stdin` (mutually exclusive, exactly one required).",
+          "Pre-checks the entire batch against existing tickets (duplicates, ID/file conflicts, invalid fields, missing prerequisites, self-dependencies, and cycles) before writing any file or history record.",
+          "If a filesystem write fails mid-batch, already-written files are kept, subsequent entries are marked `not_attempted`, `refToTicketId` and per-item `fileState`/`historyState` are reported, and callers only need to retry unfinished entries.",
+        ]),
+        fields: {
+          config: {
+            kind: "valueOption",
+            longOption: "--config",
+            placeholder: "path",
+            description:
+              "Path to the ticket graph config file (default: star-tickets.json in cwd).",
+          },
+          input: {
+            kind: "valueOption",
+            longOption: "--input",
+            placeholder: "file",
+            description:
+              "Path to a JSON file containing `{ tickets: [...] }` (mutually exclusive with --input-stdin).",
+          },
+          inputStdin: {
+            kind: "flag",
+            longOption: "--input-stdin",
+            description:
+              "Read JSON batch input `{ tickets: [...] }` from piped or redirected stdin (mutually exclusive with --input).",
+          },
+        },
+        usageConstraints: [
+          {
+            kind: "count",
+            fields: ["input", "inputStdin"],
+            min: 1,
+            max: 1,
+          },
+        ],
+        examples: [
+          {
+            input: {
+              input: "batch-tickets.json",
+            },
+          },
+          {
+            input: {
+              inputStdin: true,
+            },
+          },
+        ],
+        input: ticketsBatchInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                created: {
+                  description: "Batch ticket files created",
+                  exitCode: 0,
+                  schema: ticketsBatchOutputSchema,
+                },
+              },
+            },
+            failures: {
+              managedForbidden: {
+                description: "Caller is forbidden from running this command",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              notFound: {
+                description:
+                  "Ticket graph configuration, input file, or referenced prerequisite was not found",
+                exitCode: 1,
+                schema: ticketBatchFailurePayloadSchema,
+              },
+              unsupportedFormat: {
+                description:
+                  "Legacy Tickets 2.0 configuration or ticket file is unsupported",
+                exitCode: 1,
+                schema: ticketBatchFailurePayloadSchema,
+              },
+              conflict: {
+                description:
+                  "Duplicate ref/ID, existing ID/file conflict, self-dependency, or dependency cycle",
+                exitCode: 1,
+                schema: ticketBatchFailurePayloadSchema,
+              },
+              storageError: {
+                description:
+                  "Filesystem read or write failed (check items for partial progress)",
+                exitCode: 1,
+                schema: ticketBatchFailurePayloadSchema,
+              },
+              aborted: {
+                description: "Reading batch JSON from stdin was aborted",
+                exitCode: 1,
+                schema: ticketBatchFailurePayloadSchema,
+              },
+              rejected: {
+                description:
+                  "Invalid batch JSON input, ticket fields, or graph configuration",
+                exitCode: 1,
+                schema: ticketBatchFailurePayloadSchema,
+              },
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTicketsBatchCommand(dependencies, input);
+              if (res.kind === "aborted") {
+                return outcome.failure.aborted({
+                  code: res.code,
+                  message: res.message,
+                });
+              }
+              if (res.kind === "failure") {
+                return mapTicketCommandFailure(res, outcome);
+              }
+              return outcome.data.created(res.data);
+            },
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  created: presentTicketsBatchText,
+                },
+                failures: {
+                  managedForbidden: formatFailureTextLine,
+                  notFound: formatTicketFailurePayloadText,
+                  unsupportedFormat: formatTicketFailurePayloadText,
+                  conflict: formatTicketFailurePayloadText,
+                  storageError: formatTicketFailurePayloadText,
+                  aborted: formatFailureTextLine,
+                  rejected: formatTicketFailurePayloadText,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
       ...define.command("ticketsShow")({
         kind: "command",
         parent: "tickets",
@@ -6291,11 +6796,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 },
                 failures: {
                   managedForbidden: formatFailureTextLine,
-                  notFound: formatFailureTextLine,
-                  unsupportedFormat: formatFailureTextLine,
-                  conflict: formatFailureTextLine,
-                  storageError: formatFailureTextLine,
-                  rejected: formatFailureTextLine,
+                  notFound: formatTicketFailurePayloadText,
+                  unsupportedFormat: formatTicketFailurePayloadText,
+                  conflict: formatTicketFailurePayloadText,
+                  storageError: formatTicketFailurePayloadText,
+                  rejected: formatTicketFailurePayloadText,
                 },
               }),
             },
@@ -6450,6 +6955,168 @@ function createStarCliContract(identity: CliCommandIdentity) {
           };
         },
       }),
+
+      ...define.command("ticketsHistory")({
+        kind: "command",
+        parent: "tickets",
+        name: "history",
+        description:
+          "Query local ticket graph or single-ticket observation history without adding new records.",
+        helpSupplement: text.lines([
+          "Strictly read-only: reads `<stateDir>/tickets.sqlite` without starting a daemon or adding observations.",
+          "Use `--config <path>` (default: `star-tickets.json` in cwd) or `--graph-id <id>` (mutually exclusive) so history remains queryable even after moving or deleting the original worktree.",
+          "Pass `--ticket <ticketId>` to filter to one exact ticket ID (leading zeros preserved), `--include-content` to include saved Markdown snapshots, and `--limit`/`--cursor` for opaque cursor pagination.",
+        ]),
+        fields: {
+          config: {
+            kind: "valueOption",
+            longOption: "--config",
+            placeholder: "path",
+            description:
+              "Path to the ticket graph config file (mutually exclusive with --graph-id; default: star-tickets.json in cwd).",
+          },
+          graphId: {
+            kind: "valueOption",
+            longOption: "--graph-id",
+            placeholder: "ticketGraphId",
+            description:
+              "Stable ticket graph identifier `tg_*` (mutually exclusive with --config; works after worktree deletion).",
+          },
+          ticket: {
+            kind: "valueOption",
+            longOption: "--ticket",
+            placeholder: "ticketId",
+            description:
+              "Optional exact ticket ID filter (leading zeros preserved).",
+          },
+          includeContent: {
+            kind: "flag",
+            longOption: "--include-content",
+            description:
+              "Include full saved Markdown snapshots for returned items.",
+          },
+          limit: {
+            kind: "valueOption",
+            longOption: "--limit",
+            placeholder: "n",
+            description:
+              "Maximum observations to return per page (1-200, default: 50).",
+          },
+          cursor: {
+            kind: "valueOption",
+            longOption: "--cursor",
+            placeholder: "token",
+            description:
+              "Opaque pagination cursor returned by a previous history query.",
+          },
+        },
+        usageConstraints: [
+          {
+            kind: "forbiddenCombination",
+            all: [
+              { kind: "present", field: "config" },
+              { kind: "present", field: "graphId" },
+            ],
+          },
+        ],
+        examples: [
+          {
+            input: {},
+          },
+          {
+            input: {
+              graphId: "tg_0123456789abcdef01234567",
+              ticket: "01",
+              includeContent: true,
+              limit: "20",
+            },
+          },
+        ],
+        input: ticketsHistoryInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                listed: {
+                  description: "Local ticket history page returned",
+                  exitCode: 0,
+                  schema: ticketsHistoryOutputSchema,
+                },
+              },
+            },
+            failures: {
+              managedForbidden: {
+                description: "Caller is forbidden from running this command",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              notFound: {
+                description: "Ticket graph configuration was not found",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              unsupportedFormat: {
+                description:
+                  "Legacy Tickets 2.0 configuration file is unsupported",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              conflict: {
+                description:
+                  "State directory or history database generation is unsupported",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              storageError: {
+                description:
+                  "Local ticket history database could not be read or is corrupt",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              rejected: {
+                description:
+                  "Invalid history query arguments, ticket ID, limit, or pagination cursor",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTicketsHistoryCommand(
+                dependencies,
+                input,
+              );
+              if (res.kind === "failure") {
+                return mapTicketCommandFailure(res, outcome);
+              }
+              return outcome.data.listed(res.data);
+            },
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  listed: presentTicketsHistoryText,
+                },
+                failures: {
+                  managedForbidden: formatFailureTextLine,
+                  notFound: formatFailureTextLine,
+                  unsupportedFormat: formatFailureTextLine,
+                  conflict: formatFailureTextLine,
+                  storageError: formatFailureTextLine,
+                  rejected: formatFailureTextLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
     },
   });
 }
@@ -6464,7 +7131,40 @@ export async function runCli(runtime: CliRuntime): Promise<number> {
     | { readonly command: string; readonly outputMode: string }
     | undefined;
   try {
-    if (isManagedSubagentEnv(runtime.env)) {
+    const managedEnv = inspectManagedCallerEnv(runtime.env);
+    const args = runtime.argv.slice(2);
+    if (managedEnv.isManaged) {
+      const topLevelCommand = extractTopLevelCommandToken(args);
+      if (
+        !managedEnv.hasDaemonCredentials ||
+        (topLevelCommand !== undefined &&
+          isRestrictedManagedCommand(topLevelCommand))
+      ) {
+        try {
+          await runtime.write(
+            formatManagedSubagentCliFailure({
+              command: "star",
+            }),
+          );
+        } catch (error) {
+          if (
+            error instanceof CliWriteError &&
+            error.destination === "stdout" &&
+            isNodeBrokenPipe(error)
+          ) {
+            return 0;
+          }
+        }
+        return 1;
+      }
+    }
+    const contract = createStarCliContract(runtime.identity);
+    const invocation = parseCliInvocation(contract, args);
+    if (
+      managedEnv.isManaged &&
+      invocation.kind === "parsed" &&
+      isRestrictedManagedCommand(invocation.command)
+    ) {
       try {
         await runtime.write(
           formatManagedSubagentCliFailure({
@@ -6482,8 +7182,6 @@ export async function runCli(runtime: CliRuntime): Promise<number> {
       }
       return 1;
     }
-    const contract = createStarCliContract(runtime.identity);
-    const invocation = parseCliInvocation(contract, runtime.argv.slice(2));
     if (invocation.kind === "parsed") {
       parsedInvocation = {
         command: invocation.command,
