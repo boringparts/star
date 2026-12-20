@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 
+import { pinnedHarnessVersions } from "@star/tooling-config/harness-versions";
 import { z } from "zod";
 
 import { CodexAdapter } from "../../src/adapters/codex-adapter.ts";
@@ -71,7 +72,7 @@ async function waitForPidExit(pid: number, timeoutMs = 4000): Promise<void> {
   }
 }
 
-void describe("Real star CLI + daemon driving real codex-cli 0.177.0", () => {
+void describe(`Real star CLI + daemon driving real codex-cli ${pinnedHarnessVersions.codex.version}`, () => {
   void it(
     "passes the reusable minimal adapter behavior suite against real codex app-server",
     { timeout: 30_000 },
@@ -1335,7 +1336,7 @@ void describe("Real star CLI + daemon driving real codex-cli 0.177.0", () => {
   );
 
   void it(
-    "keeps live background codex 0.177.0 turns unknown, recovers completed turns once settled on disk, and converges SIGKILLed unclosed rollouts to lost",
+    `keeps live background codex ${pinnedHarnessVersions.codex.version} turns unknown, recovers completed turns once settled on disk, and converges SIGKILLed unclosed rollouts to lost`,
     { timeout: 60_000 },
     async (t) => {
       const fakeServer = await startFakeResponsesServer();

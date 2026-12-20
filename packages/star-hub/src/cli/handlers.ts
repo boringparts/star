@@ -1626,36 +1626,6 @@ export async function executeExportCommand(
   });
 }
 
-/**
- * Incrementally streams `GET /api/v2/export/ticket-graph/:ticketGraphId` to
- * `<out>/archive.jsonl`, downloads inline attachments referenced by write-turn
- * `transcript_entry` records without fetching external references, verifies
- * protocol v2 headers, schema, uniqueness, reserved names, and optional
- * `--strict` completeness (including missing archived write turns).
- */
-export async function executeTicketsExportGraphCommand(
-  deps: HubCliDependencies,
-  input: ConnectionInput & {
-    readonly ticketGraphId: string;
-    readonly out: string;
-    readonly strict?: boolean | undefined;
-  },
-): Promise<HubQueryResult<ArchiveExportOutput>> {
-  return deliverHubArchiveExportStream({
-    deps,
-    input,
-    exportKind: "ticket_graph",
-    endpointLabel: "ticket-graph export",
-    openStream: ({ client, headers, signal }) =>
-      client.api.v2.export["ticket-graph"][":ticketGraphId"].$get(
-        {
-          param: { ticketGraphId: input.ticketGraphId },
-        },
-        requestInit(headers, signal),
-      ),
-  });
-}
-
 /** Queries `GET /api/v2/ticket-graphs` via `hc<HubApi>`. */
 export async function executeTicketsGraphsCommand(
   deps: HubCliDependencies,
@@ -1943,10 +1913,13 @@ export async function executeTicketChangesCommand(
 }
 
 /**
- * Incrementally streams `GET /api/v2/export/tickets` to `<out>/archive.jsonl`,
- * verifying protocol v2 headers, schema, uniqueness, destination reserved names
- * (`archive.jsonl`, `transcript.jsonl`, `attachments`), and optional `--strict`
- * completeness without mixing in execution records.
+ * Incrementally streams `GET /api/v2/export/tickets` to `<out>/archive.jsonl`.
+ * Default (`includeWriteTurns` omitted or `false`) writes ticket-graph records
+ * only (`ticket_window`); setting `includeWriteTurns: true` requires `graph`
+ * without `node`/`from`/`to`, exports deduplicated confirmed write-origin
+ * turns (`ticket_graph`), and downloads inline attachments without fetching
+ * external references. Validates scope conflicts locally before touching `--out`
+ * or contacting the Hub.
  */
 export async function executeTicketsExportCommand(
   deps: HubCliDependencies,
@@ -1956,6 +1929,7 @@ export async function executeTicketsExportCommand(
     readonly graph?: string | undefined;
     readonly from?: string | undefined;
     readonly to?: string | undefined;
+    readonly includeWriteTurns?: boolean | undefined;
     readonly strict?: boolean | undefined;
   },
 ): Promise<HubQueryResult<ArchiveExportOutput>> {
@@ -1964,6 +1938,9 @@ export async function executeTicketsExportCommand(
     ...(input.graph !== undefined ? { ticketGraphId: input.graph } : {}),
     ...(input.from !== undefined ? { from: input.from } : {}),
     ...(input.to !== undefined ? { to: input.to } : {}),
+    ...(input.includeWriteTurns === true
+      ? { includeWriteTurns: "true" as const }
+      : {}),
   });
   if (!parsedQuery.success) {
     const issueMsg = formatHubValidationIssues(parsedQuery.error.issues);
@@ -1972,6 +1949,22 @@ export async function executeTicketsExportCommand(
       code: "BAD_REQUEST",
       message: issueMsg || "Invalid ticket export query parameters.",
     };
+  }
+
+  if (parsedQuery.data.includeWriteTurns === "true") {
+    return deliverHubArchiveExportStream({
+      deps,
+      input,
+      exportKind: "ticket_graph",
+      endpointLabel: "ticket-graph export",
+      openStream: ({ client, headers, signal }) =>
+        client.api.v2.export.tickets.$get(
+          {
+            query: parsedQuery.data,
+          },
+          requestInit(headers, signal),
+        ),
+    });
   }
 
   return deliverHubArchiveExportStream({
