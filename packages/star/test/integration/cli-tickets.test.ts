@@ -467,7 +467,7 @@ void describe("star tickets CLI", () => {
           true,
         );
 
-        // Multi-ticket status update via CLI.
+        // Multi-ticket status update via CLI (both structured and concise text output).
         const multiStatus = await runSourceCliCommand({
           args: ["tickets", "status", "A", "C", "--status", "reviewing"],
           cwd: envCtx.repoDir,
@@ -489,6 +489,39 @@ void describe("star tickets CLI", () => {
             ["C", "reviewing"],
           ],
         );
+
+        const mixedStatusText = await runSourceCliCommand({
+          args: [
+            "tickets",
+            "status",
+            "A",
+            "C",
+            "--status",
+            "reviewing",
+            "--output",
+            "text",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(mixedStatusText.exitCode, 0, mixedStatusText.stderr);
+        assert.equal(
+          mixedStatusText.stdout.includes("  A  reviewing (unchanged)"),
+          true,
+        );
+        assert.equal(
+          mixedStatusText.stdout.includes("  C  reviewing (unchanged)"),
+          true,
+        );
+        for (const forbidden of [
+          "fileWritten=",
+          "fileState=",
+          "historyState=",
+          "completed=",
+          "file=",
+        ]) {
+          assert.equal(mixedStatusText.stdout.includes(forbidden), false);
+        }
 
         // Backfill 16 and make it a prerequisite of 15 via CLI, rejecting invalid usages & cycles.
         await sdk.createTicket({ id: "15", status: "open", body: "# 15\n" });
@@ -514,13 +547,35 @@ void describe("star tickets CLI", () => {
           env: envCtx.env,
         });
         assert.equal(setDepsRes.exitCode, 0, setDepsRes.stderr);
-        assert.deepStrictEqual(
-          parseJson<{
-            readonly beforeBlockedBy: readonly string[];
-            readonly afterBlockedBy: readonly string[];
-          }>(setDepsRes.stdout).data.afterBlockedBy,
-          ["16"],
+        const setDepsJson = parseJson<{
+          readonly beforeBlockedBy: readonly string[];
+          readonly afterBlockedBy: readonly string[];
+          readonly fileWritten: boolean;
+          readonly fileState: string;
+        }>(setDepsRes.stdout).data;
+        assert.deepStrictEqual(setDepsJson.afterBlockedBy, ["16"]);
+        assert.equal(setDepsJson.fileWritten, true);
+        assert.equal(setDepsJson.fileState, "written");
+
+        const noopDepsText = await runSourceCliCommand({
+          args: ["tickets", "deps", "15", "--set", "16", "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(noopDepsText.exitCode, 0, noopDepsText.stderr);
+        assert.equal(
+          noopDepsText.stdout.includes("  15  blocked_by: 16 (unchanged)"),
+          true,
         );
+        for (const forbidden of [
+          "fileWritten=",
+          "fileState=",
+          "BeforeBlockedBy:",
+          "AfterBlockedBy:",
+          "File:",
+        ]) {
+          assert.equal(noopDepsText.stdout.includes(forbidden), false);
+        }
 
         const cycleRes = await runSourceCliCommand({
           args: ["tickets", "deps", "16", "--set", "15"],
@@ -1362,6 +1417,11 @@ void describe("star tickets CLI", () => {
           ticketsDir: "issues",
           completedStatuses: ["resolved"],
         });
+        const s0 = await sdk.createTicket({
+          id: "00",
+          status: "resolved",
+          body: "# S0\n",
+        });
         const s1 = await sdk.createTicket({
           id: "01",
           status: "open",
@@ -1377,6 +1437,39 @@ void describe("star tickets CLI", () => {
           status: "open",
           body: "# S3\n",
         });
+        const s4 = await sdk.createTicket({
+          id: "04",
+          status: "open",
+          body: "# S4\n",
+        });
+
+        // Pre-check rejection leaves all files and history untouched.
+        const historyBeforePrecheck = (await sdk.listHistory()).items.length;
+        const raw01BeforePrecheck = readFileSync(s1.ticket.filePath, "utf8");
+        const precheckRes = await runSourceCliCommand({
+          args: [
+            "tickets",
+            "status",
+            "01",
+            "99",
+            "--status",
+            "resolved",
+            "--output",
+            "text",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(precheckRes.exitCode, 1);
+        assert.equal(precheckRes.stderr.includes("TICKET_NOT_FOUND"), true);
+        assert.equal(
+          readFileSync(s1.ticket.filePath, "utf8"),
+          raw01BeforePrecheck,
+        );
+        assert.equal(
+          (await sdk.listHistory()).items.length,
+          historyBeforePrecheck,
+        );
 
         const isRoot = process.getuid?.() === 0;
         const cliEntry = STAR_CLI_ENTRY;
@@ -1385,6 +1478,8 @@ void describe("star tickets CLI", () => {
         const originalMode = statSync(s2.ticket.filePath).mode & 0o777;
         let stderr = "";
         let exitCode = 0;
+        let structuredStderr = "";
+        let structuredExitCode = 0;
         try {
           chmodSync(envCtx.rootDir, 0o755);
           chmodSync(envCtx.repoDir, 0o755);
@@ -1392,8 +1487,10 @@ void describe("star tickets CLI", () => {
           chmodSync(envCtx.stateDir, 0o755);
           chmodSync(s2.ticket.filePath, 0o444);
           if (isRoot) {
+            chownSync(s0.ticket.filePath, 65534, 65534);
             chownSync(s1.ticket.filePath, 65534, 65534);
             chownSync(s3.ticket.filePath, 65534, 65534);
+            chownSync(s4.ticket.filePath, 65534, 65534);
             chownSync(envCtx.stateDir, 65534, 65534);
             chownSync(dbPath, 65534, 65534);
             for (const sidecar of [`${dbPath}-wal`, `${dbPath}-shm`]) {
@@ -1411,6 +1508,7 @@ void describe("star tickets CLI", () => {
                 cliEntry,
                 "tickets",
                 "status",
+                "00",
                 "01",
                 "02",
                 "03",
@@ -1435,11 +1533,45 @@ void describe("star tickets CLI", () => {
             exitCode = execErr.status ?? 0;
             stderr = execErr.stderr ?? "";
           }
+          try {
+            execFileSync(
+              process.execPath,
+              [
+                "--disable-warning=ExperimentalWarning",
+                "--conditions=source",
+                cliEntry,
+                "tickets",
+                "status",
+                "00",
+                "04",
+                "02",
+                "03",
+                "--status",
+                "resolved",
+              ],
+              {
+                cwd: envCtx.repoDir,
+                env: envCtx.env,
+                encoding: "utf8",
+                stdio: ["ignore", "pipe", "pipe"],
+                ...(isRoot ? { uid: 65534, gid: 65534 } : {}),
+              },
+            );
+          } catch (error) {
+            const execErr = error as {
+              readonly status?: number;
+              readonly stderr?: string;
+            };
+            structuredExitCode = execErr.status ?? 0;
+            structuredStderr = execErr.stderr ?? "";
+          }
         } finally {
           chmodSync(s2.ticket.filePath, originalMode || 0o644);
           if (isRoot) {
+            chownSync(s0.ticket.filePath, 0, 0);
             chownSync(s1.ticket.filePath, 0, 0);
             chownSync(s3.ticket.filePath, 0, 0);
+            chownSync(s4.ticket.filePath, 0, 0);
             chownSync(envCtx.stateDir, 0, 0);
             chownSync(dbPath, 0, 0);
           }
@@ -1447,18 +1579,119 @@ void describe("star tickets CLI", () => {
 
         assert.equal(exitCode, 1);
         assert.equal(stderr.includes("TICKET_STORAGE_ERROR"), true);
-        assert.equal(stderr.includes("fileState=written"), true);
-        assert.equal(stderr.includes("fileState=failed"), true);
-        assert.equal(stderr.includes("fileState=not_attempted"), true);
-        assert.equal(stderr.includes("historyState=not_attempted"), true);
-        assert.equal(stderr.includes("error=[TICKET_STORAGE_ERROR]"), true);
+        assert.equal(
+          stderr.includes(
+            "  00  resolved (unchanged)  fileState=unchanged  historyState=recorded",
+          ),
+          true,
+        );
+        assert.equal(
+          stderr.includes(
+            "  01  open -> resolved  fileState=written  historyState=recorded",
+          ),
+          true,
+        );
+        assert.equal(
+          stderr.includes(
+            "  02  open -> resolved  fileState=failed  historyState=recorded  error=[TICKET_STORAGE_ERROR]",
+          ),
+          true,
+        );
+        assert.equal(
+          stderr.includes(
+            "  03  open (not_attempted)  fileState=not_attempted  historyState=not_attempted",
+          ),
+          true,
+        );
+
+        assert.equal(structuredExitCode, 1);
+        const structuredFailure = parseJson<{
+          readonly code: string;
+          readonly historyRecorded?: boolean;
+          readonly items?: ReadonlyArray<{
+            readonly ticketId: string;
+            readonly beforeStatus: string;
+            readonly afterStatus: string;
+            readonly fileWritten: boolean;
+            readonly fileState: string;
+            readonly historyState: string;
+            readonly error?: { readonly code: string };
+          }>;
+        }>(structuredStderr);
+        assert.equal(structuredFailure.data.code, "TICKET_STORAGE_ERROR");
+        assert.equal(structuredFailure.data.historyRecorded, true);
+        assert.deepStrictEqual(
+          structuredFailure.data.items?.map((item) => ({
+            ticketId: item.ticketId,
+            beforeStatus: item.beforeStatus,
+            afterStatus: item.afterStatus,
+            fileWritten: item.fileWritten,
+            fileState: item.fileState,
+            historyState: item.historyState,
+            errorCode: item.error?.code,
+          })),
+          [
+            {
+              ticketId: "00",
+              beforeStatus: "resolved",
+              afterStatus: "resolved",
+              fileWritten: false,
+              fileState: "unchanged",
+              historyState: "recorded",
+              errorCode: undefined,
+            },
+            {
+              ticketId: "04",
+              beforeStatus: "open",
+              afterStatus: "resolved",
+              fileWritten: true,
+              fileState: "written",
+              historyState: "recorded",
+              errorCode: undefined,
+            },
+            {
+              ticketId: "02",
+              beforeStatus: "open",
+              afterStatus: "resolved",
+              fileWritten: false,
+              fileState: "failed",
+              historyState: "recorded",
+              errorCode: "TICKET_STORAGE_ERROR",
+            },
+            {
+              ticketId: "03",
+              beforeStatus: "open",
+              afterStatus: "resolved",
+              fileWritten: false,
+              fileState: "not_attempted",
+              historyState: "not_attempted",
+              errorCode: undefined,
+            },
+          ],
+        );
 
         const retryRes = await runSourceCliCommand({
-          args: ["tickets", "status", "02", "03", "--status", "resolved"],
+          args: [
+            "tickets",
+            "status",
+            "02",
+            "03",
+            "--status",
+            "resolved",
+            "--output",
+            "text",
+          ],
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
         assert.equal(retryRes.exitCode, 0, retryRes.stderr);
+        assert.equal(retryRes.stdout.includes("  02  open -> resolved"), true);
+        assert.equal(retryRes.stdout.includes("  03  open -> resolved"), true);
+        assert.equal(retryRes.stdout.includes("fileState="), false);
+        assert.equal(
+          (await sdk.showTicket({ ticketId: "00" })).ticket.status,
+          "resolved",
+        );
         assert.equal(
           (await sdk.showTicket({ ticketId: "01" })).ticket.status,
           "resolved",

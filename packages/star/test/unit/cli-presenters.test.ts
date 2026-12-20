@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
+import { text } from "@boringparts/cli-contract";
 import type { TranscriptPageResponse, TranscriptRecord } from "@star/protocol";
 
 import {
+  formatTicketFailureText,
   presentLocalEntryText,
   presentLocalExportText,
   presentLocalTranscriptText,
+  presentTicketsDepsText,
+  presentTicketsStatusText,
 } from "../../src/cli/presenters.ts";
 
 function renderEntry(record: TranscriptRecord): string {
@@ -196,5 +200,299 @@ void describe("CLI local transcript presenters", () => {
     }).lines.join("\n");
     assert.ok(emptyOut.includes("no transcript entries"));
     assert.equal(emptyOut.includes("NextCursor:"), false);
+  });
+});
+
+void describe("CLI ticket write result presenters", () => {
+  const graphId = "tg_0123456789abcdef01234567";
+  const queuedArchive = {
+    archiveMode: "hub" as const,
+    archiveHubUrl: "https://hub.example.com",
+    state: "queued" as const,
+    queued: true,
+    factId: "obs_0123456789abcdef01234567",
+    observedAt: "2026-12-20T00:00:00.000Z",
+  };
+  const failedArchive = {
+    archiveMode: "hub" as const,
+    archiveHubUrl: "https://hub.example.com",
+    state: "failed" as const,
+    queued: false,
+    factId: "obs_0123456789abcdef01234567",
+    observedAt: "2026-12-20T00:00:00.000Z",
+    error: "outbox write failed",
+  };
+  const conflictNotice = {
+    code: "ARCHIVE_DESTINATION_CONFLICT" as const,
+    queued: false as const,
+    message: "Caller Hub URL conflicts with configured node Hub URL.",
+    callerHubUrl: "https://hub-b.example.com",
+    nodeHubUrl: "https://hub-a.example.com",
+  };
+  const historyGap = {
+    code: "TICKET_HISTORY_UNAVAILABLE",
+    message: "tickets.sqlite is unreadable",
+  };
+
+  void it("renders concise status updates on normal success without internal fields or routine queued noise", () => {
+    const output = presentTicketsStatusText({
+      ticketGraphId: graphId,
+      configPath: "/repo/star-tickets.json",
+      status: "in_progress",
+      historyRecorded: true,
+      archiveStatus: queuedArchive,
+      items: [
+        {
+          ticketId: "01",
+          filePath: "/repo/issues/01.md",
+          beforeStatus: "open",
+          afterStatus: "in_progress",
+          completed: false,
+          fileWritten: true,
+          fileState: "written",
+          historyState: "recorded",
+        },
+        {
+          ticketId: "02",
+          filePath: "/repo/issues/02.md",
+          beforeStatus: "in_progress",
+          afterStatus: "in_progress",
+          completed: false,
+          fileWritten: false,
+          fileState: "unchanged",
+          historyState: "recorded",
+        },
+        {
+          ticketId: "03",
+          filePath: "/repo/issues/03.md",
+          beforeStatus: "review",
+          afterStatus: "resolved",
+          completed: true,
+          fileWritten: true,
+          fileState: "written",
+          historyState: "recorded",
+        },
+      ],
+    }).lines.join("\n");
+
+    assert.equal(
+      output,
+      [
+        `TicketGraph: ${graphId}`,
+        "  01  open -> in_progress",
+        "  02  in_progress (unchanged)",
+        "  03  review -> resolved",
+      ].join("\n"),
+    );
+    for (const forbidden of [
+      "fileWritten=",
+      "fileState=",
+      "historyState=",
+      "completed=",
+      "file=",
+      "Archive: queued",
+    ]) {
+      assert.equal(output.includes(forbidden), false);
+    }
+  });
+
+  void it("keeps history gap, queued archive alongside a history gap, archive failure, and destination conflict visible for status and deps", () => {
+    const statusGapAndQueued = presentTicketsStatusText({
+      ticketGraphId: graphId,
+      configPath: "/repo/star-tickets.json",
+      status: "in_progress",
+      historyRecorded: false,
+      historyGap,
+      archiveStatus: queuedArchive,
+      items: [
+        {
+          ticketId: "01",
+          filePath: "/repo/issues/01.md",
+          beforeStatus: "open",
+          afterStatus: "in_progress",
+          completed: false,
+          fileWritten: true,
+          fileState: "written",
+          historyState: "failed",
+          historyGap,
+        },
+      ],
+    }).lines.join("\n");
+
+    assert.equal(
+      statusGapAndQueued,
+      [
+        `TicketGraph: ${graphId}`,
+        "  01  open -> in_progress",
+        "HistoryRecorded: false",
+        "HistoryGap: [TICKET_HISTORY_UNAVAILABLE] tickets.sqlite is unreadable",
+        "Archive: queued target=https://hub.example.com factId=obs_0123456789abcdef01234567",
+      ].join("\n"),
+    );
+
+    const depsWritten = presentTicketsDepsText({
+      ticketGraphId: graphId,
+      configPath: "/repo/star-tickets.json",
+      ticketId: "02",
+      filePath: "/repo/issues/02.md",
+      beforeBlockedBy: [],
+      afterBlockedBy: ["01", "03"],
+      fileWritten: true,
+      fileState: "written",
+      historyRecorded: true,
+      archiveStatus: queuedArchive,
+    }).lines.join("\n");
+    assert.equal(
+      depsWritten,
+      [`TicketGraph: ${graphId}`, "  02  blocked_by: none -> 01, 03"].join(
+        "\n",
+      ),
+    );
+
+    const depsUnchangedConflict = presentTicketsDepsText({
+      ticketGraphId: graphId,
+      configPath: "/repo/star-tickets.json",
+      ticketId: "02",
+      filePath: "/repo/issues/02.md",
+      beforeBlockedBy: ["01", "03"],
+      afterBlockedBy: ["01", "03"],
+      fileWritten: false,
+      fileState: "unchanged",
+      historyRecorded: true,
+      archiveStatus: {
+        archiveMode: "local_only",
+        state: "local_only",
+        queued: false,
+        observedAt: "2026-12-20T00:00:00.000Z",
+      },
+      archiveNotice: conflictNotice,
+    }).lines.join("\n");
+    assert.equal(
+      depsUnchangedConflict,
+      [
+        `TicketGraph: ${graphId}`,
+        "  02  blocked_by: 01, 03 (unchanged)",
+        "ArchiveNotice: [ARCHIVE_DESTINATION_CONFLICT] queued=false Caller Hub URL conflicts with configured node Hub URL.",
+      ].join("\n"),
+    );
+
+    const depsArchiveFailed = presentTicketsDepsText({
+      ticketGraphId: graphId,
+      configPath: "/repo/star-tickets.json",
+      ticketId: "02",
+      filePath: "/repo/issues/02.md",
+      beforeBlockedBy: ["01"],
+      afterBlockedBy: [],
+      fileWritten: true,
+      fileState: "written",
+      historyRecorded: true,
+      archiveStatus: failedArchive,
+    }).lines.join("\n");
+    assert.equal(
+      depsArchiveFailed,
+      [
+        `TicketGraph: ${graphId}`,
+        "  02  blocked_by: 01 -> none",
+        "Archive: failed target=https://hub.example.com outbox write failed",
+      ].join("\n"),
+    );
+  });
+
+  void it("renders pre-check rejection cleanly and shows all four item states with status transitions on mid-batch failure", () => {
+    const precheckDoc = formatTicketFailureText(
+      `[TICKET_NOT_FOUND] Ticket '99' not found in graph '${graphId}'.`,
+      {},
+    );
+    assert.deepStrictEqual(
+      precheckDoc,
+      text.line(
+        `[TICKET_NOT_FOUND] Ticket '99' not found in graph '${graphId}'.`,
+      ),
+    );
+
+    const partialDoc = formatTicketFailureText(
+      "[TICKET_STORAGE_ERROR] Failed to write ticket file '/repo/issues/03.md'.",
+      {
+        historyRecorded: false,
+        historyGap,
+        archiveStatus: queuedArchive,
+        items: [
+          {
+            ticketId: "01",
+            filePath: "/repo/issues/01.md",
+            beforeStatus: "in_progress",
+            afterStatus: "in_progress",
+            fileState: "unchanged",
+            historyState: "failed",
+            historyGap,
+          },
+          {
+            ticketId: "02",
+            filePath: "/repo/issues/02.md",
+            beforeStatus: "open",
+            afterStatus: "in_progress",
+            fileState: "written",
+            historyState: "failed",
+            historyGap,
+          },
+          {
+            ticketId: "03",
+            filePath: "/repo/issues/03.md",
+            beforeStatus: "open",
+            afterStatus: "in_progress",
+            fileState: "failed",
+            historyState: "failed",
+            error: {
+              code: "TICKET_STORAGE_ERROR",
+              message: "permission denied",
+            },
+            historyGap,
+          },
+          {
+            ticketId: "04",
+            filePath: "/repo/issues/04.md",
+            beforeStatus: "open",
+            afterStatus: "in_progress",
+            fileState: "not_attempted",
+            historyState: "not_attempted",
+          },
+        ],
+      },
+    );
+    assert.deepStrictEqual(
+      partialDoc,
+      text.lines([
+        "[TICKET_STORAGE_ERROR] Failed to write ticket file '/repo/issues/03.md'.",
+        "HistoryRecorded: false",
+        "HistoryGap: [TICKET_HISTORY_UNAVAILABLE] tickets.sqlite is unreadable",
+        "Archive: queued target=https://hub.example.com factId=obs_0123456789abcdef01234567",
+        "  01  in_progress (unchanged)  fileState=unchanged  historyState=failed  historyGap=[TICKET_HISTORY_UNAVAILABLE]  file=/repo/issues/01.md",
+        "  02  open -> in_progress  fileState=written  historyState=failed  historyGap=[TICKET_HISTORY_UNAVAILABLE]  file=/repo/issues/02.md",
+        "  03  open -> in_progress  fileState=failed  historyState=failed  error=[TICKET_STORAGE_ERROR]  historyGap=[TICKET_HISTORY_UNAVAILABLE]  file=/repo/issues/03.md",
+        "  04  open (not_attempted)  fileState=not_attempted  historyState=not_attempted  file=/repo/issues/04.md",
+      ]),
+    );
+
+    const legacyBatchDoc = formatTicketFailureText(
+      "[TICKET_STORAGE_ERROR] Batch write failed.",
+      {
+        items: [
+          {
+            ref: "first",
+            ticketId: "01",
+            filePath: "/repo/issues/01.md",
+            fileState: "written",
+            historyState: "recorded",
+          },
+        ],
+      },
+    );
+    assert.deepStrictEqual(
+      legacyBatchDoc,
+      text.lines([
+        "[TICKET_STORAGE_ERROR] Batch write failed.",
+        "  01  ref=first  fileState=written  historyState=recorded  file=/repo/issues/01.md",
+      ]),
+    );
   });
 });

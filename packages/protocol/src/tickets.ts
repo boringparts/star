@@ -500,6 +500,7 @@ export const updateTicketDepsResultSchema = z.object({
   beforeBlockedBy: z.array(ticketIdSchema),
   afterBlockedBy: z.array(ticketIdSchema),
   fileWritten: z.boolean(),
+  fileState: z.enum(["written", "unchanged"]),
   historyRecorded: z.boolean(),
   historyGap: ticketHistoryGapSchema.optional(),
   archiveStatus: ticketArchiveStatusSchema.optional(),
