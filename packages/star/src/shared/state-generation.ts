@@ -27,6 +27,9 @@ function loadDatabaseSync(): typeof DatabaseSync {
   return cachedDatabaseSync;
 }
 
+import type { HubWorkSummary } from "@star/protocol";
+
+import { normalizeHubUrl } from "./env.ts";
 import { canonicalizePath } from "./paths.ts";
 
 export const STAR_STORAGE_GENERATION = "2" as const;
@@ -435,5 +438,195 @@ export function assertSupportedStateDirGeneration(
           "Use a fresh STAR_STATE_DIR (default <xdgData>/star-v2) and do not modify unknown database files.",
       },
     });
+  }
+}
+
+function canonicalizeProbeHubUrl(raw: string): string {
+  const normalized = normalizeHubUrl(raw);
+  return normalized.ok ? normalized.hubUrl : raw.trim();
+}
+
+function readHubWorkFromOpenedSqlite(db: DatabaseSync): HubWorkSummary[] {
+  const tableRows = db
+    .prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+    )
+    .all() as readonly { readonly name?: unknown }[];
+  const tables = new Set(
+    tableRows
+      .map((row) => row.name)
+      .filter((name): name is string => typeof name === "string"),
+  );
+
+  const byHub = new Map<
+    string,
+    {
+      pendingOutboxCount: number;
+      openSessionIds: Set<string>;
+      pendingWorktreeSessionIds: Set<string>;
+    }
+  >();
+  const ensureHub = (rawUrl: string) => {
+    const hubUrl = canonicalizeProbeHubUrl(rawUrl);
+    let entry = byHub.get(hubUrl);
+    if (entry === undefined) {
+      entry = {
+        pendingOutboxCount: 0,
+        openSessionIds: new Set(),
+        pendingWorktreeSessionIds: new Set(),
+      };
+      byHub.set(hubUrl, entry);
+    }
+    return entry;
+  };
+
+  if (tables.has("outbox")) {
+    const rows = db
+      .prepare(
+        "SELECT target_hub_url, COUNT(*) AS cnt FROM outbox GROUP BY target_hub_url",
+      )
+      .all() as readonly {
+      readonly target_hub_url?: unknown;
+      readonly cnt?: unknown;
+    }[];
+    for (const row of rows) {
+      if (typeof row.target_hub_url === "string") {
+        const count = Number(row.cnt ?? 0);
+        if (count > 0) {
+          ensureHub(row.target_hub_url).pendingOutboxCount += count;
+        }
+      }
+    }
+  }
+
+  if (tables.has("sessions")) {
+    const rows = db
+      .prepare(
+        `SELECT archive_hub_url, session_id
+         FROM sessions
+         WHERE archive_mode = 'hub'
+           AND archive_hub_url IS NOT NULL
+           AND lifecycle = 'open'
+         ORDER BY session_id ASC`,
+      )
+      .all() as readonly {
+      readonly archive_hub_url?: unknown;
+      readonly session_id?: unknown;
+    }[];
+    for (const row of rows) {
+      if (
+        typeof row.archive_hub_url === "string" &&
+        typeof row.session_id === "string"
+      ) {
+        ensureHub(row.archive_hub_url).openSessionIds.add(row.session_id);
+      }
+    }
+  }
+
+  if (tables.has("managed_worktrees")) {
+    const rows = db
+      .prepare(
+        `SELECT archive_hub_url, creator_session_id
+         FROM managed_worktrees
+         WHERE archive_mode = 'hub'
+           AND archive_hub_url IS NOT NULL
+           AND state != 'reclaimed'
+         ORDER BY creator_session_id ASC`,
+      )
+      .all() as readonly {
+      readonly archive_hub_url?: unknown;
+      readonly creator_session_id?: unknown;
+    }[];
+    for (const row of rows) {
+      if (
+        typeof row.archive_hub_url === "string" &&
+        typeof row.creator_session_id === "string"
+      ) {
+        ensureHub(row.archive_hub_url).pendingWorktreeSessionIds.add(
+          row.creator_session_id,
+        );
+      }
+    }
+  }
+
+  const summaries: HubWorkSummary[] = [];
+  for (const [hubUrl, entry] of [...byHub.entries()].toSorted(([a], [b]) =>
+    a.localeCompare(b),
+  )) {
+    const openSessionIds = [...entry.openSessionIds].toSorted();
+    const pendingWorktreeSessionIds = [
+      ...entry.pendingWorktreeSessionIds,
+    ].toSorted();
+    if (
+      entry.pendingOutboxCount > 0 ||
+      openSessionIds.length > 0 ||
+      pendingWorktreeSessionIds.length > 0
+    ) {
+      summaries.push({
+        hubUrl,
+        pendingOutboxCount: entry.pendingOutboxCount,
+        openSessionIds,
+        pendingWorktreeSessionIds,
+      });
+    }
+  }
+  return summaries;
+}
+
+/**
+ * Passively inspects `star.sqlite` for unfinished per-hub archival work
+ * (pending outbox entries, open hub sessions, and unreclaimed hub worktrees)
+ * without creating directories, modifying files, or leaving `-wal`/`-shm` artifacts.
+ */
+export function inspectHubWorkReadOnly(
+  stateDirRealpath: string,
+  options?: { readonly dbPath?: string },
+): readonly HubWorkSummary[] {
+  const canonicalStateDir = canonicalizePath(stateDirRealpath);
+  const dbPath = options?.dbPath ?? path.join(canonicalStateDir, "star.sqlite");
+  let stat;
+  try {
+    stat = lstatSync(dbPath);
+  } catch (error) {
+    const code = getFsErrnoCode(error);
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return [];
+    }
+    throw error;
+  }
+  if (stat.isSymbolicLink() || !stat.isFile() || stat.size === 0) {
+    return [];
+  }
+
+  const walSize = getFileSizeIfRegular(`${dbPath}-wal`) ?? 0;
+  const DatabaseSyncCtor = loadDatabaseSync();
+
+  if (walSize === 0) {
+    const immutableUri = `${pathToFileURL(path.resolve(dbPath)).href}?mode=ro&immutable=1`;
+    let db: DatabaseSync | undefined;
+    try {
+      db = new DatabaseSyncCtor(immutableUri, { readOnly: true });
+      return readHubWorkFromOpenedSqlite(db);
+    } finally {
+      db?.close();
+    }
+  }
+
+  // Copy DB + WAL into a disposable temp directory so uncheckpointed commits are
+  // visible without creating -shm/-wal files inside the source state directory.
+  let probeDir: string | undefined;
+  let tempDb: DatabaseSync | undefined;
+  try {
+    probeDir = mkdtempSync(path.join(tmpdir(), "star-hub-work-probe-"));
+    const tempDbPath = path.join(probeDir, "star.sqlite");
+    copyFileSync(dbPath, tempDbPath);
+    copyFileSync(`${dbPath}-wal`, `${tempDbPath}-wal`);
+    tempDb = new DatabaseSyncCtor(tempDbPath, { readOnly: true });
+    return readHubWorkFromOpenedSqlite(tempDb);
+  } finally {
+    tempDb?.close();
+    if (probeDir !== undefined) {
+      rmSync(probeDir, { recursive: true, force: true });
+    }
   }
 }

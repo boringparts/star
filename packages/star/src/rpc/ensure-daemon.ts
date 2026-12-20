@@ -20,6 +20,7 @@ import {
   daemonHealthResponseSchema,
   daemonStatusResultSchema,
   daemonStopHttpResponseSchema,
+  hubWorkResponseSchema,
   LOCAL_IPC_PROTOCOL_VERSION,
   type ConfigApplyRequest,
   type ConfigApplyResponse,
@@ -27,6 +28,7 @@ import {
   type DaemonOwnerRecord,
   type DaemonStatusResult,
   type DaemonStopResult,
+  type HubWorkResponse,
 } from "@star/protocol";
 import { hc } from "hono/client";
 
@@ -1723,6 +1725,98 @@ export async function fetchConnectedDaemonStatus(options: {
 }
 
 /**
+ * Reads unfinished per-hub archival work from an already running daemon via
+ * `GET /v1/config/hub-work` without modifying disk config or spawning a daemon.
+ */
+export async function fetchRunningDaemonHubWork(options: {
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly homeDir?: string;
+  readonly status?: DaemonStatusResult;
+  readonly probeTimeoutMs?: number;
+  readonly signal?: AbortSignal;
+}): Promise<
+  | { readonly available: true; readonly response: HubWorkResponse }
+  | {
+      readonly available: false;
+      readonly reason: "not_running";
+      readonly status: DaemonStatusResult;
+    }
+> {
+  if (options.signal?.aborted) {
+    throw toAbortError(options.signal.reason);
+  }
+  const status = options.status ?? (await probeDaemonStatus(options));
+  if (!status.running) {
+    return { available: false, reason: "not_running", status };
+  }
+
+  const timeoutMs = options.probeTimeoutMs ?? 5000;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onParentAbort = () => controller.abort(options.signal?.reason);
+  options.signal?.addEventListener("abort", onParentAbort, { once: true });
+
+  try {
+    const ipcFetch = createIpcFetch(status.ipcEndpoint);
+    const client = hc<DaemonApi>("http://star.local", { fetch: ipcFetch });
+    const res = await client.v1.config["hub-work"]
+      .$get(undefined, { init: { signal: controller.signal } })
+      .catch((error: unknown) => {
+        if (options.signal?.aborted) {
+          throw toAbortError(options.signal.reason);
+        }
+        const timedOut =
+          controller.signal.aborted ||
+          (error instanceof Error && error.name === "AbortError");
+        if (timedOut) {
+          throw new DaemonRpcError({
+            category: "transport_failed",
+            code: "DAEMON_UNRESPONSIVE",
+            message: `Timed out reading daemon hub work at '${status.ipcEndpoint}'.`,
+            details: { ipcEndpoint: status.ipcEndpoint, timedOut: true },
+            cause: error,
+            retryable: true,
+          });
+        }
+        throw new DaemonRpcError({
+          category: "transport_failed",
+          code: "DAEMON_TRANSPORT_FAILED",
+          message: `Failed reading daemon hub work at '${status.ipcEndpoint}': ${error instanceof Error ? error.message : String(error)}`,
+          details: { ipcEndpoint: status.ipcEndpoint },
+          cause: error,
+          retryable: true,
+        });
+      });
+
+    if (!res.ok) {
+      throw new DaemonRpcError({
+        category: "invalid_response",
+        code: "INVALID_DAEMON_RESPONSE",
+        message: `Daemon returned HTTP ${String(res.status)} from GET /v1/config/hub-work.`,
+        details: { status: res.status },
+        retryable: false,
+      });
+    }
+
+    const parsed = hubWorkResponseSchema.safeParse(await res.json());
+    if (!parsed.success) {
+      throw new DaemonRpcError({
+        category: "invalid_response",
+        code: "INVALID_DAEMON_RESPONSE",
+        message: "Daemon returned a malformed /v1/config/hub-work payload.",
+        details: { status: res.status },
+        retryable: false,
+      });
+    }
+
+    return { available: true, response: parsed.data };
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener("abort", onParentAbort);
+  }
+}
+
+/**
  * Hot-applies the on-disk `${stateDirRealpath}/config.json` to an already
  * running daemon over `POST /v1/config/apply` without spawning a daemon.
  */
@@ -1806,6 +1900,11 @@ export async function applyRunningDaemonConfig(options: {
           ? (parsedJson as {
               readonly code?: unknown;
               readonly message?: unknown;
+              readonly lockedHubUrl?: unknown;
+              readonly requestedHubUrl?: unknown;
+              readonly pendingOutboxCount?: unknown;
+              readonly openSessionIds?: unknown;
+              readonly pendingWorktreeSessionIds?: unknown;
             })
           : undefined;
       const code =
@@ -1817,13 +1916,38 @@ export async function applyRunningDaemonConfig(options: {
 
       if (
         res.status === 409 &&
-        (code === "NODE_CONFIG_CORRUPT" || code === "NODE_CONFIG_MISSING")
+        (code === "NODE_CONFIG_CORRUPT" ||
+          code === "NODE_CONFIG_MISSING" ||
+          code === "HUB_SWITCH_BLOCKED")
       ) {
+        const blockerDetails =
+          code === "HUB_SWITCH_BLOCKED"
+            ? {
+                ...(typeof errorObj?.lockedHubUrl === "string"
+                  ? { lockedHubUrl: errorObj.lockedHubUrl }
+                  : {}),
+                ...(typeof errorObj?.requestedHubUrl === "string"
+                  ? { requestedHubUrl: errorObj.requestedHubUrl }
+                  : {}),
+                ...(typeof errorObj?.pendingOutboxCount === "number"
+                  ? { pendingOutboxCount: errorObj.pendingOutboxCount }
+                  : {}),
+                ...(Array.isArray(errorObj?.openSessionIds)
+                  ? { openSessionIds: errorObj.openSessionIds }
+                  : {}),
+                ...(Array.isArray(errorObj?.pendingWorktreeSessionIds)
+                  ? {
+                      pendingWorktreeSessionIds:
+                        errorObj.pendingWorktreeSessionIds,
+                    }
+                  : {}),
+              }
+            : {};
         throw new DaemonRpcError({
           category: "config_conflict",
           code,
           message,
-          details: { status: res.status },
+          details: { status: res.status, ...blockerDetails },
           retryable: false,
         });
       }

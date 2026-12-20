@@ -27,6 +27,7 @@ import {
   type DoctorConfigReport,
   type DoctorEffectiveConfigSummary,
   type DoctorPersistedConfigSummary,
+  type HubWorkSummary,
 } from "@star/protocol";
 import { z } from "zod";
 
@@ -1121,5 +1122,133 @@ export function buildDoctorConfigReport(options: {
     ...(identityPermissionsMode !== undefined
       ? { identityPermissionsMode }
       : {}),
+  };
+}
+
+export interface HubPauseSummaryFields {
+  readonly retainedHubUrl?: string;
+  readonly pendingOutboxCount: number;
+  readonly activeArchivedSessionIds: readonly string[];
+  readonly retainedArchivedWorktreeSessionIds: readonly string[];
+}
+
+export function hasPendingHubWork(summary: HubWorkSummary): boolean {
+  return (
+    summary.pendingOutboxCount > 0 ||
+    summary.openSessionIds.length > 0 ||
+    summary.pendingWorktreeSessionIds.length > 0
+  );
+}
+
+/**
+ * Finds the first hub with unfinished work that differs from `requestedHubUrl`,
+ * prioritizing `preferredHubUrl` when provided.
+ */
+export function findHubSwitchBlocker(
+  summaries: readonly HubWorkSummary[],
+  requestedHubUrl: string,
+  preferredHubUrl?: string,
+): HubWorkSummary | undefined {
+  const normalizedRequested = normalizeHubUrl(requestedHubUrl);
+  const target = normalizedRequested.ok
+    ? normalizedRequested.hubUrl
+    : requestedHubUrl.trim();
+  const normalizedPreferred =
+    preferredHubUrl !== undefined
+      ? normalizeHubUrl(preferredHubUrl)
+      : undefined;
+  const preferred =
+    normalizedPreferred !== undefined && normalizedPreferred.ok
+      ? normalizedPreferred.hubUrl
+      : preferredHubUrl?.trim();
+
+  if (preferred !== undefined && preferred !== target) {
+    const match = summaries.find(
+      (summary) => summary.hubUrl === preferred && hasPendingHubWork(summary),
+    );
+    if (match !== undefined) {
+      return match;
+    }
+  }
+  return summaries.find(
+    (summary) => summary.hubUrl !== target && hasPendingHubWork(summary),
+  );
+}
+
+export function formatHubSwitchBlockedMessage(
+  blocker: HubWorkSummary,
+  requestedHubUrl: string,
+): string {
+  const reasons: string[] = [];
+  if (blocker.pendingOutboxCount > 0) {
+    reasons.push(
+      `${String(blocker.pendingOutboxCount)} pending outbox entr${blocker.pendingOutboxCount === 1 ? "y" : "ies"}`,
+    );
+  }
+  if (blocker.openSessionIds.length > 0) {
+    reasons.push(
+      `open archived session(s): ${blocker.openSessionIds.join(", ")}`,
+    );
+  }
+  if (blocker.pendingWorktreeSessionIds.length > 0) {
+    reasons.push(
+      `unreclaimed archived worktree creator session(s): ${blocker.pendingWorktreeSessionIds.join(", ")}`,
+    );
+  }
+  return `Cannot switch Hub from '${blocker.hubUrl}' to '${requestedHubUrl}' while unfinished work remains for '${blocker.hubUrl}' (${reasons.join("; ")}). Pausing with --no-hub does not bypass this check; finish, close, reclaim, and drain the original Hub first (or update the token for '${blocker.hubUrl}' directly).`;
+}
+
+export function buildHubSwitchBlockedDetails(
+  blocker: HubWorkSummary,
+  requestedHubUrl: string,
+  extra?: Readonly<Record<string, unknown>>,
+): Readonly<Record<string, unknown>> {
+  return {
+    lockedHubUrl: blocker.hubUrl,
+    requestedHubUrl,
+    pendingOutboxCount: blocker.pendingOutboxCount,
+    openSessionIds: [...blocker.openSessionIds],
+    pendingWorktreeSessionIds: [...blocker.pendingWorktreeSessionIds],
+    ...extra,
+  };
+}
+
+/**
+ * Selects the hub pause summary returned when reporting is paused (`--no-hub`
+ * or `--apply` on a paused config), preferring `preferredHubUrl` when unfinished.
+ */
+export function selectHubPauseSummary(
+  summaries: readonly HubWorkSummary[],
+  preferredHubUrl?: string,
+): HubPauseSummaryFields {
+  const normalizedPreferred =
+    preferredHubUrl !== undefined
+      ? normalizeHubUrl(preferredHubUrl)
+      : undefined;
+  const preferred =
+    normalizedPreferred !== undefined && normalizedPreferred.ok
+      ? normalizedPreferred.hubUrl
+      : preferredHubUrl?.trim();
+
+  const chosen =
+    (preferred !== undefined
+      ? summaries.find(
+          (summary) =>
+            summary.hubUrl === preferred && hasPendingHubWork(summary),
+        )
+      : undefined) ?? summaries.find(hasPendingHubWork);
+
+  if (chosen === undefined) {
+    return {
+      pendingOutboxCount: 0,
+      activeArchivedSessionIds: [],
+      retainedArchivedWorktreeSessionIds: [],
+    };
+  }
+  return {
+    retainedHubUrl: chosen.hubUrl,
+    pendingOutboxCount: chosen.pendingOutboxCount,
+    activeArchivedSessionIds: [...chosen.openSessionIds],
+    retainedArchivedWorktreeSessionIds: [...chosen.pendingWorktreeSessionIds],
   };
 }

@@ -104,6 +104,11 @@ export const daemonErrorBodySchema = z.object({
   blockingTurns: z.array(daemonStopBlockerSchema).optional(),
   ignoredLegacyUnknownTurnIds: z.array(turnIdSchema).optional(),
   ignoredLegacyUnknownTurns: z.array(ignoredLegacyUnknownTurnSchema).optional(),
+  lockedHubUrl: z.string().min(1).optional(),
+  requestedHubUrl: z.string().min(1).optional(),
+  pendingOutboxCount: z.number().int().nonnegative().optional(),
+  openSessionIds: z.array(sessionIdSchema).optional(),
+  pendingWorktreeSessionIds: z.array(sessionIdSchema).optional(),
 });
 export type DaemonErrorBody = z.output<typeof daemonErrorBodySchema>;
 
@@ -834,6 +839,19 @@ export type HubExportJsonlQuery = z.output<typeof hubExportJsonlQuerySchema>;
 export const hubExportRecordSchema = portableExportRecordSchema;
 export type HubExportRecord = PortableExportRecord;
 
+export const hubWorkSummarySchema = z.strictObject({
+  hubUrl: z.string().min(1),
+  pendingOutboxCount: z.number().int().nonnegative(),
+  openSessionIds: z.array(sessionIdSchema),
+  pendingWorktreeSessionIds: z.array(sessionIdSchema),
+});
+export type HubWorkSummary = z.output<typeof hubWorkSummarySchema>;
+
+export const hubWorkResponseSchema = z.strictObject({
+  hubs: z.array(hubWorkSummarySchema),
+});
+export type HubWorkResponse = z.output<typeof hubWorkResponseSchema>;
+
 export const configApplyRequestSchema = z.strictObject({
   clearEphemeralDefault: z.boolean().optional(),
 });
@@ -850,6 +868,10 @@ export const configApplyResponseSchema = z.strictObject({
   archiveHubUrl: z.string().min(1).optional(),
   effectiveSource: effectiveArchiveSourceSchema,
   paused: z.boolean(),
+  retainedHubUrl: z.string().min(1).optional(),
+  pendingOutboxCount: z.number().int().nonnegative().optional(),
+  activeArchivedSessionIds: z.array(sessionIdSchema).optional(),
+  retainedArchivedWorktreeSessionIds: z.array(sessionIdSchema).optional(),
 });
 export type ConfigApplyResponse = z.output<typeof configApplyResponseSchema>;
 
@@ -871,5 +893,9 @@ export const nodeSetupResultSchema = z.strictObject({
   archiveHubUrl: z.string().min(1).optional(),
   effectiveSource: effectiveArchiveSourceSchema,
   paused: z.boolean(),
+  retainedHubUrl: z.string().min(1).optional(),
+  pendingOutboxCount: z.number().int().nonnegative().optional(),
+  activeArchivedSessionIds: z.array(sessionIdSchema).optional(),
+  retainedArchivedWorktreeSessionIds: z.array(sessionIdSchema).optional(),
 });
 export type NodeSetupResult = z.output<typeof nodeSetupResultSchema>;

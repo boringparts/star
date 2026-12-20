@@ -16,6 +16,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { rm } from "node:fs/promises";
+import {
+  createServer as createHttpServer,
+  request as httpRequest,
+} from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -1066,57 +1070,28 @@ void describe("Node setup SDK and configuration lifecycle", () => {
         "Turn 1 mock execution start",
       );
 
-      // Take Hub A offline BEFORE switching default Hub A -> B while Session A is open and mid-turn!
+      // Take Hub A offline BEFORE attempting to switch Hub A -> B while Session A is open and mid-turn:
+      // switch MUST be rejected with HUB_SWITCH_BLOCKED, preserving Hub A config and running Turn 1.
       await hubA.stop();
 
-      const switchRes = await runSourceCliCommand({
+      const blockedSwitchRes = await runSourceCliCommand({
         args: ["setup", "--hub-url", hubB.baseUrl, "--token-stdin"],
         cwd: repo2,
         env: sb.env,
         stdin: `${tokB}\n`,
       });
-      assert.equal(switchRes.exitCode, 0, switchRes.stderr);
-      assert.equal(switchRes.stdout.includes(tokB), false);
-      assert.equal(switchRes.stdout.includes(tokA), false);
+      assert.equal(blockedSwitchRes.exitCode, 1);
+      assert.equal(blockedSwitchRes.stderr.includes(tokB), false);
+      assert.equal(blockedSwitchRes.stderr.includes(tokA), false);
+      const blockedEnv = parseSetupCliEnvelope(blockedSwitchRes.stderr);
+      assert.equal(blockedEnv.data.code, "HUB_SWITCH_BLOCKED");
+      assert.equal(blockedEnv.data.lockedHubUrl, hubA.baseUrl);
+      assert.equal(blockedEnv.data.requestedHubUrl, hubB.baseUrl);
+      assert.deepStrictEqual(blockedEnv.data.openSessionIds, [
+        s1Created.session.sessionId,
+      ]);
 
-      const switchEnv = parseSetupCliEnvelope(switchRes.stdout);
-      assert.equal(switchEnv.data.pid, originalPid);
-      assert.equal(switchEnv.data.daemonInstanceId, originalInstanceId);
-      assert.equal(switchEnv.data.archiveHubUrl, hubB.baseUrl);
-      assert.equal(switchEnv.data.paused, false);
-      assert.equal("configuredHubUrls" in switchEnv.data, false);
-
-      // Create Session B on repo2 -> archives to Hub B immediately while Turn 1 on Session A still runs.
-      const client2 = createStarClient({ cwd: repo2, env: sb.env });
-      const s2Invoke = await client2.invoke({
-        harness: "opencode",
-        model: "acme/shared-model",
-        effort: "high",
-        workspace: "inherit",
-        prompt: "session-for-hub-b",
-      });
-      await waitFor(
-        async () => {
-          const st = await client2.getTurnStatus({
-            turnId: s2Invoke.turn.turnId,
-          });
-          return st.turn.status === "completed" ? st : undefined;
-        },
-        10_000,
-        "Session B turn completion",
-      );
-      await client2.closeSession({ sessionId: s2Invoke.session.sessionId });
-
-      await waitFor(
-        async () => {
-          const ids = await listHubSessionIds(hubB.baseUrl, readB);
-          return ids.includes(s2Invoke.session.sessionId) ? ids : undefined;
-        },
-        10_000,
-        "Session B delivery to Hub B",
-      );
-
-      // Release Turn 1 -> completes cleanly without interruption; follow-up Turn 2 on Session A still targets Hub A!
+      // Release Turn 1, run follow-up Turn 2 (still queued for Hub A), and close Session A.
       writeFileSync(releaseGate, "go\n", "utf8");
       await waitFor(
         async () => {
@@ -1149,8 +1124,6 @@ void describe("Node setup SDK and configuration lifecycle", () => {
         port: hubA.port,
       });
 
-      // Under single-hub reporting, Hub A backlog (Turn 2 + close) stays queued while Hub B is active.
-      // Switching back to Hub A drains Session A to Hub A with strict cross-Hub isolation.
       const readHubASession = async (): Promise<
         | {
             readonly turnsCount: number;
@@ -1168,28 +1141,82 @@ void describe("Node setup SDK and configuration lifecycle", () => {
           readonly session: { readonly lifecycle: string };
         };
       };
-      const beforeRestore = await readHubASession();
-      assert.equal(beforeRestore?.turnsCount === 2, false);
-      assert.equal(beforeRestore?.session.lifecycle === "closed", false);
-      assert.deepStrictEqual(await listHubSessionIds(hubB.baseUrl, readB), [
-        s2Invoke.session.sessionId,
-      ]);
-
-      await client1.configureNode({
-        hubUrl: hubA.baseUrl,
-        ingestToken: tokA,
-      });
-
       await waitFor(
         async () => {
           const detail = await readHubASession();
+          const diagNow = await runSourceCliCommand({
+            args: ["doctor", "--no-refresh"],
+            cwd: repo1,
+            env: sb.env,
+          });
+          const pending =
+            diagNow.exitCode === 0
+              ? (
+                  JSON.parse(diagNow.stdout) as {
+                    readonly data?: {
+                      readonly diagnostics?: {
+                        readonly outbox?: { readonly pendingCount?: number };
+                      };
+                    };
+                  }
+                ).data?.diagnostics?.outbox?.pendingCount
+              : undefined;
           return detail?.turnsCount === 2 &&
-            detail.session.lifecycle === "closed"
+            detail.session.lifecycle === "closed" &&
+            pending === 0
             ? detail
             : undefined;
         },
         10_000,
-        "Session A backlog recovery (Turn 2 + close) after restoring Hub A",
+        "Session A backlog drain (Turn 2 + close) to Hub A",
+      );
+
+      // Once Session A is closed and Hub A outbox is drained, switching Hub A -> B succeeds!
+      const switchRes = await runSourceCliCommand({
+        args: ["setup", "--hub-url", hubB.baseUrl, "--token-stdin"],
+        cwd: repo2,
+        env: sb.env,
+        stdin: `${tokB}\n`,
+      });
+      assert.equal(switchRes.exitCode, 0, switchRes.stderr);
+      assert.equal(switchRes.stdout.includes(tokB), false);
+      assert.equal(switchRes.stdout.includes(tokA), false);
+
+      const switchEnv = parseSetupCliEnvelope(switchRes.stdout);
+      assert.equal(switchEnv.data.pid, originalPid);
+      assert.equal(switchEnv.data.daemonInstanceId, originalInstanceId);
+      assert.equal(switchEnv.data.archiveHubUrl, hubB.baseUrl);
+      assert.equal(switchEnv.data.paused, false);
+      assert.equal("configuredHubUrls" in switchEnv.data, false);
+
+      // Create Session B on repo2 -> archives to Hub B immediately.
+      const client2 = createStarClient({ cwd: repo2, env: sb.env });
+      const s2Invoke = await client2.invoke({
+        harness: "opencode",
+        model: "acme/shared-model",
+        effort: "high",
+        workspace: "inherit",
+        prompt: "session-for-hub-b",
+      });
+      await waitFor(
+        async () => {
+          const st = await client2.getTurnStatus({
+            turnId: s2Invoke.turn.turnId,
+          });
+          return st.turn.status === "completed" ? st : undefined;
+        },
+        10_000,
+        "Session B turn completion",
+      );
+      await client2.closeSession({ sessionId: s2Invoke.session.sessionId });
+
+      await waitFor(
+        async () => {
+          const ids = await listHubSessionIds(hubB.baseUrl, readB);
+          return ids.includes(s2Invoke.session.sessionId) ? ids : undefined;
+        },
+        10_000,
+        "Session B delivery to Hub B",
       );
 
       // Verify strict cross-Hub isolation.
@@ -1201,7 +1228,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
       const disk = readNodeConfig(realpathSync(sb.stateDir));
       assert.equal(disk.kind, "ok");
       if (disk.kind === "ok") {
-        assert.equal(disk.config.hub?.url, hubA.baseUrl);
+        assert.equal(disk.config.hub?.url, hubB.baseUrl);
         assert.equal(disk.config.paused, false);
       }
 
@@ -1571,35 +1598,53 @@ void describe("Node setup SDK and configuration lifecycle", () => {
     });
     assert.equal(readFileSync(configPath, "utf8"), "{ broken while running");
 
-    // 4a. Corrupt again and switch to Hub B via CLI -> repairs config cleanly.
+    // 4a. Corrupt again while openSes targets Hub A -> switching to Hub B is blocked without touching disk;
+    //     repairing back to Hub A succeeds cleanly.
     writeFileSync(configPath, "{ broken before switch", "utf8");
     const hubB = "http://127.0.0.1:4332";
     const tokB = "tok_recover_switch_b";
-    const switchRecover = await runSourceCliCommand({
+    const blockedSwitch = await runSourceCliCommand({
       args: ["setup", "--hub-url", hubB, "--token-stdin"],
+      cwd: repo,
+      env: sb.env,
+      stdin: `${tokB}\n`,
+    });
+    assert.equal(blockedSwitch.exitCode, 1);
+    assert.equal(
+      parseSetupCliEnvelope(blockedSwitch.stderr).data.code,
+      "HUB_SWITCH_BLOCKED",
+    );
+    assert.equal(readFileSync(configPath, "utf8"), "{ broken before switch");
+
+    const switchRecover = await runSourceCliCommand({
+      args: ["setup", "--hub-url", hubA, "--token-stdin"],
       cwd: repo,
       env: sb.env,
       stdin: `${tokB}\n`,
     });
     assert.equal(switchRecover.exitCode, 0, switchRecover.stderr);
     const switchPayload = parseSetupCliEnvelope(switchRecover.stdout);
-    assert.equal(switchPayload.data.archiveHubUrl, hubB);
+    assert.equal(switchPayload.data.archiveHubUrl, hubA);
     assert.equal(switchPayload.data.paused, false);
     const diskAfterSwitch = readNodeConfig(stateReal, {
       expectedNodeId: "recover-node-1",
     });
     assert.equal(diskAfterSwitch.kind, "ok");
     if (diskAfterSwitch.kind === "ok") {
-      assert.equal(diskAfterSwitch.config.hub?.url, hubB);
+      assert.equal(diskAfterSwitch.config.hub?.url, hubA);
       assert.equal(diskAfterSwitch.config.hub?.ingestToken, tokB);
       assert.equal(diskAfterSwitch.config.paused, false);
     }
 
-    // 4b. Corrupt again and run --no-hub -> repairs config and enters paused local_only mode.
+    // 4b. Corrupt again and run --no-hub -> repairs config into paused local_only mode while retaining Hub A lock in memory.
     writeFileSync(configPath, "{ broken before no-hub", "utf8");
     const noHubRecover = await client.configureNode({ noHub: true });
     assert.equal(noHubRecover.archiveMode, "local_only");
     assert.equal(noHubRecover.paused, true);
+    assert.equal(noHubRecover.retainedHubUrl, hubA);
+    assert.deepStrictEqual(noHubRecover.activeArchivedSessionIds, [
+      openSes.session.sessionId,
+    ]);
     const diskAfterNoHub = readNodeConfig(stateReal, {
       expectedNodeId: "recover-node-1",
     });
@@ -2166,4 +2211,664 @@ void describe("Node setup SDK and configuration lifecycle", () => {
     assert.equal(errEnv.data.code, "OPERATION_ABORTED");
     assert.equal(existsSync(sb.stateDir), false);
   });
+
+  void it(
+    "pauses outbound traffic immediately with summary, queues follow-ups on original archived sessions, keeps new sessions local_only, and drains only original sessions on resume",
+    { timeout: 60_000 },
+    async () => {
+      const sb = createSetupSandbox("t13-pause-resume");
+      const repo = initTempGitRepo(path.join(sb.rootDir, "repo"));
+      installMockOpencodeForSetupTests({
+        binDir: sb.binDir,
+        envDumpDir: path.join(sb.rootDir, "child-env"),
+      });
+
+      const tokA = "tok_t13_pause_a";
+      const readA = "read_t13_pause_a";
+      const hubA = await startBuiltHubServer({
+        dbPath: path.join(sb.rootDir, "hub-a.sqlite"),
+        ingestToken: tokA,
+        readToken: readA,
+      });
+      activeCleanups.push(() => hubA.stop());
+
+      let requestCount = 0;
+      const proxy = createHttpServer((req, res) => {
+        requestCount += 1;
+        const upstream = httpRequest(
+          {
+            hostname: "127.0.0.1",
+            port: hubA.port,
+            path: req.url,
+            method: req.method,
+            headers: req.headers,
+          },
+          (upRes) => {
+            res.writeHead(upRes.statusCode ?? 502, upRes.headers);
+            upRes.pipe(res);
+          },
+        );
+        upstream.on("error", () => {
+          if (!res.headersSent) {
+            res.writeHead(502);
+          }
+          res.end();
+        });
+        req.pipe(upstream);
+      });
+      await new Promise<void>((resolve) =>
+        proxy.listen(0, "127.0.0.1", resolve),
+      );
+      activeCleanups.push(
+        () =>
+          new Promise<void>((resolve) => {
+            proxy.close(() => resolve());
+          }),
+      );
+      const proxyAddr = proxy.address();
+      assert.ok(proxyAddr !== null && typeof proxyAddr !== "string");
+      const proxyUrl = `http://127.0.0.1:${String(proxyAddr.port)}`;
+
+      const client = createStarClient({ cwd: repo, env: sb.env });
+      await client.configureNode({
+        nodeName: "pause-resume-node",
+        hubUrl: proxyUrl,
+        ingestToken: tokA,
+      });
+
+      const sArchived = await client.invoke({
+        harness: "opencode",
+        model: "acme/shared-model",
+        workspace: "worktree",
+        prompt: "archived-before-pause",
+      });
+      await waitFor(
+        async () => {
+          const st = await client.getTurnStatus({
+            turnId: sArchived.turn.turnId,
+          });
+          return st.turn.status === "completed" ? st : undefined;
+        },
+        10_000,
+        "archived turn 1 completion",
+      );
+      await waitFor(
+        async () => {
+          const ids = await listHubSessionIds(hubA.baseUrl, readA);
+          return ids.includes(sArchived.session.sessionId) ? ids : undefined;
+        },
+        10_000,
+        "initial Hub A sync",
+      );
+
+      // Pause reporting via CLI `--no-hub` (structured & text parity).
+      const pauseCli = await runSourceCliCommand({
+        args: ["setup", "--no-hub"],
+        cwd: repo,
+        env: sb.env,
+      });
+      assert.equal(pauseCli.exitCode, 0, pauseCli.stderr);
+      const pauseEnv = parseSetupCliEnvelope(pauseCli.stdout);
+      assert.equal(pauseEnv.data.paused, true);
+      assert.equal(pauseEnv.data.archiveMode, "local_only");
+      assert.equal(pauseEnv.data.retainedHubUrl, proxyUrl);
+      assert.equal(typeof pauseEnv.data.pendingOutboxCount, "number");
+      assert.deepStrictEqual(pauseEnv.data.activeArchivedSessionIds, [
+        sArchived.session.sessionId,
+      ]);
+      assert.deepStrictEqual(pauseEnv.data.retainedArchivedWorktreeSessionIds, [
+        sArchived.session.sessionId,
+      ]);
+
+      // Verify --output text prints pause summary details cleanly.
+      const pauseTextCli = await runSourceCliCommand({
+        args: ["setup", "--no-hub", "--output", "text"],
+        cwd: repo,
+        env: sb.env,
+      });
+      assert.equal(pauseTextCli.exitCode, 0, pauseTextCli.stderr);
+      assert.match(pauseTextCli.stdout, /paused=true/u);
+      assert.ok(pauseTextCli.stdout.includes(`RetainedHub: ${proxyUrl}`));
+      assert.ok(pauseTextCli.stdout.includes("PendingOutbox:"));
+      assert.ok(
+        pauseTextCli.stdout.includes(
+          `ActiveArchivedSessions: ${sArchived.session.sessionId}`,
+        ),
+      );
+      assert.ok(
+        pauseTextCli.stdout.includes(
+          `RetainedArchivedWorktreeSessions: ${sArchived.session.sessionId}`,
+        ),
+      );
+
+      const stateReal = realpathSync(sb.stateDir);
+      const diskPaused = readNodeConfig(stateReal, {
+        expectedNodeId: "pause-resume-node",
+      });
+      assert.equal(diskPaused.kind, "ok");
+      if (diskPaused.kind === "ok") {
+        assert.equal(diskPaused.config.paused, true);
+        assert.equal(diskPaused.config.hub?.url, proxyUrl);
+      }
+
+      // Let any pre-pause in-flight HTTP request settle, then assert ZERO outbound requests (batches or heartbeats).
+      await new Promise((r) => setTimeout(r, 150));
+      const countAfterPause = requestCount;
+
+      // New session created while paused must stay local_only.
+      const sLocal = await client.invoke({
+        harness: "opencode",
+        model: "acme/shared-model",
+        workspace: "inherit",
+        prompt: "local-while-paused",
+      });
+      assert.equal(sLocal.session.archiveMode, "local_only");
+      await waitFor(
+        async () => {
+          const st = await client.getTurnStatus({ turnId: sLocal.turn.turnId });
+          return st.turn.status === "completed" ? st : undefined;
+        },
+        10_000,
+        "local session completion while paused",
+      );
+
+      // Follow-up turn and close on original archived session keep queuing for Hub A without sending while paused.
+      const turn2 = await client.sendTurn({
+        sessionId: sArchived.session.sessionId,
+        prompt: "followup-while-paused",
+      });
+      await waitFor(
+        async () => {
+          const st = await client.getTurnStatus({ turnId: turn2.turn.turnId });
+          return st.turn.status === "completed" ? st : undefined;
+        },
+        10_000,
+        "archived turn 2 completion while paused",
+      );
+      await client.closeSession({ sessionId: sArchived.session.sessionId });
+      await client.closeSession({ sessionId: sLocal.session.sessionId });
+
+      // Wait longer than multiple sync/heartbeat intervals (50ms in sandbox).
+      await new Promise((r) => setTimeout(r, 350));
+      assert.equal(
+        requestCount,
+        countAfterPause,
+        "Expected zero outbound Hub requests (batches or heartbeats) while paused",
+      );
+
+      // Resume reporting to original Hub A -> queued turn 2 + close drain; local session never arrives.
+      const resumeRes = await runSourceCliCommand({
+        args: ["setup", "--hub-url", proxyUrl, "--token-stdin"],
+        cwd: repo,
+        env: sb.env,
+        stdin: `${tokA}\n`,
+      });
+      assert.equal(resumeRes.exitCode, 0, resumeRes.stderr);
+      const resumeEnv = parseSetupCliEnvelope(resumeRes.stdout);
+      assert.equal(resumeEnv.data.paused, false);
+      assert.equal(resumeEnv.data.archiveMode, "hub");
+      assert.equal(resumeEnv.data.archiveHubUrl, proxyUrl);
+
+      await waitFor(
+        async () => {
+          const res = await fetch(
+            `${hubA.baseUrl}/api/v2/sessions/${sArchived.session.sessionId}`,
+            { headers: { authorization: `Bearer ${readA}` } },
+          );
+          if (res.status !== 200) return undefined;
+          const detail = (await res.json()) as {
+            readonly turnsCount: number;
+            readonly session: { readonly lifecycle: string };
+          };
+          return detail.turnsCount === 2 &&
+            detail.session.lifecycle === "closed"
+            ? detail
+            : undefined;
+        },
+        10_000,
+        "paused follow-up turn 2 and close draining to Hub A after resume",
+      );
+
+      assert.deepStrictEqual(await listHubSessionIds(hubA.baseUrl, readA), [
+        sArchived.session.sessionId,
+      ]);
+
+      // Once fully closed, reclaimed, and drained, --no-hub clears retainedHubUrl and config.hub.
+      const cleanPause = await client.configureNode({ noHub: true });
+      assert.equal(cleanPause.paused, true);
+      assert.equal(cleanPause.retainedHubUrl, undefined);
+      assert.equal(cleanPause.pendingOutboxCount, 0);
+      assert.deepStrictEqual(cleanPause.activeArchivedSessionIds, []);
+      assert.deepStrictEqual(cleanPause.retainedArchivedWorktreeSessionIds, []);
+      const diskAfterCleanPause = readNodeConfig(stateReal, {
+        expectedNodeId: "pause-resume-node",
+      });
+      assert.equal(diskAfterCleanPause.kind, "ok");
+      if (diskAfterCleanPause.kind === "ok") {
+        assert.equal(diskAfterCleanPause.config.hub, null);
+        assert.equal(diskAfterCleanPause.config.paused, true);
+      }
+    },
+  );
+
+  void it(
+    "blocks Hub switching for all three independent conditions in hot, paused, cold, and wiped-config states; allows local_only work, same-hub 401 token recovery, and post-drain switch to Hub B",
+    { timeout: 60_000 },
+    async () => {
+      const sb = createSetupSandbox("t13-switch-guards");
+      const repo = initTempGitRepo(path.join(sb.rootDir, "repo"));
+      installMockOpencodeForSetupTests({
+        binDir: sb.binDir,
+        envDumpDir: path.join(sb.rootDir, "child-env"),
+      });
+
+      const tokA = "tok_t13_hub_a";
+      const readA = "read_t13_hub_a";
+      const tokB = "tok_t13_hub_b";
+      const readB = "read_t13_hub_b";
+      const hubADb = path.join(sb.rootDir, "hub-a.sqlite");
+      let hubA = await startBuiltHubServer({
+        dbPath: hubADb,
+        ingestToken: tokA,
+        readToken: readA,
+      });
+      activeCleanups.push(() => hubA.stop());
+      const hubB = await startBuiltHubServer({
+        dbPath: path.join(sb.rootDir, "hub-b.sqlite"),
+        ingestToken: tokB,
+        readToken: readB,
+      });
+      activeCleanups.push(() => hubB.stop());
+
+      const client = createStarClient({ cwd: repo, env: sb.env });
+      const stateReal = realpathSync(
+        (() => {
+          mkdirSync(sb.stateDir, { recursive: true, mode: 0o700 });
+          return sb.stateDir;
+        })(),
+      );
+      const configPath = path.join(stateReal, "config.json");
+
+      const waitForDrain = async (label: string) => {
+        await waitFor(
+          async () => {
+            const doc = await client.doctor({ refresh: false });
+            return doc.diagnostics?.outbox.pendingCount === 0
+              ? true
+              : undefined;
+          },
+          10_000,
+          label,
+        );
+      };
+
+      const assertSwitchBlockedHotAndColdAndPaused = async (
+        label: string,
+        checkDetails: (details: {
+          readonly lockedHubUrl: string;
+          readonly pendingOutboxCount: number;
+          readonly openSessionIds: readonly string[];
+          readonly pendingWorktreeSessionIds: readonly string[];
+        }) => void,
+      ) => {
+        const beforeRaw = readFileSync(configPath, "utf8");
+
+        // Hot SDK switch blocked.
+        let sdkErr: unknown;
+        try {
+          await client.configureNode({
+            hubUrl: hubB.baseUrl,
+            ingestToken: tokB,
+          });
+        } catch (err) {
+          sdkErr = err;
+        }
+        assert.ok(isStarClientError(sdkErr), `${label}: expected error`);
+        assert.equal(sdkErr.category, "config_conflict", label);
+        assert.equal(sdkErr.code, "HUB_SWITCH_BLOCKED", label);
+        checkDetails({
+          lockedHubUrl:
+            typeof sdkErr.details?.lockedHubUrl === "string"
+              ? sdkErr.details.lockedHubUrl
+              : "",
+          pendingOutboxCount: Number(sdkErr.details?.pendingOutboxCount ?? -1),
+          openSessionIds: (sdkErr.details?.openSessionIds ?? []) as string[],
+          pendingWorktreeSessionIds: (sdkErr.details
+            ?.pendingWorktreeSessionIds ?? []) as string[],
+        });
+        assert.equal(readFileSync(configPath, "utf8"), beforeRaw, label);
+
+        // Hot CLI --output text reports HUB_SWITCH_BLOCKED and Hub URL clearly.
+        const cliText = await runSourceCliCommand({
+          args: [
+            "setup",
+            "--hub-url",
+            hubB.baseUrl,
+            "--token-stdin",
+            "--output",
+            "text",
+          ],
+          cwd: repo,
+          env: sb.env,
+          stdin: `${tokB}\n`,
+        });
+        assert.equal(cliText.exitCode, 1, label);
+        assert.ok(
+          cliText.stderr.includes("HUB_SWITCH_BLOCKED") &&
+            cliText.stderr.includes(hubA.baseUrl),
+          `${label}: unexpected text stderr: ${cliText.stderr}`,
+        );
+        assert.equal(readFileSync(configPath, "utf8"), beforeRaw, label);
+
+        // Pausing with --no-hub MUST NOT bypass switch check.
+        const pauseRes = await client.configureNode({ noHub: true });
+        assert.equal(pauseRes.paused, true, label);
+        assert.equal(pauseRes.retainedHubUrl, hubA.baseUrl, label);
+        const pausedRaw = readFileSync(configPath, "utf8");
+
+        const pausedCli = await runSourceCliCommand({
+          args: ["setup", "--hub-url", hubB.baseUrl, "--token-stdin"],
+          cwd: repo,
+          env: sb.env,
+          stdin: `${tokB}\n`,
+        });
+        assert.equal(pausedCli.exitCode, 1, label);
+        const pausedErr = parseSetupCliEnvelope(pausedCli.stderr);
+        assert.equal(pausedErr.data.code, "HUB_SWITCH_BLOCKED", label);
+        checkDetails({
+          lockedHubUrl:
+            typeof pausedErr.data.lockedHubUrl === "string"
+              ? pausedErr.data.lockedHubUrl
+              : "",
+          pendingOutboxCount: Number(pausedErr.data.pendingOutboxCount ?? -1),
+          openSessionIds: (pausedErr.data.openSessionIds ?? []) as string[],
+          pendingWorktreeSessionIds: (pausedErr.data
+            .pendingWorktreeSessionIds ?? []) as string[],
+        });
+        assert.equal(readFileSync(configPath, "utf8"), pausedRaw, label);
+
+        // Stop daemon (cold state) -> still blocked and config preserved.
+        await client.stopDaemon();
+        const coldCli = await runSourceCliCommand({
+          args: ["setup", "--hub-url", hubB.baseUrl, "--token-stdin"],
+          cwd: repo,
+          env: sb.env,
+          stdin: `${tokB}\n`,
+        });
+        assert.equal(coldCli.exitCode, 1, label);
+        const coldErr = parseSetupCliEnvelope(coldCli.stderr);
+        assert.equal(coldErr.data.code, "HUB_SWITCH_BLOCKED", label);
+        checkDetails({
+          lockedHubUrl:
+            typeof coldErr.data.lockedHubUrl === "string"
+              ? coldErr.data.lockedHubUrl
+              : "",
+          pendingOutboxCount: Number(coldErr.data.pendingOutboxCount ?? -1),
+          openSessionIds: (coldErr.data.openSessionIds ?? []) as string[],
+          pendingWorktreeSessionIds: (coldErr.data.pendingWorktreeSessionIds ??
+            []) as string[],
+        });
+        assert.equal(readFileSync(configPath, "utf8"), pausedRaw, label);
+
+        // Wiped config.json (hub: null, paused: true) STILL blocked from star.sqlite alone!
+        writeNodeConfigAtomic(stateReal, {
+          schemaVersion: 2,
+          nodeId: "guard-node",
+          hub: null,
+          paused: true,
+          updatedAt: new Date().toISOString(),
+        });
+        const wipedRaw = readFileSync(configPath, "utf8");
+        const wipedCli = await runSourceCliCommand({
+          args: ["setup", "--hub-url", hubB.baseUrl, "--token-stdin"],
+          cwd: repo,
+          env: sb.env,
+          stdin: `${tokB}\n`,
+        });
+        assert.equal(wipedCli.exitCode, 1, label);
+        const wipedErr = parseSetupCliEnvelope(wipedCli.stderr);
+        assert.equal(wipedErr.data.code, "HUB_SWITCH_BLOCKED", label);
+        assert.equal(wipedErr.data.lockedHubUrl, hubA.baseUrl, label);
+        assert.equal(readFileSync(configPath, "utf8"), wipedRaw, label);
+
+        // Restart daemon and restore Hub A config to continue next condition.
+        await client.configureNode({ hubUrl: hubA.baseUrl, ingestToken: tokA });
+        await client.startDaemon();
+      };
+
+      // Configure Hub A with wrong token first to verify same-hub token update recovers from 401 without closing sessions.
+      await client.configureNode({
+        nodeName: "guard-node",
+        hubUrl: hubA.baseUrl,
+        ingestToken: "tok_wrong_401",
+      });
+      await client.startDaemon();
+      const sAuthRecover = await client.invoke({
+        harness: "opencode",
+        model: "acme/shared-model",
+        workspace: "inherit",
+        prompt: "auth-401-recovery",
+      });
+      await waitFor(
+        async () => {
+          const st = await client.getTurnStatus({
+            turnId: sAuthRecover.turn.turnId,
+          });
+          return st.turn.status === "completed" ? st : undefined;
+        },
+        10_000,
+        "auth recovery turn completion",
+      );
+      await waitFor(
+        async () => {
+          const doc = await client.doctor({ refresh: false });
+          return doc.diagnostics?.outbox.sync?.authState === "rejected"
+            ? true
+            : undefined;
+        },
+        10_000,
+        "Hub A 401 rejected state",
+      );
+      // Same-hub token update succeeds immediately without closing sAuthRecover or draining first.
+      const rotated = await client.configureNode({
+        hubUrl: hubA.baseUrl,
+        ingestToken: tokA,
+      });
+      assert.equal(rotated.archiveHubUrl, hubA.baseUrl);
+      assert.equal(rotated.paused, false);
+      await waitForDrain("outbox drain after 401 token update");
+      await waitFor(
+        async () => {
+          const ids = await listHubSessionIds(hubA.baseUrl, readA);
+          return ids.includes(sAuthRecover.session.sessionId) ? ids : undefined;
+        },
+        10_000,
+        "sAuthRecover delivered after same-hub token update",
+      );
+      await client.closeSession({ sessionId: sAuthRecover.session.sessionId });
+      await waitForDrain("drain after closing sAuthRecover");
+
+      // Condition 1: Pending outbox only (session closed, no worktree, Hub A offline).
+      await hubA.stop();
+      const sOutboxOnly = await client.invoke({
+        harness: "opencode",
+        model: "acme/shared-model",
+        workspace: "inherit",
+        prompt: "outbox-only-blocker",
+      });
+      await waitFor(
+        async () => {
+          const st = await client.getTurnStatus({
+            turnId: sOutboxOnly.turn.turnId,
+          });
+          return st.turn.status === "completed" ? st : undefined;
+        },
+        10_000,
+        "outbox-only blocker turn completion",
+      );
+      await client.closeSession({ sessionId: sOutboxOnly.session.sessionId });
+
+      await assertSwitchBlockedHotAndColdAndPaused(
+        "blocker-1-pending-outbox-only",
+        (d) => {
+          assert.equal(d.lockedHubUrl, hubA.baseUrl);
+          assert.ok(d.pendingOutboxCount > 0);
+          assert.deepStrictEqual(d.openSessionIds, []);
+          assert.deepStrictEqual(d.pendingWorktreeSessionIds, []);
+        },
+      );
+
+      hubA = await startBuiltHubServer({
+        dbPath: hubADb,
+        ingestToken: tokA,
+        readToken: readA,
+        port: hubA.port,
+      });
+      await waitForDrain("drain after restarting Hub A");
+
+      // Condition 2: Pending outbox is 0, open archived session only (no worktree).
+      const sOpenOnly = await client.createSession({
+        harness: "opencode",
+        model: "acme/shared-model",
+        workspace: "inherit",
+      });
+      await waitForDrain("drain open session creation");
+
+      await assertSwitchBlockedHotAndColdAndPaused(
+        "blocker-2-open-session-only",
+        (d) => {
+          assert.equal(d.lockedHubUrl, hubA.baseUrl);
+          assert.equal(d.pendingOutboxCount, 0);
+          assert.deepStrictEqual(d.openSessionIds, [
+            sOpenOnly.session.sessionId,
+          ]);
+          assert.deepStrictEqual(d.pendingWorktreeSessionIds, []);
+        },
+      );
+
+      await client.closeSession({ sessionId: sOpenOnly.session.sessionId });
+      await waitForDrain("drain after closing sOpenOnly");
+
+      // Condition 3: Pending outbox is 0, ALL archived sessions closed, shared worktree still unreclaimed!
+      const sCreator = await client.invoke({
+        harness: "opencode",
+        model: "acme/shared-model",
+        workspace: "worktree",
+        prompt: "shared-worktree-creator",
+      });
+      const sharedWorktreePath = sCreator.session.workspace.worktreePath!;
+      assert.ok(sharedWorktreePath);
+      await waitFor(
+        async () => {
+          const st = await client.getTurnStatus({
+            turnId: sCreator.turn.turnId,
+          });
+          return st.turn.status === "completed" ? st : undefined;
+        },
+        10_000,
+        "shared worktree creator turn completion",
+      );
+
+      // Pause so the shared user session is strictly local_only while inheriting Hub A's managed worktree.
+      await client.configureNode({ noHub: true });
+      const sSharedLocalUser = await client.createSession({
+        harness: "opencode",
+        model: "acme/shared-model",
+        workspace: "inherit",
+        cwd: sharedWorktreePath,
+      });
+      assert.equal(sSharedLocalUser.session.archiveMode, "local_only");
+      await client.configureNode({ hubUrl: hubA.baseUrl, ingestToken: tokA });
+
+      const creatorClose = await client.closeSession({
+        sessionId: sCreator.session.sessionId,
+      });
+      assert.equal(creatorClose.worktreeRetained, true);
+      assert.equal(creatorClose.worktreeRetainedReason, "shared_in_use");
+      await waitForDrain("drain after closing creator with retained worktree");
+
+      await assertSwitchBlockedHotAndColdAndPaused(
+        "blocker-3-unreclaimed-shared-worktree",
+        (d) => {
+          assert.equal(d.lockedHubUrl, hubA.baseUrl);
+          assert.equal(d.pendingOutboxCount, 0);
+          assert.deepStrictEqual(d.openSessionIds, []);
+          assert.deepStrictEqual(d.pendingWorktreeSessionIds, [
+            sCreator.session.sessionId,
+          ]);
+        },
+      );
+
+      // Release shared user -> creator's worktree is reclaimed and reclamation fact drains to Hub A.
+      const sharedClose = await client.closeSession({
+        sessionId: sSharedLocalUser.session.sessionId,
+      });
+      assert.equal(sharedClose.worktreeRetained, false);
+      await waitForDrain("drain after shared worktree reclamation");
+
+      // Local-only open session & unreclaimed worktree MUST NOT block switching to Hub B.
+      await client.configureNode({ noHub: true });
+      const sLocalBlockerCheck = await client.createSession({
+        harness: "opencode",
+        model: "acme/shared-model",
+        workspace: "worktree",
+      });
+      assert.equal(sLocalBlockerCheck.session.archiveMode, "local_only");
+
+      const switchedToB = await client.configureNode({
+        hubUrl: hubB.baseUrl,
+        ingestToken: tokB,
+      });
+      assert.equal(switchedToB.archiveMode, "hub");
+      assert.equal(switchedToB.archiveHubUrl, hubB.baseUrl);
+      assert.equal(switchedToB.paused, false);
+
+      // Run a new archived session targeting Hub B -> verify strict isolation between Hub A and Hub B.
+      const sHubB = await client.invoke({
+        harness: "opencode",
+        model: "acme/shared-model",
+        workspace: "inherit",
+        prompt: "after-switch-to-hub-b",
+      });
+      await waitFor(
+        async () => {
+          const st = await client.getTurnStatus({ turnId: sHubB.turn.turnId });
+          return st.turn.status === "completed" ? st : undefined;
+        },
+        10_000,
+        "Hub B turn completion",
+      );
+      await client.closeSession({ sessionId: sHubB.session.sessionId });
+
+      await waitFor(
+        async () => {
+          const ids = await listHubSessionIds(hubB.baseUrl, readB);
+          return ids.includes(sHubB.session.sessionId) ? ids : undefined;
+        },
+        10_000,
+        "Hub B receives only post-switch session",
+      );
+
+      const finalHubAIds = (await listHubSessionIds(hubA.baseUrl, readA))
+        .slice()
+        .toSorted();
+      const expectedHubAIds = [
+        sAuthRecover.session.sessionId,
+        sOutboxOnly.session.sessionId,
+        sOpenOnly.session.sessionId,
+        sCreator.session.sessionId,
+      ].toSorted();
+      assert.deepStrictEqual(finalHubAIds, expectedHubAIds);
+      assert.deepStrictEqual(await listHubSessionIds(hubB.baseUrl, readB), [
+        sHubB.session.sessionId,
+      ]);
+      assert.equal(
+        finalHubAIds.includes(sLocalBlockerCheck.session.sessionId),
+        false,
+      );
+      await client.closeSession({
+        sessionId: sLocalBlockerCheck.session.sessionId,
+      });
+    },
+  );
 });

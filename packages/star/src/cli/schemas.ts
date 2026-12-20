@@ -400,6 +400,11 @@ export const setupFailurePayloadSchema = daemonFailurePayloadSchema.extend({
   configDigest: z.string().min(1).optional(),
   currentNodeId: nodeIdSchema.optional(),
   requestedNodeId: nodeIdSchema.optional(),
+  lockedHubUrl: z.string().min(1).optional(),
+  requestedHubUrl: z.string().min(1).optional(),
+  pendingOutboxCount: z.number().int().nonnegative().optional(),
+  openSessionIds: z.array(sessionIdSchema).optional(),
+  pendingWorktreeSessionIds: z.array(sessionIdSchema).optional(),
 });
 
 export const toolsInputSchema = z.object({
