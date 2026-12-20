@@ -2,9 +2,11 @@ import {
   agentSessionSummaryStatusSchema,
   archiveExportOutputSchema,
   entryIdSchema,
+  factIdSchema,
   harnessSchema,
   hubDiagnosticsSchema,
   hubExecutionEventsPageResponseSchema,
+  hubGraphTicketsPageResponseSchema,
   hubModelsResponseSchema,
   hubNodeDetailResponseSchema,
   hubNodesResponseSchema,
@@ -12,6 +14,10 @@ import {
   hubSessionDetailResponseSchema,
   hubSessionHistoryPageResponseSchema,
   hubSessionsResponseSchema,
+  hubTicketGraphsPageResponseSchema,
+  hubTicketHistoryPageResponseSchema,
+  hubTicketObservationDetailResponseSchema,
+  hubTicketObservationsPageResponseSchema,
   hubToolCallHistoryPageResponseSchema,
   hubTurnDetailResponseSchema,
   hubTurnHistoryPageResponseSchema,
@@ -24,6 +30,9 @@ import {
   nodeIdSchema,
   providerSchema,
   sessionIdSchema,
+  ticketGraphIdSchema,
+  ticketIdSchema,
+  ticketObservationOperationSchema,
   toolCallDetailResponseSchema,
   toolCallIdSchema,
   toolsPageResponseSchema,
@@ -263,3 +272,58 @@ export const notFoundFailurePayloadSchema = z.object({
   code: z.string().min(1),
   message: z.string().min(1),
 });
+
+export const ticketsGraphsInputSchema = z.object({
+  node: nodeIdSchema.optional(),
+  graph: ticketGraphIdSchema.optional(),
+  cursor: z.string().min(1).optional(),
+  limit: positiveIntStringSchema.optional(),
+  ...connectionInputShape,
+});
+
+export const ticketsListInputSchema = z.object({
+  ticketGraphId: ticketGraphIdSchema,
+  node: nodeIdSchema.optional(),
+  replica: z.string().min(1).optional(),
+  cursor: z.string().min(1).optional(),
+  limit: positiveIntStringSchema.optional(),
+  ...connectionInputShape,
+});
+
+export const ticketsHistoryInputSchema = z.object({
+  ticketGraphId: ticketGraphIdSchema,
+  ticketId: ticketIdSchema,
+  node: nodeIdSchema.optional(),
+  replica: z.string().min(1).optional(),
+  includeContent: z.boolean().default(false),
+  cursor: z.string().min(1).optional(),
+  limit: positiveIntStringSchema.optional(),
+  ...connectionInputShape,
+});
+
+export const ticketsObservationsInputSchema = z.object({
+  graph: ticketGraphIdSchema.optional(),
+  ticket: ticketIdSchema.optional(),
+  node: nodeIdSchema.optional(),
+  replica: z.string().min(1).optional(),
+  operation: ticketObservationOperationSchema.optional(),
+  from: isoTimestampSchema.optional(),
+  to: isoTimestampSchema.optional(),
+  cursor: z.string().min(1).optional(),
+  limit: positiveIntStringSchema.optional(),
+  ...connectionInputShape,
+});
+
+export const ticketsObservationDetailInputSchema = z.object({
+  factId: factIdSchema,
+  includeContent: z.boolean().default(false),
+  ...connectionInputShape,
+});
+
+export const ticketsGraphsOutputSchema = hubTicketGraphsPageResponseSchema;
+export const ticketsListOutputSchema = hubGraphTicketsPageResponseSchema;
+export const ticketsHistoryOutputSchema = hubTicketHistoryPageResponseSchema;
+export const ticketsObservationsOutputSchema =
+  hubTicketObservationsPageResponseSchema;
+export const ticketsObservationDetailOutputSchema =
+  hubTicketObservationDetailResponseSchema;

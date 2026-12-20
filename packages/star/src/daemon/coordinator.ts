@@ -2058,6 +2058,24 @@ export class DaemonCoordinator {
   }
 
   /**
+   * Requests an asynchronous outbox flush without exposing or modifying any
+   * session or Hub configuration state.
+   */
+  wakeOutboxSyncer(): void {
+    if (
+      this.#shuttingDown ||
+      this.#configState !== "ok" ||
+      this.#persistedPaused
+    ) {
+      return;
+    }
+    const archive = this.getArchiveConfig();
+    if (archive.ok && archive.archiveMode === "hub") {
+      this.#syncer.kick({ telemetryDirty: true });
+    }
+  }
+
+  /**
    * Passively returns daemon identity, effective configuration summary, and
    * active/unknown runtime counts without probing harnesses or mutating state.
    */
