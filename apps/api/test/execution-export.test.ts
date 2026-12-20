@@ -12,13 +12,16 @@ import {
   archiveExportRecordSchema,
   buildSafeAttachmentExportPath,
   hubExecutionEventsPageResponseSchema,
-  hubTurnHistoryPageResponseSchema,
+  hubIngestBatchAckSchema,
+  hubSessionDetailResponseSchema,
+  hubTurnDetailResponseSchema,
   type AgentSession,
   type ArchiveExportRecord,
   type ArchiveFact,
   type HubExecutionEventItem,
   type QuotaSnapshot,
   type ToolCall,
+  type Turn,
   type UsageLedgerEntry,
 } from "@star/protocol";
 
@@ -752,11 +755,11 @@ void describe("Hub v2 execution-events and export/execution", () => {
 
     // Partial turn in window can still be queried in full by original turnId.
     const fullTurnHistoryRes = await app.request(
-      "/api/v2/turns/trn_a_span/history",
+      "/api/v2/execution-events?recordKind=turn_observation&turnId=trn_a_span",
       { headers: readHeaders() },
     );
     assert.equal(fullTurnHistoryRes.status, 200);
-    const fullTurnHistory = hubTurnHistoryPageResponseSchema.parse(
+    const fullTurnHistory = hubExecutionEventsPageResponseSchema.parse(
       await fullTurnHistoryRes.json(),
     );
     assert.deepStrictEqual(
@@ -896,5 +899,519 @@ void describe("Hub v2 execution-events and export/execution", () => {
       oldRoute.headers.get(HUB_ARCHIVE_PROTOCOL_HEADER),
       HUB_ARCHIVE_PROTOCOL_VERSION,
     );
+  });
+
+  void it("filters execution-events by recordKind and session-scoped toolCallId, binds cursors to all filters, preserves out-of-order/dedup/restart history without regression, and removes duplicate history routes", async (t) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "hub-exec-unified-"));
+    const dbPath = path.join(dir, "hub.sqlite");
+    let storage = new HubStorage({ dbPath });
+    t.after(() => {
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    let app = createHubApp({
+      storage,
+      ingestToken: INGEST_TOKEN,
+      readToken: READ_TOKEN,
+    });
+
+    const t0 = "2026-12-11T10:00:00.000Z";
+    const t1 = "2026-12-11T10:00:05.000Z";
+    const t2 = "2026-12-11T10:00:10.000Z";
+    const target = { harness: "codex", model: "gpt-5", effort: "medium" };
+
+    const sesAOpen = makeSession({
+      sessionId: "ses_u_a",
+      nodeId: "node-a",
+      lifecycle: "open",
+      updatedAt: t0,
+      createdAt: t0,
+      turnCount: 1,
+      latestTurnId: "trn_u_a",
+      latestTurnStatus: "running",
+    });
+    const sesAClose = makeSession({
+      sessionId: "ses_u_a",
+      nodeId: "node-a",
+      lifecycle: "closed",
+      updatedAt: t1,
+      createdAt: t0,
+      closedAt: t1,
+      turnCount: 1,
+      latestTurnId: "trn_u_a",
+      latestTurnStatus: "completed",
+      workspace: {
+        mode: "worktree",
+        requestedCwd: "/repo",
+        effectiveCwd: "/wt/ses_u_a",
+        repoRoot: "/repo",
+        worktreePath: "/wt/ses_u_a",
+        baseCommit: "1111111111111111111111111111111111111111",
+        keepWorktree: false,
+        worktreeRetained: true,
+        worktreeRetainedReason: "shared_in_use",
+        worktreeRetainedDetail: "Shared reviewer active.",
+      },
+    });
+    const sesBOpen = makeSession({
+      sessionId: "ses_u_b",
+      nodeId: "node-b",
+      lifecycle: "open",
+      updatedAt: t0,
+      createdAt: t0,
+      turnCount: 1,
+      latestTurnId: "trn_u_b",
+      latestTurnStatus: "running",
+    });
+
+    const turnCompleted: Turn = {
+      turnId: "trn_u_a",
+      sessionId: "ses_u_a",
+      turnSeq: 1,
+      status: "completed",
+      replyDeliveryStatus: "delivered",
+      requestedTarget: target,
+      effortSelection: "explicit",
+      resultText: "done",
+      hasTranscriptGap: false,
+      startedAt: t0,
+      endedAt: t1,
+    };
+    const turnLateRunningA: Turn = {
+      turnId: "trn_u_a",
+      sessionId: "ses_u_a",
+      turnSeq: 1,
+      status: "running",
+      replyDeliveryStatus: "pending",
+      requestedTarget: target,
+      effortSelection: "explicit",
+      promptText: "run check",
+      hasTranscriptGap: false,
+      startedAt: t0,
+    };
+    const turnLateStoppingB: Turn = {
+      turnId: "trn_u_a",
+      sessionId: "ses_u_a",
+      turnSeq: 1,
+      status: "stopping",
+      replyDeliveryStatus: "pending",
+      requestedTarget: target,
+      effortSelection: "explicit",
+      promptText: "run check",
+      hasTranscriptGap: false,
+      startedAt: t0,
+    };
+
+    const makeTool = (
+      sessionId: string,
+      turnId: string,
+      status: ToolCall["status"],
+      endedAt?: string,
+    ): ToolCall => ({
+      toolCallId: "call_shared",
+      sessionId,
+      turnId,
+      toolName: "shell",
+      status,
+      completeness: status === "started" ? "unknown" : "complete",
+      startedAt: t0,
+      ...(endedAt !== undefined ? { endedAt } : {}),
+    });
+
+    // Terminal observations arrive FIRST for both turn and tool call.
+    const batch1Facts: ArchiveFact[] = [
+      makeArchiveFact({
+        factId: "fct_u_ses_a_close",
+        factType: "session_state",
+        nodeId: "node-a",
+        observedAt: t1,
+        subject: { sessionId: "ses_u_a" },
+        payload: sesAClose,
+      }),
+      makeArchiveFact({
+        factId: "fct_u_reclaim_a",
+        factType: "worktree_reclamation",
+        nodeId: "node-a",
+        observedAt: t2,
+        subject: { sessionId: "ses_u_a" },
+        payload: {
+          worktreePath: "/wt/ses_u_a",
+          repoRoot: "/repo",
+          baseCommit: "1111111111111111111111111111111111111111",
+          outcome: "reclaimed",
+          reclamation: {
+            reclaimedAt: t2,
+            commitHash: "2222222222222222222222222222222222222222",
+            preservedGitRef: "refs/star/sessions/ses_u_a",
+          },
+        },
+      }),
+      makeArchiveFact({
+        factId: "fct_u_trn_a_done",
+        factType: "turn_observation",
+        nodeId: "node-a",
+        observedAt: t1,
+        subject: { sessionId: "ses_u_a", turnId: "trn_u_a" },
+        payload: turnCompleted,
+      }),
+      makeArchiveFact({
+        factId: "fct_u_tool_a_done",
+        factType: "tool_call_observation",
+        nodeId: "node-a",
+        observedAt: t1,
+        subject: {
+          sessionId: "ses_u_a",
+          turnId: "trn_u_a",
+          toolCallId: "call_shared",
+        },
+        payload: makeTool("ses_u_a", "trn_u_a", "completed", t1),
+      }),
+      makeArchiveFact({
+        factId: "fct_u_tx_a_tool",
+        factType: "transcript_entry",
+        nodeId: "node-a",
+        observedAt: t1,
+        subject: {
+          sessionId: "ses_u_a",
+          turnId: "trn_u_a",
+          entryId: "ent_u_a_tool",
+        },
+        payload: {
+          entryId: "ent_u_a_tool",
+          sessionId: "ses_u_a",
+          turnId: "trn_u_a",
+          sequence: 1,
+          observedAt: t1,
+          source: "harness",
+          kind: "tool_call",
+          role: "standalone",
+          toolCallId: "call_shared",
+          completeness: "complete",
+          contentText: "ok from session a",
+          byteLength: Buffer.byteLength("ok from session a", "utf8"),
+        },
+      }),
+    ];
+    const ingest1 = await app.request("/api/v2/ingest/batch", {
+      method: "POST",
+      headers: ingestHeaders(),
+      body: JSON.stringify({
+        nodeId: "node-a",
+        sentAt: t2,
+        blobs: [],
+        facts: batch1Facts,
+      }),
+    });
+    assert.equal(ingest1.status, 200);
+
+    // Late intermediate observations (including two turn facts at exact same t0) arrive afterwards.
+    const lateFactsA: ArchiveFact[] = [
+      makeArchiveFact({
+        factId: "fct_u_ses_a_open",
+        factType: "session_state",
+        nodeId: "node-a",
+        observedAt: t0,
+        subject: { sessionId: "ses_u_a" },
+        payload: sesAOpen,
+      }),
+      makeArchiveFact({
+        factId: "fct_u_trn_a_stop_b",
+        factType: "turn_observation",
+        nodeId: "node-a",
+        observedAt: t0,
+        subject: { sessionId: "ses_u_a", turnId: "trn_u_a" },
+        payload: turnLateStoppingB,
+      }),
+      makeArchiveFact({
+        factId: "fct_u_trn_a_run_a",
+        factType: "turn_observation",
+        nodeId: "node-a",
+        observedAt: t0,
+        subject: { sessionId: "ses_u_a", turnId: "trn_u_a" },
+        payload: turnLateRunningA,
+      }),
+      makeArchiveFact({
+        factId: "fct_u_tool_a_start",
+        factType: "tool_call_observation",
+        nodeId: "node-a",
+        observedAt: t0,
+        subject: {
+          sessionId: "ses_u_a",
+          turnId: "trn_u_a",
+          toolCallId: "call_shared",
+        },
+        payload: makeTool("ses_u_a", "trn_u_a", "started"),
+      }),
+    ];
+    const ingest2 = await app.request("/api/v2/ingest/batch", {
+      method: "POST",
+      headers: ingestHeaders(),
+      body: JSON.stringify({
+        nodeId: "node-a",
+        sentAt: t2,
+        blobs: [],
+        facts: lateFactsA,
+      }),
+    });
+    assert.equal(ingest2.status, 200);
+
+    // Duplicate replay must not create duplicate history entries.
+    const replayRes = await app.request("/api/v2/ingest/batch", {
+      method: "POST",
+      headers: ingestHeaders(),
+      body: JSON.stringify({
+        nodeId: "node-a",
+        sentAt: t2,
+        blobs: [],
+        facts: [batch1Facts[2]!, lateFactsA[2]!],
+      }),
+    });
+    assert.equal(replayRes.status, 200);
+    const replayAck = hubIngestBatchAckSchema.parse(await replayRes.json());
+    assert.deepStrictEqual(
+      replayAck.acked.map((a) => a.disposition),
+      ["duplicate_same_content", "duplicate_same_content"],
+    );
+
+    // Session B on node-b uses the exact same toolCallId ("call_shared").
+    const ingestB = await app.request("/api/v2/ingest/batch", {
+      method: "POST",
+      headers: ingestHeaders(),
+      body: JSON.stringify({
+        nodeId: "node-b",
+        sentAt: t2,
+        blobs: [],
+        facts: [
+          makeArchiveFact({
+            factId: "fct_u_ses_b_open",
+            factType: "session_state",
+            nodeId: "node-b",
+            observedAt: t0,
+            subject: { sessionId: "ses_u_b" },
+            payload: sesBOpen,
+          }),
+          makeArchiveFact({
+            factId: "fct_u_tool_b_fail",
+            factType: "tool_call_observation",
+            nodeId: "node-b",
+            observedAt: t1,
+            subject: {
+              sessionId: "ses_u_b",
+              turnId: "trn_u_b",
+              toolCallId: "call_shared",
+            },
+            payload: makeTool("ses_u_b", "trn_u_b", "failed", t1),
+          }),
+        ],
+      }),
+    });
+    assert.equal(ingestB.status, 200);
+
+    // Restart Hub storage to verify persistence after source node stops.
+    storage.close();
+    storage = new HubStorage({ dbPath });
+    app = createHubApp({
+      storage,
+      ingestToken: INGEST_TOKEN,
+      readToken: READ_TOKEN,
+    });
+
+    // Reject toolCallId without sessionId and unknown query keys.
+    const missingSession = await app.request(
+      "/api/v2/execution-events?toolCallId=call_shared",
+      { headers: readHeaders() },
+    );
+    assert.equal(missingSession.status, 400);
+    assert.equal(
+      missingSession.headers.get(HUB_ARCHIVE_PROTOCOL_HEADER),
+      HUB_ARCHIVE_PROTOCOL_VERSION,
+    );
+
+    const unknownKey = await app.request(
+      "/api/v2/execution-events?bogusParam=1",
+      { headers: readHeaders() },
+    );
+    assert.equal(unknownKey.status, 400);
+
+    // Same-timestamp turn_observation tie-break order (observed_at_ms ASC, fact_id ASC) + cursor binding.
+    const trnP1Res = await app.request(
+      "/api/v2/execution-events?recordKind=turn_observation&turnId=trn_u_a&limit=1",
+      { headers: readHeaders() },
+    );
+    assert.equal(trnP1Res.status, 200);
+    const trnP1 = hubExecutionEventsPageResponseSchema.parse(
+      await trnP1Res.json(),
+    );
+    assert.deepStrictEqual(
+      trnP1.items.map((i) => i.factId),
+      ["fct_u_trn_a_run_a"],
+    );
+    assert.ok(trnP1.nextCursor !== undefined);
+
+    // Mixing cursor across ANY altered filter must return 400.
+    for (const mismatchedQuery of [
+      `recordKind=session_state&turnId=trn_u_a&cursor=${encodeURIComponent(trnP1.nextCursor)}`,
+      `recordKind=turn_observation&nodeId=node-a&turnId=trn_u_a&cursor=${encodeURIComponent(trnP1.nextCursor)}`,
+      `recordKind=turn_observation&sessionId=ses_u_a&turnId=trn_u_a&cursor=${encodeURIComponent(trnP1.nextCursor)}`,
+      `recordKind=turn_observation&turnId=trn_u_b&cursor=${encodeURIComponent(trnP1.nextCursor)}`,
+      `recordKind=turn_observation&sessionId=ses_u_a&toolCallId=call_shared&turnId=trn_u_a&cursor=${encodeURIComponent(trnP1.nextCursor)}`,
+      `recordKind=turn_observation&turnId=trn_u_a&from=${encodeURIComponent(t0)}&cursor=${encodeURIComponent(trnP1.nextCursor)}`,
+      `recordKind=turn_observation&turnId=trn_u_a&to=${encodeURIComponent(t2)}&cursor=${encodeURIComponent(trnP1.nextCursor)}`,
+    ]) {
+      const bad = await app.request(
+        `/api/v2/execution-events?${mismatchedQuery}`,
+        { headers: readHeaders() },
+      );
+      assert.equal(bad.status, 400, `Expected 400 for ${mismatchedQuery}`);
+    }
+
+    const trnAll: HubExecutionEventItem[] = [...trnP1.items];
+    let cur: string | undefined = trnP1.nextCursor;
+    while (cur !== undefined) {
+      const nextRes = await app.request(
+        `/api/v2/execution-events?recordKind=turn_observation&turnId=trn_u_a&limit=1&cursor=${encodeURIComponent(cur)}`,
+        { headers: readHeaders() },
+      );
+      assert.equal(nextRes.status, 200);
+      const nextPage = hubExecutionEventsPageResponseSchema.parse(
+        await nextRes.json(),
+      );
+      trnAll.push(...nextPage.items);
+      cur = nextPage.nextCursor;
+    }
+    assert.deepStrictEqual(
+      trnAll.map((i) => i.factId),
+      ["fct_u_trn_a_run_a", "fct_u_trn_a_stop_b", "fct_u_trn_a_done"],
+    );
+
+    // Current turn, session, and tool views must NOT regress.
+    const turnDetail = hubTurnDetailResponseSchema.parse(
+      await (
+        await app.request("/api/v2/turns/trn_u_a", { headers: readHeaders() })
+      ).json(),
+    );
+    assert.equal(turnDetail.turn.status, "completed");
+
+    const sessionDetail = hubSessionDetailResponseSchema.parse(
+      await (
+        await app.request("/api/v2/sessions/ses_u_a", {
+          headers: readHeaders(),
+        })
+      ).json(),
+    );
+    assert.equal(sessionDetail.session.lifecycle, "closed");
+    assert.equal(sessionDetail.session.workspace.worktreeRetained, false);
+    assert.equal(
+      sessionDetail.session.workspace.reclamation?.commitHash,
+      "2222222222222222222222222222222222222222",
+    );
+
+    // Session history via execution-events keeps close snapshot and reclamation separately.
+    const sesEvents = hubExecutionEventsPageResponseSchema.parse(
+      await (
+        await app.request("/api/v2/execution-events?sessionId=ses_u_a", {
+          headers: readHeaders(),
+        })
+      ).json(),
+    );
+    const closeEvt = sesEvents.items.find(
+      (i) => i.factId === "fct_u_ses_a_close",
+    );
+    const reclaimEvt = sesEvents.items.find(
+      (i) => i.factId === "fct_u_reclaim_a",
+    );
+    assert.ok(closeEvt !== undefined && reclaimEvt !== undefined);
+    assert.equal(closeEvt.factType, "session_state");
+    assert.equal(reclaimEvt.factType, "worktree_reclamation");
+    assert.equal(
+      (closeEvt.payload as { workspace: { worktreeRetained: boolean } })
+        .workspace.worktreeRetained,
+      true,
+    );
+
+    // Same toolCallId across two sessions is strictly isolated and surfaces top-level toolCallId.
+    const toolAAll = hubExecutionEventsPageResponseSchema.parse(
+      await (
+        await app.request(
+          "/api/v2/execution-events?sessionId=ses_u_a&toolCallId=call_shared",
+          { headers: readHeaders() },
+        )
+      ).json(),
+    );
+    assert.deepStrictEqual(
+      toolAAll.items.map((i) => [i.factId, i.factType, i.toolCallId]),
+      [
+        ["fct_u_tool_a_start", "tool_call_observation", "call_shared"],
+        ["fct_u_tool_a_done", "tool_call_observation", "call_shared"],
+        ["fct_u_tx_a_tool", "transcript_entry", "call_shared"],
+      ],
+    );
+
+    const toolBObs = hubExecutionEventsPageResponseSchema.parse(
+      await (
+        await app.request(
+          "/api/v2/execution-events?recordKind=tool_call_observation&sessionId=ses_u_b&toolCallId=call_shared",
+          { headers: readHeaders() },
+        )
+      ).json(),
+    );
+    assert.deepStrictEqual(
+      toolBObs.items.map((i) => [i.factId, i.sessionId, i.toolCallId]),
+      [["fct_u_tool_b_fail", "ses_u_b", "call_shared"]],
+    );
+
+    // Valid no-match returns 200 empty list; single-object details return 404.
+    const emptyFilter = await app.request(
+      "/api/v2/execution-events?sessionId=ses_nonexistent&toolCallId=call_shared",
+      { headers: readHeaders() },
+    );
+    assert.equal(emptyFilter.status, 200);
+    assert.deepStrictEqual(
+      hubExecutionEventsPageResponseSchema.parse(await emptyFilter.json()),
+      { items: [] },
+    );
+    assert.equal(
+      (
+        await app.request("/api/v2/sessions/ses_nonexistent", {
+          headers: readHeaders(),
+        })
+      ).status,
+      404,
+    );
+    assert.equal(
+      (
+        await app.request("/api/v2/turns/trn_nonexistent", {
+          headers: readHeaders(),
+        })
+      ).status,
+      404,
+    );
+    assert.equal(
+      (
+        await app.request(
+          "/api/v2/sessions/ses_u_a/tool?toolCallId=missing_call",
+          { headers: readHeaders() },
+        )
+      ).status,
+      404,
+    );
+
+    // Removed duplicate endpoints return 404 with protocol header.
+    for (const removedPath of [
+      "/api/v2/sessions/ses_u_a/history",
+      "/api/v2/turns/trn_u_a/history",
+      "/api/v2/sessions/ses_u_a/tool/history?toolCallId=call_shared",
+      "/api/v2/turns/trn_u_a/tool/history?toolCallId=call_shared",
+    ]) {
+      const removedRes = await app.request(removedPath, {
+        headers: readHeaders(),
+      });
+      assert.equal(removedRes.status, 404, `Expected 404 for ${removedPath}`);
+      assert.equal(
+        removedRes.headers.get(HUB_ARCHIVE_PROTOCOL_HEADER),
+        HUB_ARCHIVE_PROTOCOL_VERSION,
+      );
+    }
   });
 });

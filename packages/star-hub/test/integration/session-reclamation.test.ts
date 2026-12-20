@@ -5,8 +5,8 @@ import { describe, it } from "node:test";
 import {
   archiveFactSchema,
   computeArchiveFactContentSha256,
+  hubExecutionEventsPageResponseSchema,
   hubSessionDetailResponseSchema,
-  hubSessionHistoryPageResponseSchema,
   type AgentSession,
   type ArchiveFact,
 } from "@star/protocol";
@@ -79,8 +79,8 @@ function parseData<T>(stdout: string): T {
   return env.data;
 }
 
-void describe("star-hub session-history and upgraded session summary", () => {
-  void it("queries separate close and reclamation facts with pagination, text output, --help/--schema, and non-regressive session view", async (t) => {
+void describe("star-hub execution-events session facts and upgraded session summary", () => {
+  void it("queries separate close and reclamation facts via execution-events with pagination, text output, and non-regressive session view", async (t) => {
     const hub = await startBuiltHubServer();
     t.after(async () => {
       await hub.stop();
@@ -164,25 +164,13 @@ void describe("star-hub session-history and upgraded session summary", () => {
       STAR_HUB_READ_TOKEN: TEST_READ_TOKEN,
     };
 
-    // --help and --schema
-    const helpRun = testRuntime({ args: ["session-history", "--help"], env });
-    assert.equal(await runCli(helpRun.runtime), 0);
-    assert.match(helpRun.stdout(), /worktree_reclamation/u);
-
-    const schemaRun = testRuntime({
-      args: ["session-history", "--schema=input"],
-      env,
-    });
-    assert.equal(await runCli(schemaRun.runtime), 0);
-    assert.match(schemaRun.stdout(), /sessionId/u);
-
     // Structured pagination with limit=1
     const p1Run = testRuntime({
-      args: ["session-history", sid, "--limit", "1"],
+      args: ["execution-events", "--session", sid, "--limit", "1"],
       env,
     });
     assert.equal(await runCli(p1Run.runtime), 0, p1Run.stderr());
-    const p1 = hubSessionHistoryPageResponseSchema.parse(
+    const p1 = hubExecutionEventsPageResponseSchema.parse(
       parseData(p1Run.stdout()),
     );
     assert.equal(p1.items.length, 1);
@@ -192,21 +180,37 @@ void describe("star-hub session-history and upgraded session summary", () => {
 
     // Text mode exposes copy-pasteable NextCursor:
     const p1TextRun = testRuntime({
-      args: ["session-history", sid, "--limit", "1", "--output", "text"],
+      args: [
+        "execution-events",
+        "--session",
+        sid,
+        "--limit",
+        "1",
+        "--output",
+        "text",
+      ],
       env,
     });
     assert.equal(await runCli(p1TextRun.runtime), 0, p1TextRun.stderr());
     assert.match(p1TextRun.stdout(), /\[session_state\]/u);
-    assert.match(p1TextRun.stdout(), /reason=shared_in_use/u);
+    assert.match(p1TextRun.stdout(), /lifecycle=closed/u);
     const cursorMatch = /^NextCursor: (.+)$/mu.exec(p1TextRun.stdout());
     assert.ok(cursorMatch?.[1] !== undefined);
 
     const p2Run = testRuntime({
-      args: ["session-history", sid, "--cursor", cursorMatch[1]],
+      args: [
+        "execution-events",
+        "--session",
+        sid,
+        "--limit",
+        "1",
+        "--cursor",
+        cursorMatch[1],
+      ],
       env,
     });
     assert.equal(await runCli(p2Run.runtime), 0, p2Run.stderr());
-    const p2 = hubSessionHistoryPageResponseSchema.parse(
+    const p2 = hubExecutionEventsPageResponseSchema.parse(
       parseData(p2Run.stdout()),
     );
     assert.equal(p2.items.length, 1);
@@ -217,8 +221,11 @@ void describe("star-hub session-history and upgraded session summary", () => {
     // Text mode for reclamation line
     const p2TextRun = testRuntime({
       args: [
-        "session-history",
+        "execution-events",
+        "--session",
         sid,
+        "--limit",
+        "1",
         "--cursor",
         cursorMatch[1],
         "--output",
@@ -229,10 +236,6 @@ void describe("star-hub session-history and upgraded session summary", () => {
     assert.equal(await runCli(p2TextRun.runtime), 0, p2TextRun.stderr());
     assert.match(p2TextRun.stdout(), /\[worktree_reclamation\]/u);
     assert.match(p2TextRun.stdout(), /outcome=reclaimed/u);
-    assert.match(
-      p2TextRun.stdout(),
-      /eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/u,
-    );
 
     // Upgraded session detail must stay reclaimed despite late close arrival.
     const sesRun = testRuntime({ args: ["session", sid], env });
@@ -252,11 +255,24 @@ void describe("star-hub session-history and upgraded session summary", () => {
     });
     assert.equal(await runCli(sesTextRun.runtime), 0, sesTextRun.stderr());
     assert.match(sesTextRun.stdout(), /ReclamationHistory/u);
-    assert.match(sesTextRun.stdout(), /star-hub session-history/u);
+    assert.match(
+      sesTextRun.stdout(),
+      new RegExp(`star-hub execution-events --session ${sid}`, "u"),
+    );
 
-    // Missing session -> exit 1 NOT_FOUND
+    // Valid filter with no matches returns exit 0 empty list; session detail returns exit 1 NOT_FOUND.
+    const emptyRun = testRuntime({
+      args: ["execution-events", "--session", "ses_absent"],
+      env,
+    });
+    assert.equal(await runCli(emptyRun.runtime), 0, emptyRun.stderr());
+    assert.deepStrictEqual(
+      hubExecutionEventsPageResponseSchema.parse(parseData(emptyRun.stdout())),
+      { items: [] },
+    );
+
     const missingRun = testRuntime({
-      args: ["session-history", "ses_absent"],
+      args: ["session", "ses_absent"],
       env,
     });
     assert.equal(await runCli(missingRun.runtime), 1);

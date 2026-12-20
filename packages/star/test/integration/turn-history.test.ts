@@ -15,9 +15,9 @@ import type { HubApi } from "@star/api/rpc";
 import {
   HUB_ARCHIVE_PROTOCOL_HEADER,
   HUB_ARCHIVE_PROTOCOL_VERSION,
+  hubExecutionEventsPageResponseSchema,
   hubIngestBatchRequestSchema,
   hubTurnDetailResponseSchema,
-  hubTurnHistoryPageResponseSchema,
   type ArchiveFact,
 } from "@star/protocol";
 import { hc } from "hono/client";
@@ -511,22 +511,29 @@ void describe("Turn history end-to-end from acceptance to offline Hub readback",
           assert.equal(cliDetail.turn.resultText, "CLI reply body.");
           assert.equal(cliDetail.turn.replyDeliveryStatus, "delivered");
 
-          const cliHistoryRes = await hubClient.api.v2.turns[
-            ":turnId"
-          ].history.$get(
-            { param: { turnId: cliTurnId }, query: { limit: "50" } },
+          const cliHistoryRes = await hubClient.api.v2["execution-events"].$get(
+            {
+              query: {
+                recordKind: "turn_observation",
+                turnId: cliTurnId,
+                limit: "50",
+              },
+            },
             { headers: readHeaders },
           );
           assert.equal(cliHistoryRes.status, 200);
-          const cliHistory = hubTurnHistoryPageResponseSchema.parse(
+          const cliHistory = hubExecutionEventsPageResponseSchema.parse(
             await cliHistoryRes.json(),
           );
           assert.ok(cliHistory.items.length >= 2);
-          assert.equal(cliHistory.items[0]?.status, "running");
-          assert.equal(cliHistory.items[0]?.daemonVersion, STAR_PKG_VERSION);
-          assert.equal(cliHistory.items.at(-1)?.status, "completed");
+          assert.equal(cliHistory.items[0]?.payload.status, "running");
           assert.equal(
-            cliHistory.items.at(-1)?.replyDeliveryStatus,
+            cliHistory.items[0]?.payload.daemonVersion,
+            STAR_PKG_VERSION,
+          );
+          assert.equal(cliHistory.items.at(-1)?.payload.status, "completed");
+          assert.equal(
+            cliHistory.items.at(-1)?.payload.replyDeliveryStatus,
             "delivered",
           );
           // No duplicate factIds after receipt-loss retry.
@@ -578,24 +585,28 @@ void describe("Turn history end-to-end from acceptance to offline Hub readback",
             startupFail.turn.turnId,
             execFail.turn.turnId,
           ]) {
-            const failHistRes = await hubClient.api.v2.turns[
-              ":turnId"
-            ].history.$get(
-              { param: { turnId: failedTurnId }, query: { limit: "50" } },
+            const failHistRes = await hubClient.api.v2["execution-events"].$get(
+              {
+                query: {
+                  recordKind: "turn_observation",
+                  turnId: failedTurnId,
+                  limit: "50",
+                },
+              },
               { headers: readHeaders },
             );
             assert.equal(failHistRes.status, 200);
-            const failHist = hubTurnHistoryPageResponseSchema.parse(
+            const failHist = hubExecutionEventsPageResponseSchema.parse(
               await failHistRes.json(),
             );
-            assert.equal(failHist.items[0]?.status, "running");
-            assert.equal(failHist.items.at(-1)?.status, "failed");
+            assert.equal(failHist.items[0]?.payload.status, "running");
+            assert.equal(failHist.items.at(-1)?.payload.status, "failed");
             assert.equal(
-              failHist.items.at(-1)?.replyDeliveryStatus,
+              failHist.items.at(-1)?.payload.replyDeliveryStatus,
               "no_reply_body",
             );
             assert.equal(
-              failHist.items.at(-1)?.daemonVersion,
+              failHist.items.at(-1)?.payload.daemonVersion,
               STAR_PKG_VERSION,
             );
           }

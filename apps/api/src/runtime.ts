@@ -4,7 +4,7 @@ import {
   factIdParamSchema,
   HUB_ARCHIVE_PROTOCOL_HEADER,
   HUB_ARCHIVE_PROTOCOL_VERSION,
-  hubExecutionWindowQuerySchema,
+  hubExecutionEventsQuerySchema,
   hubExportExecutionQuerySchema,
   hubExportTicketsQuerySchema,
   hubGraphTicketsQuerySchema,
@@ -22,7 +22,6 @@ import {
   sessionIdParamSchema,
   ticketGraphIdParamSchema,
   toolDetailQuerySchema,
-  toolHistoryQuerySchema,
   turnIdParamSchema,
 } from "@star/protocol";
 import { createNdjsonExportStream } from "@star/protocol/export-delivery";
@@ -249,7 +248,7 @@ export function createHubApp(options: HubAppOptions) {
     .get(
       "/api/v2/execution-events",
       requireReadAuth,
-      zValidator("query", hubExecutionWindowQuerySchema),
+      zValidator("query", hubExecutionEventsQuerySchema),
       (context) => {
         const query = context.req.valid("query");
         return jsonWithCursorGuard(context, () =>
@@ -289,31 +288,6 @@ export function createHubApp(options: HubAppOptions) {
           );
         }
         return context.json(detail, 200);
-      },
-    )
-    .get(
-      "/api/v2/sessions/:sessionId/history",
-      requireReadAuth,
-      zValidator("param", sessionIdParamSchema),
-      zValidator("query", paginationQuerySchema),
-      (context) => {
-        const { sessionId } = context.req.valid("param");
-        const query = context.req.valid("query");
-        try {
-          const page = storage.listSessionHistory(sessionId, query);
-          if (page === undefined) {
-            return context.json(
-              {
-                code: "SESSION_NOT_FOUND",
-                message: `Session '${sessionId}' not found.`,
-              },
-              404,
-            );
-          }
-          return context.json(page, 200);
-        } catch (error) {
-          return mapCursorErrorResponse(context, error);
-        }
       },
     )
     .get(
@@ -383,31 +357,6 @@ export function createHubApp(options: HubAppOptions) {
           );
         }
         return context.json(detail, 200);
-      },
-    )
-    .get(
-      "/api/v2/turns/:turnId/history",
-      requireReadAuth,
-      zValidator("param", turnIdParamSchema),
-      zValidator("query", paginationQuerySchema),
-      (context) => {
-        const { turnId } = context.req.valid("param");
-        const query = context.req.valid("query");
-        try {
-          const page = storage.listTurnHistory(turnId, query);
-          if (page === undefined) {
-            return context.json(
-              {
-                code: "TURN_NOT_FOUND",
-                message: `Turn '${turnId}' not found.`,
-              },
-              404,
-            );
-          }
-          return context.json(page, 200);
-        } catch (error) {
-          return mapCursorErrorResponse(context, error);
-        }
       },
     )
     .get(
@@ -717,101 +666,6 @@ export function createHubApp(options: HubAppOptions) {
           );
         }
         return context.json(outcome.detail, 200);
-      },
-    )
-    .get(
-      "/api/v2/sessions/:sessionId/tool/history",
-      requireReadAuth,
-      zValidator("param", sessionIdParamSchema),
-      zValidator("query", toolHistoryQuerySchema),
-      (context) => {
-        const { sessionId } = context.req.valid("param");
-        const query = context.req.valid("query");
-        try {
-          const outcome = storage.getSessionToolCallHistory(sessionId, query);
-          if (outcome.kind === "session_not_found") {
-            return context.json(
-              {
-                code: "SESSION_NOT_FOUND",
-                message: `Session '${sessionId}' not found.`,
-              },
-              404,
-            );
-          }
-          if (outcome.kind === "tool_call_not_found") {
-            return context.json(
-              {
-                code: "TOOL_CALL_NOT_FOUND",
-                message: `Tool call '${query.toolCallId}' not found in session '${sessionId}'.`,
-              },
-              404,
-            );
-          }
-          if (outcome.kind !== "ok") {
-            return context.json(
-              {
-                code: "TOOL_CALL_NOT_FOUND",
-                message: `Tool call '${query.toolCallId}' not found in session '${sessionId}'.`,
-              },
-              404,
-            );
-          }
-          return context.json(outcome.page, 200);
-        } catch (error) {
-          return mapCursorErrorResponse(context, error);
-        }
-      },
-    )
-    .get(
-      "/api/v2/turns/:turnId/tool/history",
-      requireReadAuth,
-      zValidator("param", turnIdParamSchema),
-      zValidator("query", toolHistoryQuerySchema),
-      (context) => {
-        const { turnId } = context.req.valid("param");
-        const query = context.req.valid("query");
-        try {
-          const outcome = storage.getTurnToolCallHistory(turnId, query);
-          if (outcome.kind === "turn_not_found") {
-            return context.json(
-              {
-                code: "TURN_NOT_FOUND",
-                message: `Turn '${turnId}' not found.`,
-              },
-              404,
-            );
-          }
-          if (outcome.kind === "tool_call_not_found") {
-            return context.json(
-              {
-                code: "TOOL_CALL_NOT_FOUND",
-                message: `Tool call '${query.toolCallId}' not found in turn '${turnId}'.`,
-              },
-              404,
-            );
-          }
-          if (outcome.kind === "turn_mismatch") {
-            return context.json(
-              {
-                code: "TOOL_CALL_TURN_MISMATCH",
-                message: `Tool call '${query.toolCallId}' belongs to turn '${outcome.actualTurnId}', not '${turnId}'.`,
-              },
-              409,
-            );
-          }
-          if (outcome.kind !== "ok") {
-            return context.json(
-              {
-                code: "TURN_NOT_FOUND",
-                message: `Turn '${turnId}' not found.`,
-              },
-              404,
-            );
-          }
-          return context.json(outcome.page, 200);
-        } catch (error) {
-          return mapCursorErrorResponse(context, error);
-        }
       },
     )
     .get(

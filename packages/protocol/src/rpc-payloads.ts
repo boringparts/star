@@ -4,9 +4,7 @@ import {
   archiveFactSchema,
   archiveFactTypeSchema,
   factIdSchema,
-  sessionStateFactSchema,
   sha256HexSchema,
-  worktreeReclamationFactSchema,
 } from "./archive-fact.ts";
 import {
   catalogModelSchema,
@@ -49,11 +47,7 @@ import {
   agentSessionSummaryStatusSchema,
   archiveModeSchema,
   archiveNoticeSchema,
-  observationGapSchema,
-  replyDeliveryStatusSchema,
-  turnErrorSchema,
   turnSchema,
-  turnStatusSchema,
   turnSummarySchema,
   type ArchiveNotice,
 } from "./session.ts";
@@ -63,7 +57,6 @@ import {
   executionTargetSchema,
   harnessSchema,
   modelSchema,
-  observedTargetSchema,
   providerSchema,
 } from "./target.ts";
 import {
@@ -82,8 +75,6 @@ import {
   ticketObservationReplicaSchema,
 } from "./tickets.ts";
 import {
-  toolCallSchema,
-  toolCallStatusSchema,
   transcriptAttachmentRefSchema,
   transcriptEntryIndexSchema,
   transcriptToolCallSchema,
@@ -282,41 +273,6 @@ export const toolDetailQuerySchema = z.object({
   toolCallId: toolCallIdSchema,
 });
 export type ToolDetailQuery = z.output<typeof toolDetailQuerySchema>;
-
-export const toolHistoryQuerySchema = z.object({
-  toolCallId: toolCallIdSchema,
-  limit: pageLimitQuerySchema,
-  cursor: z.string().min(1).optional(),
-});
-export type ToolHistoryQuery = z.output<typeof toolHistoryQuerySchema>;
-
-/** Single archived `tool_call_observation` record in chronological order. */
-export const hubToolCallHistoryItemSchema = z.strictObject({
-  factId: factIdSchema,
-  nodeId: nodeIdSchema,
-  sessionId: sessionIdSchema,
-  turnId: turnIdSchema,
-  toolCallId: toolCallIdSchema,
-  status: toolCallStatusSchema,
-  observedAt: isoTimestampSchema,
-  contentSha256: sha256HexSchema,
-  receivedAt: isoTimestampSchema,
-  toolCall: toolCallSchema,
-});
-export type HubToolCallHistoryItem = z.output<
-  typeof hubToolCallHistoryItemSchema
->;
-
-export const hubToolCallHistoryPageResponseSchema = z.strictObject({
-  sessionId: sessionIdSchema,
-  turnId: turnIdSchema.optional(),
-  toolCallId: toolCallIdSchema,
-  items: z.array(hubToolCallHistoryItemSchema),
-  nextCursor: z.string().min(1).optional(),
-});
-export type HubToolCallHistoryPageResponse = z.output<
-  typeof hubToolCallHistoryPageResponseSchema
->;
 
 export const turnsPageResponseSchema = z.object({
   sessionId: sessionIdSchema,
@@ -718,28 +674,6 @@ export type HubSessionDetailResponse = z.output<
 >;
 
 /**
- * Append-only archive event returned by `GET /api/v2/sessions/:sessionId/history`,
- * preserving each `session_state` observation and independent `worktree_reclamation`
- * fact in ascending `(observedAt, factId)` order.
- */
-export const hubSessionHistoryItemSchema = z.discriminatedUnion("factType", [
-  sessionStateFactSchema,
-  worktreeReclamationFactSchema,
-]);
-export type HubSessionHistoryItem = z.output<
-  typeof hubSessionHistoryItemSchema
->;
-
-export const hubSessionHistoryPageResponseSchema = z.strictObject({
-  sessionId: sessionIdSchema,
-  items: z.array(hubSessionHistoryItemSchema),
-  nextCursor: z.string().min(1).optional(),
-});
-export type HubSessionHistoryPageResponse = z.output<
-  typeof hubSessionHistoryPageResponseSchema
->;
-
-/**
  * Static/lifecycle session context for `hubTurnDetailResponseSchema`.
  * Intentionally omits `summaryStatus`, `latestTurnId`, and `latestTurnStatus`
  * so inspecting an earlier turn never leaks later-turn state.
@@ -769,37 +703,6 @@ export const hubTurnDetailResponseSchema = hubRecordCountsSchema.extend({
 });
 export type HubTurnDetailResponse = z.output<
   typeof hubTurnDetailResponseSchema
->;
-
-/** Single archived `turn_observation` entry returned by `GET /api/v2/turns/:turnId/history`. */
-export const hubTurnHistoryItemSchema = z.strictObject({
-  factId: factIdSchema,
-  nodeId: nodeIdSchema,
-  observedAt: isoTimestampSchema,
-  contentSha256: sha256HexSchema,
-  turnSeq: z.number().int().positive(),
-  status: turnStatusSchema,
-  daemonVersion: z.string().min(1).optional(),
-  replyDeliveryStatus: replyDeliveryStatusSchema,
-  replyDeliveryDetail: z.string().min(1).optional(),
-  observedTarget: observedTargetSchema.optional(),
-  error: turnErrorSchema.optional(),
-  hasTranscriptGap: z.boolean(),
-  observationGaps: z.array(observationGapSchema).optional(),
-  startedAt: isoTimestampSchema,
-  endedAt: isoTimestampSchema.optional(),
-});
-export type HubTurnHistoryItem = z.output<typeof hubTurnHistoryItemSchema>;
-
-/** Paginated list of archived `turn_observation` entries for one turn. */
-export const hubTurnHistoryPageResponseSchema = z.strictObject({
-  turnId: turnIdSchema,
-  sessionId: sessionIdSchema,
-  items: z.array(hubTurnHistoryItemSchema),
-  nextCursor: z.string().min(1).optional(),
-});
-export type HubTurnHistoryPageResponse = z.output<
-  typeof hubTurnHistoryPageResponseSchema
 >;
 
 /** Reverse nested-dispatch relationship entry indexed on the Hub. */
@@ -1045,28 +948,41 @@ export type HubExportExecutionQuery = z.output<
   typeof hubExportExecutionQuerySchema
 >;
 
-export const hubExecutionWindowQuerySchema = z
-  .object({
+export const hubExecutionEventsQuerySchema = z
+  .strictObject({
+    recordKind: hubExecutionEventFactTypeSchema.optional(),
     nodeId: nodeIdSchema.optional(),
     sessionId: sessionIdSchema.optional(),
     turnId: turnIdSchema.optional(),
+    toolCallId: toolCallIdSchema.optional(),
     from: isoTimestampSchema.optional(),
     to: isoTimestampSchema.optional(),
     cursor: z.string().min(1).optional(),
     limit: pageLimitQuerySchema,
   })
-  .refine(
-    (query) =>
-      query.from === undefined ||
-      query.to === undefined ||
-      Date.parse(query.from) <= Date.parse(query.to),
-    {
-      message: "`from` timestamp must be earlier than or equal to `to`.",
-      path: ["from"],
-    },
-  );
-export type HubExecutionWindowQuery = z.output<
-  typeof hubExecutionWindowQuerySchema
+  .superRefine((query, ctx) => {
+    if (
+      query.from !== undefined &&
+      query.to !== undefined &&
+      Date.parse(query.from) > Date.parse(query.to)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["from"],
+        message: "`from` timestamp must be earlier than or equal to `to`.",
+      });
+    }
+    if (query.toolCallId !== undefined && query.sessionId === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["sessionId"],
+        message:
+          "`sessionId` (`--session`) is required when filtering by `toolCallId` (`--tool-call`).",
+      });
+    }
+  });
+export type HubExecutionEventsQuery = z.output<
+  typeof hubExecutionEventsQuerySchema
 >;
 
 export const hubExecutionEventItemSchema = z.strictObject({
@@ -1075,6 +991,7 @@ export const hubExecutionEventItemSchema = z.strictObject({
   nodeId: nodeIdSchema,
   sessionId: sessionIdSchema.optional(),
   turnId: turnIdSchema.optional(),
+  toolCallId: toolCallIdSchema.optional(),
   observedAt: isoTimestampSchema,
   receivedAt: isoTimestampSchema,
   contentSha256: sha256HexSchema,
