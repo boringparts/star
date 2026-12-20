@@ -8,10 +8,24 @@ import {
   readFileSync,
   rmSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
+
+const require = createRequire(import.meta.url);
+let cachedDatabaseSync: typeof DatabaseSync | undefined;
+
+function loadDatabaseSync(): typeof DatabaseSync {
+  if (cachedDatabaseSync === undefined) {
+    // Load node:sqlite lazily so CLI entry points and managed guards never emit
+    // Node 24's ExperimentalWarning: SQLite on stderr unless a DB file is probed.
+    const sqlite = require("node:sqlite") as typeof import("node:sqlite");
+    cachedDatabaseSync = sqlite.DatabaseSync;
+  }
+  return cachedDatabaseSync;
+}
 
 import { canonicalizePath } from "./paths.ts";
 
@@ -219,12 +233,14 @@ function inspectNodeSqliteReadOnly(dbPath: string): SqliteProbeOutcome {
 
   const walSize = getFileSizeIfRegular(`${dbPath}-wal`) ?? 0;
 
+  const DatabaseSyncCtor = loadDatabaseSync();
+
   // Open with immutable=1 first so WAL databases never spawn -shm/-wal side-effect files.
   const immutableUri = `${pathToFileURL(path.resolve(dbPath)).href}?mode=ro&immutable=1`;
   let immutableOutcome: SqliteProbeOutcome;
   let immutableDb: DatabaseSync | undefined;
   try {
-    immutableDb = new DatabaseSync(immutableUri, { readOnly: true });
+    immutableDb = new DatabaseSyncCtor(immutableUri, { readOnly: true });
     immutableOutcome = inspectOpenedNodeSqlite(immutableDb, dbPath);
   } catch (error) {
     if (walSize === 0) {
@@ -255,7 +271,7 @@ function inspectNodeSqliteReadOnly(dbPath: string): SqliteProbeOutcome {
     const tempDbPath = path.join(probeDir, "star.sqlite");
     copyFileSync(dbPath, tempDbPath);
     copyFileSync(`${dbPath}-wal`, `${tempDbPath}-wal`);
-    tempDb = new DatabaseSync(tempDbPath, { readOnly: true });
+    tempDb = new DatabaseSyncCtor(tempDbPath, { readOnly: true });
     const walOutcome = inspectOpenedNodeSqlite(tempDb, dbPath);
     return walOutcome.status === "inconclusive"
       ? {
