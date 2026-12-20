@@ -5,6 +5,7 @@ import {
   type CheckTicketGraphResult,
   type CreateTicketResult,
   type DoctorResponse,
+  type ForkTicketGraphIdResult,
   type InitTicketGraphResult,
   type LedgerPageResponse,
   type ListTicketHistoryResult,
@@ -15,6 +16,7 @@ import {
   type QuotaSnapshot,
   type QuotaWindow,
   type ShowTicketResult,
+  type SyncTicketGraphResult,
   type TicketBatchIssue,
   type TicketHistoryError,
   type TicketHistoryGap,
@@ -1256,6 +1258,9 @@ export function presentTicketsHistoryText(payload: ListTicketHistoryResult) {
   if (payload.ticketGraphId !== undefined) {
     scopeParts.push(`graph=${payload.ticketGraphId}`);
   }
+  if (payload.copyRoot !== undefined) {
+    scopeParts.push(`replica=${toSingleSafeLine(payload.copyRoot, "-")}`);
+  }
   if (payload.ticketId !== undefined) {
     scopeParts.push(`ticket=${toSingleSafeLine(payload.ticketId, "-")}`);
   }
@@ -1273,10 +1278,31 @@ export function presentTicketsHistoryText(payload: ListTicketHistoryResult) {
       lines.push(
         `    CopyRoot: ${toSingleSafeLine(obs.copyRoot, "-")}  Config: ${toSingleSafeLine(obs.configPath, "-")}`,
       );
+      if (obs.details?.previousTicketGraphId !== undefined) {
+        lines.push(
+          `    PreviousTicketGraph: ${obs.details.previousTicketGraphId}`,
+        );
+      }
+      if (obs.details?.manifestTicketIds !== undefined) {
+        const manifestText =
+          obs.details.manifestTicketIds.length > 0
+            ? obs.details.manifestTicketIds.join(", ")
+            : "empty";
+        lines.push(`    Manifest: ${toSingleSafeLine(manifestText, "empty")}`);
+      }
       if (obs.gaps !== undefined && obs.gaps.length > 0) {
         for (const gap of obs.gaps) {
+          const locationParts: string[] = [];
+          if (gap.ticketId !== undefined) {
+            locationParts.push(`ticket=${toSingleSafeLine(gap.ticketId, "-")}`);
+          }
+          if (gap.filePath !== undefined) {
+            locationParts.push(`file=${toSingleSafeLine(gap.filePath, "-")}`);
+          }
+          const loc =
+            locationParts.length > 0 ? ` (${locationParts.join(" ")})` : "";
           lines.push(
-            `    Gap: [${toSingleSafeLine(gap.code, "GAP")}] ${toSingleSafeLine(gap.message, "-")}`,
+            `    Gap: [${toSingleSafeLine(gap.code, "GAP")}]${loc} ${toSingleSafeLine(gap.message, "-")}`,
           );
         }
       }
@@ -1330,5 +1356,68 @@ export function presentTicketsHistoryText(payload: ListTicketHistoryResult) {
   if (payload.nextCursor !== undefined) {
     lines.push(`NextCursor: ${payload.nextCursor}`);
   }
+  return text.lines(lines);
+}
+
+export function presentTicketsForkIdText(payload: ForkTicketGraphIdResult) {
+  const lines: [string, ...string[]] = [
+    `TicketGraph: ${payload.ticketGraphId}`,
+    `PreviousTicketGraph: ${payload.previousTicketGraphId}`,
+    `CopyRoot: ${toSingleSafeLine(payload.copyRoot, "-")}`,
+    `Config: ${toSingleSafeLine(payload.configPath, "star-tickets.json")}`,
+    `ObservedAt: ${payload.observedAt}`,
+  ];
+  if (payload.observationId !== undefined) {
+    lines.push(`Observation: ${payload.observationId}`);
+  }
+  appendTicketHistoryStatusLines(
+    lines,
+    payload.historyRecorded,
+    payload.historyGap,
+  );
+  return text.lines(lines);
+}
+
+export function presentTicketsSyncText(payload: SyncTicketGraphResult) {
+  const lines: [string, ...string[]] = [
+    `TicketGraph: ${payload.ticketGraphId}`,
+    `CopyRoot: ${toSingleSafeLine(payload.copyRoot, "-")}`,
+    `Config: ${toSingleSafeLine(payload.configPath, "star-tickets.json")}`,
+    `ObservedAt: ${payload.observedAt}`,
+    `Completeness: ${payload.completeness} (complete=${String(payload.complete)})`,
+  ];
+  if (payload.observationId !== undefined) {
+    lines.push(`Observation: ${payload.observationId}`);
+  }
+  if (payload.manifestTicketIds !== undefined) {
+    const manifestText =
+      payload.manifestTicketIds.length > 0
+        ? payload.manifestTicketIds.join(", ")
+        : "empty";
+    lines.push(`Manifest: ${toSingleSafeLine(manifestText, "empty")}`);
+  }
+  if (payload.ticketIds.length > 0) {
+    lines.push(
+      `ObservedTickets: ${toSingleSafeLine(payload.ticketIds.join(", "), "none")}`,
+    );
+  }
+  for (const gap of payload.gaps) {
+    const locationParts: string[] = [];
+    if (gap.ticketId !== undefined) {
+      locationParts.push(`ticket=${toSingleSafeLine(gap.ticketId, "-")}`);
+    }
+    if (gap.filePath !== undefined) {
+      locationParts.push(`file=${toSingleSafeLine(gap.filePath, "-")}`);
+    }
+    const loc = locationParts.length > 0 ? ` (${locationParts.join(" ")})` : "";
+    lines.push(
+      `Gap: [${toSingleSafeLine(gap.code, "GAP")}]${loc} ${toSingleSafeLine(gap.message, "-")}`,
+    );
+  }
+  appendTicketHistoryStatusLines(
+    lines,
+    payload.historyRecorded,
+    payload.historyGap,
+  );
   return text.lines(lines);
 }

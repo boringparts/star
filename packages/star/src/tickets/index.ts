@@ -2,10 +2,12 @@ import {
   batchCreateTickets,
   checkGraph,
   createTicket,
+  forkGraphId,
   initGraph,
   listHistory,
   listTickets,
   showTicket,
+  syncGraph,
   updateTicketDeps,
   updateTicketStatus,
 } from "./graph.ts";
@@ -17,6 +19,8 @@ import type {
   CheckTicketGraphResult,
   CreateTicketInput,
   CreateTicketResult,
+  ForkTicketGraphIdInput,
+  ForkTicketGraphIdResult,
   InitTicketGraphInput,
   InitTicketGraphResult,
   ListTicketHistoryInput,
@@ -27,6 +31,8 @@ import type {
   ShowTicketResult,
   StarTicketsClient,
   StarTicketsClientOptions,
+  SyncTicketGraphInput,
+  SyncTicketGraphResult,
   UpdateTicketDepsInput,
   UpdateTicketDepsResult,
   UpdateTicketStatusInput,
@@ -49,6 +55,8 @@ export type {
   CheckTicketGraphResult,
   CreateTicketInput,
   CreateTicketResult,
+  ForkTicketGraphIdInput,
+  ForkTicketGraphIdResult,
   InitTicketGraphInput,
   InitTicketGraphResult,
   ListTicketHistoryInput,
@@ -59,6 +67,8 @@ export type {
   ShowTicketResult,
   StarTicketsClient,
   StarTicketsClientOptions,
+  SyncTicketGraphInput,
+  SyncTicketGraphResult,
   TicketBatchIssue,
   TicketBatchIssueCode,
   TicketBatchRef,
@@ -156,6 +166,18 @@ export function createTicketsClient(
     ): Promise<ListTicketHistoryResult> {
       return Promise.resolve().then(() =>
         listHistory(cwd, input, resolveHistoryContext()),
+      );
+    },
+    forkGraphId(
+      input?: ForkTicketGraphIdInput,
+    ): Promise<ForkTicketGraphIdResult> {
+      return Promise.resolve().then(() =>
+        forkGraphId(cwd, input, resolveHistoryContext()),
+      );
+    },
+    syncGraph(input?: SyncTicketGraphInput): Promise<SyncTicketGraphResult> {
+      return Promise.resolve().then(() =>
+        syncGraph(cwd, input, resolveHistoryContext()),
       );
     },
   };

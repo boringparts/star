@@ -78,6 +78,7 @@ function makeRecord(options: {
       summaryStatus: options.sessionSummaryStatus ?? "idle",
       executionTarget: { harness: "codex", model: "gpt-5" },
       effortSelection: "harness_default",
+      allowNestedDispatch: false,
       workspace: {
         mode: "inherit",
         requestedCwd: "/repo",

@@ -3,6 +3,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
@@ -19,10 +20,12 @@ import {
   type BatchCreateTicketsResult,
   type CheckTicketGraphResult,
   type CreateTicketResult,
+  type ForkTicketGraphIdResult,
   type InitTicketGraphResult,
   type ListTicketHistoryResult,
   type ListTicketsResult,
   type ShowTicketResult,
+  type SyncTicketGraphResult,
   type TicketBatchIssue,
   type TicketBatchIssueCode,
   type TicketGraphIssue,
@@ -36,6 +39,7 @@ import {
 } from "@star/protocol";
 
 import {
+  forkTicketGraphConfig,
   initTicketGraph as initTicketGraphConfig,
   loadTicketGraphConfig,
   resolveTicketGraphConfigPath,
@@ -46,6 +50,7 @@ import {
   loadKnownTicketIds,
   recordTicketObservation,
   toTicketHistoryGap,
+  type RecordedTicketObservation,
   type RecordTicketObservationInput,
   type TicketHistoryContext,
 } from "./history-store.ts";
@@ -59,10 +64,12 @@ import type {
   BatchCreateTicketsInput,
   CheckTicketGraphInput,
   CreateTicketInput,
+  ForkTicketGraphIdInput,
   InitTicketGraphInput,
   ListTicketHistoryInput,
   ListTicketsInput,
   ShowTicketInput,
+  SyncTicketGraphInput,
   UpdateTicketDepsInput,
   UpdateTicketStatusInput,
 } from "./types.ts";
@@ -528,20 +535,314 @@ function tryRecordObservation(
   input: RecordTicketObservationInput,
 ): {
   readonly historyRecorded: boolean;
+  readonly observation?: RecordedTicketObservation;
   readonly historyGap?: TicketHistoryGap;
 } {
   if (historyContext === undefined) {
     return { historyRecorded: false };
   }
   try {
-    recordTicketObservation(historyContext, input);
-    return { historyRecorded: true };
+    const observation = recordTicketObservation(historyContext, input);
+    return { historyRecorded: true, observation };
   } catch (error) {
     return {
       historyRecorded: false,
       historyGap: toTicketHistoryGap(error),
     };
   }
+}
+
+export function forkGraphId(
+  cwd: string,
+  input?: ForkTicketGraphIdInput,
+  historyContext?: TicketHistoryContext,
+): ForkTicketGraphIdResult {
+  const forked = forkTicketGraphConfig(cwd, input?.configPath);
+  const observedAt = new Date().toISOString();
+  const recorded = tryRecordObservation(historyContext, {
+    ticketGraphId: forked.ticketGraphId,
+    ticketsDir: forked.ticketsDir,
+    completedStatuses: forked.completedStatuses,
+    upsertGraph: true,
+    operation: "fork_id",
+    copyRoot: forked.configDir,
+    configPath: forked.configPath,
+    observedAt,
+    completeness: "partial",
+    resultStatus: "succeeded",
+    details: {
+      ticketsDir: forked.ticketsDir,
+      completedStatuses: forked.completedStatuses,
+      previousTicketGraphId: forked.previousTicketGraphId,
+    },
+    items: [],
+  });
+  return {
+    configPath: forked.configPath,
+    copyRoot: forked.configDir,
+    previousTicketGraphId: forked.previousTicketGraphId,
+    ticketGraphId: forked.ticketGraphId,
+    ticketsDir: forked.ticketsDir,
+    completedStatuses: forked.completedStatuses,
+    ...(recorded.observation !== undefined
+      ? {
+          observationId: recorded.observation.observationId as `obs_${string}`,
+          factId: recorded.observation.factId as `obs_${string}`,
+        }
+      : {}),
+    observedAt,
+    historyRecorded: recorded.historyRecorded,
+    ...(recorded.historyGap !== undefined
+      ? { historyGap: recorded.historyGap }
+      : {}),
+  };
+}
+
+type SyncedTicketEntry = {
+  readonly record: TicketRecord;
+  readonly rawContent: string;
+};
+
+function scanTicketsForSync(
+  ticketsDirPath: string,
+  completedStatuses: readonly string[],
+): {
+  readonly entries: SyncedTicketEntry[];
+  readonly gaps: TicketHistoryGap[];
+} {
+  const completedSet = new Set(completedStatuses);
+  const entries: SyncedTicketEntry[] = [];
+  const filesById = new Map<string, string[]>();
+  const gaps: TicketHistoryGap[] = [];
+
+  let dirStat;
+  try {
+    dirStat = statSync(ticketsDirPath);
+  } catch (error) {
+    gaps.push({
+      code: "TICKET_STORAGE_ERROR",
+      filePath: ticketsDirPath,
+      message: `Failed to access tickets directory '${ticketsDirPath}': ${error instanceof Error ? error.message : String(error)}`,
+    });
+    return { entries, gaps };
+  }
+  if (!dirStat.isDirectory()) {
+    gaps.push({
+      code: "TICKET_STORAGE_ERROR",
+      filePath: ticketsDirPath,
+      message: `Tickets path '${ticketsDirPath}' is not a directory.`,
+    });
+    return { entries, gaps };
+  }
+
+  const walk = (dir: string): void => {
+    let dirEntries;
+    try {
+      dirEntries = readdirSync(dir, { withFileTypes: true }).toSorted((a, b) =>
+        compareAscii(a.name, b.name),
+      );
+    } catch (error) {
+      gaps.push({
+        code: "TICKET_STORAGE_ERROR",
+        filePath: dir,
+        message: `Failed to read tickets directory '${dir}': ${error instanceof Error ? error.message : String(error)}`,
+      });
+      return;
+    }
+
+    for (const entry of dirEntries) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isSymbolicLink()) {
+        gaps.push({
+          code: "TICKET_STORAGE_ERROR",
+          filePath: fullPath,
+          message: `Skipped symbolic link '${fullPath}' while scanning tickets directory; completeness cannot be confirmed.`,
+        });
+        continue;
+      }
+      if (entry.isDirectory()) {
+        walk(fullPath);
+        continue;
+      }
+      if (!entry.isFile() || !entry.name.endsWith(".md")) {
+        continue;
+      }
+
+      let rawContent: string;
+      try {
+        rawContent = readFileSync(fullPath, "utf8");
+      } catch (error) {
+        gaps.push({
+          code: "TICKET_STORAGE_ERROR",
+          filePath: fullPath,
+          message: `Failed to read ticket file '${fullPath}': ${error instanceof Error ? error.message : String(error)}`,
+        });
+        continue;
+      }
+
+      let parsed;
+      try {
+        parsed = parseTicketMarkdown(rawContent, fullPath);
+      } catch (error) {
+        if (error instanceof StarTicketsError) {
+          const ticketId =
+            typeof error.details?.ticketId === "string"
+              ? error.details.ticketId
+              : undefined;
+          if (ticketId !== undefined) {
+            const list = filesById.get(ticketId) ?? [];
+            list.push(fullPath);
+            filesById.set(ticketId, list);
+          }
+          const code: TicketGraphIssueCode =
+            error.code === "UNSUPPORTED_LEGACY_TICKET_FORMAT"
+              ? "UNSUPPORTED_LEGACY_TICKET_FORMAT"
+              : error.code === "TICKET_STORAGE_ERROR"
+                ? "TICKET_STORAGE_ERROR"
+                : "TICKET_FILE_INVALID";
+          gaps.push({
+            code,
+            filePath: fullPath,
+            ...(ticketId !== undefined ? { ticketId } : {}),
+            message: error.message,
+          });
+          continue;
+        }
+        throw error;
+      }
+
+      if (parsed === undefined) {
+        continue;
+      }
+
+      const list = filesById.get(parsed.id) ?? [];
+      list.push(fullPath);
+      filesById.set(parsed.id, list);
+      entries.push({
+        record: {
+          id: parsed.id,
+          status: parsed.status,
+          completed: completedSet.has(parsed.status),
+          blockedBy: [...parsed.blockedBy],
+          unfinishedDirectPrerequisites: [],
+          filePath: fullPath,
+          ...(parsed.title !== undefined ? { title: parsed.title } : {}),
+          body: parsed.body,
+        },
+        rawContent,
+      });
+    }
+  };
+
+  walk(ticketsDirPath);
+
+  for (const id of [...filesById.keys()].toSorted(compareAscii)) {
+    const filePaths = filesById.get(id)!;
+    if (filePaths.length > 1) {
+      gaps.push({
+        code: "DUPLICATE_TICKET_ID",
+        ticketId: id,
+        filePath: filePaths[0]!,
+        message: `Duplicate ticket ID '${id}' found in ${filePaths.map((p) => `'${p}'`).join(", ")}.`,
+      });
+    }
+  }
+
+  entries.sort(
+    (a, b) =>
+      compareAscii(a.record.id, b.record.id) ||
+      compareAscii(a.record.filePath, b.record.filePath),
+  );
+  return { entries, gaps };
+}
+
+export function syncGraph(
+  cwd: string,
+  input?: SyncTicketGraphInput,
+  historyContext?: TicketHistoryContext,
+): SyncTicketGraphResult {
+  const configPath = resolveTicketGraphConfigPath(cwd, input?.configPath);
+  const loaded = loadTicketGraphConfig(configPath);
+  const observedAt = new Date().toISOString();
+  const scanned = scanTicketsForSync(
+    loaded.ticketsDirPath,
+    loaded.config.completedStatuses,
+  );
+  const complete = scanned.gaps.length === 0;
+  const completeness = complete ? "complete" : "incomplete";
+  const ticketIds = [
+    ...new Set(scanned.entries.map((entry) => entry.record.id)),
+  ].toSorted(compareAscii);
+
+  const items = scanned.entries.map((entry, seq) => ({
+    seq,
+    ticketId: entry.record.id,
+    filePath: entry.record.filePath,
+    fileState: "observed" as const,
+    historyState: "recorded" as const,
+    statusAfter: entry.record.status,
+    blockedByAfter: [...entry.record.blockedBy],
+    content: entry.rawContent,
+    metadata: {
+      ...(entry.record.title !== undefined
+        ? { title: entry.record.title }
+        : {}),
+      status: entry.record.status,
+      completed: entry.record.completed,
+      blockedBy: [...entry.record.blockedBy],
+    },
+  }));
+
+  const resultStatus = complete
+    ? "succeeded"
+    : items.length > 0
+      ? "partial"
+      : "failed";
+
+  const recorded = tryRecordObservation(historyContext, {
+    ticketGraphId: loaded.config.ticketGraphId,
+    ticketsDir: loaded.config.ticketsDir,
+    completedStatuses: loaded.config.completedStatuses,
+    upsertGraph: true,
+    operation: "sync",
+    copyRoot: loaded.configDir,
+    configPath: loaded.configPath,
+    observedAt,
+    completeness,
+    ...(scanned.gaps.length > 0 ? { gaps: scanned.gaps } : {}),
+    resultStatus,
+    details: {
+      ticketsDir: loaded.config.ticketsDir,
+      completedStatuses: loaded.config.completedStatuses,
+      ticketIds,
+      ...(complete ? { manifestTicketIds: ticketIds } : {}),
+    },
+    items,
+  });
+
+  return {
+    ticketGraphId: loaded.config.ticketGraphId,
+    configPath: loaded.configPath,
+    copyRoot: loaded.configDir,
+    ticketsDir: loaded.config.ticketsDir,
+    completedStatuses: [...loaded.config.completedStatuses],
+    ...(recorded.observation !== undefined
+      ? {
+          observationId: recorded.observation.observationId as `obs_${string}`,
+          factId: recorded.observation.factId as `obs_${string}`,
+        }
+      : {}),
+    observedAt,
+    complete,
+    completeness,
+    ticketIds,
+    ...(complete ? { manifestTicketIds: ticketIds } : {}),
+    gaps: scanned.gaps,
+    historyRecorded: recorded.historyRecorded,
+    ...(recorded.historyGap !== undefined
+      ? { historyGap: recorded.historyGap }
+      : {}),
+  };
 }
 
 export function initGraph(
@@ -1766,8 +2067,25 @@ export function listHistory(
     ticketId = parsedTicketId.data;
   }
 
+  let copyRoot: string | undefined;
+  if (input?.copyRoot !== undefined) {
+    if (
+      input.copyRoot.trim().length === 0 ||
+      /[\0\r\n]/u.test(input.copyRoot)
+    ) {
+      throw new StarTicketsError({
+        category: "invalid_argument",
+        code: "INVALID_ARGUMENT",
+        message: "copyRoot must be a non-empty single-line path.",
+        details: { field: "copyRoot" },
+      });
+    }
+    copyRoot = path.resolve(cwd, input.copyRoot);
+  }
+
   return listTicketHistory(historyContext.stateDirRealpath, {
     ticketGraphId,
+    ...(copyRoot !== undefined ? { copyRoot } : {}),
     ...(ticketId !== undefined ? { ticketId } : {}),
     ...(input?.includeContent !== undefined
       ? { includeContent: input.includeContent }

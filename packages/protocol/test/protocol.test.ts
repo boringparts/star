@@ -2174,6 +2174,7 @@ void describe("@star/protocol domain contracts", () => {
         worktreeRetained: false,
       },
       archiveMode: "local_only" as const,
+      allowNestedDispatch: false,
       nativeContextRecoverable: true,
       turnCount: 1,
       latestTurnId: "trn_1",
