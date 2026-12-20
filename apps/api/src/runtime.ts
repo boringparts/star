@@ -1,17 +1,25 @@
 import {
   attachmentIdParamSchema,
   entryIdParamSchema,
+  factIdParamSchema,
   HUB_ARCHIVE_PROTOCOL_HEADER,
   HUB_ARCHIVE_PROTOCOL_VERSION,
   hubExportJsonlQuerySchema,
+  hubGraphTicketsQuerySchema,
   hubIngestBatchRequestSchema,
   hubMilestonesQuerySchema,
   hubModelsQuerySchema,
   hubNodesQuerySchema,
   hubSessionsQuerySchema,
+  hubTicketGraphsQuerySchema,
+  hubTicketHistoryQuerySchema,
+  hubTicketObservationDetailQuerySchema,
+  hubTicketObservationsQuerySchema,
   nodeIdParamSchema,
   paginationQuerySchema,
   sessionIdParamSchema,
+  ticketGraphIdParamSchema,
+  ticketGraphTicketParamSchema,
   toolDetailQuerySchema,
   turnIdParamSchema,
 } from "@star/protocol";
@@ -684,6 +692,105 @@ export function createHubApp(options: HubAppOptions) {
           200,
           headers,
         );
+      },
+    )
+    .get(
+      "/api/v2/ticket-graphs",
+      requireReadAuth,
+      zValidator("query", hubTicketGraphsQuerySchema),
+      (context) => {
+        const query = context.req.valid("query");
+        return jsonWithCursorGuard(context, () =>
+          storage.listTicketGraphs(query),
+        );
+      },
+    )
+    .get(
+      "/api/v2/ticket-graphs/:ticketGraphId/tickets",
+      requireReadAuth,
+      zValidator("param", ticketGraphIdParamSchema),
+      zValidator("query", hubGraphTicketsQuerySchema),
+      (context) => {
+        const { ticketGraphId } = context.req.valid("param");
+        const query = context.req.valid("query");
+        try {
+          const page = storage.listGraphTickets(ticketGraphId, query);
+          if (page === undefined) {
+            return context.json(
+              {
+                code: "TICKET_GRAPH_NOT_FOUND",
+                message: `Ticket graph '${ticketGraphId}' not found.`,
+              },
+              404,
+            );
+          }
+          return context.json(page, 200);
+        } catch (error) {
+          return mapCursorErrorResponse(context, error);
+        }
+      },
+    )
+    .get(
+      "/api/v2/ticket-graphs/:ticketGraphId/tickets/:ticketId/history",
+      requireReadAuth,
+      zValidator("param", ticketGraphTicketParamSchema),
+      zValidator("query", hubTicketHistoryQuerySchema),
+      (context) => {
+        const { ticketGraphId, ticketId } = context.req.valid("param");
+        const query = context.req.valid("query");
+        try {
+          const page = storage.listTicketHistory(
+            ticketGraphId,
+            ticketId,
+            query,
+          );
+          if (page === undefined) {
+            return context.json(
+              {
+                code: "TICKET_NOT_FOUND",
+                message: `Ticket '${ticketId}' in graph '${ticketGraphId}' not found.`,
+              },
+              404,
+            );
+          }
+          return context.json(page, 200);
+        } catch (error) {
+          return mapCursorErrorResponse(context, error);
+        }
+      },
+    )
+    .get(
+      "/api/v2/ticket-observations",
+      requireReadAuth,
+      zValidator("query", hubTicketObservationsQuerySchema),
+      (context) => {
+        const query = context.req.valid("query");
+        return jsonWithCursorGuard(context, () =>
+          storage.listTicketObservations(query),
+        );
+      },
+    )
+    .get(
+      "/api/v2/ticket-observations/:factId",
+      requireReadAuth,
+      zValidator("param", factIdParamSchema),
+      zValidator("query", hubTicketObservationDetailQuerySchema),
+      (context) => {
+        const { factId } = context.req.valid("param");
+        const query = context.req.valid("query");
+        const detail = storage.getTicketObservationDetail(factId, {
+          includeContent: query.includeContent === "true",
+        });
+        if (detail === undefined) {
+          return context.json(
+            {
+              code: "TICKET_OBSERVATION_NOT_FOUND",
+              message: `Ticket observation '${factId}' not found.`,
+            },
+            404,
+          );
+        }
+        return context.json(detail, 200);
       },
     );
 }

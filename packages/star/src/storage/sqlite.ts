@@ -69,6 +69,7 @@ import {
   type ReplyDeliveryStatus,
   type SessionArchiveSyncStatus,
   type TargetDivergence,
+  type TicketGraphObservationFactPayload,
   type ToolCall,
   type ToolCallDetailResponse,
   type ToolCallStatus,
@@ -8520,6 +8521,56 @@ export class StarStorage {
   }
 
   /**
+   * Enqueues a `ticket_graph_observation` archive fact together with its
+   * content-addressed Markdown blobs inside a single `BEGIN IMMEDIATE`
+   * transaction. Re-enqueueing the same `factId` is idempotent.
+   */
+  enqueueTicketGraphObservation(input: {
+    readonly targetHubUrl: string;
+    readonly factId: string;
+    readonly observedAt: string;
+    readonly ticketGraphId: string;
+    readonly payload: TicketGraphObservationFactPayload;
+    readonly blobs?: readonly {
+      readonly blobHash: string;
+      readonly contentBytes: Uint8Array;
+    }[];
+  }): { readonly factId: string; readonly targetHubUrl: string } {
+    const targetHubUrl = canonicalizeRequiredHubUrl(input.targetHubUrl);
+    this.#inImmediateTransaction(() => {
+      if (input.blobs !== undefined) {
+        for (const blob of input.blobs) {
+          const actualHash = this.#insertBlobIfMissing(
+            blob.contentBytes,
+            "utf8",
+          );
+          if (actualHash !== blob.blobHash) {
+            throw new Error(
+              `Ticket blob hash mismatch: expected '${blob.blobHash}', computed '${actualHash}'.`,
+            );
+          }
+          this.#enqueueBlobRowInTx({
+            targetHubUrl,
+            blobHash: actualHash,
+            byteLength: blob.contentBytes.byteLength,
+            createdAt: input.observedAt,
+          });
+        }
+      }
+      this.#enqueueArchiveFactInTx({
+        targetHubUrl,
+        factType: "ticket_graph_observation",
+        factId: input.factId,
+        objectId: input.factId,
+        observedAt: input.observedAt,
+        subject: { ticketGraphId: input.ticketGraphId },
+        payload: input.payload,
+      });
+    });
+    return { factId: input.factId, targetHubUrl };
+  }
+
+  /**
    * Lists unfinished archival work grouped by original Hub URL:
    * (1) all unacknowledged outbox rows (including conflict rows) plus in-memory deferred writes;
    * (2) open `archive_mode='hub'` sessions; and
@@ -8885,6 +8936,21 @@ export class StarStorage {
             break;
           }
         }
+        if (fact.factType === "ticket_graph_observation") {
+          for (const ticketItem of fact.payload.items) {
+            if (
+              ticketItem.contentBlobHash !== undefined &&
+              !ensureBlobIncluded(ticketItem.contentBlobHash)
+            ) {
+              stopBatch = true;
+              break;
+            }
+          }
+          if (stopBatch || sentRows.length >= maxItems) {
+            stopBatch = true;
+            break;
+          }
+        }
         if (!seenFactIds.has(fact.factId)) {
           seenFactIds.add(fact.factId);
           facts.push(fact);
@@ -9044,6 +9110,12 @@ export class StarStorage {
                 if (attBlobHash !== undefined) {
                   unconfirmedRequiredBlobHashes.add(attBlobHash);
                 }
+              }
+            }
+          } else if (fact.factType === "ticket_graph_observation") {
+            for (const ticketItem of fact.payload.items) {
+              if (ticketItem.contentBlobHash !== undefined) {
+                unconfirmedRequiredBlobHashes.add(ticketItem.contentBlobHash);
               }
             }
           }
@@ -9302,6 +9374,18 @@ export class StarStorage {
         ) {
           requeueBlobHash(fact.payload.blobHash);
         } else if (item.reason === "MISSING_BLOB") {
+          requeueBlobHash(item.missingId);
+        }
+        continue;
+      }
+
+      if (fact.factType === "ticket_graph_observation") {
+        for (const ticketItem of fact.payload.items) {
+          if (ticketItem.contentBlobHash !== undefined) {
+            requeueBlobHash(ticketItem.contentBlobHash);
+          }
+        }
+        if (item.reason === "MISSING_BLOB") {
           requeueBlobHash(item.missingId);
         }
         continue;

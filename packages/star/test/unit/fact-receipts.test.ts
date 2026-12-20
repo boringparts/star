@@ -11,8 +11,10 @@ import {
   hubIngestBatchRequestSchema,
   type ArchiveFact,
   type HubIngestBatchAck,
+  type TicketGraphObservationFactPayload,
 } from "@star/protocol";
 
+import { inspectHubWorkReadOnly } from "../../src/shared/state-generation.ts";
 import { StarStorage } from "../../src/storage/sqlite.ts";
 import { OutboxSyncer } from "../../src/sync/outbox-syncer.ts";
 
@@ -351,6 +353,133 @@ void describe("Node outbox independent factId and strict receipt verification", 
       assert.equal(remaining.request.facts.length, 1);
       assert.equal(remaining.request.facts[0]?.factType, "transcript_entry");
       await syncer.stop();
+    } finally {
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("enqueues ticket_graph_observation with contentBlobHash dependencies, protects MISSING_BLOB requeue, and counts in hub work summaries", () => {
+    const { dir, storage } = createTempStorage("node-ticket-outbox");
+    const hubUrl = "http://127.0.0.1:4397";
+    try {
+      const markdown =
+        '---\nid: "07"\nstatus: "open"\nblocked_by: ["08"]\n---\n\n# Ticket 07\n';
+      const contentBytes = Buffer.from(markdown, "utf8");
+      const contentBlobHash = sha256Hex(markdown);
+      const factId = "obs_000000000000000000000007";
+      const observedAt = "2026-12-20T02:00:00.000Z";
+      const ticketGraphId = "tg_0123456789abcdef01234567";
+      const payload: TicketGraphObservationFactPayload = {
+        observationId: factId,
+        operation: "create",
+        replica: { copyRoot: "/repo-a", configPath: "star-tickets.json" },
+        graphConfig: {
+          ticketGraphId,
+          ticketsDir: "issues",
+          completedStatuses: ["resolved"],
+        },
+        completeness: "partial_write",
+        items: [
+          {
+            changeId: "tch_000000000000000000000007",
+            seq: 1,
+            ticketId: "07",
+            filePath: "issues/07.md",
+            fileState: "written",
+            historyState: "recorded",
+            statusAfter: "open",
+            blockedByAfter: ["08"],
+            contentBlobHash,
+          },
+        ],
+      };
+
+      const enqueued = storage.enqueueTicketGraphObservation({
+        targetHubUrl: hubUrl,
+        factId,
+        observedAt,
+        ticketGraphId,
+        payload,
+        blobs: [{ blobHash: contentBlobHash, contentBytes }],
+      });
+      assert.equal(enqueued.factId, factId);
+
+      // Re-enqueueing the exact same factId is idempotent.
+      storage.enqueueTicketGraphObservation({
+        targetHubUrl: hubUrl,
+        factId,
+        observedAt,
+        ticketGraphId,
+        payload,
+        blobs: [{ blobHash: contentBlobHash, contentBytes }],
+      });
+
+      const workSummaries = storage.getHubWorkSummaries();
+      assert.equal(workSummaries.length, 1);
+      assert.equal(workSummaries[0]?.hubUrl, hubUrl);
+      assert.equal(workSummaries[0]?.pendingOutboxCount, 2);
+
+      const readOnlyWork = inspectHubWorkReadOnly(dir, {
+        dbPath: path.join(dir, "star.db"),
+      });
+      assert.deepStrictEqual(readOnlyWork, workSummaries);
+
+      const batch = storage.readPendingOutboxBatch({
+        targetHubUrl: hubUrl,
+        maxItems: 10,
+      });
+      assert.ok(batch !== undefined);
+      assert.equal(batch.request.blobs.length, 1);
+      assert.equal(batch.request.blobs[0]?.blobHash, contentBlobHash);
+      assert.equal(batch.request.facts.length, 1);
+      assert.equal(batch.request.facts[0]?.factId, factId);
+      assert.equal(batch.request.facts[0]?.observedAt, observedAt);
+
+      // Simulate Hub returning MISSING_BLOB while acking the blob: both stay queued!
+      const unconfirmedAck: HubIngestBatchAck = {
+        ackedBlobs: [{ blobHash: contentBlobHash, disposition: "stored" }],
+        acked: [],
+        unconfirmed: [
+          {
+            factId,
+            factType: "ticket_graph_observation",
+            reason: "MISSING_BLOB",
+            missingId: contentBlobHash,
+          },
+        ],
+        conflicts: [],
+      };
+      const appliedUnconfirmed = storage.applyHubBatchAck({
+        targetHubUrl: hubUrl,
+        sentRows: batch.sentRows,
+        ack: unconfirmedAck,
+        syncedAt: "2026-12-20T02:00:05.000Z",
+      });
+      assert.equal(appliedUnconfirmed.deletedCount, 0);
+
+      // Now confirm both blob and fact cleanly.
+      const fact = batch.request.facts[0]!;
+      const appliedOk = storage.applyHubBatchAck({
+        targetHubUrl: hubUrl,
+        sentRows: batch.sentRows,
+        ack: {
+          ackedBlobs: [{ blobHash: contentBlobHash, disposition: "stored" }],
+          acked: [
+            {
+              factId: fact.factId,
+              factType: fact.factType,
+              contentSha256: fact.contentSha256,
+              disposition: "stored",
+            },
+          ],
+          unconfirmed: [],
+          conflicts: [],
+        },
+        syncedAt: "2026-12-20T02:00:10.000Z",
+      });
+      assert.equal(appliedOk.deletedCount, 2);
+      assert.deepStrictEqual(storage.getHubWorkSummaries(), []);
     } finally {
       storage.close();
       rmSync(dir, { recursive: true, force: true });

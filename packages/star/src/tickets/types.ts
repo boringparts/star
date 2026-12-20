@@ -1,4 +1,5 @@
 import type {
+  ArchiveNotice,
   BatchCreateTicketFileState,
   BatchCreateTicketItemResult,
   BatchCreateTicketsResult,
@@ -10,6 +11,7 @@ import type {
   ListTicketsResult,
   ShowTicketResult,
   SyncTicketGraphResult,
+  TicketArchiveStatus,
   TicketBatchIssue,
   TicketBatchIssueCode,
   TicketBatchRef,
@@ -41,6 +43,7 @@ import type {
 } from "@star/protocol";
 
 export type {
+  ArchiveNotice,
   BatchCreateTicketFileState,
   BatchCreateTicketItemResult,
   BatchCreateTicketsResult,
@@ -52,6 +55,7 @@ export type {
   ListTicketsResult,
   ShowTicketResult,
   SyncTicketGraphResult,
+  TicketArchiveStatus,
   TicketBatchIssue,
   TicketBatchIssueCode,
   TicketBatchRef,

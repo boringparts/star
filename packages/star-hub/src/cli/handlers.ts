@@ -1,12 +1,18 @@
 import {
   hubDiagnosticsSchema,
   hubExportJsonlQuerySchema,
+  hubGraphTicketsPageResponseSchema,
   hubMilestonesListResponseSchema,
   hubModelsResponseSchema,
   hubNodeDetailResponseSchema,
   hubNodesResponseSchema,
   hubSessionDetailResponseSchema,
   hubSessionsResponseSchema,
+  hubTicketGraphsPageResponseSchema,
+  hubTicketHistoryPageResponseSchema,
+  hubTicketObservationDetailResponseSchema,
+  hubTicketObservationsPageResponseSchema,
+  hubTicketObservationsQuerySchema,
   hubTurnDetailResponseSchema,
   ledgerPageResponseSchema,
   toolCallDetailResponseSchema,
@@ -16,15 +22,21 @@ import {
   turnsPageResponseSchema,
   type AgentSessionSummaryStatus,
   type HubDiagnostics,
+  type HubGraphTicketsPageResponse,
   type HubMilestonesListResponse,
   type HubModelsResponse,
   type HubNodeDetailResponse,
   type HubNodesResponse,
   type HubSessionDetailResponse,
   type HubSessionsResponse,
+  type HubTicketGraphsPageResponse,
+  type HubTicketHistoryPageResponse,
+  type HubTicketObservationDetailResponse,
+  type HubTicketObservationsPageResponse,
   type HubTurnDetailResponse,
   type LedgerPageResponse,
   type MilestoneEvent,
+  type TicketObservationOperation,
   type ToolCallDetailResponse,
   type ToolsPageResponse,
   type TranscriptPageResponse,
@@ -1249,4 +1261,224 @@ export async function executeExportCommand(
       conn.headers,
     );
   }
+}
+
+/** Queries `GET /api/v2/ticket-graphs` via `hc<HubApi>`. */
+export async function executeTicketsGraphsCommand(
+  deps: HubCliDependencies,
+  input: ConnectionInput & {
+    readonly node?: string | undefined;
+    readonly graph?: string | undefined;
+    readonly cursor?: string | undefined;
+    readonly limit?: string | undefined;
+  },
+): Promise<HubQueryResult<HubTicketGraphsPageResponse>> {
+  return withHubRequest(
+    deps,
+    input,
+    async ({ client, baseUrl, headers, signal }) => {
+      const res = await client.api.v2["ticket-graphs"].$get(
+        {
+          query: {
+            ...(input.node !== undefined ? { nodeId: input.node } : {}),
+            ...(input.graph !== undefined
+              ? { ticketGraphId: input.graph }
+              : {}),
+            ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+            ...(input.limit !== undefined ? { limit: input.limit } : {}),
+          },
+        },
+        requestInit(headers, signal),
+      );
+      return parseHubJsonResponse({
+        response: res,
+        baseUrl,
+        signal,
+        schema: hubTicketGraphsPageResponseSchema,
+      });
+    },
+  );
+}
+
+/** Queries `GET /api/v2/ticket-graphs/:ticketGraphId/tickets` via `hc<HubApi>`. */
+export async function executeTicketsListCommand(
+  deps: HubCliDependencies,
+  input: ConnectionInput & {
+    readonly ticketGraphId: string;
+    readonly node?: string | undefined;
+    readonly replica?: string | undefined;
+    readonly cursor?: string | undefined;
+    readonly limit?: string | undefined;
+  },
+): Promise<HubQueryResult<HubGraphTicketsPageResponse>> {
+  return withHubRequest(
+    deps,
+    input,
+    async ({ client, baseUrl, headers, signal }) => {
+      const res = await client.api.v2["ticket-graphs"][
+        ":ticketGraphId"
+      ].tickets.$get(
+        {
+          param: { ticketGraphId: input.ticketGraphId },
+          query: {
+            ...(input.node !== undefined ? { nodeId: input.node } : {}),
+            ...(input.replica !== undefined ? { copyRoot: input.replica } : {}),
+            ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+            ...(input.limit !== undefined ? { limit: input.limit } : {}),
+          },
+        },
+        requestInit(headers, signal),
+      );
+      return parseHubJsonResponse({
+        response: res,
+        baseUrl,
+        signal,
+        schema: hubGraphTicketsPageResponseSchema,
+      });
+    },
+  );
+}
+
+/** Queries `GET /api/v2/ticket-graphs/:ticketGraphId/tickets/:ticketId/history` via `hc<HubApi>`. */
+export async function executeTicketsHistoryCommand(
+  deps: HubCliDependencies,
+  input: ConnectionInput & {
+    readonly ticketGraphId: string;
+    readonly ticketId: string;
+    readonly node?: string | undefined;
+    readonly replica?: string | undefined;
+    readonly includeContent?: boolean | undefined;
+    readonly cursor?: string | undefined;
+    readonly limit?: string | undefined;
+  },
+): Promise<HubQueryResult<HubTicketHistoryPageResponse>> {
+  return withHubRequest(
+    deps,
+    input,
+    async ({ client, baseUrl, headers, signal }) => {
+      const res = await client.api.v2["ticket-graphs"][
+        ":ticketGraphId"
+      ].tickets[":ticketId"].history.$get(
+        {
+          param: {
+            ticketGraphId: input.ticketGraphId,
+            ticketId: input.ticketId,
+          },
+          query: {
+            ...(input.node !== undefined ? { nodeId: input.node } : {}),
+            ...(input.replica !== undefined ? { copyRoot: input.replica } : {}),
+            ...(input.includeContent === true
+              ? { includeContent: "true" }
+              : {}),
+            ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+            ...(input.limit !== undefined ? { limit: input.limit } : {}),
+          },
+        },
+        requestInit(headers, signal),
+      );
+      return parseHubJsonResponse({
+        response: res,
+        baseUrl,
+        signal,
+        schema: hubTicketHistoryPageResponseSchema,
+      });
+    },
+  );
+}
+
+/** Queries `GET /api/v2/ticket-observations` via `hc<HubApi>`. */
+export async function executeTicketsObservationsCommand(
+  deps: HubCliDependencies,
+  input: ConnectionInput & {
+    readonly graph?: string | undefined;
+    readonly ticket?: string | undefined;
+    readonly node?: string | undefined;
+    readonly replica?: string | undefined;
+    readonly operation?: TicketObservationOperation | undefined;
+    readonly from?: string | undefined;
+    readonly to?: string | undefined;
+    readonly cursor?: string | undefined;
+    readonly limit?: string | undefined;
+  },
+): Promise<HubQueryResult<HubTicketObservationsPageResponse>> {
+  const checked = hubTicketObservationsQuerySchema.safeParse({
+    ...(input.graph !== undefined ? { ticketGraphId: input.graph } : {}),
+    ...(input.ticket !== undefined ? { ticketId: input.ticket } : {}),
+    ...(input.node !== undefined ? { nodeId: input.node } : {}),
+    ...(input.replica !== undefined ? { copyRoot: input.replica } : {}),
+    ...(input.operation !== undefined ? { operation: input.operation } : {}),
+    ...(input.from !== undefined ? { from: input.from } : {}),
+    ...(input.to !== undefined ? { to: input.to } : {}),
+    ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+    ...(input.limit !== undefined ? { limit: input.limit } : {}),
+  });
+  if (!checked.success) {
+    return {
+      kind: "failure",
+      code: "BAD_REQUEST",
+      message: formatHubValidationIssues(checked.error.issues),
+    };
+  }
+  return withHubRequest(
+    deps,
+    input,
+    async ({ client, baseUrl, headers, signal }) => {
+      const res = await client.api.v2["ticket-observations"].$get(
+        {
+          query: {
+            ...(input.graph !== undefined
+              ? { ticketGraphId: input.graph }
+              : {}),
+            ...(input.ticket !== undefined ? { ticketId: input.ticket } : {}),
+            ...(input.node !== undefined ? { nodeId: input.node } : {}),
+            ...(input.replica !== undefined ? { copyRoot: input.replica } : {}),
+            ...(input.operation !== undefined
+              ? { operation: input.operation }
+              : {}),
+            ...(input.from !== undefined ? { from: input.from } : {}),
+            ...(input.to !== undefined ? { to: input.to } : {}),
+            ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+            ...(input.limit !== undefined ? { limit: input.limit } : {}),
+          },
+        },
+        requestInit(headers, signal),
+      );
+      return parseHubJsonResponse({
+        response: res,
+        baseUrl,
+        signal,
+        schema: hubTicketObservationsPageResponseSchema,
+      });
+    },
+  );
+}
+
+/** Queries `GET /api/v2/ticket-observations/:factId` via `hc<HubApi>`. */
+export async function executeTicketsObservationDetailCommand(
+  deps: HubCliDependencies,
+  input: ConnectionInput & {
+    readonly factId: string;
+    readonly includeContent?: boolean | undefined;
+  },
+): Promise<HubQueryResult<HubTicketObservationDetailResponse>> {
+  return withHubRequest(
+    deps,
+    input,
+    async ({ client, baseUrl, headers, signal }) => {
+      const res = await client.api.v2["ticket-observations"][":factId"].$get(
+        {
+          param: { factId: input.factId },
+          query:
+            input.includeContent === true ? { includeContent: "true" } : {},
+        },
+        requestInit(headers, signal),
+      );
+      return parseHubJsonResponse({
+        response: res,
+        baseUrl,
+        signal,
+        schema: hubTicketObservationDetailResponseSchema,
+      });
+    },
+  );
 }

@@ -1083,7 +1083,8 @@ void describe("@star/protocol domain contracts", () => {
           | "tool_call_observation"
           | "attachment"
           | "usage_ledger"
-          | "quota_snapshot";
+          | "quota_snapshot"
+          | "ticket_graph_observation";
         readonly nodeId: string;
         readonly observedAt: string;
         readonly subject: Record<string, unknown>;
@@ -1115,6 +1116,7 @@ void describe("@star/protocol domain contracts", () => {
       "attachment",
       "usage_ledger",
       "quota_snapshot",
+      "ticket_graph_observation",
     ]);
     assert.equal(
       archiveFactTypeSchema.safeParse("turn_observation").success,
@@ -3816,6 +3818,157 @@ void describe("@star/protocol domain contracts", () => {
           archiveHubUrl: "https://hub.example.com",
         },
       },
+    );
+  });
+
+  void it("validates ticket_graph_observation archive facts and Hub ticket query responses", () => {
+    const blobHash =
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const basePayload = {
+      observationId: "obs_0123456789abcdef01234567",
+      operation: "init" as const,
+      replica: {
+        copyRoot: "/repo-a",
+        configPath: "star-tickets.json",
+      },
+      graphConfig: {
+        ticketGraphId: "tg_0123456789abcdef01234567",
+        ticketsDir: "issues",
+        completedStatuses: ["resolved"],
+      },
+      completeness: "complete_manifest" as const,
+      manifestTicketIds: [],
+      items: [],
+    };
+    const initFactInput = {
+      factId: "obs_0123456789abcdef01234567",
+      factType: "ticket_graph_observation" as const,
+      nodeId: "node_alpha",
+      observedAt: "2026-12-20T00:00:00.000Z",
+      subject: { ticketGraphId: "tg_0123456789abcdef01234567" },
+      payload: basePayload,
+    };
+    const initFact = archiveFactSchema.parse({
+      ...initFactInput,
+      contentSha256: computeArchiveFactContentSha256(initFactInput),
+    });
+    assert.equal(initFact.factType, "ticket_graph_observation");
+
+    // complete_manifest requires manifestTicketIds; partial_write forbids it.
+    assert.equal(
+      protocolExports.ticketGraphObservationFactPayloadSchema.safeParse({
+        ...basePayload,
+        manifestTicketIds: undefined,
+      }).success,
+      false,
+    );
+    assert.equal(
+      protocolExports.ticketGraphObservationFactPayloadSchema.safeParse({
+        ...basePayload,
+        operation: "create",
+        completeness: "partial_write",
+        manifestTicketIds: ["01"],
+      }).success,
+      false,
+    );
+
+    // Reject absolute or escaping filePath in archivedTicketItemSchema.
+    assert.equal(
+      protocolExports.archivedTicketItemSchema.safeParse({
+        changeId: "tch_0123456789abcdef01234567",
+        seq: 1,
+        ticketId: "01",
+        filePath: "/abs/issues/01.md",
+        fileState: "written",
+        historyState: "recorded",
+        contentBlobHash: blobHash,
+      }).success,
+      false,
+    );
+    assert.equal(
+      protocolExports.archivedTicketItemSchema.safeParse({
+        changeId: "tch_0123456789abcdef01234567",
+        seq: 1,
+        ticketId: "01",
+        filePath: "../issues/01.md",
+        fileState: "written",
+        historyState: "recorded",
+        contentBlobHash: blobHash,
+      }).success,
+      false,
+    );
+    assert.equal(
+      protocolExports.archivedTicketItemSchema.safeParse({
+        changeId: "tch_0123456789abcdef01234567",
+        seq: 1,
+        ref: "new_ticket",
+        ticketId: "01",
+        filePath: "issues/01.md",
+        fileState: "written",
+        historyState: "recorded",
+        statusAfter: "open",
+        blockedByAfter: [],
+        contentBlobHash: blobHash,
+      }).success,
+      true,
+    );
+
+    // Query range validation rejects from > to.
+    assert.equal(
+      protocolExports.hubTicketObservationsQuerySchema.safeParse({
+        from: "2026-12-20T02:00:00.000Z",
+        to: "2026-12-20T01:00:00.000Z",
+      }).success,
+      false,
+    );
+    assert.equal(
+      protocolExports.hubTicketGraphsPageResponseSchema.safeParse({
+        items: [],
+        totalCount: 0,
+      }).success,
+      true,
+    );
+    assert.equal(
+      protocolExports.hubGraphTicketsPageResponseSchema.safeParse({
+        ticketGraphId: "tg_0123456789abcdef01234567",
+        items: [],
+        totalCount: 0,
+      }).success,
+      true,
+    );
+    assert.equal(
+      protocolExports.hubTicketHistoryPageResponseSchema.safeParse({
+        ticketGraphId: "tg_0123456789abcdef01234567",
+        ticketId: "01",
+        items: [],
+        totalCount: 0,
+      }).success,
+      true,
+    );
+    assert.equal(
+      protocolExports.hubTicketObservationsPageResponseSchema.safeParse({
+        items: [],
+        totalCount: 0,
+      }).success,
+      true,
+    );
+    assert.equal(
+      protocolExports.hubTicketObservationDetailResponseSchema.safeParse({
+        factId: initFact.factId,
+        observationId: basePayload.observationId,
+        nodeId: "node_alpha",
+        ticketGraphId: "tg_0123456789abcdef01234567",
+        operation: "init",
+        replica: basePayload.replica,
+        graphConfig: basePayload.graphConfig,
+        observedAt: initFactInput.observedAt,
+        receivedAt: "2026-12-20T00:00:01.000Z",
+        contentSha256: initFact.contentSha256,
+        completeness: "complete_manifest",
+        manifestTicketIds: [],
+        items: [],
+      }).success,
+      true,
     );
   });
 });

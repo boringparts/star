@@ -155,6 +155,15 @@ export function canDispatchTurn(options: {
 export const archiveModeSchema = z.enum(["local_only", "hub"]);
 export type ArchiveMode = z.output<typeof archiveModeSchema>;
 
+export const archiveNoticeSchema = z.strictObject({
+  code: z.literal("ARCHIVE_DESTINATION_CONFLICT"),
+  message: z.string().min(1),
+  queued: z.literal(false),
+  callerHubUrl: z.string().min(1).optional(),
+  nodeHubUrl: z.string().min(1).optional(),
+});
+export type ArchiveNotice = z.output<typeof archiveNoticeSchema>;
+
 export const turnErrorCodeSchema = z.enum([
   "not_found",
   "spawn_failed",

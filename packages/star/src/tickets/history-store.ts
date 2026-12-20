@@ -14,6 +14,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 
 import type {
+  ArchiveNotice,
   ListTicketHistoryResult,
   TicketHistoryError,
   TicketHistoryFileState,
@@ -24,12 +25,13 @@ import type {
   TicketHistoryState,
   TicketObservationCompleteness,
   TicketObservationDetails,
+  TicketObservationId,
   TicketObservationOperation,
   TicketObservationResultStatus,
 } from "@star/protocol";
 import { z } from "zod";
 
-import { resolveArchiveConfig } from "../shared/env.ts";
+import { normalizeHubUrl, resolveArchiveConfig } from "../shared/env.ts";
 import { readNodeConfig } from "../shared/node-config.ts";
 import { resolveStarPaths } from "../shared/paths.ts";
 import {
@@ -58,13 +60,41 @@ export const TICKETS_SCHEMA_VERSION = "1";
 export const DEFAULT_TICKET_HISTORY_LIMIT = 50;
 export const MAX_TICKET_HISTORY_LIMIT = 200;
 
+export type PendingArchiveObservationHook = {
+  readonly observationId: TicketObservationId;
+  readonly factId: TicketObservationId;
+  readonly observedAt: string;
+  readonly ticketGraphId: string;
+  readonly ticketsDir: string;
+  readonly completedStatuses: readonly string[];
+  readonly operation: TicketObservationOperation;
+  readonly copyRoot: string;
+  readonly configPath: string;
+  readonly localCompleteness: TicketObservationCompleteness;
+  readonly resultStatus: TicketObservationResultStatus;
+  readonly previousTicketGraphId?: string | undefined;
+  readonly manifestTicketIds?: readonly string[] | undefined;
+  readonly gaps?: readonly TicketHistoryGap[] | undefined;
+  readonly error?:
+    | { readonly code: string; readonly message: string }
+    | undefined;
+  readonly historyRecorded: boolean;
+  readonly historyGap?: TicketHistoryGap | undefined;
+  readonly items: readonly TicketObservationItemInput[];
+  readonly archiveMode: "local_only" | "hub";
+  readonly archiveHubUrl?: string | undefined;
+  readonly archiveNotice?: ArchiveNotice | undefined;
+};
+
 export type TicketHistoryContext = {
   readonly stateDirRealpath: string;
   readonly env: Readonly<Record<string, string | undefined>>;
+  readonly onObservationRecorded?: (obs: PendingArchiveObservationHook) => void;
 };
 
 export type TicketObservationItemInput = {
   readonly seq: number;
+  readonly ref?: string | undefined;
   readonly ticketId: string;
   readonly filePath?: string | undefined;
   readonly fileState: TicketHistoryFileState;
@@ -79,6 +109,7 @@ export type TicketObservationItemInput = {
 };
 
 export type RecordTicketObservationInput = {
+  readonly observationId?: TicketObservationId | undefined;
   readonly ticketGraphId: string;
   readonly ticketsDir: string;
   readonly completedStatuses: readonly string[];
@@ -95,9 +126,10 @@ export type RecordTicketObservationInput = {
 };
 
 export type RecordedTicketObservation = {
-  readonly observationId: string;
-  readonly factId: string;
+  readonly observationId: TicketObservationId;
+  readonly factId: TicketObservationId;
   readonly observedAt: string;
+  readonly archiveMeta: ResolvedObservationArchiveMeta;
 };
 
 const historyCursorSchema = z.strictObject({
@@ -195,7 +227,7 @@ function sha256BufferHex(buffer: Buffer): string {
   return createHash("sha256").update(buffer).digest("hex");
 }
 
-function generateObservationId(): `obs_${string}` {
+export function generateObservationId(): `obs_${string}` {
   return `obs_${randomBytes(12).toString("hex")}`;
 }
 
@@ -423,22 +455,31 @@ function withReadOnlyTicketsDb<T>(
   return undefined;
 }
 
-type ResolvedObservationArchiveMeta = {
+export type ResolvedObservationArchiveMeta = {
   readonly archiveMode: "local_only" | "hub";
   readonly archiveHubUrl?: string;
   readonly archiveConflictReason?: string;
+  readonly archiveNotice?: ArchiveNotice;
 };
 
 /**
  * Passively reads node archive settings without creating files or persisting
- * any tokens or environment dumps.
+ * any tokens or environment dumps. Hub read variables (`STAR_HUB_READ_*`) are
+ * strictly ignored.
  */
-function resolveTicketObservationArchiveMeta(
+export function resolveTicketObservationArchiveMeta(
   stateDirRealpath: string,
   env: Readonly<Record<string, string | undefined>>,
 ): ResolvedObservationArchiveMeta {
   const disk = readNodeConfig(stateDirRealpath);
   const envArchive = resolveArchiveConfig(env);
+  const rawEnvUrl = env.STAR_HUB_INGEST_URL;
+  const envUrlPresent = rawEnvUrl !== undefined && rawEnvUrl !== "";
+  const normalizedEnvUrl = envUrlPresent
+    ? normalizeHubUrl(rawEnvUrl)
+    : undefined;
+  const rawEnvToken = env.STAR_HUB_INGEST_TOKEN;
+  const envTokenPresent = rawEnvToken !== undefined && rawEnvToken !== "";
 
   if (disk.kind === "corrupt") {
     return {
@@ -448,6 +489,24 @@ function resolveTicketObservationArchiveMeta(
   }
   if (disk.kind === "ok" && !disk.config.paused && disk.config.hub !== null) {
     const nodeHubUrl = disk.config.hub.url;
+    if (
+      normalizedEnvUrl !== undefined &&
+      normalizedEnvUrl.ok &&
+      normalizedEnvUrl.hubUrl !== nodeHubUrl
+    ) {
+      const callerHubUrl = normalizedEnvUrl.hubUrl;
+      return {
+        archiveMode: "local_only",
+        archiveConflictReason: "ARCHIVE_DESTINATION_CONFLICT",
+        archiveNotice: {
+          code: "ARCHIVE_DESTINATION_CONFLICT",
+          queued: false,
+          callerHubUrl,
+          nodeHubUrl,
+          message: `Archive destination conflict: caller STAR_HUB_INGEST_URL (${callerHubUrl}) conflicts with node reporting Hub (${nodeHubUrl}). Continuing in local-only mode; this ticket operation was not queued and will not be backfilled when configuration later matches.`,
+        },
+      };
+    }
     if (!envArchive.ok) {
       return {
         archiveMode: "local_only",
@@ -456,11 +515,19 @@ function resolveTicketObservationArchiveMeta(
     }
     if (
       envArchive.archiveMode === "hub" &&
-      envArchive.archiveHubUrl !== nodeHubUrl
+      envTokenPresent &&
+      rawEnvToken !== disk.config.hub.ingestToken
     ) {
       return {
         archiveMode: "local_only",
         archiveConflictReason: "ARCHIVE_DESTINATION_CONFLICT",
+        archiveNotice: {
+          code: "ARCHIVE_DESTINATION_CONFLICT",
+          queued: false,
+          callerHubUrl: envArchive.archiveHubUrl,
+          nodeHubUrl,
+          message: `Archive destination conflict: caller STAR_HUB_INGEST_TOKEN does not match the node ingest token for ${nodeHubUrl}. Continuing in local-only mode; this ticket operation was not queued and will not be backfilled when configuration later matches.`,
+        },
       };
     }
     return {
@@ -468,21 +535,30 @@ function resolveTicketObservationArchiveMeta(
       archiveHubUrl: nodeHubUrl,
     };
   }
-  if (disk.kind === "ok") {
+  if (disk.kind === "ok" && disk.config.paused) {
+    if (normalizedEnvUrl !== undefined && normalizedEnvUrl.ok) {
+      const callerHubUrl = normalizedEnvUrl.hubUrl;
+      return {
+        archiveMode: "local_only",
+        archiveConflictReason: "ARCHIVE_DESTINATION_CONFLICT",
+        archiveNotice: {
+          code: "ARCHIVE_DESTINATION_CONFLICT",
+          queued: false,
+          callerHubUrl,
+          message: `Archive destination conflict: caller STAR_HUB_INGEST_URL (${callerHubUrl}) conflicts with paused node reporting configuration. Continuing in local-only mode; this ticket operation was not queued and will not be backfilled when configuration later matches.`,
+        },
+      };
+    }
     if (!envArchive.ok) {
       return {
         archiveMode: "local_only",
         archiveConflictReason: envArchive.code,
       };
     }
-    if (envArchive.archiveMode === "hub") {
-      return {
-        archiveMode: "local_only",
-        archiveConflictReason: "ARCHIVE_DESTINATION_CONFLICT",
-      };
-    }
     return { archiveMode: "local_only" };
   }
+  // Missing config.json or node-identity-only config.json (hub: null, paused: false):
+  // allow explicit ephemeral STAR_HUB_INGEST_* pairs to select hub mode.
   if (envArchive.ok && envArchive.archiveMode === "hub") {
     return {
       archiveMode: "hub",
@@ -654,7 +730,7 @@ export function recordTicketObservation(
     stateDirRealpath,
     env,
   );
-  const observationId = generateObservationId();
+  const observationId = input.observationId ?? generateObservationId();
   const factId = observationId;
   const observedAt = input.observedAt ?? new Date().toISOString();
   const cleanDetails = sanitizeObservationDetails(input.details);
@@ -822,7 +898,7 @@ export function recordTicketObservation(
 
     db.exec("COMMIT;");
     inTx = false;
-    return { observationId, factId, observedAt };
+    return { observationId, factId, observedAt, archiveMeta };
   } catch (error) {
     if (inTx && db !== undefined) {
       try {

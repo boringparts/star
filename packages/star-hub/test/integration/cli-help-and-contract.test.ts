@@ -201,9 +201,33 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
         .parse(parseJsonUnknown(rootSchemaRun.stdout()));
       assert.ok(rootSchema.children.length >= 1);
 
-      for (const child of rootSchema.children) {
+      const queue: Array<{
+        readonly command: string;
+        readonly kind: "group" | "command";
+        readonly nextArgv: string[];
+      }> = [...rootSchema.children];
+      for (const child of queue) {
+        if (child.kind === "group") {
+          const groupRun = testRuntime({ args: child.nextArgv });
+          assert.equal(await runCli(groupRun.runtime), 0);
+          const groupDir = z
+            .object({
+              kind: z.literal("directory"),
+              schemaVersion: z.literal("7"),
+              children: z.array(
+                z.object({
+                  command: z.string(),
+                  kind: z.enum(["group", "command"]),
+                  nextArgv: z.array(z.string()),
+                }),
+              ),
+            })
+            .parse(parseJsonUnknown(groupRun.stdout()));
+          assert.ok(groupDir.children.length >= 1);
+          queue.push(...groupDir.children);
+          continue;
+        }
         assert.equal(child.kind, "command");
-        assert.equal(child.nextArgv[0], child.command);
         const summaryRun = testRuntime({ args: child.nextArgv });
         assert.equal(await runCli(summaryRun.runtime), 0);
         const summaryDoc = schemaSummaryDocSchema.parse(

@@ -47,6 +47,7 @@ import {
   showTicketResultSchema,
   syncTicketGraphResultSchema,
   targetDivergenceSchema,
+  ticketArchiveStatusSchema,
   ticketBatchIssueSchema,
   ticketGraphIdSchema,
   ticketHistoryGapSchema,
@@ -601,6 +602,8 @@ export const ticketFailurePayloadSchema = z.object({
   fileWritten: z.boolean().optional(),
   historyRecorded: z.boolean().optional(),
   historyGap: ticketHistoryGapSchema.optional(),
+  archiveStatus: ticketArchiveStatusSchema.optional(),
+  archiveNotice: archiveNoticeSchema.optional(),
   items: z.array(updateTicketStatusItemResultSchema).optional(),
 });
 
@@ -616,6 +619,8 @@ export const ticketBatchFailurePayloadSchema = z.object({
   fileWritten: z.boolean().optional(),
   historyRecorded: z.boolean().optional(),
   historyGap: ticketHistoryGapSchema.optional(),
+  archiveStatus: ticketArchiveStatusSchema.optional(),
+  archiveNotice: archiveNoticeSchema.optional(),
   refToTicketId: z.record(z.string(), ticketIdSchema).optional(),
   items: z.array(batchCreateTicketItemResultSchema).optional(),
   issues: z.array(ticketBatchIssueSchema).optional(),
