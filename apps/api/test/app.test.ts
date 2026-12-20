@@ -18,7 +18,7 @@ import {
   HUB_ARCHIVE_PROTOCOL_HEADER,
   HUB_ARCHIVE_PROTOCOL_VERSION,
   hubDiagnosticsSchema,
-  hubExportRecordSchema,
+  archiveExportRecordSchema,
   hubMilestonesListResponseSchema,
   hubSessionDetailResponseSchema,
   hubTurnDetailResponseSchema,
@@ -252,7 +252,12 @@ export async function verifyHubRpcCompileContracts(
     assert.equal(badListEntries, undefined);
   }
 
-  await client.api.v2.export.jsonl.$get(
+  await client.api.v2["execution-events"].$get(
+    { query: { nodeId: "node-a", from: "2026-12-13T00:00:00Z" } },
+    { headers: makeAuthHeaders(READ_TOKEN) },
+  );
+
+  await client.api.v2.export.execution.$get(
     { query: { nodeId: "node-a", from: "2026-12-13T00:00:00Z" } },
     { headers: makeAuthHeaders(READ_TOKEN) },
   );
@@ -273,16 +278,16 @@ export async function verifyHubRpcCompileContracts(
     query: { summaryStatus: "bogus_status" },
   });
 
-  await client.api.v2.export.jsonl.$get({
-    // @ts-expect-error misspelled query parameter on /api/v2/export/jsonl
+  await client.api.v2.export.execution.$get({
+    // @ts-expect-error misspelled query parameter on /api/v2/export/execution
     query: { startAt: "2026-12-13T00:00:00Z" },
   });
 
   // @ts-expect-error /api/v2/nodes exposes GET only, not POST
   await client.api.v2.nodes.$post();
 
-  // @ts-expect-error /api/v2/export/jsonl exposes GET only, not POST
-  await client.api.v2.export.jsonl.$post();
+  // @ts-expect-error /api/v2/export/execution exposes GET only, not POST
+  await client.api.v2.export.execution.$post();
   // @ts-expect-error missing required path parameter `sessionId`
   await client.api.v2.sessions[":sessionId"].$get({ param: {} });
 
@@ -3045,7 +3050,8 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         "/api/v2/nodes",
         "/api/v2/models",
         "/api/v2/sessions",
-        "/api/v2/export/jsonl",
+        "/api/v2/execution-events",
+        "/api/v2/export/execution",
       ]) {
         const unauth = await fetch(new URL(routePath, hub.baseUrl));
         assert.equal(unauth.status, 401);
@@ -3069,7 +3075,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
       const badRange = await fetch(
         new URL(
-          `/api/v2/export/jsonl?from=${encodeURIComponent(t3)}&to=${encodeURIComponent(t1)}`,
+          `/api/v2/export/execution?from=${encodeURIComponent(t3)}&to=${encodeURIComponent(t1)}`,
           hub.baseUrl,
         ),
         { headers: makeAuthHeaders(READ_TOKEN) },
@@ -3847,8 +3853,8 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       assert.equal(lostSessions.items[0]?.summaryStatus, "lost");
       assert.equal(lostSessions.items[0]?.transcriptGapsCount, 1);
 
-      // 4. Streaming /api/v2/export/jsonl with deterministic order and filters.
-      const exportAllRes = await client.api.v2.export.jsonl.$get(
+      // 4. Streaming /api/v2/export/execution with deterministic order and filters.
+      const exportAllRes = await client.api.v2.export.execution.$get(
         { query: { nodeId: "node-alpha" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -3859,13 +3865,20 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       );
       const ndjsonText = await exportAllRes.text();
       const lines = ndjsonText.trim().split("\n").filter(Boolean);
-      assert.equal(lines.length, 6);
       const parsedRecords = lines.map((line) => {
         const raw: unknown = JSON.parse(line);
-        return hubExportRecordSchema.parse(raw);
+        return archiveExportRecordSchema.parse(raw);
       });
+      const txRecords = parsedRecords
+        .filter((r) => r.recordType === "transcript_entry")
+        .toSorted(
+          (left, right) =>
+            left.sessionId.localeCompare(right.sessionId) ||
+            left.sequence - right.sequence,
+        );
+      assert.equal(txRecords.length, 6);
       assert.deepStrictEqual(
-        parsedRecords.map((r) => `${r.sessionId}:${String(r.sequence)}`),
+        txRecords.map((r) => `${r.sessionId}:${String(r.sequence)}`),
         [
           "ses_alpha_1:1",
           "ses_alpha_1:2",
@@ -3875,24 +3888,31 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
           "ses_alpha_2:1",
         ],
       );
-      assert.equal(parsedRecords[0]?.contentText, thoughtText);
-      assert.equal(parsedRecords[0]?.usageLedger?.length, 1);
-      assert.equal(parsedRecords[0]?.customTag, "alpha-1");
+      assert.equal(txRecords[0]?.contentText, thoughtText);
+      assert.equal("usageLedger" in txRecords[0]!, false);
+      assert.equal(txRecords[0]?.customTag, "alpha-1");
       assert.equal(
-        parsedRecords[2]?.attachment?.relativeExportPath,
+        parsedRecords.filter((r) => r.recordType === "usage_ledger").length,
+        1,
+      );
+      assert.equal(
+        txRecords[2]?.attachment?.relativeExportPath,
         buildSafeAttachmentExportPath("att_export_1", "../dir/trace (v1).bin"),
       );
-      assert.equal(parsedRecords[3]?.kind, "gap");
-      assert.equal(parsedRecords[3]?.turnStatus, "lost");
-      assert.equal(
-        parsedRecords[4]?.attachment?.delivery,
-        "external_reference",
+      assert.equal(txRecords[3]?.kind, "gap");
+      const alphaTurn = parsedRecords.find(
+        (r) => r.recordType === "turn" && r.turnId === txRecords[3]?.turnId,
       );
-      assert.equal(parsedRecords[4]?.attachment?.relativeExportPath, undefined);
-      assert.equal(parsedRecords[5]?.nativeType, "codex.custom_notice");
+      assert.equal(
+        alphaTurn?.recordType === "turn" ? alphaTurn.status : undefined,
+        "lost",
+      );
+      assert.equal(txRecords[4]?.attachment?.delivery, "external_reference");
+      assert.equal(txRecords[4]?.attachment?.relativeExportPath, undefined);
+      assert.equal(txRecords[5]?.nativeType, "codex.custom_notice");
 
       // Time-window + session filter on export.
-      const exportWindowRes = await client.api.v2.export.jsonl.$get(
+      const exportWindowRes = await client.api.v2.export.execution.$get(
         {
           query: {
             sessionId: "ses_alpha_1",
@@ -3909,10 +3929,13 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         .filter(Boolean)
         .map((line) => {
           const raw: unknown = JSON.parse(line);
-          return hubExportRecordSchema.parse(raw);
+          return archiveExportRecordSchema.parse(raw);
         });
+      const winTx = winLines
+        .filter((r) => r.recordType === "transcript_entry")
+        .toSorted((left, right) => left.sequence - right.sequence);
       assert.deepStrictEqual(
-        winLines.map((r) => r.entryId),
+        winTx.map((r) => r.entryId),
         ["ent_a_4", "ent_a_5"],
       );
     },
@@ -4080,7 +4103,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       );
       assert.equal(ingestRes.status, 200);
 
-      const exportRes = await client.api.v2.export.jsonl.$get(
+      const exportRes = await client.api.v2.export.execution.$get(
         { query: { nodeId: "node-att" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -4089,7 +4112,8 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         .trim()
         .split("\n")
         .filter(Boolean)
-        .map((line) => hubExportRecordSchema.parse(JSON.parse(line)));
+        .map((line) => archiveExportRecordSchema.parse(JSON.parse(line)))
+        .filter((r) => r.recordType === "transcript_entry");
       assert.equal(exported.length, 4);
 
       const relPaths = new Set<string>();
@@ -4363,7 +4387,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         assert.equal(seq2Detail.session.summaryStatus, "idle");
       }
 
-      const oooExportRes = await client.api.v2.export.jsonl.$get(
+      const oooExportRes = await client.api.v2.export.execution.$get(
         { query: { sessionId: "ses_ooo_newer" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -4372,8 +4396,9 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         .trim()
         .split("\n")
         .filter(Boolean)
-        .map((line) => hubExportRecordSchema.parse(JSON.parse(line)));
-      assert.equal(oooExported[0]?.sessionSummaryStatus, "lost");
+        .map((line) => archiveExportRecordSchema.parse(JSON.parse(line)));
+      const oooSession = oooExported.find((r) => r.recordType === "session");
+      assert.equal(oooSession?.summaryStatus, "lost");
 
       // 2. Cross-timezone & mixed-format ISO timestamps sorting + pagination cursor consistency.
       const tzSessions = [
@@ -4599,7 +4624,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       }
 
       // Cross-timezone window export filtering.
-      const tzExportRes = await client.api.v2.export.jsonl.$get(
+      const tzExportRes = await client.api.v2.export.execution.$get(
         {
           query: {
             nodeId: "node-tz",
@@ -4614,7 +4639,8 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         .trim()
         .split("\n")
         .filter(Boolean)
-        .map((line) => hubExportRecordSchema.parse(JSON.parse(line)));
+        .map((line) => archiveExportRecordSchema.parse(JSON.parse(line)))
+        .filter((r) => r.recordType === "transcript_entry");
       assert.deepStrictEqual(
         tzExported.map((r) => r.entryId),
         ["ent_tz_in"],
@@ -4832,7 +4858,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         );
       }
 
-      const exportRes = await client.api.v2.export.jsonl.$get(
+      const exportRes = await client.api.v2.export.execution.$get(
         { query: { sessionId: "ses_div_1" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -4841,8 +4867,9 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         .trim()
         .split("\n")
         .filter(Boolean)
-        .map((line) => hubExportRecordSchema.parse(JSON.parse(line)));
-      assert.deepStrictEqual(exported[0]?.targetDivergence, divergence);
+        .map((line) => archiveExportRecordSchema.parse(JSON.parse(line)));
+      const divTurn = exported.find((r) => r.recordType === "turn");
+      assert.deepStrictEqual(divTurn?.targetDivergence, divergence);
     } finally {
       storage.close();
       rmSync(dir, { recursive: true, force: true });
@@ -6519,6 +6546,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       ["GET", "/api/v1/models"],
       ["GET", "/api/v1/sessions"],
       ["GET", "/api/v1/export/jsonl"],
+      ["GET", "/api/v2/export/jsonl"],
       ["GET", "/api/v1/attachments/att_1"],
       ["GET", "/unknown/route"],
     ] as const) {
@@ -6742,11 +6770,11 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
     assert.equal(diagRes.status, 200);
     assertV2Header(diagRes, "200 GET /api/v2/diagnostics");
 
-    const exportRes = await app.request("/api/v2/export/jsonl", {
+    const exportRes = await app.request("/api/v2/export/execution", {
       headers: makeAuthHeaders(READ_TOKEN),
     });
     assert.equal(exportRes.status, 200);
-    assertV2Header(exportRes, "200 GET /api/v2/export/jsonl");
+    assertV2Header(exportRes, "200 GET /api/v2/export/execution");
     await exportRes.body?.cancel();
 
     const attOkRes = await app.request("/api/v2/attachments/att_v2_inline", {

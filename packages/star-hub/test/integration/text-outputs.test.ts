@@ -179,7 +179,7 @@ void describe("star-hub CLI --output text behavior and structured parity", () =>
       // 5. Export conflict (`EXPORT_DESTINATION_EXISTS`) -> actionable Next step in text mode.
       const exportDir = path.join(path.dirname(hub.dbPath), "existing-export");
       mkdirSync(exportDir, { recursive: true });
-      writeFileSync(path.join(exportDir, "transcript.jsonl"), "", "utf8");
+      writeFileSync(path.join(exportDir, "archive.jsonl"), "", "utf8");
       const exportRun = testRuntime({
         args: [
           "export",

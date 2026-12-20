@@ -20,11 +20,11 @@ import { fileURLToPath } from "node:url";
 
 import type { HubApi } from "@star/api/rpc";
 import {
+  archiveExportRecordSchema,
   buildSafeAttachmentExportPath,
   canonicalSha256,
   HUB_ARCHIVE_PROTOCOL_HEADER,
   HUB_ARCHIVE_PROTOCOL_VERSION,
-  hubExportRecordSchema,
   hubSessionDetailResponseSchema,
   hubTurnDetailResponseSchema,
   ledgerPageResponseSchema,
@@ -32,8 +32,8 @@ import {
   toolCallDetailResponseSchema,
   toolsPageResponseSchema,
   transcriptPageResponseSchema,
+  type ArchiveExportRecord,
   type HubDiagnostics,
-  type HubExportRecord,
   type HubModelsResponse,
   type HubNodeDetailResponse,
   type HubNodesResponse,
@@ -910,17 +910,21 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       assert.equal(await runCli(exportRes.runtime), 0);
       assert.match(
         exportRes.stdout(),
-        new RegExp(`records=${String(seededA.totalPrimaryNodeEntries)}`, "u"),
+        new RegExp(
+          `transcript_entry=${String(seededA.totalPrimaryNodeEntries)}`,
+          "u",
+        ),
       );
       assert.equal(trap.requestCount(), 0);
 
       const exportedLines = readFileSync(
-        path.join(exportDir, "transcript.jsonl"),
+        path.join(exportDir, "archive.jsonl"),
         "utf8",
       )
         .trim()
         .split("\n")
-        .map((l) => JSON.parse(l) as HubExportRecord);
+        .map((l) => archiveExportRecordSchema.parse(JSON.parse(l)))
+        .filter((r) => r.recordType === "transcript_entry");
       assert.equal(exportedLines.length, seededA.totalPrimaryNodeEntries);
       const exportedAttBytes = readFileSync(
         path.join(exportDir, seededA.attachmentRelPath),
@@ -943,7 +947,11 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       const attPayload = Buffer.from("expected-full-attachment-payload-bytes");
       const attSha = createHash("sha256").update(attPayload).digest("hex");
 
-      const validRecord1: HubExportRecord = {
+      const validRecord1: ArchiveExportRecord = {
+        schemaVersion: 2,
+        recordType: "transcript_entry",
+        factId: "fct_ok_1",
+        nodeId: "node-trunc",
         entryId: "ent_ok_1",
         sessionId: "ses_trunc",
         sequence: 1,
@@ -955,18 +963,6 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         byteLength: 5,
         completeness: "complete",
         contentText: "hello",
-        nodeId: "node-trunc",
-        sessionLifecycle: "open",
-        sessionSummaryStatus: "idle",
-        executionTarget: { harness: "codex", model: "gpt-5-codex" },
-        effortSelection: "harness_default",
-        workspace: {
-          mode: "inherit",
-          requestedCwd: "/repo",
-          effectiveCwd: "/repo",
-          keepWorktree: false,
-          worktreeRetained: false,
-        },
         attachment: {
           attachmentId: "att_trunc_1",
           delivery: "inline_bytes",
@@ -978,7 +974,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
 
       const server = http.createServer((req, res) => {
         const reqPath = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
-        if (reqPath === "/api/v2/export/jsonl") {
+        if (reqPath === "/api/v2/export/execution") {
           if (mode === "mid_line") {
             res.writeHead(200, {
               "content-type": "application/x-ndjson",
@@ -1082,9 +1078,9 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         const fail = parseStructuredFailure(run.stderr());
         assert.equal(fail.data.code, "EXPORT_FAILED");
         assert.equal(
-          existsSync(path.join(outDir, "transcript.jsonl")),
+          existsSync(path.join(outDir, "archive.jsonl")),
           false,
-          `Partial transcript.jsonl must not exist for mode=${testCase}`,
+          `Partial archive.jsonl must not exist for mode=${testCase}`,
         );
         assert.equal(
           existsSync(path.join(outDir, "attachments/att_trunc_1-data.bin")),
@@ -1113,7 +1109,11 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         entryId: string,
         attachmentId: string,
         relativeExportPath: string,
-      ): HubExportRecord => ({
+      ): ArchiveExportRecord => ({
+        schemaVersion: 2,
+        recordType: "transcript_entry",
+        factId: `fct_${entryId}`,
+        nodeId: "node-guard",
         entryId,
         sessionId: "ses_guard",
         sequence: entryId === "ent_g1" ? 1 : 2,
@@ -1124,18 +1124,6 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         role: "standalone",
         byteLength: attBytes.byteLength,
         completeness: "complete",
-        nodeId: "node-guard",
-        sessionLifecycle: "open",
-        sessionSummaryStatus: "idle",
-        executionTarget: { harness: "codex", model: "gpt-5-codex" },
-        effortSelection: "harness_default",
-        workspace: {
-          mode: "inherit",
-          requestedCwd: "/repo",
-          effectiveCwd: "/repo",
-          keepWorktree: false,
-          worktreeRetained: false,
-        },
         attachment: {
           attachmentId,
           delivery: "inline_bytes",
@@ -1145,10 +1133,10 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         },
       });
 
-      let badRecords: HubExportRecord[] = [];
+      let badRecords: ArchiveExportRecord[] = [];
       const server = http.createServer((req, res) => {
         const reqPath = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
-        if (reqPath === "/api/v2/export/jsonl") {
+        if (reqPath === "/api/v2/export/execution") {
           res.writeHead(200, {
             "content-type": "application/x-ndjson",
             [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
@@ -1199,7 +1187,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       // 1. Client rejects transcript.jsonl, nested paths, and duplicate relative paths from a non-compliant server.
       const maliciousCases: {
         readonly name: string;
-        readonly records: HubExportRecord[];
+        readonly records: ArchiveExportRecord[];
       }[] = [
         {
           name: "transcript-overwrite",
@@ -1456,15 +1444,16 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         buildSafeAttachmentExportPath("..att_cross", "report.png"),
       ]);
       const jsonlLines = readFileSync(
-        path.join(okOutDir, "transcript.jsonl"),
+        path.join(okOutDir, "archive.jsonl"),
         "utf8",
       )
         .trim()
         .split("\n")
         .map((l) => {
           const parsed: unknown = JSON.parse(l);
-          return hubExportRecordSchema.parse(parsed);
-        });
+          return archiveExportRecordSchema.parse(parsed);
+        })
+        .filter((r) => r.recordType === "transcript_entry");
       assert.equal(jsonlLines.length, 2);
       for (const line of jsonlLines) {
         const rel = line.attachment!.relativeExportPath!;
@@ -1488,7 +1477,11 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         "stage.bin",
       );
 
-      const validRecord: HubExportRecord = {
+      const validRecord: ArchiveExportRecord = {
+        schemaVersion: 2,
+        recordType: "transcript_entry",
+        factId: "fct_stage_1",
+        nodeId: "node-stage",
         entryId: "ent_stage_1",
         sessionId: "ses_stage",
         sequence: 1,
@@ -1499,18 +1492,6 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         role: "standalone",
         byteLength: attBytes.byteLength,
         completeness: "complete",
-        nodeId: "node-stage",
-        sessionLifecycle: "open",
-        sessionSummaryStatus: "idle",
-        executionTarget: { harness: "codex", model: "gpt-5-codex" },
-        effortSelection: "harness_default",
-        workspace: {
-          mode: "inherit",
-          requestedCwd: "/repo",
-          effectiveCwd: "/repo",
-          keepWorktree: false,
-          worktreeRetained: false,
-        },
         attachment: {
           attachmentId: "att_stage_1",
           delivery: "inline_bytes",
@@ -1524,7 +1505,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       let mockExportHits = 0;
       const mockServer = http.createServer((req, res) => {
         const reqPath = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
-        if (reqPath === "/api/v2/export/jsonl") {
+        if (reqPath === "/api/v2/export/execution") {
           mockExportHits += 1;
           res.writeHead(200, {
             "content-type": "application/x-ndjson",
@@ -1814,10 +1795,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         ],
       });
       assert.equal(await runCli(failSibling.runtime), 1);
-      assert.equal(
-        existsSync(path.join(siblingOut, "transcript.jsonl")),
-        false,
-      );
+      assert.equal(existsSync(path.join(siblingOut, "archive.jsonl")), false);
       assert.equal(existsSync(path.join(siblingOut, "attachments")), false);
       assert.equal(
         readFileSync(path.join(siblingOut, "keep.txt"), "utf8"),
@@ -1876,16 +1854,19 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       }>(emptyRealRun.stdout());
       assert.deepStrictEqual(emptyData, {
         outDir: emptyOut,
-        transcriptPath: path.join(emptyOut, "transcript.jsonl"),
+        archivePath: path.join(emptyOut, "archive.jsonl"),
+        exportKind: "execution_window",
         recordsCount: 0,
+        recordCountsByType: {},
         gapsCount: 0,
+        complete: true,
         inlineAttachmentsDownloaded: 0,
         externalReferencesCount: 0,
         totalAttachmentBytes: 0,
         attachmentPaths: [],
       });
       assert.equal(
-        readFileSync(path.join(emptyOut, "transcript.jsonl"), "utf8"),
+        readFileSync(path.join(emptyOut, "archive.jsonl"), "utf8"),
         "",
       );
 
@@ -1914,7 +1895,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       });
       assert.equal(await runCli(emptySiblingRun.runtime), 0);
       assert.equal(
-        readFileSync(path.join(emptySiblingOut, "transcript.jsonl"), "utf8"),
+        readFileSync(path.join(emptySiblingOut, "archive.jsonl"), "utf8"),
         "",
       );
       assert.equal(
@@ -2177,7 +2158,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
 
     const server = http.createServer((req, res) => {
       const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
-      if (reqUrl.pathname === "/api/v2/export/jsonl") {
+      if (reqUrl.pathname === "/api/v2/export/execution") {
         res.statusCode = 200;
         res.setHeader(
           HUB_ARCHIVE_PROTOCOL_HEADER,
@@ -2185,6 +2166,9 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         );
         res.setHeader("content-type", "application/x-ndjson; charset=utf-8");
         const baseRecord = {
+          schemaVersion: 2,
+          recordType: "transcript_entry",
+          factId: "fct_test_1",
           entryId: "ent_test_1",
           nodeId: "node_test_1",
           sessionId: "sess_test_1",
@@ -2194,20 +2178,6 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
           source: "harness",
           harness: "codex",
           byteLength: 10,
-          sessionLifecycle: "closed",
-          sessionSummaryStatus: "closed",
-          executionTarget: { harness: "codex", model: "gpt-5" },
-          effortSelection: "harness_default",
-          workspace: {
-            mode: "inherit",
-            requestedCwd: "/tmp",
-            effectiveCwd: "/tmp",
-            keepWorktree: false,
-            worktreeRetained: false,
-          },
-          turnSeq: 1,
-          turnStatus: "completed",
-          turnHasTranscriptGap: mode === "with-gap",
         };
         if (mode === "missing-path") {
           res.end(
@@ -2264,7 +2234,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
 
     const outDir = path.join(workDir, "out");
     mkdirSync(outDir, { recursive: true });
-    const existingTranscript = path.join(outDir, "transcript.jsonl");
+    const existingArchive = path.join(outDir, "archive.jsonl");
     const unrelatedFile = path.join(outDir, "keep-me.txt");
     writeFileSync(unrelatedFile, "do-not-delete", "utf8");
 
@@ -2285,7 +2255,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
     assert.equal(missingFailure.code, "EXPORT_FAILED");
     assert.match(missingFailure.message, /relativeExportPath/u);
     assert.equal(attachmentFetched, false);
-    assert.equal(existsSync(existingTranscript), false);
+    assert.equal(existsSync(existingArchive), false);
     assert.equal(readFileSync(unrelatedFile, "utf8"), "do-not-delete");
 
     mode = "with-gap";
@@ -2306,7 +2276,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       parseStructuredFailure(strictRun.stderr()).data.code,
       "EXPORT_INCOMPLETE",
     );
-    assert.equal(existsSync(existingTranscript), false);
+    assert.equal(existsSync(existingArchive), false);
     assert.equal(readFileSync(unrelatedFile, "utf8"), "do-not-delete");
 
     const nonStrictRun = testRuntime({
@@ -2328,8 +2298,8 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
     assert.equal(data.recordsCount, 1);
     assert.equal(data.gapsCount, 1);
     assert.equal(readFileSync(unrelatedFile, "utf8"), "do-not-delete");
-    const writtenTranscript = readFileSync(existingTranscript, "utf8");
-    assert.ok(writtenTranscript.includes('"kind":"gap"'));
+    const writtenArchive = readFileSync(existingArchive, "utf8");
+    assert.ok(writtenArchive.includes('"kind":"gap"'));
 
     // Subsequent export into the same directory refuses to overwrite transcript.jsonl.
     const conflictRun = testRuntime({
@@ -2348,7 +2318,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       parseStructuredFailure(conflictRun.stderr()).data.code,
       "EXPORT_DESTINATION_EXISTS",
     );
-    assert.equal(readFileSync(existingTranscript, "utf8"), writtenTranscript);
+    assert.equal(readFileSync(existingArchive, "utf8"), writtenArchive);
     assert.equal(readFileSync(unrelatedFile, "utf8"), "do-not-delete");
   });
 
@@ -3276,10 +3246,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       });
       assert.equal(await runCli(equalInstantExport.runtime), 0);
       assert.equal(
-        readFileSync(
-          path.join(equalInstantExportOut, "transcript.jsonl"),
-          "utf8",
-        ),
+        readFileSync(path.join(equalInstantExportOut, "archive.jsonl"), "utf8"),
         "",
       );
 
@@ -3360,7 +3327,11 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         | "export_att_non_200"
         | "stream_200_pause" = "non_200";
 
-      const validExportRecord: HubExportRecord = {
+      const validExportRecord: ArchiveExportRecord = {
+        schemaVersion: 2,
+        recordType: "transcript_entry",
+        factId: "fct_abort_att",
+        nodeId: "node-abort",
         entryId: "ent_abort_att",
         sessionId: "ses_abort_att",
         sequence: 1,
@@ -3371,18 +3342,6 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         role: "standalone",
         byteLength: 12,
         completeness: "complete",
-        nodeId: "node-abort",
-        sessionLifecycle: "open",
-        sessionSummaryStatus: "idle",
-        executionTarget: { harness: "codex", model: "gpt-5-codex" },
-        effortSelection: "harness_default",
-        workspace: {
-          mode: "inherit",
-          requestedCwd: "/repo",
-          effectiveCwd: "/repo",
-          keepWorktree: false,
-          worktreeRetained: false,
-        },
         attachment: {
           attachmentId: "att_abort_400",
           delivery: "inline_bytes",
@@ -3403,7 +3362,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         const reqPath = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
         if (
           serverBehavior === "stream_200_pause" &&
-          reqPath === "/api/v2/export/jsonl"
+          reqPath === "/api/v2/export/execution"
         ) {
           res.writeHead(200, {
             "content-type": "application/x-ndjson",
@@ -3430,7 +3389,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         }
         if (
           serverBehavior === "export_att_non_200" &&
-          reqPath === "/api/v2/export/jsonl"
+          reqPath === "/api/v2/export/execution"
         ) {
           res.writeHead(200, {
             "content-type": "application/x-ndjson",
@@ -3440,7 +3399,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
           return;
         }
         if (
-          reqPath === "/api/v2/export/jsonl" ||
+          reqPath === "/api/v2/export/execution" ||
           reqPath === "/api/v2/attachments/att_abort_400" ||
           reqPath === "/api/v2/nodes"
         ) {
@@ -5540,7 +5499,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         headers[HUB_ARCHIVE_PROTOCOL_HEADER] = "1";
       }
       const status = mode === "missing_404" || mode === "v1_404" ? 404 : 200;
-      if (url.pathname === "/api/v2/export/jsonl") {
+      if (url.pathname === "/api/v2/export/execution") {
         res.writeHead(status, {
           ...headers,
           "content-type": "application/x-ndjson",

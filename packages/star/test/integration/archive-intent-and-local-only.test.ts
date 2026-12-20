@@ -2516,7 +2516,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
               "/api/v2/nodes",
               "/api/v2/models",
               "/api/v2/sessions",
-              "/api/v2/export/jsonl",
+              "/api/v2/export/execution",
             ]) {
               const r = await fetch(`${hub.realHubUrl}${route}`, {
                 headers: authHeaders,
@@ -2603,12 +2603,12 @@ void describe("Archive intent adjudication and local-only isolation", () => {
 
           // Positive check: Hub A has LEGITIMATE_HUB_A_REPLY + quota windows, Hub B has LEGITIMATE_HUB_B_REPLY + quota windows.
           const hubAExport = await (
-            await fetch(`${hubA.realHubUrl}/api/v2/export/jsonl`, {
+            await fetch(`${hubA.realHubUrl}/api/v2/export/execution`, {
               headers: { authorization: `Bearer ${hubA.readToken}` },
             })
           ).text();
           const hubBExport = await (
-            await fetch(`${hubB.realHubUrl}/api/v2/export/jsonl`, {
+            await fetch(`${hubB.realHubUrl}/api/v2/export/execution`, {
               headers: { authorization: `Bearer ${hubB.readToken}` },
             })
           ).text();

@@ -2434,7 +2434,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
                 "Hub B must not receive concurrent retries while Hub A is the sole active Hub",
               );
 
-              const exportARes = await hubARead.api.v2.export.jsonl.$get({
+              const exportARes = await hubARead.api.v2.export.execution.$get({
                 query: {},
               });
               assert.equal(exportARes.status, 200);

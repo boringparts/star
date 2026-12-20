@@ -1,6 +1,8 @@
 import {
   hubDiagnosticsSchema,
-  hubExportJsonlQuerySchema,
+  hubExecutionEventsPageResponseSchema,
+  hubExecutionWindowQuerySchema,
+  hubExportExecutionQuerySchema,
   hubMilestonesListResponseSchema,
   hubModelsResponseSchema,
   hubNodeDetailResponseSchema,
@@ -20,7 +22,9 @@ import {
   transcriptRecordSchema,
   turnsPageResponseSchema,
   type AgentSessionSummaryStatus,
+  type ArchiveExportOutput,
   type HubDiagnostics,
+  type HubExecutionEventsPageResponse,
   type HubMilestonesListResponse,
   type HubModelsResponse,
   type HubNodeDetailResponse,
@@ -41,7 +45,7 @@ import {
   type TurnsPageResponse,
 } from "@star/protocol";
 import {
-  deliverExportBundleToDirectory,
+  deliverArchiveExportBundleToDirectory,
   deliverSingleAttachmentToFile,
   ExportDeliveryError,
   validateAttachmentOutputPath,
@@ -1282,22 +1286,83 @@ export async function executeDiagnosticsCommand(
   );
 }
 
-export type ExportCommandData = {
-  readonly outDir: string;
-  readonly transcriptPath: string;
-  readonly recordsCount: number;
-  readonly gapsCount: number;
-  readonly inlineAttachmentsDownloaded: number;
-  readonly externalReferencesCount: number;
-  readonly totalAttachmentBytes: number;
-  readonly attachmentPaths: readonly string[];
-};
+/** Queries `GET /api/v2/execution-events` via `hc<HubApi>` ordered by original observedAt. */
+export async function executeExecutionEventsCommand(
+  deps: HubCliDependencies,
+  input: ConnectionInput & {
+    readonly node?: string | undefined;
+    readonly session?: string | undefined;
+    readonly turn?: string | undefined;
+    readonly from?: string | undefined;
+    readonly to?: string | undefined;
+    readonly cursor?: string | undefined;
+    readonly limit?: string | undefined;
+  },
+): Promise<HubQueryResult<HubExecutionEventsPageResponse>> {
+  const parsedQuery = hubExecutionWindowQuerySchema.safeParse({
+    ...(input.node !== undefined ? { nodeId: input.node } : {}),
+    ...(input.session !== undefined ? { sessionId: input.session } : {}),
+    ...(input.turn !== undefined ? { turnId: input.turn } : {}),
+    ...(input.from !== undefined ? { from: input.from } : {}),
+    ...(input.to !== undefined ? { to: input.to } : {}),
+    ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+    ...(input.limit !== undefined ? { limit: input.limit } : {}),
+  });
+  if (!parsedQuery.success) {
+    const issueMsg = formatHubValidationIssues(parsedQuery.error.issues);
+    return {
+      kind: "failure",
+      code: "BAD_REQUEST",
+      message: issueMsg || "Invalid execution-events query parameters.",
+    };
+  }
+
+  return withHubRequest(
+    deps,
+    input,
+    async ({ client, baseUrl, headers, signal }) => {
+      const res = await client.api.v2["execution-events"].$get(
+        {
+          query: {
+            ...(parsedQuery.data.nodeId !== undefined
+              ? { nodeId: parsedQuery.data.nodeId }
+              : {}),
+            ...(parsedQuery.data.sessionId !== undefined
+              ? { sessionId: parsedQuery.data.sessionId }
+              : {}),
+            ...(parsedQuery.data.turnId !== undefined
+              ? { turnId: parsedQuery.data.turnId }
+              : {}),
+            ...(parsedQuery.data.from !== undefined
+              ? { from: parsedQuery.data.from }
+              : {}),
+            ...(parsedQuery.data.to !== undefined
+              ? { to: parsedQuery.data.to }
+              : {}),
+            ...(parsedQuery.data.cursor !== undefined
+              ? { cursor: parsedQuery.data.cursor }
+              : {}),
+            ...(input.limit !== undefined ? { limit: input.limit } : {}),
+          },
+        },
+        requestInit(headers, signal),
+      );
+      return parseHubJsonResponse({
+        response: res,
+        baseUrl,
+        signal,
+        schema: hubExecutionEventsPageResponseSchema,
+      });
+    },
+  );
+}
 
 /**
- * Incrementally streams `GET /api/v2/export/jsonl` to disk, downloads each
- * inline attachment via `GET /api/v2/attachments/:attachmentId` with byte/hash
- * verification, preserves external references without fetching them, and commits
- * files atomically only after full completion.
+ * Incrementally streams `GET /api/v2/export/execution` to `archive.jsonl`,
+ * downloads each inline attachment referenced by `transcript_entry` records via
+ * `GET /api/v2/attachments/:attachmentId` with byte/hash verification, preserves
+ * external references without fetching them, and commits files atomically only
+ * after full completion.
  */
 export async function executeExportCommand(
   deps: HubCliDependencies,
@@ -1305,14 +1370,16 @@ export async function executeExportCommand(
     readonly out: string;
     readonly node?: string | undefined;
     readonly session?: string | undefined;
+    readonly turn?: string | undefined;
     readonly from?: string | undefined;
     readonly to?: string | undefined;
     readonly strict?: boolean | undefined;
   },
-): Promise<HubQueryResult<ExportCommandData>> {
-  const parsedQuery = hubExportJsonlQuerySchema.safeParse({
+): Promise<HubQueryResult<ArchiveExportOutput>> {
+  const parsedQuery = hubExportExecutionQuerySchema.safeParse({
     ...(input.node !== undefined ? { nodeId: input.node } : {}),
     ...(input.session !== undefined ? { sessionId: input.session } : {}),
+    ...(input.turn !== undefined ? { turnId: input.turn } : {}),
     ...(input.from !== undefined ? { from: input.from } : {}),
     ...(input.to !== undefined ? { to: input.to } : {}),
   });
@@ -1341,10 +1408,10 @@ export async function executeExportCommand(
   }
 
   let exportResponse: Awaited<
-    ReturnType<HubClient["api"]["v2"]["export"]["jsonl"]["$get"]>
+    ReturnType<HubClient["api"]["v2"]["export"]["execution"]["$get"]>
   >;
   try {
-    exportResponse = await conn.client.api.v2.export.jsonl.$get(
+    exportResponse = await conn.client.api.v2.export.execution.$get(
       {
         query: parsedQuery.data,
       },
@@ -1408,9 +1475,10 @@ export async function executeExportCommand(
   }
 
   try {
-    const delivered = await deliverExportBundleToDirectory({
+    const delivered = await deliverArchiveExportBundleToDirectory({
       stream: exportResponse.body,
       outputDir: input.out,
+      exportKind: "execution_window",
       cwd: deps.cwd,
       ...(input.strict !== undefined ? { strict: input.strict } : {}),
       ...(deps.signal !== undefined ? { signal: deps.signal } : {}),
@@ -1428,16 +1496,7 @@ export async function executeExportCommand(
 
     return {
       kind: "ok",
-      data: {
-        outDir: delivered.outDir,
-        transcriptPath: delivered.transcriptPath,
-        recordsCount: delivered.recordsCount,
-        gapsCount: delivered.gapsCount,
-        inlineAttachmentsDownloaded: delivered.inlineAttachmentsDownloaded,
-        externalReferencesCount: delivered.externalReferencesCount,
-        totalAttachmentBytes: delivered.totalAttachmentBytes,
-        attachmentPaths: delivered.attachmentPaths,
-      },
+      data: delivered,
     };
   } catch (error) {
     return redactHubFailure(

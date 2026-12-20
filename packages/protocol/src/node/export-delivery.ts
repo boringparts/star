@@ -13,12 +13,21 @@ import { open } from "node:fs/promises";
 import path from "node:path";
 
 import {
+  archiveExportRecordSchema,
+  isArchiveExportRecordGap,
+  isArchiveExportRecordIncomplete,
   isExportRecordGap,
   isExportRecordIncomplete,
   portableExportRecordSchema,
+  type ArchiveExportOutput,
+  type ArchiveExportRecord,
+  type ExportArchiveKind,
   type PortableExportRecord,
 } from "../export.ts";
-import { isSafeRelativeExportPath } from "../transcript.ts";
+import {
+  isSafeRelativeExportPath,
+  type TranscriptAttachmentRef,
+} from "../transcript.ts";
 
 export type ExportDeliveryErrorCategory =
   | "invalid_argument"
@@ -110,6 +119,29 @@ export type DeliverExportBundleResult = {
   readonly totalAttachmentBytes: number;
   readonly attachmentPaths: readonly string[];
 };
+
+export type DeliverArchiveExportBundleOptions = {
+  readonly stream: ReadableStream<Uint8Array>;
+  readonly outputDir: string;
+  readonly exportKind: ExportArchiveKind;
+  readonly cwd?: string | undefined;
+  readonly strict?: boolean | undefined;
+  readonly signal?: AbortSignal | undefined;
+  readonly fetchAttachment: (
+    attachment: ExportDeliveryAttachmentRef,
+    signal?: AbortSignal,
+  ) => Promise<ExportAttachmentPayload>;
+  /** Optional filesystem rename implementation for boundary fault-recovery tests. */
+  readonly renameSync?:
+    | ((oldPath: string, newPath: string) => void)
+    | undefined;
+};
+
+const RESERVED_EXPORT_ARTIFACT_NAMES = [
+  "archive.jsonl",
+  "transcript.jsonl",
+  "attachments",
+] as const;
 
 type ValidatedExportDestination = {
   readonly outDir: string;
@@ -715,9 +747,10 @@ export async function deliverSingleAttachmentToFile(
 /**
  * Validates that `outputDir` is a safe destination for an offline export
  * bundle, rejecting filesystem roots, symlinks along the ancestor chain or at
- * `outputDir`, non-directory targets, and existing `transcript.jsonl` or
- * `attachments` entries (`EXPORT_DESTINATION_EXISTS`, including empty items
- * or symlinks). Unrelated sibling files inside an existing directory are allowed.
+ * `outputDir`, non-directory targets, and existing `archive.jsonl`,
+ * `transcript.jsonl`, or `attachments` entries (`EXPORT_DESTINATION_EXISTS`,
+ * including empty items or symlinks). Unrelated sibling files inside an
+ * existing directory are allowed.
  */
 export function validateExportDirectoryDestination(
   outputDir: string,
@@ -821,28 +854,22 @@ export function validateExportDirectoryDestination(
       );
     }
 
-    const existingTranscript = path.join(outDir, "transcript.jsonl");
-    const existingAttachments = path.join(outDir, "attachments");
-    let transcriptStat: Stats | undefined;
-    let attStat: Stats | undefined;
-    try {
-      transcriptStat = lstatSafe(existingTranscript);
-      attStat = lstatSafe(existingAttachments);
-    } catch (error) {
-      throw new ExportDeliveryError(
-        "invalid_argument",
-        "INVALID_OUTPUT_PATH",
-        `Cannot inspect export destination '${outDir}': ${formatErrorDetail(error)}`,
-        error,
-      );
-    }
-
     const existingNames: string[] = [];
-    if (transcriptStat !== undefined) {
-      existingNames.push("transcript.jsonl");
-    }
-    if (attStat !== undefined) {
-      existingNames.push("attachments");
+    for (const reservedName of RESERVED_EXPORT_ARTIFACT_NAMES) {
+      let reservedStat: Stats | undefined;
+      try {
+        reservedStat = lstatSafe(path.join(outDir, reservedName));
+      } catch (error) {
+        throw new ExportDeliveryError(
+          "invalid_argument",
+          "INVALID_OUTPUT_PATH",
+          `Cannot inspect export destination '${outDir}': ${formatErrorDetail(error)}`,
+          error,
+        );
+      }
+      if (reservedStat !== undefined) {
+        existingNames.push(reservedName);
+      }
     }
     if (existingNames.length > 0) {
       throw new ExportDeliveryError(
@@ -882,10 +909,10 @@ function assertAttachmentMetadataConsistent(
  * Streams `records` as chunked UTF-8 NDJSON (`application/x-ndjson`) and closes
  * the underlying iterator cleanly on cancel.
  */
-export function createNdjsonExportStream(
-  records: Iterable<PortableExportRecord> | Iterator<PortableExportRecord>,
+export function createNdjsonExportStream<T = PortableExportRecord>(
+  records: Iterable<T> | Iterator<T>,
 ): ReadableStream<Uint8Array<ArrayBuffer>> {
-  const iterator: Iterator<PortableExportRecord> =
+  const iterator: Iterator<T> =
     Symbol.iterator in records ? records[Symbol.iterator]() : records;
   const encoder = new TextEncoder();
   const linesPerChunk = 32;
@@ -911,19 +938,57 @@ export function createNdjsonExportStream(
   });
 }
 
-/**
- * Incrementally streams an NDJSON portable export bundle and its inline
- * attachments into a staging directory, verifying paths, metadata consistency,
- * byte sizes, SHA-256 digests, and optional `--strict` completeness before
- * atomically committing `transcript.jsonl` and `attachments/` into `outputDir`.
- *
- * Refuses destinations that already contain `transcript.jsonl` or `attachments`
- * (`EXPORT_DESTINATION_EXISTS`) on both pre-flight and pre-commit checks, never
- * overwrites existing export artifacts, and leaves unrelated files untouched.
- */
-export async function deliverExportBundleToDirectory(
-  options: DeliverExportBundleOptions,
-): Promise<DeliverExportBundleResult> {
+type NdjsonBundleAdapter<TRecord> = {
+  readonly fileName: "transcript.jsonl" | "archive.jsonl";
+  readonly parseRecord: (raw: unknown) =>
+    | { readonly success: true; readonly data: TRecord }
+    | {
+        readonly success: false;
+        readonly message: string;
+        readonly cause: unknown;
+      };
+  readonly isGap: (record: TRecord) => boolean;
+  readonly isIncomplete: (record: TRecord) => boolean;
+  readonly describeIncomplete: (record: TRecord) => string;
+  readonly getRecordType?: (record: TRecord) => string;
+  readonly getAttachment?: (record: TRecord) =>
+    | {
+        readonly sessionId: string;
+        readonly attachment: TranscriptAttachmentRef;
+      }
+    | undefined;
+};
+
+type DeliveredNdjsonBundleResult = {
+  readonly outDir: string;
+  readonly filePath: string;
+  readonly recordsCount: number;
+  readonly recordCountsByType: Record<string, number>;
+  readonly gapsCount: number;
+  readonly complete: boolean;
+  readonly inlineAttachmentsDownloaded: number;
+  readonly externalReferencesCount: number;
+  readonly totalAttachmentBytes: number;
+  readonly attachmentPaths: readonly string[];
+};
+
+async function deliverNdjsonBundleToDirectory<TRecord>(
+  options: {
+    readonly stream: ReadableStream<Uint8Array>;
+    readonly outputDir: string;
+    readonly cwd?: string | undefined;
+    readonly strict?: boolean | undefined;
+    readonly signal?: AbortSignal | undefined;
+    readonly fetchAttachment: (
+      attachment: ExportDeliveryAttachmentRef,
+      signal?: AbortSignal,
+    ) => Promise<ExportAttachmentPayload>;
+    readonly renameSync?:
+      | ((oldPath: string, newPath: string) => void)
+      | undefined;
+  },
+  adapter: NdjsonBundleAdapter<TRecord>,
+): Promise<DeliveredNdjsonBundleResult> {
   let streamReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let streamCompleted = false;
   let streamCancelled = false;
@@ -972,12 +1037,13 @@ export async function deliverExportBundleToDirectory(
       );
     }
 
-    const stagedJsonlPath = path.join(stagingDir, "transcript.jsonl");
-    const finalJsonlPath = path.join(outDir, "transcript.jsonl");
+    const stagedJsonlPath = path.join(stagingDir, adapter.fileName);
+    const finalJsonlPath = path.join(outDir, adapter.fileName);
 
     const seenAttachments = new Map<string, SeenAttachmentMetadata>();
     const inlineAttachments = new Map<string, StagedInlineAttachment>();
     const usedRelativePaths = new Map<string, string>();
+    const countsByType = new Map<string, number>();
     let recordsCount = 0;
     let gapsCount = 0;
     let complete = true;
@@ -1010,38 +1076,42 @@ export async function deliverExportBundleToDirectory(
         );
       }
 
-      const parsedRecord = portableExportRecordSchema.safeParse(parsedJson);
+      const parsedRecord = adapter.parseRecord(parsedJson);
       if (!parsedRecord.success) {
-        const issue = parsedRecord.error.issues[0];
-        const detail =
-          issue !== undefined
-            ? `${issue.path.join(".") || "record"}: ${issue.message}`
-            : "schema validation failed";
         throw new ExportDeliveryError(
           "invalid_response",
           "INVALID_EXPORT_RECORD",
-          `Export record failed schema validation (${detail}).`,
-          parsedRecord.error,
+          `Export record failed schema validation (${parsedRecord.message}).`,
+          parsedRecord.cause,
         );
       }
       const record = parsedRecord.data;
 
-      if (isExportRecordGap(record)) {
+      if (adapter.getRecordType !== undefined) {
+        const recordType = adapter.getRecordType(record);
+        countsByType.set(recordType, (countsByType.get(recordType) ?? 0) + 1);
+      }
+
+      if (adapter.isGap(record)) {
         gapsCount += 1;
       }
-      if (isExportRecordIncomplete(record)) {
+      if (adapter.isIncomplete(record)) {
         complete = false;
         if (options.strict === true) {
           throw new ExportDeliveryError(
             "state_conflict",
             "EXPORT_INCOMPLETE",
-            `Strict export rejected incomplete record '${record.entryId}' (kind=${record.kind}, completeness=${record.completeness}${record.turnStatus !== undefined ? `, turnStatus=${record.turnStatus}` : ""}).`,
+            adapter.describeIncomplete(record),
           );
         }
       }
 
-      if (record.attachment !== undefined) {
-        const att = record.attachment;
+      const extractedAtt =
+        adapter.getAttachment !== undefined
+          ? adapter.getAttachment(record)
+          : undefined;
+      if (extractedAtt !== undefined) {
+        const { attachment: att, sessionId } = extractedAtt;
         const normalizedSha = att.sha256?.trim().toLowerCase();
         const currentMeta: SeenAttachmentMetadata = {
           delivery: att.delivery,
@@ -1128,7 +1198,7 @@ export async function deliverExportBundleToDirectory(
           if (!inlineAttachments.has(att.attachmentId)) {
             inlineAttachments.set(att.attachmentId, {
               attachmentId: att.attachmentId,
-              sessionId: record.sessionId,
+              sessionId,
               relativeExportPath: relPath,
               stagedPath: stagedAttPath,
               ...(att.mediaType !== undefined
@@ -1331,7 +1401,7 @@ export async function deliverExportBundleToDirectory(
       );
     }
 
-    // Re-verify destination path safety and non-conflict right before commit.
+    // Re-verify destination path safety and reserved-name conflicts right before commit.
     validateExportDirectoryDestination(outDir, options.cwd);
 
     try {
@@ -1342,9 +1412,9 @@ export async function deliverExportBundleToDirectory(
         renameImpl(stagingDir, outDir);
         stagingConsumed = true;
       } else {
-        const targetTranscript = path.join(outDir, "transcript.jsonl");
+        const targetJsonl = path.join(outDir, adapter.fileName);
         const targetAttachments = path.join(outDir, "attachments");
-        const stagedTranscript = path.join(stagingDir, "transcript.jsonl");
+        const stagedJsonl = path.join(stagingDir, adapter.fileName);
         const stagedAttachments = path.join(stagingDir, "attachments");
         let movedAttachments = false;
 
@@ -1360,14 +1430,19 @@ export async function deliverExportBundleToDirectory(
             renameImpl(stagedAttachments, targetAttachments);
             movedAttachments = true;
           }
-          if (lstatSafe(targetTranscript) !== undefined) {
-            throw new ExportDeliveryError(
-              "state_conflict",
-              "EXPORT_DESTINATION_EXISTS",
-              `Export destination '${outDir}' already contains export artifacts (transcript.jsonl); choose a new directory or remove existing export files first.`,
-            );
+          for (const reservedName of RESERVED_EXPORT_ARTIFACT_NAMES) {
+            if (reservedName === "attachments") {
+              continue;
+            }
+            if (lstatSafe(path.join(outDir, reservedName)) !== undefined) {
+              throw new ExportDeliveryError(
+                "state_conflict",
+                "EXPORT_DESTINATION_EXISTS",
+                `Export destination '${outDir}' already contains export artifacts (${reservedName}); choose a new directory or remove existing export files first.`,
+              );
+            }
           }
-          renameImpl(stagedTranscript, targetTranscript);
+          renameImpl(stagedJsonl, targetJsonl);
         } catch (commitError) {
           if (movedAttachments && lstatSafe(targetAttachments) !== undefined) {
             try {
@@ -1395,10 +1470,18 @@ export async function deliverExportBundleToDirectory(
       );
     }
 
+    const recordCountsByType: Record<string, number> = {};
+    for (const [key, count] of [...countsByType.entries()].toSorted(
+      ([a], [b]) => (a < b ? -1 : a > b ? 1 : 0),
+    )) {
+      recordCountsByType[key] = count;
+    }
+
     return {
       outDir,
-      transcriptPath: finalJsonlPath,
+      filePath: finalJsonlPath,
       recordsCount,
+      recordCountsByType,
       gapsCount,
       complete,
       inlineAttachmentsDownloaded: attachmentPaths.length,
@@ -1436,4 +1519,126 @@ export async function deliverExportBundleToDirectory(
       }
     }
   }
+}
+
+function describeIncompleteArchiveRecord(record: ArchiveExportRecord): string {
+  switch (record.recordType) {
+    case "transcript_entry":
+      return `Strict export rejected incomplete transcript_entry '${record.entryId}' (kind=${record.kind}, completeness=${record.completeness}).`;
+    case "turn":
+    case "turn_observation":
+      return `Strict export rejected incomplete ${record.recordType} '${record.turnId}' (status=${record.status}, replyDeliveryStatus=${record.replyDeliveryStatus}, hasTranscriptGap=${String(record.hasTranscriptGap)}).`;
+    case "tool_call":
+      return `Strict export rejected incomplete tool_call '${record.toolCallId}' (status=${record.status}, completeness=${record.completeness}).`;
+    case "tool_call_observation":
+      return `Strict export rejected incomplete tool_call_observation '${record.toolCallId}' (status=${record.toolCall.status}, completeness=${record.toolCall.completeness}).`;
+    default:
+      return `Strict export rejected incomplete ${record.recordType} record.`;
+  }
+}
+
+/**
+ * Incrementally streams a local single-session `transcript.jsonl` export bundle
+ * and its inline attachments into a staging directory, verifying paths,
+ * metadata consistency, byte sizes, SHA-256 digests, and optional `--strict`
+ * completeness before atomically committing into `outputDir`.
+ *
+ * Refuses destinations that already contain `archive.jsonl`, `transcript.jsonl`,
+ * or `attachments` (`EXPORT_DESTINATION_EXISTS`) on both pre-flight and
+ * pre-commit checks, never overwrites existing export artifacts, and leaves
+ * unrelated files untouched.
+ */
+export async function deliverExportBundleToDirectory(
+  options: DeliverExportBundleOptions,
+): Promise<DeliverExportBundleResult> {
+  const result = await deliverNdjsonBundleToDirectory(options, {
+    fileName: "transcript.jsonl",
+    parseRecord: (raw) => {
+      const parsed = portableExportRecordSchema.safeParse(raw);
+      if (parsed.success) {
+        return { success: true, data: parsed.data };
+      }
+      const issue = parsed.error.issues[0];
+      const detail =
+        issue !== undefined
+          ? `${issue.path.join(".") || "record"}: ${issue.message}`
+          : "schema validation failed";
+      return { success: false, message: detail, cause: parsed.error };
+    },
+    isGap: isExportRecordGap,
+    isIncomplete: isExportRecordIncomplete,
+    describeIncomplete: (record) =>
+      `Strict export rejected incomplete record '${record.entryId}' (kind=${record.kind}, completeness=${record.completeness}${record.turnStatus !== undefined ? `, turnStatus=${record.turnStatus}` : ""}).`,
+    getAttachment: (record) =>
+      record.attachment !== undefined
+        ? { sessionId: record.sessionId, attachment: record.attachment }
+        : undefined,
+  });
+
+  return {
+    outDir: result.outDir,
+    transcriptPath: result.filePath,
+    recordsCount: result.recordsCount,
+    gapsCount: result.gapsCount,
+    complete: result.complete,
+    inlineAttachmentsDownloaded: result.inlineAttachmentsDownloaded,
+    externalReferencesCount: result.externalReferencesCount,
+    totalAttachmentBytes: result.totalAttachmentBytes,
+    attachmentPaths: [...result.attachmentPaths],
+  };
+}
+
+/**
+ * Incrementally streams a Hub v2 multi-record-type `archive.jsonl` export
+ * bundle and inline attachments referenced by `transcript_entry` records into
+ * a staging directory, verifying schemas, paths, metadata consistency, byte
+ * sizes, SHA-256 digests, and optional `--strict` completeness before
+ * atomically committing into `outputDir`.
+ *
+ * Refuses destinations that already contain `archive.jsonl`, `transcript.jsonl`,
+ * or `attachments` (`EXPORT_DESTINATION_EXISTS`) on both pre-flight and
+ * pre-commit checks, never overwrites existing export artifacts, and leaves
+ * unrelated files untouched.
+ */
+export async function deliverArchiveExportBundleToDirectory(
+  options: DeliverArchiveExportBundleOptions,
+): Promise<ArchiveExportOutput> {
+  const result = await deliverNdjsonBundleToDirectory(options, {
+    fileName: "archive.jsonl",
+    parseRecord: (raw) => {
+      const parsed = archiveExportRecordSchema.safeParse(raw);
+      if (parsed.success) {
+        return { success: true, data: parsed.data };
+      }
+      const issue = parsed.error.issues[0];
+      const detail =
+        issue !== undefined
+          ? `${issue.path.join(".") || "record"}: ${issue.message}`
+          : "schema validation failed";
+      return { success: false, message: detail, cause: parsed.error };
+    },
+    isGap: isArchiveExportRecordGap,
+    isIncomplete: isArchiveExportRecordIncomplete,
+    describeIncomplete: describeIncompleteArchiveRecord,
+    getRecordType: (record) => record.recordType,
+    getAttachment: (record) =>
+      record.recordType === "transcript_entry" &&
+      record.attachment !== undefined
+        ? { sessionId: record.sessionId, attachment: record.attachment }
+        : undefined,
+  });
+
+  return {
+    outDir: result.outDir,
+    archivePath: result.filePath,
+    exportKind: options.exportKind,
+    recordsCount: result.recordsCount,
+    recordCountsByType: result.recordCountsByType,
+    gapsCount: result.gapsCount,
+    complete: result.complete,
+    inlineAttachmentsDownloaded: result.inlineAttachmentsDownloaded,
+    externalReferencesCount: result.externalReferencesCount,
+    totalAttachmentBytes: result.totalAttachmentBytes,
+    attachmentPaths: [...result.attachmentPaths],
+  };
 }

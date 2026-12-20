@@ -640,11 +640,13 @@ async function assertV7ContractDiscovery(options: {
 async function assertExportConflictAndCleanSibling(options: {
   readonly label: string;
   readonly exportDir: string;
+  readonly artifactFileName?: "archive.jsonl" | "transcript.jsonl";
   readonly siblingName: string;
   readonly siblingContent: string;
   readonly expectedConflictVariant: "conflict" | "requestFailed";
   readonly runExport: () => Promise<CliExecResult>;
 }): Promise<CliExecResult> {
+  const artifactFileName = options.artifactFileName ?? "transcript.jsonl";
   await mkdir(options.exportDir, { recursive: true });
   const siblingPath = path.join(options.exportDir, options.siblingName);
   await writeFile(siblingPath, options.siblingContent, "utf8");
@@ -661,8 +663,8 @@ async function assertExportConflictAndCleanSibling(options: {
     `${options.label} must preserve unrelated sibling file`,
   );
 
-  const transcriptPath = path.join(options.exportDir, "transcript.jsonl");
-  const firstTranscriptBytes = await readFile(transcriptPath, "utf8");
+  const artifactPath = path.join(options.exportDir, artifactFileName);
+  const firstArtifactBytes = await readFile(artifactPath, "utf8");
 
   const secondRes = await options.runExport();
   assert.equal(
@@ -679,9 +681,9 @@ async function assertExportConflictAndCleanSibling(options: {
   assert.equal(conflictErr.variant, options.expectedConflictVariant);
   assert.equal(conflictErr.data.code, "EXPORT_DESTINATION_EXISTS");
   assert.equal(
-    await readFile(transcriptPath, "utf8"),
-    firstTranscriptBytes,
-    `${options.label} must not overwrite existing transcript.jsonl`,
+    await readFile(artifactPath, "utf8"),
+    firstArtifactBytes,
+    `${options.label} must not overwrite existing ${artifactFileName}`,
   );
   assert.equal(
     await readFile(siblingPath, "utf8"),
@@ -2791,6 +2793,7 @@ export async function runJointArtifactAcceptance(
     assert.ok(
       hubBVerifiedExport.records.some(
         (record) =>
+          record.recordType === "transcript_entry" &&
           record.sessionId === sesHubB.session.sessionId &&
           record.contentText?.includes("Hub B primary destination turn"),
       ),
@@ -2798,6 +2801,7 @@ export async function runJointArtifactAcceptance(
     assert.ok(
       hubBVerifiedExport.records.some(
         (record) =>
+          record.recordType === "transcript_entry" &&
           record.sessionId === ephemRecoverySes.session.sessionId &&
           record.contentText?.includes(
             "Hub B ephemeral recovery catch-up turn",
@@ -3391,6 +3395,7 @@ export async function runJointArtifactAcceptance(
     const exportRes = await assertExportConflictAndCleanSibling({
       label: "star-hub export",
       exportDir,
+      artifactFileName: "archive.jsonl",
       siblingName: "keep-hub.txt",
       siblingContent: "preserve-me-hub\n",
       expectedConflictVariant: "requestFailed",
@@ -3421,15 +3426,19 @@ export async function runJointArtifactAcceptance(
       exportRes.stdout,
       "star-hub export",
     );
-    assert.equal(exportSummary.recordsCount, localExportMeta.recordsCount);
+    assert.equal(
+      exportSummary.recordCountsByType.transcript_entry,
+      localExportMeta.recordsCount,
+    );
     assert.equal(exportSummary.gapsCount, localExportMeta.gapsCount);
     assert.equal(exportSummary.inlineAttachmentsDownloaded, 1);
 
-    // Zero-record filtered export succeeds and protects its empty transcript.jsonl against overwrite.
+    // Zero-record filtered export succeeds and protects its empty archive.jsonl against overwrite.
     const emptyHubExportDir = path.join(nodeCtx.rootDir, "hub-empty-export");
     const emptyHubExportRes = await assertExportConflictAndCleanSibling({
       label: "star-hub empty export",
       exportDir: emptyHubExportDir,
+      artifactFileName: "archive.jsonl",
       siblingName: "keep-empty.txt",
       siblingContent: "keep-empty\n",
       expectedConflictVariant: "requestFailed",
@@ -3529,6 +3538,7 @@ export async function runJointArtifactAcceptance(
     assert.ok(
       verifiedExport.records.some(
         (record) =>
+          record.recordType === "transcript_entry" &&
           record.kind === "assistant_message" &&
           record.contentText?.includes("Fake ACP response"),
       ),

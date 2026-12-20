@@ -3,7 +3,8 @@ import {
   entryIdParamSchema,
   HUB_ARCHIVE_PROTOCOL_HEADER,
   HUB_ARCHIVE_PROTOCOL_VERSION,
-  hubExportJsonlQuerySchema,
+  hubExecutionWindowQuerySchema,
+  hubExportExecutionQuerySchema,
   hubIngestBatchRequestSchema,
   hubMilestonesQuerySchema,
   hubModelsQuerySchema,
@@ -205,13 +206,24 @@ export function createHubApp(options: HubAppOptions) {
       },
     )
     .get(
-      "/api/v2/export/jsonl",
+      "/api/v2/execution-events",
       requireReadAuth,
-      zValidator("query", hubExportJsonlQuerySchema),
+      zValidator("query", hubExecutionWindowQuerySchema),
+      (context) => {
+        const query = context.req.valid("query");
+        return jsonWithCursorGuard(context, () =>
+          storage.listExecutionEvents(query),
+        );
+      },
+    )
+    .get(
+      "/api/v2/export/execution",
+      requireReadAuth,
+      zValidator("query", hubExportExecutionQuerySchema),
       (context) => {
         const query = context.req.valid("query");
         const stream = createNdjsonExportStream(
-          storage.iterateExportRecords(query),
+          storage.iterateExecutionExportRecords(query),
         );
         return context.body(stream, 200, {
           "content-type": "application/x-ndjson; charset=utf-8",

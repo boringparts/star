@@ -1,9 +1,25 @@
 import { z } from "zod";
 
-import { nodeIdSchema } from "./identifiers.ts";
+import {
+  factIdSchema,
+  sha256HexSchema,
+  worktreeReclamationFactPayloadSchema,
+} from "./archive-fact.ts";
+import {
+  isoTimestampSchema,
+  nodeIdSchema,
+  sessionIdSchema,
+  toolCallIdSchema,
+  turnIdSchema,
+} from "./identifiers.ts";
+import { milestoneEventSchema } from "./milestone.ts";
 import {
   agentSessionLifecycleSchema,
+  agentSessionSchema,
   agentSessionSummaryStatusSchema,
+  dispatchOriginSchema,
+  observationGapSchema,
+  replyDeliveryStatusSchema,
   targetDivergenceSchema,
   turnErrorSchema,
   turnStatusSchema,
@@ -21,12 +37,17 @@ import {
   isSafeRelativeExportPath,
   toolCallSchema,
   transcriptRecordSchema,
+  transcriptToolCallSchema,
   type ToolCall,
   type TranscriptAttachmentRef,
   type TranscriptCompleteness,
   type TranscriptRecord,
 } from "./transcript.ts";
-import { usageLedgerEntrySchema, type UsageLedgerEntry } from "./usage.ts";
+import {
+  quotaSnapshotSchema,
+  usageLedgerEntrySchema,
+  type UsageLedgerEntry,
+} from "./usage.ts";
 import { workspaceSchema } from "./workspace.ts";
 
 export const portableExportRecordSchema = z.looseObject({
@@ -323,4 +344,274 @@ export function isExportRecordIncomplete(
     return true;
   }
   return false;
+}
+
+export const exportArchiveKindValues = [
+  "execution_window",
+  "ticket_window",
+  "ticket_graph",
+] as const;
+export const exportArchiveKindSchema = z.enum(exportArchiveKindValues);
+export type ExportArchiveKind = z.output<typeof exportArchiveKindSchema>;
+
+export const archiveExportOutputSchema = z.strictObject({
+  outDir: z.string().min(1),
+  archivePath: z.string().min(1),
+  exportKind: exportArchiveKindSchema,
+  recordsCount: z.number().int().nonnegative(),
+  recordCountsByType: z.record(
+    z.string().min(1),
+    z.number().int().nonnegative(),
+  ),
+  gapsCount: z.number().int().nonnegative(),
+  complete: z.boolean(),
+  inlineAttachmentsDownloaded: z.number().int().nonnegative(),
+  externalReferencesCount: z.number().int().nonnegative(),
+  totalAttachmentBytes: z.number().int().nonnegative(),
+  attachmentPaths: z.array(z.string().min(1)),
+});
+export type ArchiveExportOutput = z.output<typeof archiveExportOutputSchema>;
+
+export const archiveSessionExportRecordSchema = z.strictObject({
+  schemaVersion: z.literal(2),
+  recordType: z.literal("session"),
+  sessionId: sessionIdSchema,
+  nodeId: nodeIdSchema,
+  lifecycle: agentSessionLifecycleSchema,
+  summaryStatus: agentSessionSummaryStatusSchema,
+  executionTarget: executionTargetSchema,
+  effortSelection: effortSelectionSchema,
+  allowNestedDispatch: z.boolean(),
+  observedTarget: observedTargetSchema.optional(),
+  workspace: workspaceSchema,
+  dispatchOrigin: dispatchOriginSchema.optional(),
+  createdAt: isoTimestampSchema,
+  updatedAt: isoTimestampSchema,
+  closedAt: isoTimestampSchema.optional(),
+});
+
+export const archiveSessionObservationExportRecordSchema = z.strictObject({
+  schemaVersion: z.literal(2),
+  recordType: z.literal("session_observation"),
+  factId: factIdSchema,
+  nodeId: nodeIdSchema,
+  sessionId: sessionIdSchema,
+  observedAt: isoTimestampSchema,
+  contentSha256: sha256HexSchema,
+  payload: agentSessionSchema,
+});
+
+export const archiveWorktreeReclamationExportRecordSchema = z.strictObject({
+  schemaVersion: z.literal(2),
+  recordType: z.literal("worktree_reclamation"),
+  factId: factIdSchema,
+  nodeId: nodeIdSchema,
+  sessionId: sessionIdSchema,
+  observedAt: isoTimestampSchema,
+  contentSha256: sha256HexSchema,
+  payload: worktreeReclamationFactPayloadSchema,
+});
+
+export const archiveTurnExportRecordSchema = z.strictObject({
+  schemaVersion: z.literal(2),
+  recordType: z.literal("turn"),
+  turnId: turnIdSchema,
+  sessionId: sessionIdSchema,
+  nodeId: nodeIdSchema,
+  turnSeq: z.number().int().positive(),
+  daemonVersion: z.string().min(1).optional(),
+  status: turnStatusSchema,
+  replyDeliveryStatus: replyDeliveryStatusSchema,
+  replyDeliveryDetail: z.string().min(1).optional(),
+  requestedTarget: executionTargetSchema,
+  effortSelection: effortSelectionSchema,
+  // Turn-scoped observed fields only; never backfilled from session or catalog.
+  observedTarget: observedTargetSchema.optional(),
+  targetDivergence: targetDivergenceSchema.optional(),
+  promptText: z.string().optional(),
+  resultText: z.string().optional(),
+  error: turnErrorSchema.optional(),
+  hasTranscriptGap: z.boolean(),
+  observationGaps: z.array(observationGapSchema).optional(),
+  dispatchOrigin: dispatchOriginSchema.optional(),
+  startedAt: isoTimestampSchema,
+  endedAt: isoTimestampSchema.optional(),
+});
+
+export const archiveTurnObservationExportRecordSchema = z.strictObject({
+  schemaVersion: z.literal(2),
+  recordType: z.literal("turn_observation"),
+  factId: factIdSchema,
+  nodeId: nodeIdSchema,
+  sessionId: sessionIdSchema,
+  turnId: turnIdSchema,
+  observedAt: isoTimestampSchema,
+  contentSha256: sha256HexSchema,
+  turnSeq: z.number().int().positive(),
+  status: turnStatusSchema,
+  replyDeliveryStatus: replyDeliveryStatusSchema,
+  replyDeliveryDetail: z.string().min(1).optional(),
+  daemonVersion: z.string().min(1).optional(),
+  observedTarget: observedTargetSchema.optional(),
+  hasTranscriptGap: z.boolean(),
+  observationGaps: z.array(observationGapSchema).optional(),
+  error: turnErrorSchema.optional(),
+  startedAt: isoTimestampSchema.optional(),
+  endedAt: isoTimestampSchema.optional(),
+});
+
+export const archiveMilestoneExportRecordSchema = z.strictObject({
+  schemaVersion: z.literal(2),
+  recordType: z.literal("milestone"),
+  factId: factIdSchema,
+  nodeId: nodeIdSchema,
+  ...milestoneEventSchema.shape,
+});
+
+export const archiveToolCallExportRecordSchema = z.strictObject({
+  schemaVersion: z.literal(2),
+  recordType: z.literal("tool_call"),
+  ...transcriptToolCallSchema.shape,
+});
+
+export const archiveToolCallObservationExportRecordSchema = z.strictObject({
+  schemaVersion: z.literal(2),
+  recordType: z.literal("tool_call_observation"),
+  factId: factIdSchema,
+  nodeId: nodeIdSchema,
+  sessionId: sessionIdSchema,
+  turnId: turnIdSchema,
+  toolCallId: toolCallIdSchema,
+  observedAt: isoTimestampSchema,
+  contentSha256: sha256HexSchema,
+  toolCall: toolCallSchema,
+});
+
+export const archiveTranscriptEntryExportRecordSchema = z.looseObject({
+  schemaVersion: z.literal(2),
+  recordType: z.literal("transcript_entry"),
+  factId: factIdSchema,
+  nodeId: nodeIdSchema,
+  ...transcriptRecordSchema.shape,
+  // v2 multi-record archives store usage ledger entries independently under recordType="usage_ledger".
+  usageLedger: z.never().optional(),
+});
+
+export const archiveUsageLedgerExportRecordSchema = z.strictObject({
+  schemaVersion: z.literal(2),
+  recordType: z.literal("usage_ledger"),
+  factId: factIdSchema,
+  ...usageLedgerEntrySchema.shape,
+});
+
+export const archiveQuotaSnapshotExportRecordSchema = z.strictObject({
+  schemaVersion: z.literal(2),
+  recordType: z.literal("quota_snapshot"),
+  factId: factIdSchema,
+  ...quotaSnapshotSchema.shape,
+});
+
+export const archiveExportRecordTypeValues = [
+  "session",
+  "session_observation",
+  "worktree_reclamation",
+  "turn",
+  "turn_observation",
+  "milestone",
+  "tool_call",
+  "tool_call_observation",
+  "transcript_entry",
+  "usage_ledger",
+  "quota_snapshot",
+] as const;
+export const archiveExportRecordTypeSchema = z.enum(
+  archiveExportRecordTypeValues,
+);
+export type ArchiveExportRecordType = z.output<
+  typeof archiveExportRecordTypeSchema
+>;
+
+/**
+ * Multi-record-type Hub v2 NDJSON line schema (`archive.jsonl`), keeping each
+ * entity and archive fact distinct and linked strictly by original identifiers.
+ */
+export const archiveExportRecordSchema = z.discriminatedUnion("recordType", [
+  archiveSessionExportRecordSchema,
+  archiveSessionObservationExportRecordSchema,
+  archiveWorktreeReclamationExportRecordSchema,
+  archiveTurnExportRecordSchema,
+  archiveTurnObservationExportRecordSchema,
+  archiveMilestoneExportRecordSchema,
+  archiveToolCallExportRecordSchema,
+  archiveToolCallObservationExportRecordSchema,
+  archiveTranscriptEntryExportRecordSchema,
+  archiveUsageLedgerExportRecordSchema,
+  archiveQuotaSnapshotExportRecordSchema,
+]);
+export type ArchiveExportRecord = z.output<typeof archiveExportRecordSchema>;
+
+export const KNOWN_ARCHIVE_TRANSCRIPT_EXPORT_KEYS: ReadonlySet<string> =
+  new Set([
+    ...Object.keys(archiveTranscriptEntryExportRecordSchema.shape),
+    "usageLedger",
+  ]);
+
+/**
+ * Reports whether an `archive.jsonl` record represents an actual transcript
+ * gap, harness truncation, or omitted byte range.
+ */
+export function isArchiveExportRecordGap(record: ArchiveExportRecord): boolean {
+  if (record.recordType !== "transcript_entry") {
+    return false;
+  }
+  return (
+    record.kind === "gap" ||
+    record.role === "gap" ||
+    isGapTranscriptCompleteness(record.completeness) ||
+    (record.omittedBytes !== undefined && record.omittedBytes > 0)
+  );
+}
+
+/**
+ * Reports whether an `archive.jsonl` record carries incomplete execution or
+ * observation evidence, used to evaluate `--strict` exports.
+ */
+export function isArchiveExportRecordIncomplete(
+  record: ArchiveExportRecord,
+): boolean {
+  switch (record.recordType) {
+    case "transcript_entry":
+      return (
+        isArchiveExportRecordGap(record) ||
+        record.completeness === "partial_interrupted"
+      );
+    case "turn":
+    case "turn_observation":
+      return (
+        record.hasTranscriptGap === true ||
+        (record.observationGaps !== undefined &&
+          record.observationGaps.length > 0) ||
+        record.replyDeliveryStatus === "delivery_failed" ||
+        record.replyDeliveryStatus === "unknown" ||
+        record.status === "lost" ||
+        record.status === "unknown"
+      );
+    case "tool_call":
+      return (
+        isIncompleteTranscriptCompleteness(record.completeness) ||
+        record.status === "unknown"
+      );
+    case "tool_call_observation":
+      return (
+        isIncompleteTranscriptCompleteness(record.toolCall.completeness) ||
+        record.toolCall.status === "unknown"
+      );
+    case "session":
+    case "session_observation":
+    case "worktree_reclamation":
+    case "milestone":
+    case "usage_ledger":
+    case "quota_snapshot":
+      return false;
+  }
 }

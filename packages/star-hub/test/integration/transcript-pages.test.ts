@@ -8,7 +8,7 @@ import { describe, it } from "node:test";
 import type { HubApi } from "@star/api/rpc";
 import {
   canonicalSha256,
-  hubExportRecordSchema,
+  archiveExportRecordSchema,
   toolCallDetailResponseSchema,
   transcriptPageResponseSchema,
   transcriptRecordSchema,
@@ -484,12 +484,14 @@ void describe("star-hub transcript pagination command", () => {
         ]);
         assert.equal(exportRes.exitCode, 0, exportRes.stderr);
         const exported = readFileSync(
-          path.join(exportDir, "transcript.jsonl"),
+          path.join(exportDir, "archive.jsonl"),
           "utf8",
         )
           .trim()
           .split("\n")
-          .map((line) => hubExportRecordSchema.parse(JSON.parse(line)));
+          .map((line) => archiveExportRecordSchema.parse(JSON.parse(line)))
+          .filter((r) => r.recordType === "transcript_entry")
+          .toSorted((a, b) => a.sequence - b.sequence);
         assert.deepStrictEqual(
           exported.map((r) => ({
             entryId: r.entryId,

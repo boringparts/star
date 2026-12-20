@@ -9,9 +9,10 @@ import {
 import path from "node:path";
 
 import {
+  archiveExportRecordSchema,
   ledgerPageResponseSchema,
+  type ArchiveExportRecord,
   type HubDiagnostics,
-  type HubExportRecord,
   type HubModelsResponse,
   type HubNodesResponse,
   type HubSessionDetailResponse,
@@ -419,7 +420,7 @@ const journey: CliJourney = {
     assert.equal(results[12]?.exitCode, 1);
     assert.match(results[12]?.stderr ?? "", /EXPORT_INCOMPLETE/u);
     assert.equal(
-      existsSync(path.join(state.exportStrictDir, "transcript.jsonl")),
+      existsSync(path.join(state.exportStrictDir, "archive.jsonl")),
       false,
     );
     assert.equal(
@@ -540,13 +541,19 @@ const journey: CliJourney = {
     renameSync(state.exportFilteredDir, movedFilteredDir);
 
     // Pure offline verification on moved export directories:
-    const allLines = readFileSync(
-      path.join(movedInitialDir, "transcript.jsonl"),
+    const allArchiveRecords = readFileSync(
+      path.join(movedInitialDir, "archive.jsonl"),
       "utf8",
     )
       .trim()
       .split("\n")
-      .map((line) => JSON.parse(line) as HubExportRecord);
+      .map((line) => archiveExportRecordSchema.parse(JSON.parse(line)));
+    const allLines = allArchiveRecords
+      .filter((r) => r.recordType === "transcript_entry")
+      .toSorted(
+        (a, b) =>
+          a.sessionId.localeCompare(b.sessionId) || a.sequence - b.sequence,
+      );
     assert.equal(allLines.length, state.seeded.totalPrimaryNodeEntries);
 
     // Verify deterministic session & sequence order across >100 cross-page entries.
@@ -571,7 +578,13 @@ const journey: CliJourney = {
     const gapLine = allLines.find((r) => r.entryId === "ent_alpha_gap");
     assert.equal(gapLine?.kind, "gap");
     assert.equal(gapLine?.completeness, "missing_gap");
-    assert.equal(gapLine?.turnStatus, "lost");
+    const gapTurn = allArchiveRecords.find(
+      (r) => r.recordType === "turn" && r.turnId === gapLine?.turnId,
+    );
+    assert.equal(
+      gapTurn?.recordType === "turn" ? gapTurn.status : undefined,
+      "lost",
+    );
 
     const nativeOtherLine = allLines.find(
       (r) => r.entryId === "ent_unknown_native_other",
@@ -606,12 +619,21 @@ const journey: CliJourney = {
 
     // Verify filtered time-window export range after move.
     const filteredLines = readFileSync(
-      path.join(movedFilteredDir, "transcript.jsonl"),
+      path.join(movedFilteredDir, "archive.jsonl"),
       "utf8",
     )
       .trim()
       .split("\n")
-      .map((line) => JSON.parse(line) as HubExportRecord);
+      .map((line) => archiveExportRecordSchema.parse(JSON.parse(line)))
+      .filter(
+        (
+          r,
+        ): r is Extract<
+          ArchiveExportRecord,
+          { recordType: "transcript_entry" }
+        > => r.recordType === "transcript_entry",
+      )
+      .toSorted((a, b) => a.sequence - b.sequence);
     assert.deepStrictEqual(
       filteredLines.map((r) => r.entryId),
       ["ent_alpha_msg", "ent_alpha_att", "ent_alpha_gap", "ent_alpha_ext"],

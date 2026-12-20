@@ -1330,7 +1330,24 @@ void test("Live four-harness five-path release acceptance: Docker Hub + standalo
 
       for (const [pathKey, info] of completedPaths) {
         const sessionRecords = verifiedExport.records.filter(
-          (record) => record.sessionId === info.sessionId,
+          (
+            record,
+          ): record is Extract<
+            (typeof verifiedExport.records)[number],
+            { readonly recordType: "transcript_entry" }
+          > =>
+            record.recordType === "transcript_entry" &&
+            record.sessionId === info.sessionId,
+        );
+        const sessionToolCalls = verifiedExport.records.filter(
+          (
+            record,
+          ): record is Extract<
+            (typeof verifiedExport.records)[number],
+            { readonly recordType: "tool_call" }
+          > =>
+            record.recordType === "tool_call" &&
+            record.sessionId === info.sessionId,
         );
         const turnSet = new Set(
           sessionRecords
@@ -1377,13 +1394,20 @@ void test("Live four-harness five-path release acceptance: Docker Hub + standalo
           turn2ToolRecords.length >= 1,
           `${pathKey}: offline export missing Turn 2 kind='tool_call' records with toolCallId`,
         );
-        assert.ok(
-          turn1ToolRecords.some((record) => record.toolCall !== undefined),
-          `${pathKey}: offline export Turn 1 tool_call records missing joined toolCall metadata`,
+        const toolCallIdsSet = new Set(
+          sessionToolCalls.map((record) => record.toolCallId),
         );
         assert.ok(
-          turn2ToolRecords.some((record) => record.toolCall !== undefined),
-          `${pathKey}: offline export Turn 2 tool_call records missing joined toolCall metadata`,
+          turn1ToolRecords.some((record) =>
+            toolCallIdsSet.has(record.toolCallId!),
+          ),
+          `${pathKey}: offline export Turn 1 tool_call records missing tool_call context record`,
+        );
+        assert.ok(
+          turn2ToolRecords.some((record) =>
+            toolCallIdsSet.has(record.toolCallId!),
+          ),
+          `${pathKey}: offline export Turn 2 tool_call records missing tool_call context record`,
         );
         const distinctToolCallIds = new Set(
           [...turn1ToolRecords, ...turn2ToolRecords].map(

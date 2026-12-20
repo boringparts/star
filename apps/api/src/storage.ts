@@ -14,10 +14,11 @@ import { pathToFileURL } from "node:url";
 import { gunzipSync, gzipSync } from "node:zlib";
 
 import {
+  KNOWN_ARCHIVE_TRANSCRIPT_EXPORT_KEYS,
   KNOWN_TRANSCRIPT_RECORD_KEYS,
   agentSessionLifecycleSchema,
+  agentSessionSchema,
   archiveModeSchema,
-  assembleExportRecord,
   buildToolCallDetail,
   canonicalJsonEqual,
   computeArchiveFactContentSha256,
@@ -30,6 +31,8 @@ import {
   executionTargetSchema,
   executionTargetsEqual,
   factIdSchema,
+  hubExecutionEventFactTypeSchema,
+  hubExecutionEventFactTypeValues,
   hubSessionHistoryItemSchema,
   isTerminalToolCallStatus,
   isTerminalTurnStatus,
@@ -39,8 +42,11 @@ import {
   mergeNodeHarnesses,
   mergeObservationGaps,
   mergeObservedTargetsForExport,
+  milestoneEventSchema,
   milestoneKindSchema,
+  normalizeExportAttachmentRef,
   observationGapSchema,
+  quotaSnapshotSchema,
   quotaWindowSchema,
   rawCatalogSchema,
   replyDeliveryStatusSchema,
@@ -57,15 +63,19 @@ import {
   transcriptCompletenessSchema,
   transcriptEntryKindSchema,
   transcriptEntryRoleSchema,
+  transcriptRecordSchema,
   turnErrorSchema,
   turnIdSchema,
   turnObservationPayloadSchema,
   turnStatusSchema,
   usageCostSchema,
+  usageLedgerEntrySchema,
   workspaceSchema,
+  worktreeReclamationFactPayloadSchema,
   worktreeRetentionReasonSchema,
   type AgentSession,
   type AgentSessionLifecycle,
+  type ArchiveExportRecord,
   type ArchiveFact,
   type ArchiveFactType,
   type DaemonDiagnostics,
@@ -74,8 +84,10 @@ import {
   type HubCatalogModelItem,
   type HubConflictedFactItem,
   type HubDiagnostics,
-  type HubExportJsonlQuery,
-  type HubExportRecord,
+  type HubExecutionEventItem,
+  type HubExecutionEventsPageResponse,
+  type HubExecutionWindowQuery,
+  type HubExportExecutionQuery,
   type HubIngestAttachment,
   type HubIngestBatchAck,
   type HubIngestBatchRequest,
@@ -255,6 +267,16 @@ const turnHistoryCursorSchema = z.strictObject({
   observedAtMs: z.number().int(),
   factId: factIdSchema,
 });
+
+const executionEventsCursorSchema = z.strictObject({
+  kind: z.literal("execution_events"),
+  observedAtMs: z.number().int(),
+  factId: factIdSchema,
+});
+
+const EXECUTION_FACT_TYPES_SQL = hubExecutionEventFactTypeValues
+  .map((factType) => `'${factType}'`)
+  .join(", ");
 
 export class InvalidCursorError extends Error {
   constructor(message = "Invalid pagination cursor.") {
@@ -5758,142 +5780,743 @@ export class HubStorage {
     };
   }
 
-  *iterateExportRecords(
-    query: HubExportJsonlQuery = {},
-  ): Generator<HubExportRecord, void, void> {
-    const clauses: string[] = [];
+  #buildExecutionFactsFilter(query: HubExportExecutionQuery): {
+    readonly whereSql: string;
+    readonly params: SQLInputValue[];
+  } {
+    const clauses: string[] = [`fact_type IN (${EXECUTION_FACT_TYPES_SQL})`];
     const params: SQLInputValue[] = [];
     if (query.nodeId !== undefined) {
       clauses.push("node_id = ?");
       params.push(query.nodeId);
     }
     if (query.sessionId !== undefined) {
-      clauses.push("session_id = ?");
+      clauses.push("json_extract(subject_json, '$.sessionId') = ?");
       params.push(query.sessionId);
     }
-    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-    const sessionRows = this.#db
-      .prepare(`SELECT * FROM hub_sessions ${whereSql}`)
+    if (query.turnId !== undefined) {
+      clauses.push("json_extract(subject_json, '$.turnId') = ?");
+      params.push(query.turnId);
+    }
+    if (query.from !== undefined) {
+      clauses.push("observed_at_ms >= ?");
+      params.push(toEpochMs(query.from));
+    }
+    if (query.to !== undefined) {
+      clauses.push("observed_at_ms <= ?");
+      params.push(toEpochMs(query.to));
+    }
+    return {
+      whereSql: clauses.join(" AND "),
+      params,
+    };
+  }
+
+  /**
+   * Lists execution-side archive facts strictly ordered by original
+   * `(observed_at_ms ASC, fact_id ASC)`. Never includes `attachment` or
+   * non-execution (e.g. `ticket_graph_observation`) facts.
+   */
+  listExecutionEvents(
+    query: HubExecutionWindowQuery = {},
+  ): HubExecutionEventsPageResponse {
+    const cursorKey =
+      query.cursor !== undefined
+        ? decodeCursor(query.cursor, executionEventsCursorSchema)
+        : undefined;
+    const limit = Math.min(query.limit ?? DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT);
+    const { whereSql, params } = this.#buildExecutionFactsFilter(query);
+    const cursorClause =
+      cursorKey !== undefined
+        ? " AND (observed_at_ms > ? OR (observed_at_ms = ? AND fact_id > ?))"
+        : "";
+    if (cursorKey !== undefined) {
+      params.push(
+        cursorKey.observedAtMs,
+        cursorKey.observedAtMs,
+        cursorKey.factId,
+      );
+    }
+    params.push(limit + 1);
+
+    const rows = this.#db
+      .prepare(
+        `SELECT fact_id, fact_type, node_id, observed_at, observed_at_ms,
+                received_at, content_sha256, subject_json, payload_json
+         FROM hub_facts
+         WHERE ${whereSql}${cursorClause}
+         ORDER BY observed_at_ms ASC, fact_id ASC
+         LIMIT ?`,
+      )
       .all(...params)
       .map(asPlainRow);
 
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const items: HubExecutionEventItem[] = pageRows.map((row) => {
+      const subject = JSON.parse(reqStr(row, "subject_json")) as Record<
+        string,
+        unknown
+      >;
+      const payload = JSON.parse(reqStr(row, "payload_json")) as Record<
+        string,
+        unknown
+      >;
+      const sessionId =
+        typeof subject.sessionId === "string" ? subject.sessionId : undefined;
+      const turnId =
+        typeof subject.turnId === "string" ? subject.turnId : undefined;
+      return {
+        factId: reqStr(row, "fact_id"),
+        factType: hubExecutionEventFactTypeSchema.parse(
+          reqStr(row, "fact_type"),
+        ),
+        nodeId: reqStr(row, "node_id"),
+        ...(sessionId !== undefined ? { sessionId } : {}),
+        ...(turnId !== undefined ? { turnId } : {}),
+        observedAt: reqStr(row, "observed_at"),
+        receivedAt: reqStr(row, "received_at"),
+        contentSha256: reqStr(row, "content_sha256"),
+        subject,
+        payload,
+      };
+    });
+
+    const lastRow = pageRows.at(-1);
+    const nextCursor =
+      hasMore && lastRow !== undefined
+        ? encodeCursor({
+            kind: "execution_events",
+            observedAtMs: reqNum(lastRow, "observed_at_ms"),
+            factId: reqStr(lastRow, "fact_id"),
+          })
+        : undefined;
+
+    return {
+      items,
+      ...(nextCursor !== undefined ? { nextCursor } : {}),
+    };
+  }
+
+  #buildArchiveTranscriptRecord(options: {
+    readonly factId: string;
+    readonly nodeId: string;
+    readonly entry: TranscriptRecord;
+  }): ArchiveExportRecord {
+    const { factId, nodeId, entry } = options;
+    const extras = sanitizeExtraRecordFields(
+      entry,
+      KNOWN_ARCHIVE_TRANSCRIPT_EXPORT_KEYS,
+    );
+    const normalizedAttachment =
+      entry.attachment !== undefined
+        ? normalizeExportAttachmentRef(entry.attachment)
+        : undefined;
+
+    return {
+      ...extras,
+      schemaVersion: 2,
+      recordType: "transcript_entry",
+      factId,
+      nodeId,
+      entryId: entry.entryId,
+      sessionId: entry.sessionId,
+      sequence: entry.sequence,
+      ...(entry.turnId !== undefined ? { turnId: entry.turnId } : {}),
+      observedAt: entry.observedAt,
+      source: entry.source,
+      ...(entry.harness !== undefined ? { harness: entry.harness } : {}),
+      ...(entry.harnessVersion !== undefined
+        ? { harnessVersion: entry.harnessVersion }
+        : {}),
+      kind: entry.kind,
+      ...(entry.nativeType !== undefined
+        ? { nativeType: entry.nativeType }
+        : {}),
+      ...(entry.nativeItemId !== undefined
+        ? { nativeItemId: entry.nativeItemId }
+        : {}),
+      ...(entry.toolCallId !== undefined
+        ? { toolCallId: entry.toolCallId }
+        : {}),
+      ...(entry.parentToolCallId !== undefined
+        ? { parentToolCallId: entry.parentToolCallId }
+        : {}),
+      role: entry.role,
+      ...(entry.contentBlobHash !== undefined
+        ? { contentBlobHash: entry.contentBlobHash }
+        : {}),
+      ...(entry.replacesEquivalentEntryIds !== undefined
+        ? { replacesEquivalentEntryIds: [...entry.replacesEquivalentEntryIds] }
+        : {}),
+      byteLength: entry.byteLength,
+      completeness: entry.completeness,
+      ...(entry.omittedBytes !== undefined
+        ? { omittedBytes: entry.omittedBytes }
+        : {}),
+      ...(entry.summary !== undefined ? { summary: entry.summary } : {}),
+      ...(normalizedAttachment !== undefined
+        ? { attachment: normalizedAttachment }
+        : {}),
+      ...(entry.contentText !== undefined
+        ? { contentText: entry.contentText }
+        : {}),
+      ...(entry.nativePayload !== undefined
+        ? { nativePayload: entry.nativePayload }
+        : {}),
+    };
+  }
+
+  #loadRowsByStringColumn(
+    tableName: string,
+    columnName: string,
+    values: readonly string[],
+  ): SqlRow[] {
+    const uniqueValues = [...new Set(values)];
+    if (uniqueValues.length === 0) {
+      return [];
+    }
+    const collected: SqlRow[] = [];
+    const chunkSize = 500;
+    for (let offset = 0; offset < uniqueValues.length; offset += chunkSize) {
+      const chunk = uniqueValues.slice(offset, offset + chunkSize);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.#db
+        .prepare(
+          `SELECT * FROM ${tableName} WHERE ${columnName} IN (${placeholders})`,
+        )
+        .all(...chunk)
+        .map(asPlainRow);
+      collected.push(...rows);
+    }
+    return collected;
+  }
+
+  #resolveQuotaSnapshotFactId(
+    snapshotId: string,
+    sourceFactId?: string,
+  ): string {
+    if (sourceFactId !== undefined) {
+      return sourceFactId;
+    }
+    const row = this.#db
+      .prepare(
+        `SELECT fact_id FROM hub_facts
+         WHERE fact_type = 'quota_snapshot'
+           AND json_extract(subject_json, '$.snapshotId') = ?
+         LIMIT 1`,
+      )
+      .get(snapshotId);
+    if (row !== undefined) {
+      return reqStr(asPlainRow(row), "fact_id");
+    }
+    return snapshotId;
+  }
+
+  /**
+   * Streams v2 multi-record-type `archive.jsonl` records for execution-side
+   * facts matching `query`: first deduplicated context records (`session`,
+   * `turn`, `tool_call`), then matched facts ordered by original
+   * `(observed_at_ms ASC, fact_id ASC)`, then deduplicated `quota_snapshot`
+   * records referenced by exported `usage_ledger` entries.
+   */
+  *iterateExecutionExportRecords(
+    query: HubExportExecutionQuery = {},
+  ): Generator<ArchiveExportRecord, void, void> {
+    const { whereSql, params } = this.#buildExecutionFactsFilter(query);
+
+    const sessionIds = new Set<string>();
+    const turnIds = new Set<string>();
+    const fallbackNodeBySessionId = new Map<string, string>();
+    const toolCallRefs = new Map<
+      string,
+      { readonly sessionId: string; readonly toolCallId: string }
+    >();
+    let matchedCount = 0;
+
+    // Pass 1: collect referenced entity identifiers without reading large blobs.
+    let scanAfterMs: number | undefined;
+    let scanAfterFactId = "";
+    while (true) {
+      const scanClause =
+        scanAfterMs !== undefined
+          ? " AND (observed_at_ms > ? OR (observed_at_ms = ? AND fact_id > ?))"
+          : "";
+      const scanParams: SQLInputValue[] = [...params];
+      if (scanAfterMs !== undefined) {
+        scanParams.push(scanAfterMs, scanAfterMs, scanAfterFactId);
+      }
+      scanParams.push(EXPORT_BATCH_SIZE);
+
+      const batchRows = this.#db
+        .prepare(
+          `SELECT fact_id, fact_type, node_id, observed_at_ms, subject_json,
+                  json_extract(payload_json, '$.toolCallId') AS payload_tool_call_id
+           FROM hub_facts
+           WHERE ${whereSql}${scanClause}
+           ORDER BY observed_at_ms ASC, fact_id ASC
+           LIMIT ?`,
+        )
+        .all(...scanParams)
+        .map(asPlainRow);
+
+      if (batchRows.length === 0) {
+        break;
+      }
+
+      for (const row of batchRows) {
+        matchedCount += 1;
+        scanAfterMs = reqNum(row, "observed_at_ms");
+        scanAfterFactId = reqStr(row, "fact_id");
+        const nodeId = reqStr(row, "node_id");
+        const subject = JSON.parse(reqStr(row, "subject_json")) as Record<
+          string,
+          unknown
+        >;
+        if (typeof subject.sessionId === "string") {
+          sessionIds.add(subject.sessionId);
+          if (!fallbackNodeBySessionId.has(subject.sessionId)) {
+            fallbackNodeBySessionId.set(subject.sessionId, nodeId);
+          }
+          const payloadToolCallId = optStr(row, "payload_tool_call_id");
+          const toolCallId =
+            typeof subject.toolCallId === "string"
+              ? subject.toolCallId
+              : payloadToolCallId;
+          if (toolCallId !== undefined) {
+            toolCallRefs.set(`${subject.sessionId}\0${toolCallId}`, {
+              sessionId: subject.sessionId,
+              toolCallId,
+            });
+          }
+        }
+        if (typeof subject.turnId === "string") {
+          turnIds.add(subject.turnId);
+        }
+      }
+
+      if (batchRows.length < EXPORT_BATCH_SIZE) {
+        break;
+      }
+    }
+
+    if (matchedCount === 0) {
+      return;
+    }
+
+    const emittedSessionIds = new Set<string>();
+    const emittedTurnIds = new Set<string>();
+    const emittedToolCallKeys = new Set<string>();
+    const emittedFactIds = new Set<string>();
+    const emittedEntryIds = new Set<string>();
+    const emittedLedgerIds = new Set<string>();
+    const emittedSnapshotIds = new Set<string>();
+    const referencedQuotaSnapshotIds = new Set<string>();
+    const sessionNodeIds = new Map<string, string>();
+
+    // 1a. Context session records.
+    const sessionRows = this.#loadRowsByStringColumn(
+      "hub_sessions",
+      "session_id",
+      [...sessionIds],
+    );
     const sessions = sessionRows
       .map((row) => this.#projectSession(row))
-      .toSorted((left, right) => {
-        const createdCmp = compareIsoTimestamps(
-          left.createdAt,
-          right.createdAt,
-        );
-        if (createdCmp !== 0) {
-          return createdCmp;
-        }
-        return (
-          compareStrings(left.nodeId, right.nodeId) ||
-          compareStrings(left.sessionId, right.sessionId)
-        );
-      });
-
-    const fromMs =
-      query.from !== undefined ? Date.parse(query.from) : undefined;
-    const toMs = query.to !== undefined ? Date.parse(query.to) : undefined;
-
+      .toSorted((left, right) =>
+        compareStrings(left.sessionId, right.sessionId),
+      );
     for (const session of sessions) {
-      const turnRows = this.#db
-        .prepare(
-          "SELECT * FROM hub_turns WHERE session_id = ? ORDER BY turn_seq ASC",
-        )
-        .all(session.sessionId)
-        .map(asPlainRow);
-      const turnsById = new Map<
-        string,
-        Omit<Turn, "promptText" | "resultText">
-      >();
-      for (const row of turnRows) {
-        const meta = this.#projectTurnMetadata(row);
-        turnsById.set(meta.turnId, meta);
+      if (emittedSessionIds.has(session.sessionId)) {
+        continue;
       }
+      emittedSessionIds.add(session.sessionId);
+      sessionNodeIds.set(session.sessionId, session.nodeId);
+      yield {
+        schemaVersion: 2,
+        recordType: "session",
+        sessionId: session.sessionId,
+        nodeId: session.nodeId,
+        lifecycle: session.lifecycle,
+        summaryStatus: session.summaryStatus,
+        executionTarget: session.executionTarget,
+        effortSelection: session.effortSelection,
+        allowNestedDispatch: session.allowNestedDispatch,
+        ...(session.observedTarget !== undefined
+          ? { observedTarget: session.observedTarget }
+          : {}),
+        workspace: session.workspace,
+        ...(session.dispatchOrigin !== undefined
+          ? { dispatchOrigin: session.dispatchOrigin }
+          : {}),
+        createdAt: session.createdAt,
+        updatedAt: session.updatedAt,
+        ...(session.closedAt !== undefined
+          ? { closedAt: session.closedAt }
+          : {}),
+      };
+    }
 
-      const toolCallsById = new Map<string, ToolCall>();
-      const toolCallRows = this.#db
-        .prepare("SELECT * FROM hub_tool_calls WHERE session_id = ?")
-        .all(session.sessionId)
-        .map(asPlainRow);
-      for (const row of toolCallRows) {
-        const tc = this.#projectToolCall(row);
-        toolCallsById.set(tc.toolCallId, tc);
+    // 1b. Context turn records (observedTarget strictly from hub_turns only).
+    const turnRows = this.#loadRowsByStringColumn("hub_turns", "turn_id", [
+      ...turnIds,
+    ]);
+    const turns = turnRows
+      .map((row) => this.#projectTurn(row))
+      .toSorted(
+        (left, right) =>
+          compareStrings(left.sessionId, right.sessionId) ||
+          left.turnSeq - right.turnSeq ||
+          compareStrings(left.turnId, right.turnId),
+      );
+    for (const turn of turns) {
+      if (emittedTurnIds.has(turn.turnId)) {
+        continue;
       }
-
-      const usageByTurnId = new Map<string, UsageLedgerEntry[]>();
-      const usageRows = this.#db
-        .prepare(
-          `SELECT * FROM hub_usage_ledger
-           WHERE session_id = ?
-           ORDER BY observed_at_ms ASC, ledger_id ASC`,
-        )
-        .all(session.sessionId)
-        .map(asPlainRow);
-      for (const row of usageRows) {
-        const entry = this.#projectUsageLedger(row);
-        const list = usageByTurnId.get(entry.turnId);
-        if (list !== undefined) {
-          list.push(entry);
-        } else {
-          usageByTurnId.set(entry.turnId, [entry]);
-        }
+      const turnNodeId =
+        sessionNodeIds.get(turn.sessionId) ??
+        fallbackNodeBySessionId.get(turn.sessionId);
+      if (turnNodeId === undefined) {
+        continue;
       }
+      emittedTurnIds.add(turn.turnId);
+      yield {
+        schemaVersion: 2,
+        recordType: "turn",
+        turnId: turn.turnId,
+        sessionId: turn.sessionId,
+        nodeId: turnNodeId,
+        turnSeq: turn.turnSeq,
+        ...(turn.daemonVersion !== undefined
+          ? { daemonVersion: turn.daemonVersion }
+          : {}),
+        status: turn.status,
+        replyDeliveryStatus: turn.replyDeliveryStatus,
+        ...(turn.replyDeliveryDetail !== undefined
+          ? { replyDeliveryDetail: turn.replyDeliveryDetail }
+          : {}),
+        requestedTarget: turn.requestedTarget,
+        effortSelection: turn.effortSelection,
+        ...(turn.observedTarget !== undefined
+          ? { observedTarget: turn.observedTarget }
+          : {}),
+        ...(turn.targetDivergence !== undefined
+          ? { targetDivergence: turn.targetDivergence }
+          : {}),
+        ...(turn.promptText !== undefined
+          ? { promptText: turn.promptText }
+          : {}),
+        ...(turn.resultText !== undefined
+          ? { resultText: turn.resultText }
+          : {}),
+        ...(turn.error !== undefined ? { error: turn.error } : {}),
+        hasTranscriptGap: turn.hasTranscriptGap,
+        ...(turn.observationGaps !== undefined
+          ? { observationGaps: turn.observationGaps }
+          : {}),
+        ...(turn.dispatchOrigin !== undefined
+          ? { dispatchOrigin: turn.dispatchOrigin }
+          : {}),
+        startedAt: turn.startedAt,
+        ...(turn.endedAt !== undefined ? { endedAt: turn.endedAt } : {}),
+      };
+    }
 
-      let afterSequence = 0;
-      while (true) {
-        const batchRows = this.#db
+    // 1c. Context tool_call records scoped by (sessionId, toolCallId).
+    const toolIdsBySession = new Map<string, string[]>();
+    for (const ref of toolCallRefs.values()) {
+      const list = toolIdsBySession.get(ref.sessionId);
+      if (list !== undefined) {
+        list.push(ref.toolCallId);
+      } else {
+        toolIdsBySession.set(ref.sessionId, [ref.toolCallId]);
+      }
+    }
+    const sortedToolSessionIds = [...toolIdsBySession.keys()].toSorted(
+      compareStrings,
+    );
+    for (const sid of sortedToolSessionIds) {
+      const requestedIds = [...new Set(toolIdsBySession.get(sid) ?? [])];
+      const toolRows: SqlRow[] = [];
+      const chunkSize = 500;
+      for (let offset = 0; offset < requestedIds.length; offset += chunkSize) {
+        const chunk = requestedIds.slice(offset, offset + chunkSize);
+        const placeholders = chunk.map(() => "?").join(", ");
+        const rows = this.#db
           .prepare(
-            `SELECT * FROM hub_transcript_entries
-             WHERE session_id = ? AND sequence > ?
-             ORDER BY sequence ASC
-             LIMIT ?`,
+            `SELECT * FROM hub_tool_calls
+             WHERE session_id = ? AND tool_call_id IN (${placeholders})`,
           )
-          .all(session.sessionId, afterSequence, EXPORT_BATCH_SIZE)
+          .all(sid, ...chunk)
           .map(asPlainRow);
-
-        if (batchRows.length === 0) {
-          break;
+        toolRows.push(...rows);
+      }
+      const childrenByParent = this.#loadChildToolCallIdsByParent(
+        sid,
+        toolRows.map((row) => reqStr(row, "tool_call_id")),
+      );
+      const projectedTools = toolRows
+        .map((row) => ({
+          startedAtMs: reqNum(row, "started_at_ms"),
+          toolCall: this.#projectToolCall(row),
+        }))
+        .toSorted(
+          (left, right) =>
+            left.startedAtMs - right.startedAtMs ||
+            compareStrings(left.toolCall.toolCallId, right.toolCall.toolCallId),
+        );
+      for (const { toolCall } of projectedTools) {
+        const key = `${toolCall.sessionId}\0${toolCall.toolCallId}`;
+        if (emittedToolCallKeys.has(key)) {
+          continue;
         }
+        emittedToolCallKeys.add(key);
+        yield {
+          schemaVersion: 2,
+          recordType: "tool_call",
+          ...toolCall,
+          childToolCallIds: childrenByParent.get(toolCall.toolCallId) ?? [],
+        };
+      }
+    }
 
-        for (const row of batchRows) {
-          afterSequence = reqNum(row, "sequence");
-          const observedMs = Date.parse(reqStr(row, "observed_at"));
-          if (fromMs !== undefined && observedMs < fromMs) {
-            continue;
+    // Pass 2: stream matched execution facts in observation order.
+    let afterMs: number | undefined;
+    let afterFactId = "";
+    const selectTxByEntryIdStmt = this.#db.prepare(
+      "SELECT * FROM hub_transcript_entries WHERE entry_id = ?",
+    );
+    while (true) {
+      const cursorClause =
+        afterMs !== undefined
+          ? " AND (observed_at_ms > ? OR (observed_at_ms = ? AND fact_id > ?))"
+          : "";
+      const batchParams: SQLInputValue[] = [...params];
+      if (afterMs !== undefined) {
+        batchParams.push(afterMs, afterMs, afterFactId);
+      }
+      batchParams.push(EXPORT_BATCH_SIZE);
+
+      const batchRows = this.#db
+        .prepare(
+          `SELECT fact_id, fact_type, node_id, observed_at, observed_at_ms,
+                  content_sha256, subject_json, payload_json
+           FROM hub_facts
+           WHERE ${whereSql}${cursorClause}
+           ORDER BY observed_at_ms ASC, fact_id ASC
+           LIMIT ?`,
+        )
+        .all(...batchParams)
+        .map(asPlainRow);
+
+      if (batchRows.length === 0) {
+        break;
+      }
+
+      for (const row of batchRows) {
+        const factId = reqStr(row, "fact_id");
+        afterMs = reqNum(row, "observed_at_ms");
+        afterFactId = factId;
+        if (emittedFactIds.has(factId)) {
+          continue;
+        }
+        emittedFactIds.add(factId);
+
+        const factType = hubExecutionEventFactTypeSchema.parse(
+          reqStr(row, "fact_type"),
+        );
+        const nodeId = reqStr(row, "node_id");
+        const observedAt = reqStr(row, "observed_at");
+        const contentSha256 = reqStr(row, "content_sha256");
+        const subject = JSON.parse(reqStr(row, "subject_json")) as Record<
+          string,
+          unknown
+        >;
+        const rawPayload: unknown = JSON.parse(reqStr(row, "payload_json"));
+
+        switch (factType) {
+          case "session_state": {
+            const payload = agentSessionSchema.parse(rawPayload);
+            yield {
+              schemaVersion: 2,
+              recordType: "session_observation",
+              factId,
+              nodeId,
+              sessionId: String(subject.sessionId),
+              observedAt,
+              contentSha256,
+              payload,
+            };
+            break;
           }
-          if (toMs !== undefined && observedMs > toMs) {
-            continue;
+          case "worktree_reclamation": {
+            const payload =
+              worktreeReclamationFactPayloadSchema.parse(rawPayload);
+            yield {
+              schemaVersion: 2,
+              recordType: "worktree_reclamation",
+              factId,
+              nodeId,
+              sessionId: String(subject.sessionId),
+              observedAt,
+              contentSha256,
+              payload,
+            };
+            break;
           }
-
-          const entry = this.#hydrateTranscriptRecord(row);
-          const turn =
-            entry.turnId !== undefined
-              ? turnsById.get(entry.turnId)
-              : undefined;
-          const toolCall =
-            entry.toolCallId !== undefined
-              ? toolCallsById.get(entry.toolCallId)
-              : undefined;
-          const usageLedger =
-            entry.turnId !== undefined
-              ? usageByTurnId.get(entry.turnId)
-              : undefined;
-
-          yield assembleExportRecord({
-            entry,
-            session,
-            turn,
-            toolCall,
-            usageLedger,
-          });
+          case "turn_observation": {
+            const payload = turnObservationPayloadSchema.parse(rawPayload);
+            yield {
+              schemaVersion: 2,
+              recordType: "turn_observation",
+              factId,
+              nodeId,
+              sessionId: String(subject.sessionId),
+              turnId: String(subject.turnId),
+              observedAt,
+              contentSha256,
+              turnSeq: payload.turnSeq,
+              status: payload.status,
+              replyDeliveryStatus: payload.replyDeliveryStatus,
+              ...(payload.replyDeliveryDetail !== undefined
+                ? { replyDeliveryDetail: payload.replyDeliveryDetail }
+                : {}),
+              ...(payload.daemonVersion !== undefined
+                ? { daemonVersion: payload.daemonVersion }
+                : {}),
+              ...(payload.observedTarget !== undefined
+                ? { observedTarget: payload.observedTarget }
+                : {}),
+              hasTranscriptGap: payload.hasTranscriptGap,
+              ...(payload.observationGaps !== undefined
+                ? { observationGaps: payload.observationGaps }
+                : {}),
+              ...(payload.error !== undefined ? { error: payload.error } : {}),
+              startedAt: payload.startedAt,
+              ...(payload.endedAt !== undefined
+                ? { endedAt: payload.endedAt }
+                : {}),
+            };
+            break;
+          }
+          case "milestone": {
+            const milestone = milestoneEventSchema.parse(rawPayload);
+            yield {
+              schemaVersion: 2,
+              recordType: "milestone",
+              factId,
+              nodeId,
+              ...milestone,
+            };
+            break;
+          }
+          case "tool_call_observation": {
+            const toolCall = toolCallSchema.parse(rawPayload);
+            yield {
+              schemaVersion: 2,
+              recordType: "tool_call_observation",
+              factId,
+              nodeId,
+              sessionId: String(subject.sessionId),
+              turnId: String(subject.turnId),
+              toolCallId: String(subject.toolCallId),
+              observedAt,
+              contentSha256,
+              toolCall,
+            };
+            break;
+          }
+          case "transcript_entry": {
+            const entryId = String(subject.entryId);
+            if (emittedEntryIds.has(entryId)) {
+              break;
+            }
+            emittedEntryIds.add(entryId);
+            const txRaw = selectTxByEntryIdStmt.get(entryId);
+            const entry =
+              txRaw !== undefined
+                ? this.#hydrateTranscriptRecord(asPlainRow(txRaw))
+                : transcriptRecordSchema.parse(rawPayload);
+            yield this.#buildArchiveTranscriptRecord({
+              factId,
+              nodeId,
+              entry,
+            });
+            break;
+          }
+          case "usage_ledger": {
+            const entry = usageLedgerEntrySchema.parse(rawPayload);
+            if (emittedLedgerIds.has(entry.ledgerId)) {
+              break;
+            }
+            emittedLedgerIds.add(entry.ledgerId);
+            if (entry.quotaSnapshotId !== undefined) {
+              referencedQuotaSnapshotIds.add(entry.quotaSnapshotId);
+            }
+            yield {
+              schemaVersion: 2,
+              recordType: "usage_ledger",
+              factId,
+              ...entry,
+            };
+            break;
+          }
+          case "quota_snapshot": {
+            const snapshot = quotaSnapshotSchema.parse(rawPayload);
+            if (emittedSnapshotIds.has(snapshot.snapshotId)) {
+              break;
+            }
+            emittedSnapshotIds.add(snapshot.snapshotId);
+            yield {
+              schemaVersion: 2,
+              recordType: "quota_snapshot",
+              factId,
+              ...snapshot,
+            };
+            break;
+          }
         }
+      }
 
-        if (batchRows.length < EXPORT_BATCH_SIZE) {
-          break;
+      if (batchRows.length < EXPORT_BATCH_SIZE) {
+        break;
+      }
+    }
+
+    // Pass 3: emit deduplicated quota_snapshot records referenced by emitted usage_ledger entries.
+    const missingSnapshotIds = [...referencedQuotaSnapshotIds].filter(
+      (snapshotId) => !emittedSnapshotIds.has(snapshotId),
+    );
+    if (missingSnapshotIds.length > 0) {
+      const snapshotRows = this.#loadRowsByStringColumn(
+        "hub_quota_snapshots",
+        "snapshot_id",
+        missingSnapshotIds,
+      );
+      const snapshotsWithOrder = snapshotRows
+        .map((row) => ({
+          observedAtMs: reqNum(row, "observed_at_ms"),
+          sourceFactId: optStr(row, "source_fact_id"),
+          snapshot: this.#projectQuotaSnapshotRow(row),
+        }))
+        .toSorted(
+          (left, right) =>
+            left.observedAtMs - right.observedAtMs ||
+            compareStrings(left.snapshot.snapshotId, right.snapshot.snapshotId),
+        );
+      for (const item of snapshotsWithOrder) {
+        if (emittedSnapshotIds.has(item.snapshot.snapshotId)) {
+          continue;
         }
+        emittedSnapshotIds.add(item.snapshot.snapshotId);
+        yield {
+          schemaVersion: 2,
+          recordType: "quota_snapshot",
+          factId: this.#resolveQuotaSnapshotFactId(
+            item.snapshot.snapshotId,
+            item.sourceFactId,
+          ),
+          ...item.snapshot,
+        };
       }
     }
   }
