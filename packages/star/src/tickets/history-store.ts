@@ -63,8 +63,8 @@ export const MAX_TICKET_HISTORY_LIMIT = 200;
 
 /**
  * Operations that may attribute a `ticketChangeOrigin` when at least one item
- * was actually written (`fileState === "written"`). `init`, `sync`, and
- * `fork_id` never establish ticket authorship.
+ * was actually written (`fileState === "written"`). `init` and `sync` never
+ * establish ticket authorship.
  */
 export const TICKET_WRITE_OPERATIONS = new Set<TicketObservationOperation>([
   "create",
@@ -98,7 +98,6 @@ export type PendingArchiveObservationHook = {
   readonly configPath: string;
   readonly localCompleteness: TicketObservationCompleteness;
   readonly resultStatus: TicketObservationResultStatus;
-  readonly previousTicketGraphId?: string | undefined;
   readonly manifestTicketIds?: readonly string[] | undefined;
   readonly gaps?: readonly TicketHistoryGap[] | undefined;
   readonly error?:
@@ -676,7 +675,6 @@ function sanitizeObservationDetails(
     ticketsDir?: string;
     completedStatuses?: string[];
     targetStatus?: string;
-    previousTicketGraphId?: string;
     ticketIds?: string[];
     manifestTicketIds?: string[];
     error?: TicketHistoryError;
@@ -689,9 +687,6 @@ function sanitizeObservationDetails(
   }
   if (details.targetStatus !== undefined) {
     clean.targetStatus = details.targetStatus;
-  }
-  if (details.previousTicketGraphId !== undefined) {
-    clean.previousTicketGraphId = details.previousTicketGraphId;
   }
   if (details.ticketIds !== undefined) {
     clean.ticketIds = [...details.ticketIds];

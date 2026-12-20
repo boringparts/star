@@ -203,11 +203,9 @@ void describe("local ticket write-origin tracing", () => {
       const configPath = path.join(projectDir, "star-tickets.json");
       const outDir = path.join(ctx.rootDir, "out");
       const extraGraphDir = path.join(ctx.rootDir, "extra-graph");
-      const forkedGraphDir = path.join(ctx.rootDir, "forked-graph");
       mkdirSync(projectDir, { recursive: true });
       mkdirSync(outDir, { recursive: true });
       mkdirSync(extraGraphDir, { recursive: true });
-      mkdirSync(forkedGraphDir, { recursive: true });
 
       const issuesDir = path.join(projectDir, "issues");
       mkdirSync(issuesDir, { recursive: true });
@@ -250,14 +248,6 @@ void describe("local ticket write-origin tracing", () => {
       // Record an initial unmanaged sync so ticket 04 has an observation with no write origin.
       await tickets.syncGraph({ configPath });
 
-      // Prepare a separate graph so we also cover fork-id and init inside a managed turn.
-      const forkedConfigPath = path.join(forkedGraphDir, "star-tickets.json");
-      await tickets.initGraph({
-        configPath: forkedConfigPath,
-        ticketsDir: "issues",
-        completedStatuses: ["done"],
-      });
-
       // Script run inside the unauthorized managed turn to write via SDK and verify turn lookup rejection.
       const sdkProbePath = path.join(outDir, "turn-sdk-probe.mjs");
       writeFileSync(
@@ -270,7 +260,6 @@ import { createTicketsClient, isStarTicketsError } from ${JSON.stringify(new URL
 const configPath = process.argv[2];
 const projectDir = process.argv[3];
 const extraGraphDir = process.argv[4];
-const forkedConfigPath = process.argv[5];
 
 const tickets = createTicketsClient({ cwd: projectDir, env: process.env });
 const listed = await tickets.listTickets({ configPath });
@@ -297,7 +286,6 @@ await extraTickets.initGraph({
   completedStatuses: ["resolved"],
 });
 await extraTickets.syncGraph();
-await tickets.forkGraphId({ configPath: forkedConfigPath });
 
 await assert.rejects(
   () => tickets.listHistory({ turnId: "trn_probe" }),
@@ -417,7 +405,6 @@ console.log(JSON.stringify({ ok: true }));
                   configPath,
                   projectDir,
                   extraGraphDir,
-                  forkedConfigPath,
                 ],
                 outputFile: outs.sdkProbe,
               },
@@ -534,19 +521,12 @@ console.log(JSON.stringify({ ok: true }));
         /Ticket 08 Turn Snapshot/u,
       );
 
-      // Non-write operations inside the turn (init, sync, fork_id) must leave origin empty.
+      // Non-write operations inside the turn (init, sync) must leave origin empty.
       const extraHist = await tickets.listHistory({
         configPath: path.join(extraGraphDir, "star-tickets.json"),
       });
       assert.equal(extraHist.items.length, 2);
       for (const obs of extraHist.items) {
-        assert.equal(obs.originSessionId, undefined);
-        assert.equal(obs.originTurnId, undefined);
-      }
-      const forkedHist = await tickets.listHistory({
-        configPath: forkedConfigPath,
-      });
-      for (const obs of forkedHist.items) {
         assert.equal(obs.originSessionId, undefined);
         assert.equal(obs.originTurnId, undefined);
       }
@@ -658,7 +638,6 @@ console.log(JSON.stringify({ ok: true }));
       // Project files contain zero origin fields or session/turn IDs.
       assertNoOriginInProjectFiles(projectDir, [sessionId, turnId]);
       assertNoOriginInProjectFiles(extraGraphDir, [sessionId, turnId]);
-      assertNoOriginInProjectFiles(forkedGraphDir, [sessionId, turnId]);
 
       await closeAllOpenSessions(client);
     });

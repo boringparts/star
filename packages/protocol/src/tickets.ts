@@ -175,7 +175,6 @@ export const ticketObservationOperationSchema = z.enum([
   "create",
   "status",
   "deps",
-  "fork_id",
   "sync",
 ]);
 export type TicketObservationOperation = z.output<
@@ -248,7 +247,6 @@ export const ticketObservationDetailsSchema = z.object({
   ticketsDir: ticketRelativeDirSchema.optional(),
   completedStatuses: ticketCompletedStatusesSchema.optional(),
   targetStatus: ticketStatusSchema.optional(),
-  previousTicketGraphId: ticketGraphIdSchema.optional(),
   ticketIds: z.array(ticketIdSchema).optional(),
   manifestTicketIds: z.array(ticketIdSchema).optional(),
   error: ticketHistoryErrorSchema.optional(),
@@ -438,25 +436,6 @@ export type UpdateTicketDepsResult = z.output<
   typeof updateTicketDepsResultSchema
 >;
 
-export const forkTicketGraphIdResultSchema = z.object({
-  configPath: z.string().min(1),
-  copyRoot: z.string().min(1),
-  previousTicketGraphId: ticketGraphIdSchema,
-  ticketGraphId: ticketGraphIdSchema,
-  ticketsDir: ticketRelativeDirSchema,
-  completedStatuses: ticketCompletedStatusesSchema,
-  observationId: ticketObservationIdSchema.optional(),
-  factId: ticketObservationIdSchema.optional(),
-  observedAt: isoTimestampSchema,
-  historyRecorded: z.boolean(),
-  historyGap: ticketHistoryGapSchema.optional(),
-  archiveStatus: ticketArchiveStatusSchema.optional(),
-  archiveNotice: archiveNoticeSchema.optional(),
-});
-export type ForkTicketGraphIdResult = z.output<
-  typeof forkTicketGraphIdResultSchema
->;
-
 export const syncTicketGraphResultSchema = z.object({
   ticketGraphId: ticketGraphIdSchema,
   configPath: z.string().min(1),
@@ -579,7 +558,6 @@ export const ticketGraphObservationFactPayloadSchema = z
     operation: ticketObservationOperationSchema,
     replica: ticketObservationReplicaSchema,
     graphConfig: ticketObservationGraphConfigSchema.optional(),
-    previousTicketGraphId: ticketGraphIdSchema.optional(),
     completeness: archivedTicketObservationCompletenessSchema,
     manifestTicketIds: z.array(ticketIdSchema).optional(),
     items: z.array(archivedTicketItemSchema),
@@ -595,6 +573,17 @@ export const ticketGraphObservationFactPayloadSchema = z
         code: "custom",
         path: ["graphConfig"],
         message: `graphConfig is required for '${payload.operation}' ticket graph observations.`,
+      });
+    }
+    if (
+      payload.completeness === "complete_manifest" &&
+      payload.operation !== "sync"
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["completeness"],
+        message:
+          "completeness 'complete_manifest' is only allowed for 'sync' ticket graph observations.",
       });
     }
     if (

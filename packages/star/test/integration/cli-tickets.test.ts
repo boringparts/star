@@ -68,7 +68,6 @@ void describe("star tickets CLI", () => {
           "status",
           "deps",
           "history",
-          "fork-id",
           "sync",
         ];
         const groupHelp = await runSourceCliCommand({
@@ -1324,7 +1323,7 @@ void describe("star tickets CLI", () => {
   );
 
   void it(
-    "supports multi-replica history filtering, fork-id, explicit sync, and incomplete EACCES sync purely locally via CLI",
+    "supports multi-replica history filtering, tickets-dir-only re-init, explicit sync, and incomplete EACCES sync purely locally via CLI",
     { timeout: 60_000 },
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
@@ -1385,7 +1384,9 @@ void describe("star tickets CLI", () => {
         assert.equal(c2.exitCode, 0, c2.stderr);
 
         cpSync(copyA, copyB, { recursive: true });
-        cpSync(copyA, copyFork, { recursive: true });
+        cpSync(path.join(copyA, "issues"), path.join(copyFork, "issues"), {
+          recursive: true,
+        });
 
         // Diverge ticket 01 across copyA and copyB under the shared ticketGraphId.
         const t1A = path.join(copyA, "issues", "01.md");
@@ -1474,7 +1475,7 @@ void describe("star tickets CLI", () => {
           true,
         );
 
-        // Fork copyFork into its own ticketGraphId.
+        // Re-initialize copyFork (copied issues dir only) into an independent ticketGraphId.
         const origAHistory = await runSourceCliCommand({
           args: [
             "tickets",
@@ -1489,32 +1490,31 @@ void describe("star tickets CLI", () => {
           path.join(copyFork, "issues", "02.md"),
           "utf8",
         );
-        const forkRes = await runSourceCliCommand({
+        const reusedInitRes = await runSourceCliCommand({
           args: [
             "tickets",
-            "fork-id",
-            "--config",
-            path.join(copyFork, "star-tickets.json"),
+            "init",
+            "--tickets-dir",
+            "issues",
+            "--completed-status",
+            "done",
           ],
-          cwd: envCtx.repoDir,
+          cwd: copyFork,
           env: envCtx.env,
         });
-        assert.equal(forkRes.exitCode, 0, forkRes.stderr);
-        const forkJson = parseJson<{
-          readonly previousTicketGraphId: string;
+        assert.equal(reusedInitRes.exitCode, 0, reusedInitRes.stderr);
+        const reusedInitJson = parseJson<{
           readonly ticketGraphId: string;
+          readonly completedStatuses: readonly string[];
           readonly historyRecorded: boolean;
-        }>(forkRes.stdout);
-        assert.equal(
-          forkJson.data.previousTicketGraphId,
-          initJson.data.ticketGraphId,
-        );
-        assert.match(forkJson.data.ticketGraphId, /^tg_[0-9a-f]{24}$/u);
+        }>(reusedInitRes.stdout);
+        assert.match(reusedInitJson.data.ticketGraphId, /^tg_[0-9a-f]{24}$/u);
         assert.notEqual(
-          forkJson.data.ticketGraphId,
+          reusedInitJson.data.ticketGraphId,
           initJson.data.ticketGraphId,
         );
-        assert.equal(forkJson.data.historyRecorded, true);
+        assert.deepStrictEqual(reusedInitJson.data.completedStatuses, ["done"]);
+        assert.equal(reusedInitJson.data.historyRecorded, true);
         assert.equal(
           readFileSync(path.join(copyFork, "issues", "02.md"), "utf8"),
           forkOrigT2Raw,
@@ -1522,7 +1522,7 @@ void describe("star tickets CLI", () => {
 
         // Subsequent write on copyFork goes exclusively to the new graph ID.
         const forkStatusRes = await runSourceCliCommand({
-          args: ["tickets", "status", "01", "--status", "resolved"],
+          args: ["tickets", "status", "01", "--status", "done"],
           cwd: copyFork,
           env: envCtx.env,
         });
@@ -1542,11 +1542,10 @@ void describe("star tickets CLI", () => {
         });
         assert.equal(forkHistText.exitCode, 0, forkHistText.stderr);
         assert.equal(
-          forkHistText.stdout.includes(
-            `PreviousTicketGraph: ${initJson.data.ticketGraphId}`,
-          ),
-          true,
+          forkHistText.stdout.includes("PreviousTicketGraph"),
+          false,
         );
+        assert.equal(forkHistText.stdout.includes("Manifest: empty"), false);
 
         const afterForkOrigHistory = await runSourceCliCommand({
           args: [

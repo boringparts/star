@@ -18,7 +18,6 @@ import {
   turnIdSchema,
   type CheckTicketGraphResult,
   type CreateTicketResult,
-  type ForkTicketGraphIdResult,
   type InitTicketGraphResult,
   type ListTicketHistoryResult,
   type ListTicketsResult,
@@ -40,7 +39,6 @@ import {
   StateGenerationError,
 } from "../shared/state-generation.ts";
 import {
-  forkTicketGraphConfig,
   initTicketGraph as initTicketGraphConfig,
   loadTicketGraphConfig,
   resolveTicketGraphConfigPath,
@@ -68,7 +66,6 @@ import {
 import type {
   CheckTicketGraphInput,
   CreateTicketInput,
-  ForkTicketGraphIdInput,
   InitTicketGraphInput,
   ListTicketHistoryInput,
   ListTicketsInput,
@@ -569,7 +566,6 @@ function tryRecordObservation(
       configPath: input.configPath,
       localCompleteness: input.completeness,
       resultStatus: input.resultStatus,
-      previousTicketGraphId: input.details?.previousTicketGraphId,
       manifestTicketIds: input.details?.manifestTicketIds,
       gaps: input.gaps,
       error: input.details?.error,
@@ -646,55 +642,6 @@ function tryRecordObservation(
       historyGap,
     };
   }
-}
-
-export function forkGraphId(
-  cwd: string,
-  input?: ForkTicketGraphIdInput,
-  historyContext?: TicketHistoryContext,
-): ForkTicketGraphIdResult {
-  if (historyContext !== undefined) {
-    assertSupportedStateDir(historyContext.stateDirRealpath);
-  }
-  const forked = forkTicketGraphConfig(cwd, input?.configPath);
-  const observedAt = new Date().toISOString();
-  const recorded = tryRecordObservation(historyContext, {
-    ticketGraphId: forked.ticketGraphId,
-    ticketsDir: forked.ticketsDir,
-    completedStatuses: forked.completedStatuses,
-    upsertGraph: true,
-    operation: "fork_id",
-    copyRoot: forked.configDir,
-    configPath: forked.configPath,
-    observedAt,
-    completeness: "partial",
-    resultStatus: "succeeded",
-    details: {
-      ticketsDir: forked.ticketsDir,
-      completedStatuses: forked.completedStatuses,
-      previousTicketGraphId: forked.previousTicketGraphId,
-    },
-    items: [],
-  });
-  return {
-    configPath: forked.configPath,
-    copyRoot: forked.configDir,
-    previousTicketGraphId: forked.previousTicketGraphId,
-    ticketGraphId: forked.ticketGraphId,
-    ticketsDir: forked.ticketsDir,
-    completedStatuses: forked.completedStatuses,
-    ...(recorded.observation !== undefined
-      ? {
-          observationId: recorded.observation.observationId as `obs_${string}`,
-          factId: recorded.observation.factId as `obs_${string}`,
-        }
-      : {}),
-    observedAt,
-    historyRecorded: recorded.historyRecorded,
-    ...(recorded.historyGap !== undefined
-      ? { historyGap: recorded.historyGap }
-      : {}),
-  };
 }
 
 type SyncedTicketEntry = {

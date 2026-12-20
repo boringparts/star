@@ -442,12 +442,10 @@ function buildObservationFactPayloadAndBlobs(
   if (!obs.historyRecorded && obs.historyGap !== undefined) {
     completeness = "incomplete_gap";
   } else if (obs.operation === "init") {
-    if (obs.resultStatus === "succeeded") {
-      completeness = "complete_manifest";
-      manifestTicketIds = [];
-    } else {
-      completeness = "incomplete_gap";
-    }
+    // init records only graphConfig and never scans existing ticket files,
+    // so even a successful init cannot assert an empty complete_manifest.
+    completeness =
+      obs.resultStatus === "succeeded" ? "partial_write" : "incomplete_gap";
   } else if (obs.operation === "sync") {
     if (obs.localCompleteness === "complete" && gaps.length === 0) {
       completeness = "complete_manifest";
@@ -473,9 +471,6 @@ function buildObservationFactPayloadAndBlobs(
       ticketsDir: obs.ticketsDir,
       completedStatuses: [...obs.completedStatuses],
     },
-    ...(obs.previousTicketGraphId !== undefined
-      ? { previousTicketGraphId: obs.previousTicketGraphId }
-      : {}),
     completeness,
     ...(manifestTicketIds !== undefined ? { manifestTicketIds } : {}),
     items,

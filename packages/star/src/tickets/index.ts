@@ -2,7 +2,6 @@ import { StarTicketsError } from "./errors.ts";
 import {
   checkGraph,
   createTicket,
-  forkGraphId,
   initGraph,
   listHistory,
   listTickets,
@@ -28,8 +27,6 @@ import type {
   CheckTicketGraphResult,
   CreateTicketInput,
   CreateTicketResult,
-  ForkTicketGraphIdInput,
-  ForkTicketGraphIdResult,
   InitTicketGraphInput,
   InitTicketGraphResult,
   ListTicketHistoryInput,
@@ -60,8 +57,6 @@ export type {
   CheckTicketGraphResult,
   CreateTicketInput,
   CreateTicketResult,
-  ForkTicketGraphIdInput,
-  ForkTicketGraphIdResult,
   InitTicketGraphInput,
   InitTicketGraphResult,
   ListTicketHistoryInput,
@@ -241,11 +236,6 @@ export function createTicketsClient(
         }
         return listHistory(cwd, input, resolveHistoryContext());
       });
-    },
-    forkGraphId(
-      input?: ForkTicketGraphIdInput,
-    ): Promise<ForkTicketGraphIdResult> {
-      return runWriteWithArchive((ctx) => forkGraphId(cwd, input, ctx));
     },
     syncGraph(input?: SyncTicketGraphInput): Promise<SyncTicketGraphResult> {
       return runWriteWithArchive((ctx) => syncGraph(cwd, input, ctx));

@@ -434,7 +434,6 @@ import {
   StarTicketsError,
   type CheckTicketGraphResult,
   type CreateTicketResult,
-  type ForkTicketGraphIdResult,
   type InitTicketGraphResult,
   type ListTicketHistoryResult,
   type ListTicketsResult,
@@ -755,9 +754,6 @@ async function exerciseTypes(): Promise<void> {
   void firstObs?.originArchiveMode;
   void firstObs?.originArchiveHubUrl;
   void firstObs?.details?.manifestTicketIds;
-  const forkedGraph: ForkTicketGraphIdResult =
-    await ticketsClient.forkGraphId();
-  void forkedGraph.previousTicketGraphId;
   const syncedGraph: SyncTicketGraphResult = await ticketsClient.syncGraph();
   void syncedGraph.complete;
   void syncedGraph.manifestTicketIds;
@@ -1422,7 +1418,7 @@ assert.equal(
 );
 assert.equal(packedHistoryAfterDelete.data.items.length, 6);
 
-// Exercise replica sync, history --replica, and fork-id on a fresh copy without starting a daemon.
+// Exercise replica sync, history --replica, and tickets-dir-only re-init without starting a daemon.
 const packedReplicaDir = path.join(path.dirname(repoDir), "packed-tickets-replica");
 const packedReplicaSdk = createTicketsClient({ cwd: packedReplicaDir, env: ticketEnv });
 await packedReplicaSdk.initGraph({ ticketsDir: "issues", completedStatuses: ["resolved"] });
@@ -1457,16 +1453,38 @@ const packedReplicaHistory = JSON.parse(
   ),
 );
 assert.equal(packedReplicaHistory.data.copyRoot, packedReplicaDir);
-const packedForkOut = JSON.parse(
-  execFileSync(packedBin, ["tickets", "fork-id"], {
-    cwd: packedReplicaDir,
-    env: ticketEnv,
-    encoding: "utf8",
-  }),
+const packedReusedDir = path.join(path.dirname(repoDir), "packed-tickets-reused");
+mkdirSync(path.join(packedReusedDir, "issues"), { recursive: true });
+writeFileSync(
+  path.join(packedReusedDir, "issues", "01.md"),
+  '---\\nid: "01"\\nstatus: "open"\\nblocked_by: []\\n---\\n\\n# Replica One\\n',
+  "utf8",
 );
-assert.notEqual(packedForkOut.data.ticketGraphId, packedSyncOut.data.ticketGraphId);
-assert.equal(packedForkOut.data.previousTicketGraphId, packedSyncOut.data.ticketGraphId);
+const packedReusedInitOut = JSON.parse(
+  execFileSync(
+    packedBin,
+    ["tickets", "init", "--tickets-dir", "issues", "--completed-status", "done"],
+    { cwd: packedReusedDir, env: ticketEnv, encoding: "utf8" },
+  ),
+);
+assert.notEqual(
+  packedReusedInitOut.data.ticketGraphId,
+  packedSyncOut.data.ticketGraphId,
+);
+assert.deepStrictEqual(packedReusedInitOut.data.completedStatuses, ["done"]);
+const packedReusedHistory = JSON.parse(
+  execFileSync(
+    packedBin,
+    ["tickets", "history", "--graph-id", packedReusedInitOut.data.ticketGraphId],
+    { cwd: repoDir, env: ticketEnv, encoding: "utf8" },
+  ),
+);
+assert.equal(packedReusedHistory.data.items.length, 1);
+assert.equal(packedReusedHistory.data.items[0].operation, "init");
+assert.equal(packedReusedHistory.data.items[0].completeness, "partial");
+assert.deepStrictEqual(packedReusedHistory.data.items[0].items, []);
 rmSync(packedReplicaDir, { recursive: true, force: true });
+rmSync(packedReusedDir, { recursive: true, force: true });
 
 assert.equal(existsSync(path.join(ticketStateDir, "tickets.sqlite")), true);
 assert.equal(
@@ -1492,7 +1510,6 @@ assert.equal(ticketsHelpOut.includes("list"), true);
 assert.equal(ticketsHelpOut.includes("status"), true);
 assert.equal(ticketsHelpOut.includes("deps"), true);
 assert.equal(ticketsHelpOut.includes("history"), true);
-assert.equal(ticketsHelpOut.includes("fork-id"), true);
 assert.equal(ticketsHelpOut.includes("sync"), true);
 assert.equal(existsSync(untouchedStateDir), false);
 assert.equal(existsSync(untouchedSocketPath), false);

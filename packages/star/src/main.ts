@@ -60,7 +60,6 @@ import {
   executeTicketsCheckCommand,
   executeTicketsCreateCommand,
   executeTicketsDepsCommand,
-  executeTicketsForkIdCommand,
   executeTicketsHistoryCommand,
   executeTicketsInitCommand,
   executeTicketsListCommand,
@@ -98,7 +97,6 @@ import {
   presentTicketsCheckText,
   presentTicketsCreateText,
   presentTicketsDepsText,
-  presentTicketsForkIdText,
   presentTicketsHistoryText,
   presentTicketsInitText,
   presentTicketsListText,
@@ -161,8 +159,6 @@ import {
   ticketsCreateOutputSchema,
   ticketsDepsInputSchema,
   ticketsDepsOutputSchema,
-  ticketsForkIdInputSchema,
-  ticketsForkIdOutputSchema,
   ticketsHistoryInputSchema,
   ticketsHistoryOutputSchema,
   ticketsInitInputSchema,
@@ -6976,119 +6972,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   conflict: formatFailureTextLine,
                   storageError: formatFailureTextLine,
                   rejected: formatFailureTextLine,
-                },
-              }),
-            },
-          };
-        },
-      }),
-
-      ...define.command("ticketsForkId")({
-        kind: "command",
-        parent: "tickets",
-        name: "fork-id",
-        description:
-          "Assign a new ticketGraphId to a copied graph config without altering tickets or original history.",
-        helpSupplement: text.lines([
-          "Replaces only `ticketGraphId` in the target config file with a fresh `tg_*` identifier.",
-          "All ticket Markdown files, IDs, dependencies, bodies, the original replica, and the original graph's history remain unchanged. Records a `fork_id` observation for the new graph referencing `previousTicketGraphId`.",
-        ]),
-        fields: {
-          config: {
-            kind: "valueOption",
-            longOption: "--config",
-            placeholder: "path",
-            description:
-              "Path to the ticket graph config file (default: star-tickets.json in cwd).",
-          },
-        },
-        examples: [
-          {
-            input: {},
-          },
-          {
-            input: {
-              config: "custom-tickets.json",
-            },
-          },
-        ],
-        input: ticketsForkIdInputSchema,
-        outputs: (mode) => {
-          const execution = mode.atomic({
-            success: {
-              kind: "data",
-              variants: {
-                forked: {
-                  description: "Ticket graph ID forked cleanly",
-                  exitCode: 0,
-                  schema: ticketsForkIdOutputSchema,
-                },
-              },
-            },
-            failures: {
-              managedForbidden: {
-                description: "Caller is forbidden from running this command",
-                exitCode: 1,
-                schema: cliFailurePayloadSchema,
-              },
-              notFound: {
-                description: "Ticket graph configuration was not found",
-                exitCode: 1,
-                schema: ticketFailurePayloadSchema,
-              },
-              unsupportedFormat: {
-                description:
-                  "Legacy Tickets 2.0 configuration file is unsupported",
-                exitCode: 1,
-                schema: ticketFailurePayloadSchema,
-              },
-              conflict: {
-                description:
-                  "State directory or history database generation is unsupported",
-                exitCode: 1,
-                schema: ticketFailurePayloadSchema,
-              },
-              storageError: {
-                description: "Failed to update ticket graph configuration",
-                exitCode: 1,
-                schema: ticketFailurePayloadSchema,
-              },
-              rejected: {
-                description: "Invalid ticket graph configuration or arguments",
-                exitCode: 1,
-                schema: ticketFailurePayloadSchema,
-              },
-            },
-            handler: async ({ input, dependencies, outcome }) => {
-              const res = await executeTicketsForkIdCommand(
-                dependencies,
-                input,
-              );
-              if (res.kind === "failure") {
-                return mapTicketCommandFailure(res, outcome);
-              }
-              return outcome.data.forked(res.data);
-            },
-          });
-
-          return {
-            default: "structured",
-            modes: {
-              structured: execution.structured({
-                description: "Machine-readable structured result",
-              }),
-              text: execution.text({
-                description: "Human-readable English text",
-                success: {
-                  forked: presentTicketsForkIdText,
-                },
-                failures: {
-                  managedForbidden: formatFailureTextLine,
-                  notFound: formatTicketFailurePayloadText,
-                  unsupportedFormat: formatTicketFailurePayloadText,
-                  conflict: formatTicketFailurePayloadText,
-                  storageError: formatTicketFailurePayloadText,
-                  rejected: formatTicketFailurePayloadText,
                 },
               }),
             },

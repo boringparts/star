@@ -16,7 +16,6 @@ import {
   effortSelectionSchema,
   entryIdSchema,
   executionTargetSchema,
-  forkTicketGraphIdResultSchema,
   harnessSchema,
   initTicketGraphResultSchema,
   isoTimestampSchema,
@@ -561,12 +560,6 @@ export const ticketsHistoryInputSchema = z.object({
 });
 
 export const ticketsHistoryOutputSchema = listTicketHistoryResultSchema;
-
-export const ticketsForkIdInputSchema = z.object({
-  config: z.string().min(1).optional(),
-});
-
-export const ticketsForkIdOutputSchema = forkTicketGraphIdResultSchema;
 
 export const ticketsSyncInputSchema = z.object({
   config: z.string().min(1).optional(),
