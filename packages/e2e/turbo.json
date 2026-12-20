@@ -73,7 +73,8 @@
         "OPENCODE_API_KEY",
         "MINIMAX_API_KEY",
         "STAR_AGY_APP_DATA_DIR",
-        "STAR_AGY_GEMINI_DIR"
+        "STAR_AGY_GEMINI_DIR",
+        "STAR_VERIFICATION_HARNESS_DIR"
       ],
       "tags": ["quality:conditional"]
     },

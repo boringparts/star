@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
 
 import { pinnedHarnessVersions } from "@star/tooling-config/harness-versions";
+import { buildIsolatedVerificationPath } from "@star/tooling-config/verification-env";
 
 import {
   acpSessionCreateOrLoadResultSchema,
@@ -22,12 +26,21 @@ void describe("quality:conditional authenticated agy ACP probe (no session/promp
     "executes initialize -> session/new -> session/set_config_option -> session/close without session/prompt",
     { timeout: 45_000 },
     async () => {
-      const agy = await assertPinnedAgyBinary(process.env.PATH);
+      const agy = await assertPinnedAgyBinary();
+      const scratchRoot = mkdtempSync(path.join(tmpdir(), "star-agy-probe-"));
+      const probeEnv = {
+        ...process.env,
+        PATH: buildIsolatedVerificationPath({
+          env: process.env,
+          allowedHarnesses: new Set(["agy"]),
+          scratchRoot,
+        }),
+      };
       const client = new JsonRpcStdioClient({
         command: agy.path,
         args: ["acp", "--disable-telemetry"],
         cwd: process.cwd(),
-        env: buildManagedHarnessEnv(process.env),
+        env: buildManagedHarnessEnv(probeEnv),
       });
 
       let promptSent = false;
@@ -193,6 +206,7 @@ void describe("quality:conditional authenticated agy ACP probe (no session/promp
             .catch(() => undefined);
         }
         await client.terminate();
+        rmSync(scratchRoot, { recursive: true, force: true });
       }
     },
   );

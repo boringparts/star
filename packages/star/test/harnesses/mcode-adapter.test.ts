@@ -3,6 +3,8 @@ import { writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 
+import { pinnedHarnessVersions } from "@star/tooling-config/harness-versions";
+
 import { createMcodeAdapter } from "../../src/adapters/acp-adapter.ts";
 import { acpSessionCreateOrLoadResultSchema } from "../../src/adapters/acp-protocol.ts";
 import { buildManagedHarnessEnv } from "../../src/adapters/env.ts";
@@ -14,7 +16,7 @@ import type { HarnessStreamEvent } from "../../src/adapters/types.ts";
 import { withIsolatedMcodeTestEnv } from "../support/acp-test-env.ts";
 import { runSharedAdapterContractSuite } from "../support/adapter-behavior-suite.ts";
 
-void describe("Real mcode 0.8.8 ACP adapter against local Fake OpenAI Completions server", () => {
+void describe(`Real mcode ${pinnedHarnessVersions.mcode.version} ACP adapter against local Fake OpenAI Completions server`, () => {
   void it(
     "passes shared adapter contract suite (tool write, HTTP 503 retry, streaming cancel, cold resume)",
     { timeout: 120_000 },

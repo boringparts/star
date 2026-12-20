@@ -37,11 +37,7 @@ jobs:
           image: tonistiigi/binfmt:qemu-v9.2.2
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - name: Install pinned harnesses
-        env:
-          NPM_CONFIG_PREFIX: ${{ runner.temp }}/npm-global
-        run: |
-          pnpm run setup:verification-env
-          echo "$NPM_CONFIG_PREFIX/bin" >> "$GITHUB_PATH"
+        run: pnpm run setup:verification-env
       - name: Run Full Check
         run: STAR_VERIFY_PLATFORMS=dual pnpm run check:full
       - name: Upload Check diagnostics
