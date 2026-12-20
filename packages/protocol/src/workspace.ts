@@ -62,6 +62,8 @@ export const workspaceSchema = z.object({
   baseCommit: z.string().min(1).optional(),
   keepWorktree: z.boolean(),
   worktreeRetained: z.boolean(),
+  worktreeRetainedReason: worktreeRetentionReasonSchema.optional(),
+  worktreeRetainedDetail: z.string().min(1).optional(),
   creatorSessionId: sessionIdSchema.optional(),
   activeUserSessionIds: z.array(sessionIdSchema).readonly().optional(),
   reclamation: worktreeReclamationEvidenceSchema.optional(),

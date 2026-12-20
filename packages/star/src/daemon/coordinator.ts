@@ -3081,7 +3081,7 @@ export class DaemonCoordinator {
     readonly workspace: Workspace;
     readonly forceKeepWorktree: boolean;
     readonly excludeSessionId?: string;
-  }): Promise<ReclaimWorktreeResult> {
+  }): Promise<ReclaimWorktreeResult & { readonly deferred?: boolean }> {
     const wtPath = options.workspace.worktreePath;
     if (options.workspace.mode !== "worktree" || wtPath === undefined) {
       return await reclaimWorktreeIfSafe({
@@ -3113,6 +3113,7 @@ export class DaemonCoordinator {
         return {
           worktreeRetained: true,
           removed: false,
+          deferred: true,
           ...(options.workspace.reclamation !== undefined
             ? { reclamation: options.workspace.reclamation }
             : {}),
@@ -3241,6 +3242,7 @@ export class DaemonCoordinator {
           ...(reclaim.reclamation !== undefined
             ? { reclamation: reclaim.reclamation }
             : {}),
+          emitWorktreeReclamation: reclaim.deferred !== true,
         },
       );
       const effectiveReclamation =
@@ -4583,13 +4585,12 @@ export class DaemonCoordinator {
       dispatchUncertain: false,
     };
 
-    const managedCallerEnv =
-      session.allowNestedDispatch === true
-        ? {
-            sessionId: session.sessionId,
-            callerToken: this.#getOrIssueSessionCallerToken(session.sessionId),
-          }
-        : undefined;
+    const managedCallerEnv = session.allowNestedDispatch
+      ? {
+          sessionId: session.sessionId,
+          callerToken: this.#getOrIssueSessionCallerToken(session.sessionId),
+        }
+      : undefined;
 
     const promise = adapter
       .runTurn(
@@ -7427,6 +7428,13 @@ export class DaemonCoordinator {
                         })
                       : undefined;
                   if (sharedRefusal !== undefined) {
+                    if (existingSession.workspace.worktreePath !== undefined) {
+                      this.#storage.recordWorktreeRetentionAttempt({
+                        sessionId,
+                        retentionReason: "active_session",
+                        retentionDetail: `Retained worktree at '${existingSession.workspace.worktreePath}': cannot confirm isolated stop of active or unconfirmed turn; worktree left intact.`,
+                      });
+                    }
                     return sharedRefusal;
                   }
                   const stopped = await terminateProcessGroupWithConfirmation({
@@ -7435,6 +7443,13 @@ export class DaemonCoordinator {
                     startTicks: ownership?.workerStartTicks,
                   });
                   if (!stopped) {
+                    if (existingSession.workspace.worktreePath !== undefined) {
+                      this.#storage.recordWorktreeRetentionAttempt({
+                        sessionId,
+                        retentionReason: "active_session",
+                        retentionDetail: `Retained worktree at '${existingSession.workspace.worktreePath}': cannot confirm stop of unconfirmed turn; worktree left intact.`,
+                      });
+                    }
                     return {
                       ok: false,
                       error: {
@@ -7492,6 +7507,15 @@ export class DaemonCoordinator {
                           })
                         : undefined;
                     if (sharedRefusal !== undefined) {
+                      if (
+                        existingSession.workspace.worktreePath !== undefined
+                      ) {
+                        this.#storage.recordWorktreeRetentionAttempt({
+                          sessionId,
+                          retentionReason: "active_session",
+                          retentionDetail: `Retained worktree at '${existingSession.workspace.worktreePath}': cannot confirm isolated stop of active or unconfirmed turn; worktree left intact.`,
+                        });
+                      }
                       return sharedRefusal;
                     }
 
@@ -7504,6 +7528,15 @@ export class DaemonCoordinator {
                         activeTurn.turnId,
                       );
                       if (stopOutcome.kind === "shared_refused") {
+                        if (
+                          existingSession.workspace.worktreePath !== undefined
+                        ) {
+                          this.#storage.recordWorktreeRetentionAttempt({
+                            sessionId,
+                            retentionReason: "active_session",
+                            retentionDetail: `Retained worktree at '${existingSession.workspace.worktreePath}': cannot confirm isolated stop of active or unconfirmed turn; worktree left intact.`,
+                          });
+                        }
                         const blockingSummary =
                           stopOutcome.blockingTurnIds.length > 0
                             ? `turn(s) ${stopOutcome.blockingTurnIds.join(", ")}`
@@ -7537,6 +7570,16 @@ export class DaemonCoordinator {
                               messagePrefix: `Cannot force-close session '${sessionId}' because turn '${activeTurn.turnId}' shares its harness worker with active turn(s):`,
                             });
                           if (fallbackRefusal !== undefined) {
+                            if (
+                              existingSession.workspace.worktreePath !==
+                              undefined
+                            ) {
+                              this.#storage.recordWorktreeRetentionAttempt({
+                                sessionId,
+                                retentionReason: "active_session",
+                                retentionDetail: `Retained worktree at '${existingSession.workspace.worktreePath}': cannot confirm isolated stop of active or unconfirmed turn; worktree left intact.`,
+                              });
+                            }
                             return fallbackRefusal;
                           }
                           stopped = await terminateProcessGroupWithConfirmation(
@@ -7554,6 +7597,15 @@ export class DaemonCoordinator {
                           activeTurn.turnId,
                         );
                       if (poolStop.kind === "shared_refused") {
+                        if (
+                          existingSession.workspace.worktreePath !== undefined
+                        ) {
+                          this.#storage.recordWorktreeRetentionAttempt({
+                            sessionId,
+                            retentionReason: "active_session",
+                            retentionDetail: `Retained worktree at '${existingSession.workspace.worktreePath}': cannot confirm isolated stop of active or unconfirmed turn; worktree left intact.`,
+                          });
+                        }
                         return {
                           ok: false,
                           error: {
@@ -7598,6 +7650,15 @@ export class DaemonCoordinator {
                         messagePrefix: `Cannot force-close session '${sessionId}' because turn '${activeTurn.turnId}' shares its harness worker with active turn(s):`,
                       });
                       if (fallbackRefusal !== undefined) {
+                        if (
+                          existingSession.workspace.worktreePath !== undefined
+                        ) {
+                          this.#storage.recordWorktreeRetentionAttempt({
+                            sessionId,
+                            retentionReason: "active_session",
+                            retentionDetail: `Retained worktree at '${existingSession.workspace.worktreePath}': cannot confirm isolated stop of active or unconfirmed turn; worktree left intact.`,
+                          });
+                        }
                         return fallbackRefusal;
                       }
                       stopped = await terminateProcessGroupWithConfirmation({
@@ -7611,6 +7672,15 @@ export class DaemonCoordinator {
                       !isTerminalTurnStatus(afterGentle.status) &&
                       !stopped
                     ) {
+                      if (
+                        existingSession.workspace.worktreePath !== undefined
+                      ) {
+                        this.#storage.recordWorktreeRetentionAttempt({
+                          sessionId,
+                          retentionReason: "active_session",
+                          retentionDetail: `Retained worktree at '${existingSession.workspace.worktreePath}': cannot confirm stop of active turn; worktree left intact.`,
+                        });
+                      }
                       return {
                         ok: false,
                         error: {
@@ -7690,6 +7760,7 @@ export class DaemonCoordinator {
                 ? { reclamation: reclaim.reclamation }
                 : {}),
               settleUnknownTurn,
+              emitWorktreeReclamation: reclaim.deferred !== true,
             });
             if (finalized.kind === "not_found") {
               return {
@@ -7933,6 +8004,7 @@ export class DaemonCoordinator {
               ...(reclaim.reclamation !== undefined
                 ? { reclamation: reclaim.reclamation }
                 : {}),
+              emitWorktreeReclamation: reclaim.deferred !== true,
             });
             if (reclaim.removed) {
               removedWorktreePaths.push(wtPath);
