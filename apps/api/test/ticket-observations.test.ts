@@ -182,7 +182,7 @@ void describe("Hub ticket_graph_observation ingest and read API", () => {
         },
       ]);
 
-      // Retry with blob + batch partial failure + leading-zero distinct ticket "1" + status update for "01".
+      // Retry with blob + multi-ticket status partial failure + leading-zero distinct ticket "1" + status update for "01".
       const batchFact = makeTicketFact({
         factId: "obs_000000000000000000000003",
         nodeId: "node_a",
@@ -190,7 +190,7 @@ void describe("Hub ticket_graph_observation ingest and read API", () => {
         ticketGraphId: graphId,
         payload: {
           observationId: "obs_000000000000000000000003",
-          operation: "batch",
+          operation: "status",
           replica: { copyRoot: "/repo-a", configPath: "star-tickets.json" },
           graphConfig: {
             ticketGraphId: graphId,
@@ -202,7 +202,6 @@ void describe("Hub ticket_graph_observation ingest and read API", () => {
             {
               changeId: "tch_000000000000000000000031",
               seq: 1,
-              ref: "t_one",
               ticketId: "1",
               filePath: "issues/1.md",
               fileState: "written",
@@ -214,7 +213,6 @@ void describe("Hub ticket_graph_observation ingest and read API", () => {
             {
               changeId: "tch_000000000000000000000032",
               seq: 2,
-              ref: "t_two",
               ticketId: "02",
               filePath: "issues/02.md",
               fileState: "failed",
@@ -229,7 +227,6 @@ void describe("Hub ticket_graph_observation ingest and read API", () => {
             {
               changeId: "tch_000000000000000000000033",
               seq: 3,
-              ref: "t_three",
               ticketId: "03",
               filePath: "issues/03.md",
               fileState: "not_attempted",
@@ -427,7 +424,6 @@ void describe("Hub ticket_graph_observation ingest and read API", () => {
         await detailRes.json(),
       );
       assert.equal(detail.items.length, 3);
-      assert.equal(detail.items[0]?.ref, "t_one");
       assert.equal(detail.items[0]?.fileState, "written");
       assert.equal(detail.items[0]?.content, md1);
       assert.equal(detail.items[1]?.fileState, "failed");

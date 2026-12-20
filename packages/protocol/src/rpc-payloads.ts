@@ -65,7 +65,6 @@ import {
   archivedTicketFileStateSchema,
   archivedTicketGapSchema,
   archivedTicketObservationCompletenessSchema,
-  ticketBatchRefSchema,
   ticketGraphIdSchema,
   ticketHistoryStateSchema,
   ticketIdSchema,
@@ -1271,7 +1270,6 @@ export type HubTicketObservationDetailQuery = z.output<
 export const hubTicketObservationDetailItemSchema = z.strictObject({
   changeId: urlSafeIdSchema,
   seq: z.number().int().positive(),
-  ref: ticketBatchRefSchema.optional(),
   ticketId: ticketIdSchema,
   filePath: z.string().min(1).optional(),
   fileState: archivedTicketFileStateSchema,

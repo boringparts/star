@@ -68,7 +68,6 @@ export const MAX_TICKET_HISTORY_LIMIT = 200;
  */
 export const TICKET_WRITE_OPERATIONS = new Set<TicketObservationOperation>([
   "create",
-  "batch",
   "status",
   "deps",
 ]);
@@ -128,7 +127,6 @@ export type TicketHistoryContext = {
 
 export type TicketObservationItemInput = {
   readonly seq: number;
-  readonly ref?: string | undefined;
   readonly ticketId: string;
   readonly filePath?: string | undefined;
   readonly fileState: TicketHistoryFileState;
@@ -681,7 +679,6 @@ function sanitizeObservationDetails(
     previousTicketGraphId?: string;
     ticketIds?: string[];
     manifestTicketIds?: string[];
-    refToTicketId?: Record<string, string>;
     error?: TicketHistoryError;
   } = {};
   if (details.ticketsDir !== undefined) {
@@ -701,17 +698,6 @@ function sanitizeObservationDetails(
   }
   if (details.manifestTicketIds !== undefined) {
     clean.manifestTicketIds = [...details.manifestTicketIds];
-  }
-  if (details.refToTicketId !== undefined) {
-    const cleanMap: Record<string, string> = {};
-    for (const [ref, ticketId] of Object.entries(details.refToTicketId)) {
-      if (typeof ref === "string" && typeof ticketId === "string") {
-        cleanMap[ref] = ticketId;
-      }
-    }
-    if (Object.keys(cleanMap).length > 0) {
-      clean.refToTicketId = cleanMap;
-    }
   }
   const cleanErr = sanitizeHistoryError(details.error);
   if (cleanErr !== undefined) {

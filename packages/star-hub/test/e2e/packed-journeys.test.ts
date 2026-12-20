@@ -1174,7 +1174,7 @@ void test(
                   subject: { ticketGraphId: graphId },
                   payload: {
                     observationId: "obs_pg_1",
-                    operation: "batch",
+                    operation: "status",
                     replica: {
                       copyRoot: "/repo",
                       configPath: "star-tickets.json",

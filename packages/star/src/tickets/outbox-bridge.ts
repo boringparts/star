@@ -380,7 +380,6 @@ function buildObservationFactPayloadAndBlobs(
     return {
       changeId,
       seq: seq1Based,
-      ...(item.ref !== undefined ? { ref: item.ref } : {}),
       ticketId: item.ticketId,
       ...(relativeFilePath !== undefined ? { filePath: relativeFilePath } : {}),
       fileState: mapArchivedFileState(item.fileState),

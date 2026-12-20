@@ -1873,698 +1873,87 @@ void describe("local ticket graph SDK", () => {
     });
   });
 
-  void it("batch-creates and backfills tickets mixing explicit leading-zero IDs, auto-allocated IDs skipping history and batch reservations, and forward/backward ref links", async () => {
-    await withTempDir(async (root, stateDir) => {
-      const client = createTicketsClient({ cwd: root, stateDir });
-      const graph = await client.initGraph({
-        ticketsDir: "issues",
-        completedStatuses: ["resolved"],
-      });
-
-      const old01 = await client.createTicket({
-        id: "01",
-        status: "resolved",
-        body: "# Existing 01\n\nKeep verbatim.\n",
-      });
-      const deleted02 = await client.createTicket({
-        id: "02",
-        status: "open",
-        blockedBy: ["01"],
-        body: "# Deleted 02\n",
-      });
-      rmSync(deleted02.ticket.filePath);
-      const old01Content = readFileSync(old01.ticket.filePath, "utf8");
-      const old01Mtime = statSync(old01.ticket.filePath).mtimeMs;
-
-      // Batch mixes:
-      // - unpadded explicit "1" (distinct from existing "01") referencing forward ref "ui"
-      // - auto ticket with ref "db" (must skip on-disk "01", historical "02", and batch explicit "05")
-      // - explicit "05" with ref "api" depending on "db" and existing "01"
-      // - auto ticket with ref "ui" in a custom subdir depending on "api" and "1"
-      const batchRes = await client.batchCreateTickets({
-        tickets: [
-          {
-            ref: "one",
-            id: "1",
-            status: "open",
-            blockedBy: ["db"],
-            body: "# Unpadded 1\n",
-          },
-          {
-            ref: "db",
-            status: "open",
-            blockedBy: ["01"],
-            body: "# DB layer\n",
-          },
-          {
-            ref: "api",
-            id: "05",
-            status: "in-progress",
-            blockedBy: ["db", "01"],
-            body: "# API layer\n",
-          },
-          {
-            ref: "ui",
-            status: "open",
-            blockedBy: ["api", "1"],
-            filename: "sub/ui-ticket.md",
-            body: "# UI layer\n",
-          },
-        ],
-      });
-
-      assert.equal(batchRes.ticketGraphId, graph.ticketGraphId);
-      assert.equal(batchRes.configPath, graph.configPath);
-      assert.equal(batchRes.historyRecorded, true);
-      assert.equal(batchRes.historyGap, undefined);
-      assert.deepStrictEqual(batchRes.refToTicketId, {
-        one: "1",
-        db: "06",
-        api: "05",
-        ui: "07",
-      });
-      assert.deepStrictEqual(
-        batchRes.items.map((item) => ({
-          ref: item.ref,
-          ticketId: item.ticketId,
-          fileState: item.fileState,
-          historyState: item.historyState,
-        })),
-        [
-          {
-            ref: "one",
-            ticketId: "1",
-            fileState: "written",
-            historyState: "recorded",
-          },
-          {
-            ref: "db",
-            ticketId: "06",
-            fileState: "written",
-            historyState: "recorded",
-          },
-          {
-            ref: "api",
-            ticketId: "05",
-            fileState: "written",
-            historyState: "recorded",
-          },
-          {
-            ref: "ui",
-            ticketId: "07",
-            fileState: "written",
-            historyState: "recorded",
-          },
-        ],
-      );
-
-      // Existing ticket 01 stays untouched on disk and retains its identity.
-      assert.equal(readFileSync(old01.ticket.filePath, "utf8"), old01Content);
-      assert.equal(statSync(old01.ticket.filePath).mtimeMs, old01Mtime);
-
-      // Resolved dependencies on disk use actual IDs, never temp refs.
-      assert.deepStrictEqual(
-        (await client.showTicket({ ticketId: "1" })).ticket.blockedBy,
-        ["06"],
-      );
-      assert.deepStrictEqual(
-        (await client.showTicket({ ticketId: "06" })).ticket.blockedBy,
-        ["01"],
-      );
-      assert.deepStrictEqual(
-        (await client.showTicket({ ticketId: "05" })).ticket.blockedBy,
-        ["06", "01"],
-      );
-      const shownUi = await client.showTicket({ ticketId: "07" });
-      assert.equal(
-        shownUi.ticket.filePath,
-        path.join(root, "issues", "sub", "ui-ticket.md"),
-      );
-      assert.deepStrictEqual(shownUi.ticket.blockedBy, ["05", "1"]);
-      assert.equal((await client.checkGraph()).ok, true);
-
-      // History records a single `batch` observation with refToTicketId and snapshots only for new tickets.
-      const hist = await client.listHistory({ includeContent: true });
-      const batchObs = hist.items[0]!;
-      assert.equal(batchObs.operation, "batch");
-      assert.equal(batchObs.resultStatus, "succeeded");
-      assert.deepStrictEqual(batchObs.details?.refToTicketId, {
-        one: "1",
-        db: "06",
-        api: "05",
-        ui: "07",
-      });
-      assert.equal(batchObs.items.length, 4);
-      assert.deepStrictEqual(
-        batchObs.items.map((item) => item.ticketId),
-        ["1", "06", "05", "07"],
-      );
-      assert.equal(
-        batchObs.items[0]?.content?.includes('blocked_by: ["06"]'),
-        true,
-      );
-      // Existing ticket 01 only has its original create observation.
-      const hist01 = await client.listHistory({ ticketId: "01" });
-      assert.equal(hist01.items.length, 1);
-      assert.equal(hist01.items[0]?.operation, "create");
-    });
-  });
-
-  void it("rejects invalid batches during zero-side-effect pre-check without writing any files or history", async () => {
+  void it("checks handwritten ticket batches for leading-zero IDs, forward/backward prerequisites, missing references, cycles, and manual backfill without recording history", async () => {
     await withTempDir(async (root, stateDir) => {
       const client = createTicketsClient({ cwd: root, stateDir });
       await client.initGraph({
         ticketsDir: "issues",
         completedStatuses: ["resolved"],
-      });
-      await client.createTicket({
-        id: "01",
-        status: "open",
-        body: "# Existing 01\n",
-      });
-      // Existing entangled cycle 10 <-> 11 where 10 also has a dangling ref to 20.
-      await client.createTicket({
-        id: "10",
-        status: "open",
-        blockedBy: ["11", "20"],
-        body: "# Existing 10\n",
-      });
-      await client.createTicket({
-        id: "11",
-        status: "open",
-        blockedBy: ["10"],
-        body: "# Existing 11\n",
       });
 
       const issuesDir = path.join(root, "issues");
-      const filesBefore = readdirSync(issuesDir).toSorted();
-      const historyCountBefore = (await client.listHistory()).items.length;
-      const assertNoSideEffects = async () => {
-        assert.deepStrictEqual(readdirSync(issuesDir).toSorted(), filesBefore);
-        assert.equal(
-          (await client.listHistory()).items.length,
-          historyCountBefore,
-        );
+      mkdirSync(issuesDir, { recursive: true });
+      const files: Record<string, string> = {
+        "01.md":
+          '---\nid: "01"\nstatus: "resolved"\nblocked_by: []\n---\n# Zero-padded 01\n',
+        "1.md":
+          '---\nid: "1"\nstatus: "open"\nblocked_by: ["05"]\n---\n# Unpadded 1 (forward prereq)\n',
+        "05.md":
+          '---\nid: "05"\nstatus: "open"\nblocked_by: ["01", "1"]\n---\n# Cycle with 1\n',
+        "06.md":
+          '---\nid: "06"\nstatus: "open"\nblocked_by: ["99"]\n---\n# Missing prereq 99\n',
       };
+      for (const [name, content] of Object.entries(files)) {
+        writeFileSync(path.join(issuesDir, name), content, "utf8");
+      }
 
-      const expectBatchIssues = async (
-        tickets: Parameters<typeof client.batchCreateTickets>[0]["tickets"],
-        expectedCodes: readonly string[],
-        check?: (
-          issues: ReadonlyArray<{
-            readonly code: string;
-            readonly field?: string;
-            readonly ref?: string;
-            readonly ticketId?: string;
-            readonly cyclePath?: readonly string[];
-          }>,
-        ) => void,
-      ) => {
-        await assert.rejects(
-          () => client.batchCreateTickets({ tickets }),
-          (error: unknown) => {
-            if (!isStarTicketsError(error)) {
-              return false;
-            }
-            const issues = Array.isArray(error.details?.issues)
-              ? (error.details.issues as ReadonlyArray<{
-                  readonly code: string;
-                  readonly field?: string;
-                  readonly ref?: string;
-                  readonly ticketId?: string;
-                  readonly cyclePath?: readonly string[];
-                }>)
-              : [];
-            for (const code of expectedCodes) {
-              assert.ok(
-                issues.some((issue) => issue.code === code) ||
-                  error.code === code,
-                `Expected code ${code}, got error=${error.code} issues=${JSON.stringify(issues)}`,
-              );
-            }
-            check?.(issues);
-            return true;
-          },
-        );
-        await assertNoSideEffects();
-      };
-
-      // 1. Empty batch.
-      await expectBatchIssues([], ["INVALID_ARGUMENT"]);
-
-      // 2. Duplicate ref, duplicate explicit id, existing id conflict, bad fields, unknown key, filename collision & escape, missing ref, self-dep via ref.
-      await expectBatchIssues(
-        [
-          { ref: "dup", id: "30", status: "open", body: "# A\n" },
-          { ref: "dup", id: "30", status: "open", body: "# B\n" },
-          { id: "01", status: "", blockedBy: ["missing"], body: "# C\n" },
-          {
-            ref: "self",
-            status: "open",
-            blockedBy: ["self"],
-            filename: "../escape.md",
-            body: "# D\n",
-          },
-          {
-            id: "bad/id",
-            status: "open",
-            body: "# E\n",
-            ...({ blocked_by: [] } as unknown as object),
-          },
-          {
-            id: "31",
-            status: "open",
-            filename: "01.md",
-            body: "# Collides on disk\n",
-          },
-          {
-            id: "32",
-            status: "open",
-            filename: "same.md",
-            body: "# Same 1\n",
-          },
-          {
-            id: "33",
-            status: "open",
-            filename: "same.md",
-            body: "# Same 2\n",
-          },
-        ],
-        [
-          "DUPLICATE_TICKET_REF",
-          "DUPLICATE_TICKET_ID",
-          "TICKET_ID_ALREADY_EXISTS",
-          "INVALID_ARGUMENT",
-          "MISSING_PREREQUISITE",
-          "SELF_DEPENDENCY",
-          "TICKET_FILE_EXISTS",
-        ],
+      const historyBeforeCheck = await client.listHistory();
+      const brokenCheck = await client.checkGraph();
+      assert.equal(brokenCheck.ok, false);
+      assert.ok(
+        brokenCheck.issues.some(
+          (issue) =>
+            issue.code === "MISSING_PREREQUISITE" &&
+            issue.ticketId === "06" &&
+            issue.field === "blocked_by",
+        ),
+      );
+      assert.ok(
+        brokenCheck.issues.some(
+          (issue) =>
+            issue.code === "DEPENDENCY_CYCLE" &&
+            issue.cyclePath?.includes("1") === true &&
+            issue.cyclePath?.includes("05") === true,
+        ),
+      );
+      assert.equal(
+        (await client.listHistory()).items.length,
+        historyBeforeCheck.items.length,
       );
 
-      // 3. Ref colliding with existing ticket ID, and duplicate resolved blockedBy.
-      await expectBatchIssues(
-        [
-          { ref: "01", id: "40", status: "open", body: "# Shadow existing\n" },
-          {
-            ref: "target",
-            id: "41",
-            status: "open",
-            blockedBy: ["helper", "42"],
-            body: "# Dup resolved\n",
-          },
-          { ref: "helper", id: "42", status: "open", body: "# Helper\n" },
-        ],
-        ["DUPLICATE_TICKET_REF", "INVALID_ARGUMENT"],
-      );
-
-      // 4. Intra-batch cycle using refs.
-      await expectBatchIssues(
-        [
-          {
-            ref: "x",
-            id: "50",
-            status: "open",
-            blockedBy: ["y"],
-            body: "# X\n",
-          },
-          {
-            ref: "y",
-            id: "51",
-            status: "open",
-            blockedBy: ["x"],
-            body: "# Y\n",
-          },
-        ],
-        ["DEPENDENCY_CYCLE"],
-        (issues) => {
-          assert.ok(
-            issues.some(
-              (issue) =>
-                issue.code === "DEPENDENCY_CYCLE" &&
-                JSON.stringify(issue.cyclePath) ===
-                  JSON.stringify(["50", "51", "50"]),
-            ),
-          );
-        },
-      );
-
-      // 5. Cross-graph cycle entangled with existing cycle 10 <-> 11 via dangling ref 10 -> 20.
-      await expectBatchIssues(
-        [
-          {
-            ref: "bridge",
-            id: "20",
-            status: "open",
-            blockedBy: ["11"],
-            body: "# Bridge\n",
-          },
-        ],
-        ["DEPENDENCY_CYCLE"],
-        (issues) => {
-          assert.ok(
-            issues.some(
-              (issue) =>
-                issue.code === "DEPENDENCY_CYCLE" &&
-                JSON.stringify(issue.cyclePath) ===
-                  JSON.stringify(["10", "20", "11", "10"]),
-            ),
-          );
-        },
-      );
-
-      // 6. Existing unrelated cycle (10 <-> 11) must not block an unrelated valid batch,
-      // while a legacy Tickets 2.0 file in ticketsDir must reject before writing anything.
-      const legacyPath = path.join(issuesDir, "legacy.md");
-      writeFileSync(legacyPath, "---\nstatus: open\n---\n# Legacy\n", "utf8");
-      await assert.rejects(
-        () =>
-          client.batchCreateTickets({
-            tickets: [{ id: "60", status: "open", body: "# Clean\n" }],
-          }),
-        (error: unknown) =>
-          isStarTicketsError(error) &&
-          error.category === "unsupported_format" &&
-          error.code === "UNSUPPORTED_LEGACY_TICKET_FORMAT",
-      );
-      rmSync(legacyPath);
-      await assertNoSideEffects();
-
-      const unrelated = await client.batchCreateTickets({
-        tickets: [
-          { id: "60", status: "open", blockedBy: ["01"], body: "# Ok\n" },
-        ],
-      });
-      assert.equal(unrelated.items.length, 1);
-      assert.equal(unrelated.historyRecorded, true);
-    });
-  });
-
-  void it("reports partial write failures, keeps written files, registers only written IDs, handles history gaps, and recovers by retrying unfinished items", async () => {
-    await withTempDir(async (root, stateDir) => {
-      const client = createTicketsClient({ cwd: root, stateDir });
-      await client.initGraph({
-        ticketsDir: "issues",
-        completedStatuses: ["resolved"],
-      });
-
-      // Item 0 creates regular file `issues/slot.md`; item 1 targets `issues/slot.md/02.md`
-      // so pre-check passes cleanly while item 1 fails deterministically with a real OS filesystem error.
-      let caughtDetails: Readonly<Record<string, unknown>> | undefined;
-      await assert.rejects(
-        () =>
-          client.batchCreateTickets({
-            tickets: [
-              {
-                ref: "first",
-                status: "open",
-                filename: "slot.md",
-                body: "# First written\n",
-              },
-              {
-                ref: "second",
-                status: "open",
-                blockedBy: ["first"],
-                filename: "slot.md/02.md",
-                body: "# Second blocked by regular file\n",
-              },
-              {
-                ref: "third",
-                status: "open",
-                blockedBy: ["second"],
-                body: "# Third never attempted\n",
-              },
-            ],
-          }),
-        (error: unknown) => {
-          if (
-            !isStarTicketsError(error) ||
-            error.category !== "storage_error" ||
-            error.code !== "TICKET_STORAGE_ERROR"
-          ) {
-            return false;
-          }
-          caughtDetails = error.details;
-          return true;
-        },
-      );
-
-      assert.ok(caughtDetails !== undefined);
-      assert.equal(caughtDetails.historyRecorded, true);
-      assert.equal(caughtDetails.fileWritten, undefined);
-      const refMap = caughtDetails.refToTicketId as Record<string, string>;
-      assert.deepStrictEqual(refMap, {
-        first: "01",
-        second: "02",
-        third: "03",
-      });
-      const partialItems = caughtDetails.items as ReadonlyArray<{
-        readonly ref?: string;
-        readonly ticketId: string;
-        readonly fileState: string;
-        readonly historyState: string;
-        readonly error?: { readonly code: string; readonly message: string };
-      }>;
-      assert.deepStrictEqual(
-        partialItems.map((item) => ({
-          ref: item.ref,
-          ticketId: item.ticketId,
-          fileState: item.fileState,
-          historyState: item.historyState,
-          hasError: item.error !== undefined,
-        })),
-        [
-          {
-            ref: "first",
-            ticketId: "01",
-            fileState: "written",
-            historyState: "recorded",
-            hasError: false,
-          },
-          {
-            ref: "second",
-            ticketId: "02",
-            fileState: "failed",
-            historyState: "recorded",
-            hasError: true,
-          },
-          {
-            ref: "third",
-            ticketId: "03",
-            fileState: "not_attempted",
-            historyState: "not_attempted",
-            hasError: false,
-          },
-        ],
-      );
-
-      // Written file stays on disk; third file was never created.
-      assert.equal(existsSync(path.join(root, "issues", "slot.md")), true);
-      assert.equal(existsSync(path.join(root, "issues", "03.md")), false);
-
-      // Local history matches the partial outcome accurately.
-      const histAfterPartial = await client.listHistory({
-        includeContent: true,
-      });
-      const partialObs = histAfterPartial.items[0]!;
-      assert.equal(partialObs.operation, "batch");
-      assert.equal(partialObs.resultStatus, "partial");
-      assert.deepStrictEqual(partialObs.details?.refToTicketId, {
-        first: "01",
-        second: "02",
-        third: "03",
-      });
-      assert.deepStrictEqual(
-        partialObs.items.map((item) => ({
-          ticketId: item.ticketId,
-          fileState: item.fileState,
-          historyState: item.historyState,
-          hasError: item.error !== undefined,
-          hasContent: item.content !== undefined,
-        })),
-        [
-          {
-            ticketId: "01",
-            fileState: "written",
-            historyState: "recorded",
-            hasError: false,
-            hasContent: true,
-          },
-          {
-            ticketId: "02",
-            fileState: "failed",
-            historyState: "recorded",
-            hasError: true,
-            hasContent: false,
-          },
-          {
-            ticketId: "03",
-            fileState: "not_attempted",
-            historyState: "not_attempted",
-            hasError: false,
-            hasContent: false,
-          },
-        ],
-      );
-
-      // Only written ID "01" was registered, so retrying the unfinished items with auto IDs starts cleanly at "02"
-      // (and retrying with explicit "02"/"03" from refToTicketId also works).
-      const retryRes = await client.batchCreateTickets({
-        tickets: [
-          {
-            ref: "second",
-            status: "open",
-            blockedBy: [refMap.first!],
-            body: "# Second retried\n",
-          },
-          {
-            ref: "third",
-            status: "open",
-            blockedBy: ["second"],
-            body: "# Third retried\n",
-          },
-        ],
-      });
-      assert.deepStrictEqual(retryRes.refToTicketId, {
-        second: "02",
-        third: "03",
-      });
-      assert.equal((await client.checkGraph()).ok, true);
-
-      // History write failure after all files are written keeps files and resolves with historyGap.
-      const corruptStateDir = path.join(root, "corrupt-state");
-      mkdirSync(corruptStateDir, { recursive: true });
+      // Manually backfill ticket 99 and break the 1 <-> 05 cycle without any batch API.
       writeFileSync(
-        path.join(corruptStateDir, "tickets.sqlite"),
-        "corrupt-db",
+        path.join(issuesDir, "99.md"),
+        '---\nid: "99"\nstatus: "resolved"\nblocked_by: []\n---\n# Backfilled 99\n',
         "utf8",
       );
-      const corruptClient = createTicketsClient({
-        cwd: root,
-        stateDir: corruptStateDir,
-      });
-      const gapBatch = await corruptClient.batchCreateTickets({
-        tickets: [
-          { ref: "g1", id: "10", status: "open", body: "# Gap 10\n" },
-          {
-            ref: "g2",
-            id: "11",
-            status: "open",
-            blockedBy: ["g1"],
-            body: "# Gap 11\n",
-          },
-        ],
-      });
-      assert.equal(gapBatch.historyRecorded, false);
-      assert.equal(gapBatch.historyGap?.code, "TICKET_HISTORY_CORRUPT");
-      assert.deepStrictEqual(
-        gapBatch.items.map((item) => ({
-          ticketId: item.ticketId,
-          fileState: item.fileState,
-          historyState: item.historyState,
-          gapCode: item.historyGap?.code,
-        })),
-        [
-          {
-            ticketId: "10",
-            fileState: "written",
-            historyState: "failed",
-            gapCode: "TICKET_HISTORY_CORRUPT",
-          },
-          {
-            ticketId: "11",
-            fileState: "written",
-            historyState: "failed",
-            gapCode: "TICKET_HISTORY_CORRUPT",
-          },
-        ],
+      writeFileSync(
+        path.join(issuesDir, "05.md"),
+        '---\nid: "05"\nstatus: "open"\nblocked_by: ["01"]\n---\n# Fixed 05\n',
+        "utf8",
       );
-      assert.equal(existsSync(path.join(root, "issues", "10.md")), true);
-      assert.equal(existsSync(path.join(root, "issues", "11.md")), true);
 
-      // Combined mid-execution write failure + corrupt history reports both truthfully without rollback.
-      let comboDetails: Readonly<Record<string, unknown>> | undefined;
-      await assert.rejects(
-        () =>
-          corruptClient.batchCreateTickets({
-            tickets: [
-              {
-                ref: "c1",
-                id: "20",
-                status: "open",
-                filename: "combo.md",
-                body: "# Combo 20\n",
-              },
-              {
-                ref: "c2",
-                id: "21",
-                status: "open",
-                filename: "combo.md/21.md",
-                body: "# Combo 21\n",
-              },
-              {
-                ref: "c3",
-                id: "22",
-                status: "open",
-                body: "# Combo 22\n",
-              },
-            ],
-          }),
-        (error: unknown) => {
-          if (!isStarTicketsError(error)) {
-            return false;
-          }
-          comboDetails = error.details;
-          return true;
-        },
-      );
-      assert.ok(comboDetails !== undefined);
-      assert.equal(comboDetails.historyRecorded, false);
+      const repairedCheck = await client.checkGraph();
+      assert.equal(repairedCheck.ok, true);
+      assert.deepStrictEqual(repairedCheck.issues, []);
       assert.equal(
-        (comboDetails.historyGap as { readonly code?: string } | undefined)
-          ?.code,
-        "TICKET_HISTORY_CORRUPT",
+        (await client.listHistory()).items.length,
+        historyBeforeCheck.items.length,
       );
-      const comboItems = comboDetails.items as ReadonlyArray<{
-        readonly ticketId: string;
-        readonly fileState: string;
-        readonly historyState: string;
-        readonly error?: unknown;
-        readonly historyGap?: { readonly code: string };
-      }>;
+
+      const listed = await client.listTickets();
       assert.deepStrictEqual(
-        comboItems.map((item) => ({
-          ticketId: item.ticketId,
-          fileState: item.fileState,
-          historyState: item.historyState,
-          hasError: item.error !== undefined,
-          gapCode: item.historyGap?.code,
-        })),
-        [
-          {
-            ticketId: "20",
-            fileState: "written",
-            historyState: "failed",
-            hasError: false,
-            gapCode: "TICKET_HISTORY_CORRUPT",
-          },
-          {
-            ticketId: "21",
-            fileState: "failed",
-            historyState: "failed",
-            hasError: true,
-            gapCode: "TICKET_HISTORY_CORRUPT",
-          },
-          {
-            ticketId: "22",
-            fileState: "not_attempted",
-            historyState: "not_attempted",
-            hasError: false,
-            gapCode: undefined,
-          },
-        ],
+        listed.items.map((item) => item.id),
+        ["01", "05", "06", "1", "99"],
       );
-      assert.equal(existsSync(path.join(root, "issues", "combo.md")), true);
-      assert.equal(existsSync(path.join(root, "issues", "22.md")), false);
+      assert.deepStrictEqual(
+        listed.items.find((item) => item.id === "1")?.blockedBy,
+        ["05"],
+      );
+      assert.deepStrictEqual(
+        listed.items.find((item) => item.id === "06")?.blockedBy,
+        ["99"],
+      );
     });
   });
 
@@ -3973,36 +3362,19 @@ void describe("local ticket graph SDK", () => {
           error.code === "TICKET_ID_ALREADY_EXISTS",
       );
 
-      // batchCreateTickets can also backfill missing prerequisite 03 despite unrelated corrupt/duplicate files.
-      const batchBackfill = await client.batchCreateTickets({
-        tickets: [
-          { id: "03", status: "open", blockedBy: ["01"], body: "# Batch 03\n" },
-        ],
-      });
-      assert.equal(batchBackfill.items.length, 1);
-      assert.equal(batchBackfill.items[0]?.ticketId, "03");
-
-      // batchCreateTickets still rejects colliding ID and ambiguous prerequisite references.
-      await assert.rejects(
-        () =>
-          client.batchCreateTickets({
-            tickets: [{ id: "99", status: "open", body: "# Collide 99\n" }],
-          }),
-        (error: unknown) =>
-          isStarTicketsError(error) &&
-          error.code === "TICKET_ID_ALREADY_EXISTS",
+      // Manually backfill missing prerequisite 03 despite unrelated corrupt/duplicate files.
+      writeFileSync(
+        path.join(root, "issues", "03.md"),
+        '---\nid: "03"\nstatus: "open"\nblocked_by: ["01"]\n---\n# Backfilled 03\n',
+        "utf8",
       );
+
+      // Single-target deps update still rejects ambiguous prerequisite references.
       await assert.rejects(
         () =>
-          client.batchCreateTickets({
-            tickets: [
-              {
-                id: "04",
-                status: "open",
-                blockedBy: ["99"],
-                body: "# Ambiguous dep\n",
-              },
-            ],
+          client.updateTicketDeps({
+            ticketId: "03",
+            blockedBy: ["99"],
           }),
         (error: unknown) =>
           isStarTicketsError(error) && error.code === "DUPLICATE_TICKET_ID",

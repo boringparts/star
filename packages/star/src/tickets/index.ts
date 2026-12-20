@@ -1,6 +1,5 @@
 import { StarTicketsError } from "./errors.ts";
 import {
-  batchCreateTickets,
   checkGraph,
   createTicket,
   forkGraphId,
@@ -25,8 +24,6 @@ import {
 } from "./origin.ts";
 import { finalizeTicketArchiveObservation } from "./outbox-bridge.ts";
 import type {
-  BatchCreateTicketsInput,
-  BatchCreateTicketsResult,
   CheckTicketGraphInput,
   CheckTicketGraphResult,
   CreateTicketInput,
@@ -59,11 +56,6 @@ export {
 } from "./errors.ts";
 export type {
   ArchiveNotice,
-  BatchCreateTicketEntryInput,
-  BatchCreateTicketFileState,
-  BatchCreateTicketItemResult,
-  BatchCreateTicketsInput,
-  BatchCreateTicketsResult,
   CheckTicketGraphInput,
   CheckTicketGraphResult,
   CreateTicketInput,
@@ -83,9 +75,6 @@ export type {
   SyncTicketGraphInput,
   SyncTicketGraphResult,
   TicketArchiveStatus,
-  TicketBatchIssue,
-  TicketBatchIssueCode,
-  TicketBatchRef,
   TicketGraphConfig,
   TicketGraphId,
   TicketGraphIssue,
@@ -220,11 +209,6 @@ export function createTicketsClient(
     },
     createTicket(input: CreateTicketInput): Promise<CreateTicketResult> {
       return runWriteWithArchive((ctx) => createTicket(cwd, input, ctx));
-    },
-    batchCreateTickets(
-      input: BatchCreateTicketsInput,
-    ): Promise<BatchCreateTicketsResult> {
-      return runWriteWithArchive((ctx) => batchCreateTickets(cwd, input, ctx));
     },
     showTicket(input: ShowTicketInput): Promise<ShowTicketResult> {
       return Promise.resolve().then(() => showTicket(cwd, input));

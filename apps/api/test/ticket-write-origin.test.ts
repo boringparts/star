@@ -229,7 +229,7 @@ void describe("Hub ticketChangeOrigin bidirectional API", () => {
         subject: { ticketGraphId: graphId },
         payload: {
           observationId: "obs_230000000000000000000002",
-          operation: "batch",
+          operation: "status",
           replica: { copyRoot: "/repo", configPath: "star-tickets.json" },
           graphConfig: {
             ticketGraphId: graphId,

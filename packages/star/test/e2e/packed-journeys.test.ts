@@ -432,11 +432,6 @@ import {
   createTicketsClient,
   isStarTicketsError,
   StarTicketsError,
-  type BatchCreateTicketEntryInput,
-  type BatchCreateTicketFileState,
-  type BatchCreateTicketItemResult,
-  type BatchCreateTicketsInput,
-  type BatchCreateTicketsResult,
   type CheckTicketGraphResult,
   type CreateTicketResult,
   type ForkTicketGraphIdResult,
@@ -446,7 +441,6 @@ import {
   type ShowTicketResult,
   type StarTicketsClient,
   type SyncTicketGraphResult,
-  type TicketBatchIssue,
   type TicketGraphIssue,
   type TicketHistoryGap,
   type TicketHistoryObservation,
@@ -717,27 +711,6 @@ async function exerciseTypes(): Promise<void> {
     body: "# Ticket\\n",
   });
   void createdTicket.ticket.filePath;
-  const batchEntry: BatchCreateTicketEntryInput = {
-    ref: "backfill",
-    status: "open",
-    blockedBy: ["01"],
-    body: "# Backfill\\n",
-  };
-  const batchInput: BatchCreateTicketsInput = { tickets: [batchEntry] };
-  const batchResult: BatchCreateTicketsResult =
-    await ticketsClient.batchCreateTickets(batchInput);
-  const firstBatchItem: BatchCreateTicketItemResult | undefined =
-    batchResult.items[0];
-  const batchFileState: BatchCreateTicketFileState | undefined =
-    firstBatchItem?.fileState;
-  void batchFileState;
-  void batchResult.refToTicketId;
-  const batchIssueExample: TicketBatchIssue = {
-    code: "DEPENDENCY_CYCLE",
-    message: "cycle",
-    cyclePath: ["01", "02", "01"],
-  };
-  void batchIssueExample;
   const shownTicket: ShowTicketResult = await ticketsClient.showTicket({
     ticketId: "01",
   });
@@ -1362,8 +1335,17 @@ const packedDepsOut = JSON.parse(
   }),
 );
 assert.deepStrictEqual(packedDepsOut.data.afterBlockedBy, []);
-await ticketsSdk.updateTicketStatus({ ticketIds: ["01"], status: "open" });
+await ticketsSdk.updateTicketStatus({ ticketIds: ["01", "1"], status: "open" });
 await ticketsSdk.updateTicketDeps({ ticketId: "1", blockedBy: ["01"] });
+const packedMultiObsHistory = await ticketsSdk.listHistory({ includeContent: true });
+const packedMultiStatusObs = packedMultiObsHistory.items.find(
+  (obs) => obs.operation === "status" && obs.items.length === 2,
+);
+assert.ok(packedMultiStatusObs !== undefined);
+assert.deepStrictEqual(
+  packedMultiStatusObs.items.map((item) => item.ticketId),
+  ["01", "1"],
+);
 assert.equal(readFileSync(ticket01Path, "utf8"), editedTicketText);
 
 // Reuse tickets by copying issues/ only and initializing a fresh graph (independent ticketGraphId).

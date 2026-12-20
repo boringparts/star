@@ -1383,7 +1383,6 @@ export class HubStorage {
         observed_at TEXT NOT NULL,
         observed_at_ms INTEGER NOT NULL,
         seq INTEGER NOT NULL,
-        ref TEXT,
         ticket_id TEXT NOT NULL,
         file_path TEXT,
         file_state TEXT NOT NULL,
@@ -2297,11 +2296,11 @@ export class HubStorage {
     const insertItemStmt = this.#db.prepare(
       `INSERT INTO hub_ticket_items (
         change_id, observation_fact_id, node_id, ticket_graph_id, copy_root,
-        operation, observed_at, observed_at_ms, seq, ref, ticket_id,
+        operation, observed_at, observed_at_ms, seq, ticket_id,
         file_path, file_state, history_state, status_before, status_after,
         blocked_by_before_json, blocked_by_after_json, content_blob_hash,
         error_json, origin_session_id, origin_turn_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
 
     const selectHeadStmt = this.#db.prepare(
@@ -2350,7 +2349,6 @@ export class HubStorage {
         observedAt,
         observedAtMs,
         item.seq,
-        item.ref ?? null,
         item.ticketId,
         item.filePath ?? null,
         item.fileState,
@@ -8358,7 +8356,6 @@ export class HubStorage {
       .map(asPlainRow);
 
     const items: HubTicketObservationDetailItem[] = itemRows.map((itemRow) => {
-      const ref = optStr(itemRow, "ref");
       const filePath = optStr(itemRow, "file_path");
       const statusBefore = optStr(itemRow, "status_before");
       const statusAfter = optStr(itemRow, "status_after");
@@ -8382,7 +8379,6 @@ export class HubStorage {
       return {
         changeId: reqStr(itemRow, "change_id"),
         seq: reqNum(itemRow, "seq"),
-        ...(ref !== undefined ? { ref } : {}),
         ticketId: reqStr(itemRow, "ticket_id"),
         ...(filePath !== undefined ? { filePath } : {}),
         fileState: archivedTicketFileStateSchema.parse(
@@ -8558,7 +8554,6 @@ export class HubStorage {
         }
         seenChangeIds.add(changeId);
 
-        const ref = optStr(itemRow, "ref");
         const filePath = optStr(itemRow, "file_path");
         const statusBefore = optStr(itemRow, "status_before");
         const statusAfter = optStr(itemRow, "status_after");
@@ -8590,7 +8585,6 @@ export class HubStorage {
           ticketGraphId: ticketGraphId as `tg_${string}`,
           ticketId: reqStr(itemRow, "ticket_id"),
           seq: reqNum(itemRow, "seq"),
-          ...(ref !== undefined ? { ref } : {}),
           observedAt: reqStr(itemRow, "observed_at"),
           replica,
           operation,

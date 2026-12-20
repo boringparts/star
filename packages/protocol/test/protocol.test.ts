@@ -4338,10 +4338,29 @@ void describe("@star/protocol domain contracts", () => {
       false,
     );
     assert.equal(
+      protocolExports.ticketObservationOperationSchema.safeParse("batch")
+        .success,
+      false,
+    );
+    assert.equal(
       protocolExports.archivedTicketItemSchema.safeParse({
         changeId: "tch_0123456789abcdef01234567",
         seq: 1,
         ref: "new_ticket",
+        ticketId: "01",
+        filePath: "issues/01.md",
+        fileState: "written",
+        historyState: "recorded",
+        statusAfter: "open",
+        blockedByAfter: [],
+        contentBlobHash: blobHash,
+      }).success,
+      false,
+    );
+    assert.equal(
+      protocolExports.archivedTicketItemSchema.safeParse({
+        changeId: "tch_0123456789abcdef01234567",
+        seq: 1,
         ticketId: "01",
         filePath: "issues/01.md",
         fileState: "written",
