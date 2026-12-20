@@ -53,6 +53,8 @@ import {
   archiveExportOutputSchema,
   archiveExportRecordSchema,
   hubDiagnosticsSchema,
+  hubDispatchedItemSchema,
+  hubDispatchedPageResponseSchema,
   hubErrorBodySchema,
   hubExecutionEventItemSchema,
   hubExecutionEventsPageResponseSchema,
@@ -4178,6 +4180,82 @@ void describe("@star/protocol domain contracts", () => {
       hubTurnHistoryPageResponseSchema.safeParse({
         ...page,
         extraField: "disallowed",
+      }).success,
+      false,
+    );
+  });
+
+  void it("validates strict hubDispatchedItemSchema and hubDispatchedPageResponseSchema contracts", () => {
+    const item = hubDispatchedItemSchema.parse({
+      childSessionId: "ses_child_1",
+      childTurnId: "trn_child_1",
+      parentSessionId: "ses_parent_1",
+      parentTurnId: "trn_parent_1",
+      nodeId: "node-dispatch-1",
+      observedAt: "2026-12-20T04:00:00.000Z",
+      sourceFactId: "fct_dispatch_1",
+      childArchived: true,
+    });
+    assert.equal(item.childArchived, true);
+    assert.equal(item.childTurnId, "trn_child_1");
+    assert.equal(item.parentTurnId, "trn_parent_1");
+
+    const sessionOnlyItem = hubDispatchedItemSchema.parse({
+      childSessionId: "ses_child_2",
+      parentSessionId: "ses_parent_1",
+      nodeId: "node-dispatch-1",
+      observedAt: "2026-12-20T04:01:00.000Z",
+      sourceFactId: "fct_dispatch_2",
+      childArchived: false,
+    });
+    assert.equal(sessionOnlyItem.childTurnId, undefined);
+    assert.equal(sessionOnlyItem.parentTurnId, undefined);
+    assert.equal(sessionOnlyItem.childArchived, false);
+
+    const page = hubDispatchedPageResponseSchema.parse({
+      scope: "session",
+      scopeId: "ses_parent_1",
+      items: [item, sessionOnlyItem],
+      nextCursor: "opaque_dispatch_cursor",
+    });
+    assert.equal(page.scope, "session");
+    assert.equal(page.scopeId, "ses_parent_1");
+    assert.equal(page.items.length, 2);
+
+    const turnPage = hubDispatchedPageResponseSchema.parse({
+      scope: "turn",
+      scopeId: "trn_parent_1",
+      items: [item],
+    });
+    assert.equal(turnPage.scope, "turn");
+    assert.equal(turnPage.nextCursor, undefined);
+
+    // Reject unknown keys and invalid scope values.
+    assert.equal(
+      hubDispatchedItemSchema.safeParse({
+        ...item,
+        extraField: "disallowed",
+      }).success,
+      false,
+    );
+    assert.equal(
+      hubDispatchedPageResponseSchema.safeParse({
+        ...page,
+        extraField: "disallowed",
+      }).success,
+      false,
+    );
+    assert.equal(
+      hubDispatchedPageResponseSchema.safeParse({
+        ...page,
+        scope: "node",
+      }).success,
+      false,
+    );
+    assert.equal(
+      hubDispatchedItemSchema.safeParse({
+        ...item,
+        childArchived: "yes",
       }).success,
       false,
     );

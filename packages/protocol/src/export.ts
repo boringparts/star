@@ -11,6 +11,7 @@ import {
   sessionIdSchema,
   toolCallIdSchema,
   turnIdSchema,
+  urlSafeIdSchema,
 } from "./identifiers.ts";
 import { milestoneEventSchema } from "./milestone.ts";
 import {
@@ -32,6 +33,22 @@ import {
   observedTargetSchema,
   type ObservedTarget,
 } from "./target.ts";
+import {
+  archivedTicketChangeOriginSchema,
+  archivedTicketErrorSchema,
+  archivedTicketFileStateSchema,
+  archivedTicketGapSchema,
+  archivedTicketObservationCompletenessSchema,
+  archivedTicketRelativeFilePathSchema,
+  ticketBatchRefSchema,
+  ticketGraphIdSchema,
+  ticketHistoryStateSchema,
+  ticketIdSchema,
+  ticketObservationGraphConfigSchema,
+  ticketObservationIdSchema,
+  ticketObservationOperationSchema,
+  ticketObservationReplicaSchema,
+} from "./tickets.ts";
 import {
   buildSafeAttachmentExportPath,
   isSafeRelativeExportPath,
@@ -346,18 +363,22 @@ export function isExportRecordIncomplete(
   return false;
 }
 
-export const exportArchiveKindValues = [
+export const archiveExportKindValues = [
   "execution_window",
   "ticket_window",
   "ticket_graph",
 ] as const;
-export const exportArchiveKindSchema = z.enum(exportArchiveKindValues);
-export type ExportArchiveKind = z.output<typeof exportArchiveKindSchema>;
+export const archiveExportKindSchema = z.enum(archiveExportKindValues);
+export type ArchiveExportKind = z.output<typeof archiveExportKindSchema>;
 
+/**
+ * Portable summary returned by v2 `archive.jsonl` exports across ticket-window,
+ * execution-window, and ticket-graph export modes.
+ */
 export const archiveExportOutputSchema = z.strictObject({
   outDir: z.string().min(1),
   archivePath: z.string().min(1),
-  exportKind: exportArchiveKindSchema,
+  exportKind: archiveExportKindSchema,
   recordsCount: z.number().int().nonnegative(),
   recordCountsByType: z.record(
     z.string().min(1),
@@ -614,4 +635,123 @@ export function isArchiveExportRecordIncomplete(
     case "quota_snapshot":
       return false;
   }
+}
+
+/**
+ * One v2 `archive.jsonl` row describing a single `ticket_graph_observation`
+ * fact, preserving original identifiers, replica source, completeness, and gaps.
+ */
+export const ticketGraphObservationExportRecordSchema = z
+  .strictObject({
+    schemaVersion: z.literal(2),
+    recordType: z.literal("ticket_graph_observation"),
+    factId: factIdSchema,
+    observationId: ticketObservationIdSchema,
+    nodeId: nodeIdSchema,
+    ticketGraphId: ticketGraphIdSchema,
+    observedAt: isoTimestampSchema,
+    contentSha256: sha256HexSchema,
+    operation: ticketObservationOperationSchema,
+    replica: ticketObservationReplicaSchema,
+    graphConfig: ticketObservationGraphConfigSchema.optional(),
+    previousTicketGraphId: ticketGraphIdSchema.optional(),
+    completeness: archivedTicketObservationCompletenessSchema,
+    manifestTicketIds: z.array(ticketIdSchema).optional(),
+    gaps: z.array(archivedTicketGapSchema).optional(),
+    ticketChangeOrigin: archivedTicketChangeOriginSchema.optional(),
+  })
+  .superRefine((record, ctx) => {
+    if (
+      (record.operation === "init" || record.operation === "sync") &&
+      record.graphConfig === undefined
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["graphConfig"],
+        message: `graphConfig is required for '${record.operation}' ticket graph observations.`,
+      });
+    }
+    if (
+      record.completeness === "complete_manifest" &&
+      record.manifestTicketIds === undefined
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["manifestTicketIds"],
+        message:
+          "manifestTicketIds is required when completeness is 'complete_manifest'.",
+      });
+    }
+    if (
+      record.completeness !== "complete_manifest" &&
+      record.manifestTicketIds !== undefined
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["manifestTicketIds"],
+        message:
+          "manifestTicketIds must only be present when completeness is 'complete_manifest'.",
+      });
+    }
+  });
+export type TicketGraphObservationExportRecord = z.output<
+  typeof ticketGraphObservationExportRecordSchema
+>;
+
+/**
+ * One v2 `archive.jsonl` row describing a single ticket change or observed
+ * ticket entry belonging to a `ticket_graph_observation` fact.
+ */
+export const ticketChangeExportRecordSchema = z.strictObject({
+  schemaVersion: z.literal(2),
+  recordType: z.literal("ticket_change"),
+  changeId: urlSafeIdSchema,
+  observationFactId: factIdSchema,
+  nodeId: nodeIdSchema,
+  ticketGraphId: ticketGraphIdSchema,
+  ticketId: ticketIdSchema,
+  seq: z.number().int().positive(),
+  ref: ticketBatchRefSchema.optional(),
+  observedAt: isoTimestampSchema,
+  replica: ticketObservationReplicaSchema,
+  operation: ticketObservationOperationSchema,
+  filePath: archivedTicketRelativeFilePathSchema.optional(),
+  fileState: archivedTicketFileStateSchema,
+  historyState: ticketHistoryStateSchema,
+  statusBefore: z.string().min(1).optional(),
+  statusAfter: z.string().min(1).optional(),
+  blockedByBefore: z.array(ticketIdSchema).optional(),
+  blockedByAfter: z.array(ticketIdSchema).optional(),
+  markdownText: z.string().optional(),
+  error: archivedTicketErrorSchema.optional(),
+  ticketChangeOrigin: archivedTicketChangeOriginSchema.optional(),
+});
+export type TicketChangeExportRecord = z.output<
+  typeof ticketChangeExportRecordSchema
+>;
+
+/**
+ * Discriminated union of ticket-domain `archive.jsonl` records emitted by
+ * `GET /api/v2/export/tickets` (composable into the full archive record union).
+ */
+export const ticketExportRecordSchema = z.discriminatedUnion("recordType", [
+  ticketGraphObservationExportRecordSchema,
+  ticketChangeExportRecordSchema,
+]);
+export type TicketExportRecord = z.output<typeof ticketExportRecordSchema>;
+
+/**
+ * Reports whether a ticket export record represents a gap or failure
+ * (`incomplete_gap`, non-empty `gaps`, or `fileState`/`historyState === "failed"`).
+ */
+export function isTicketExportRecordIncomplete(
+  record: TicketExportRecord,
+): boolean {
+  if (record.recordType === "ticket_graph_observation") {
+    return (
+      record.completeness === "incomplete_gap" ||
+      (record.gaps !== undefined && record.gaps.length > 0)
+    );
+  }
+  return record.fileState === "failed" || record.historyState === "failed";
 }

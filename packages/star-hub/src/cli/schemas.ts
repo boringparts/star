@@ -5,11 +5,13 @@ import {
   factIdSchema,
   harnessSchema,
   hubDiagnosticsSchema,
+  hubDispatchedPageResponseSchema,
   hubExecutionEventsPageResponseSchema,
   hubGraphTicketsPageResponseSchema,
   hubModelsResponseSchema,
   hubNodeDetailResponseSchema,
   hubNodesResponseSchema,
+  hubOriginTicketChangesPageResponseSchema,
   hubQuotasResponseSchema,
   hubSessionDetailResponseSchema,
   hubSessionHistoryPageResponseSchema,
@@ -123,6 +125,13 @@ export const turnDetailInputSchema = z.object({
 
 export const turnHistoryInputSchema = z.object({
   turnId: turnIdSchema,
+  cursor: z.string().min(1).optional(),
+  limit: positiveIntStringSchema.optional(),
+  ...connectionInputShape,
+});
+
+export const dispatchedInputSchema = z.object({
+  id: urlSafeIdSchema,
   cursor: z.string().min(1).optional(),
   limit: positiveIntStringSchema.optional(),
   ...connectionInputShape,
@@ -243,6 +252,7 @@ export const sessionDetailOutputSchema = hubSessionDetailResponseSchema;
 export const sessionHistoryOutputSchema = hubSessionHistoryPageResponseSchema;
 export const turnDetailOutputSchema = hubTurnDetailResponseSchema;
 export const turnHistoryOutputSchema = hubTurnHistoryPageResponseSchema;
+export const dispatchedOutputSchema = hubDispatchedPageResponseSchema;
 export const ledgerOutputSchema = ledgerPageResponseSchema;
 export const toolsOutputSchema = toolsPageResponseSchema;
 export const toolOutputSchema = toolCallDetailResponseSchema;
@@ -320,6 +330,16 @@ export const ticketsObservationDetailInputSchema = z.object({
   ...connectionInputShape,
 });
 
+export const ticketsExportInputSchema = z.object({
+  out: z.string().trim().min(1),
+  node: nodeIdSchema.optional(),
+  graph: ticketGraphIdSchema.optional(),
+  from: isoTimestampSchema.optional(),
+  to: isoTimestampSchema.optional(),
+  strict: z.boolean().default(false),
+  ...connectionInputShape,
+});
+
 export const ticketsGraphsOutputSchema = hubTicketGraphsPageResponseSchema;
 export const ticketsListOutputSchema = hubGraphTicketsPageResponseSchema;
 export const ticketsHistoryOutputSchema = hubTicketHistoryPageResponseSchema;
@@ -327,3 +347,15 @@ export const ticketsObservationsOutputSchema =
   hubTicketObservationsPageResponseSchema;
 export const ticketsObservationDetailOutputSchema =
   hubTicketObservationDetailResponseSchema;
+export const ticketsExportOutputSchema = archiveExportOutputSchema;
+
+export const ticketChangesInputSchema = z.object({
+  id: urlSafeIdSchema,
+  includeContent: z.boolean().default(false),
+  cursor: z.string().min(1).optional(),
+  limit: positiveIntStringSchema.optional(),
+  ...connectionInputShape,
+});
+
+export const ticketChangesOutputSchema =
+  hubOriginTicketChangesPageResponseSchema;

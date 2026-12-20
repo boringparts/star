@@ -802,6 +802,33 @@ export type HubTurnHistoryPageResponse = z.output<
   typeof hubTurnHistoryPageResponseSchema
 >;
 
+/** Reverse nested-dispatch relationship entry indexed on the Hub. */
+export const hubDispatchedItemSchema = z.strictObject({
+  childSessionId: sessionIdSchema,
+  childTurnId: turnIdSchema.optional(),
+  parentSessionId: sessionIdSchema,
+  parentTurnId: turnIdSchema.optional(),
+  nodeId: nodeIdSchema,
+  observedAt: isoTimestampSchema,
+  sourceFactId: factIdSchema,
+  childArchived: z.boolean(),
+});
+export type HubDispatchedItem = z.output<typeof hubDispatchedItemSchema>;
+
+/**
+ * Paginated reverse lookup of child sessions or turns dispatched by a parent
+ * session or turn, returned by `GET /api/v2/{sessions|turns}/:id/dispatched`.
+ */
+export const hubDispatchedPageResponseSchema = z.strictObject({
+  scope: z.enum(["session", "turn"]),
+  scopeId: z.string().min(1),
+  items: z.array(hubDispatchedItemSchema),
+  nextCursor: z.string().min(1).optional(),
+});
+export type HubDispatchedPageResponse = z.output<
+  typeof hubDispatchedPageResponseSchema
+>;
+
 export const attachmentIdParamSchema = z.object({
   attachmentId: attachmentIdSchema,
 });
@@ -920,6 +947,27 @@ export const hubSessionsResponseSchema = z.object({
   nextCursor: z.string().min(1).optional(),
 });
 export type HubSessionsResponse = z.output<typeof hubSessionsResponseSchema>;
+
+export const hubExportTicketsQuerySchema = z
+  .object({
+    nodeId: nodeIdSchema.optional(),
+    ticketGraphId: ticketGraphIdSchema.optional(),
+    from: isoTimestampSchema.optional(),
+    to: isoTimestampSchema.optional(),
+  })
+  .refine(
+    (query) =>
+      query.from === undefined ||
+      query.to === undefined ||
+      Date.parse(query.from) <= Date.parse(query.to),
+    {
+      message: "`from` timestamp must be earlier than or equal to `to`.",
+      path: ["from"],
+    },
+  );
+export type HubExportTicketsQuery = z.output<
+  typeof hubExportTicketsQuerySchema
+>;
 
 export const hubExecutionEventFactTypeValues = [
   "session_state",
@@ -1338,4 +1386,48 @@ export const hubTicketObservationDetailResponseSchema = z.strictObject({
 });
 export type HubTicketObservationDetailResponse = z.output<
   typeof hubTicketObservationDetailResponseSchema
+>;
+
+export const hubOriginTicketChangesQuerySchema = z.object({
+  includeContent: z.enum(["true", "false"]).optional(),
+  cursor: z.string().min(1).optional(),
+  limit: pageLimitQuerySchema,
+});
+export type HubOriginTicketChangesQuery = z.output<
+  typeof hubOriginTicketChangesQuerySchema
+>;
+
+export const hubOriginTicketChangeItemSchema = z.strictObject({
+  changeId: urlSafeIdSchema,
+  observationFactId: factIdSchema,
+  nodeId: nodeIdSchema,
+  ticketGraphId: ticketGraphIdSchema,
+  ticketId: ticketIdSchema,
+  operation: ticketObservationOperationSchema,
+  observedAt: isoTimestampSchema,
+  replica: ticketObservationReplicaSchema,
+  filePath: z.string().min(1).optional(),
+  fileState: archivedTicketFileStateSchema,
+  historyState: ticketHistoryStateSchema,
+  statusBefore: z.string().min(1).optional(),
+  statusAfter: z.string().min(1).optional(),
+  blockedByBefore: z.array(ticketIdSchema).optional(),
+  blockedByAfter: z.array(ticketIdSchema).optional(),
+  contentBlobHash: sha256HexSchema.optional(),
+  content: z.string().optional(),
+  ticketChangeOrigin: archivedTicketChangeOriginSchema,
+});
+export type HubOriginTicketChangeItem = z.output<
+  typeof hubOriginTicketChangeItemSchema
+>;
+
+export const hubOriginTicketChangesPageResponseSchema = z.strictObject({
+  scope: z.enum(["turn", "session"]),
+  scopeId: z.string().min(1),
+  items: z.array(hubOriginTicketChangeItemSchema),
+  totalCount: z.number().int().nonnegative(),
+  nextCursor: z.string().min(1).optional(),
+});
+export type HubOriginTicketChangesPageResponse = z.output<
+  typeof hubOriginTicketChangesPageResponseSchema
 >;

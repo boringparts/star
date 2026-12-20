@@ -21,6 +21,7 @@ import type { CliCommandIdentity } from "./cli-command-identity.ts";
 import {
   executeAttachmentCommand,
   executeDiagnosticsCommand,
+  executeDispatchedCommand,
   executeEntryCommand,
   executeExecutionEventsCommand,
   executeExportCommand,
@@ -32,6 +33,8 @@ import {
   executeSessionCommand,
   executeSessionHistoryCommand,
   executeSessionsCommand,
+  executeTicketChangesCommand,
+  executeTicketsExportCommand,
   executeTicketsGraphsCommand,
   executeTicketsHistoryCommand,
   executeTicketsListCommand,
@@ -50,6 +53,7 @@ import {
 import {
   formatFailureLine,
   presentDiagnosticsText,
+  presentDispatchedText,
   presentEntryDetailText,
   presentExecutionEventsText,
   presentExportText,
@@ -62,6 +66,8 @@ import {
   presentSessionDetailText,
   presentSessionHistoryText,
   presentSessionsText,
+  presentTicketChangesText,
+  presentTicketsExportText,
   presentTicketsGraphsText,
   presentTicketsHistoryText,
   presentTicketsListText,
@@ -80,6 +86,8 @@ import {
   attachmentDownloadOutputSchema,
   diagnosticsInputSchema,
   diagnosticsOutputSchema,
+  dispatchedInputSchema,
+  dispatchedOutputSchema,
   entryDetailInputSchema,
   entryDetailOutputSchema,
   executionEventsInputSchema,
@@ -106,6 +114,10 @@ import {
   sessionHistoryOutputSchema,
   sessionsInputSchema,
   sessionsOutputSchema,
+  ticketChangesInputSchema,
+  ticketChangesOutputSchema,
+  ticketsExportInputSchema,
+  ticketsExportOutputSchema,
   ticketsGraphsInputSchema,
   ticketsGraphsOutputSchema,
   ticketsHistoryInputSchema,
@@ -815,7 +827,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Returns only the archived session object, nodeLastHeartbeatAt, a compact latestTurn summary (omitted for empty sessions), turnsCount, and aggregate counts (toolCallsCount, transcriptEntriesCount, transcriptGapsCount, milestonesCount including session-level null-turnId milestones, usageLedgerCount).",
           "Reflects acknowledged archive snapshots only and never infers live node execution state; never embeds turns, toolCalls, milestones, usageLedger, or transcriptEntries arrays.",
-          "Drill down with returned IDs via `star-hub session-history <sessionId>`, `star-hub turns <sessionId>`, `star-hub turn <turnId>`, `star-hub logs <sessionId>`, `star-hub ledger <sessionId>`, `star-hub tools <sessionId>`, and `star-hub transcript <sessionId>`. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
+          "Drill down with returned IDs via `star-hub session-history <sessionId>`, `star-hub dispatched <sessionId>`, `star-hub turns <sessionId>`, `star-hub turn <turnId>`, `star-hub logs <sessionId>`, `star-hub ledger <sessionId>`, `star-hub tools <sessionId>`, `star-hub transcript <sessionId>`, and `star-hub ticket-changes <sessionId>`. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
         ]),
         examples: [
           {
@@ -984,7 +996,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Returns static sessionContext (omitting summaryStatus, latestTurnId, and latestTurnStatus so inspecting an earlier turn never mixes in latest-turn state), nodeLastHeartbeatAt, the single archived turn (including daemonVersion, replyDeliveryStatus, observationGaps, promptText, resultText, error, and hasTranscriptGap), and per-turn counts.",
           "Reflects acknowledged Hub archive snapshots only (excludes unconfirmed node-local state) and never infers live node execution state; never embeds toolCalls, milestones, usageLedger, or transcriptEntries arrays.",
-          "Drill down with returned IDs via `star-hub turn-history <turnId>`, `star-hub logs <turnId>`, `star-hub ledger <turnId>`, `star-hub tools <turnId>`, `star-hub transcript <turnId>`, and `star-hub session <sessionId>`. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
+          "Drill down with returned IDs via `star-hub turn-history <turnId>`, `star-hub dispatched <turnId>`, `star-hub logs <turnId>`, `star-hub ledger <turnId>`, `star-hub tools <turnId>`, `star-hub transcript <turnId>`, `star-hub ticket-changes <turnId>`, and `star-hub session <sessionId>`. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
         ]),
         examples: [
           {
@@ -1131,6 +1143,97 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
               text: execution.text({
                 description: "Human-readable English text",
                 success: { turnHistory: presentTurnHistoryText },
+                failures: {
+                  notFound: formatFailureLine,
+                  requestFailed: formatFailureLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("dispatched")({
+        kind: "command",
+        parent: "starHub",
+        name: "dispatched",
+        description:
+          "List child sessions and turns dispatched by a parent session or turn in ascending observation order.",
+        helpSupplement: text.lines([
+          "Routes by ID prefix (`ses_` checks sessions first, `trn_` checks turns first) and lists acknowledged nested-dispatch relationships recorded on this Hub, ordered ascending by observedAt, childSessionId, then childTurnId (server default limit=50, max 1000). Pass nextCursor via --cursor verbatim to continue.",
+          "Shows only dual-archived same-Hub dispatch relationships; local-only parents or children are never indexed on the Hub. Each item includes childArchived to indicate whether the child session or turn body has already arrived on this Hub.",
+          "Exits 1 (notFound / NOT_FOUND) if neither the parent record nor any dispatch index entry exists on this Hub.",
+        ]),
+        examples: [
+          {
+            input: {
+              id: "ses_1",
+              limit: "50",
+            },
+          },
+          {
+            input: {
+              id: "trn_1",
+            },
+            outputMode: "text",
+          },
+        ],
+        fields: {
+          id: {
+            kind: "positional",
+            placeholder: "sessionId|turnId",
+            description: "Parent session or turn identifier.",
+          },
+          cursor: {
+            kind: "valueOption",
+            longOption: "--cursor",
+            placeholder: "nextCursor",
+            description:
+              "Opaque nextCursor string returned by a previous dispatched call.",
+          },
+          limit: {
+            kind: "valueOption",
+            longOption: "--limit",
+            placeholder: "n",
+            description:
+              "Maximum number of dispatched entries per page (1-1000; server default: 50).",
+          },
+          ...connectionFields,
+        },
+        input: dispatchedInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                dispatched: {
+                  description:
+                    "Paginated nested dispatch relationships for a parent session or turn",
+                  exitCode: 0,
+                  schema: dispatchedOutputSchema,
+                },
+              },
+            },
+            failures: {
+              notFound: notFoundDef,
+              requestFailed: requestFailedDef,
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeDispatchedCommand(dependencies, input);
+              return res.kind === "ok"
+                ? outcome.data.dispatched(res.data)
+                : mapHubFailure(res, outcome, input.id);
+            },
+          });
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: { dispatched: presentDispatchedText },
                 failures: {
                   notFound: formatFailureLine,
                   requestFailed: formatFailureLine,
@@ -2143,6 +2246,208 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         },
       }),
 
+      ...define.command("ticketChanges")({
+        kind: "command",
+        parent: "starHub",
+        name: "ticket-changes",
+        description:
+          "List confirmed written ticket changes linked to a turn or session via ticketChangeOrigin.",
+        helpSupplement: text.lines([
+          'Reverse lookup from a turn ID (`trn_*`) or session ID (`ses_*`) to confirmed written ticket changes (`fileState: "written"`) archived on this Hub, ordered ascending by observedAt then changeId (server default limit=50, max 1000).',
+          "Reflects only structured `ticketChangeOrigin` links established when both the originating turn/session and the ticket write reported to this Hub at write time (distinct from `dispatchOrigin`, which records nested dispatch). Text pasted into prompts or tool outputs inside transcripts never creates `ticketChangeOrigin` links.",
+          "Supports out-of-order archive delivery: returns matching changes even if the originating turn or session has not arrived yet. Exits 1 (notFound / NOT_FOUND) only when neither execution records nor write-origin index entries exist for <id>. Pass nextCursor via --cursor verbatim to continue.",
+        ]),
+        examples: [
+          {
+            input: {
+              id: "trn_1",
+              limit: "50",
+            },
+          },
+          {
+            input: {
+              id: "ses_1",
+              includeContent: true,
+            },
+            outputMode: "text",
+          },
+        ],
+        fields: {
+          id: {
+            kind: "positional",
+            placeholder: "id",
+            description: "Turn ID (`trn_*`) or session ID (`ses_*`).",
+          },
+          includeContent: {
+            kind: "flag",
+            longOption: "--include-content",
+            description:
+              "Include archived Markdown body text for each returned ticket change.",
+          },
+          cursor: {
+            kind: "valueOption",
+            longOption: "--cursor",
+            placeholder: "nextCursor",
+            description:
+              "Opaque nextCursor string returned by a previous ticket-changes call.",
+          },
+          limit: {
+            kind: "valueOption",
+            longOption: "--limit",
+            placeholder: "n",
+            description:
+              "Maximum number of ticket changes per page (1-1000; server default: 50).",
+          },
+          ...connectionFields,
+        },
+        input: ticketChangesInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                ticketChanges: {
+                  description:
+                    "Paginated confirmed written ticket changes linked via ticketChangeOrigin",
+                  exitCode: 0,
+                  schema: ticketChangesOutputSchema,
+                },
+              },
+            },
+            failures: {
+              notFound: notFoundDef,
+              requestFailed: requestFailedDef,
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTicketChangesCommand(
+                dependencies,
+                input,
+              );
+              return res.kind === "ok"
+                ? outcome.data.ticketChanges(res.data)
+                : mapHubFailure(res, outcome, input.id);
+            },
+          });
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: { ticketChanges: presentTicketChangesText },
+                failures: {
+                  notFound: formatFailureLine,
+                  requestFailed: formatFailureLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("ticketChanges")({
+        kind: "command",
+        parent: "starHub",
+        name: "ticket-changes",
+        description:
+          "List confirmed written ticket changes linked to a turn or session via ticketChangeOrigin.",
+        helpSupplement: text.lines([
+          'Reverse lookup from a turn ID (`trn_*`) or session ID (`ses_*`) to confirmed written ticket changes (`fileState: "written"`) archived on this Hub, ordered ascending by observedAt then changeId (server default limit=50, max 1000).',
+          "Reflects only structured `ticketChangeOrigin` links established when both the originating turn/session and the ticket write reported to this Hub at write time (distinct from `dispatchOrigin`, which records nested dispatch). Text pasted into prompts or tool outputs inside transcripts never creates `ticketChangeOrigin` links.",
+          "Supports out-of-order archive delivery: returns matching changes even if the originating turn or session has not arrived yet. Exits 1 (notFound / NOT_FOUND) only when neither execution records nor write-origin index entries exist for <id>. Pass nextCursor via --cursor verbatim to continue.",
+        ]),
+        examples: [
+          {
+            input: {
+              id: "trn_1",
+              limit: "50",
+            },
+          },
+          {
+            input: {
+              id: "ses_1",
+              includeContent: true,
+            },
+            outputMode: "text",
+          },
+        ],
+        fields: {
+          id: {
+            kind: "positional",
+            placeholder: "id",
+            description: "Turn ID (`trn_*`) or session ID (`ses_*`).",
+          },
+          includeContent: {
+            kind: "flag",
+            longOption: "--include-content",
+            description:
+              "Include archived Markdown body text for each returned ticket change.",
+          },
+          cursor: {
+            kind: "valueOption",
+            longOption: "--cursor",
+            placeholder: "nextCursor",
+            description:
+              "Opaque nextCursor string returned by a previous ticket-changes call.",
+          },
+          limit: {
+            kind: "valueOption",
+            longOption: "--limit",
+            placeholder: "n",
+            description:
+              "Maximum number of ticket changes per page (1-1000; server default: 50).",
+          },
+          ...connectionFields,
+        },
+        input: ticketChangesInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                ticketChanges: {
+                  description:
+                    "Paginated confirmed written ticket changes linked via ticketChangeOrigin",
+                  exitCode: 0,
+                  schema: ticketChangesOutputSchema,
+                },
+              },
+            },
+            failures: {
+              notFound: notFoundDef,
+              requestFailed: requestFailedDef,
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTicketChangesCommand(
+                dependencies,
+                input,
+              );
+              return res.kind === "ok"
+                ? outcome.data.ticketChanges(res.data)
+                : mapHubFailure(res, outcome, input.id);
+            },
+          });
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: { ticketChanges: presentTicketChangesText },
+                failures: {
+                  notFound: formatFailureLine,
+                  requestFailed: formatFailureLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
       tickets: {
         kind: "commandGroup",
         parent: "starHub",
@@ -2576,6 +2881,124 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
                   notFound: formatFailureLine,
                   requestFailed: formatFailureLine,
                 },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("ticketsExport")({
+        kind: "command",
+        parent: "tickets",
+        name: "export",
+        description:
+          "Stream filtered ticket_graph_observation and ticket_change records to an offline archive.jsonl directory.",
+        helpSupplement: text.lines([
+          "Time filters --from and --to require an explicit timezone offset (Z or +-HH:MM), require from <= to, and match each observation's original observedAt (inclusive closed range) rather than Hub receivedAt.",
+          "Writes <out>/archive.jsonl without mixing in execution records (sessions, turns, transcripts, tools, or ledger). Stages output before committing and refuses with EXPORT_DESTINATION_EXISTS if archive.jsonl, transcript.jsonl, or attachments already exists under --out (preserving unrelated sibling files and rejecting symlinks in --out or its ancestors).",
+          "Matching zero records into a non-conflicting directory succeeds with exit 0 (recordsCount: 0, 0-byte archive.jsonl). --strict rejects incomplete_gap observations, non-empty gaps, or failed file/history states with EXPORT_INCOMPLETE before committing to --out.",
+        ]),
+        examples: [
+          {
+            input: {
+              node: "node-a",
+              graph: "tg_1234567890abcdef12345678",
+              from: "2026-12-20T00:00:00Z",
+              to: "2026-12-20T23:59:59+00:00",
+              strict: true,
+              out: "./ticket-export",
+            },
+          },
+          {
+            input: {
+              node: "node-a",
+              out: "./ticket-export",
+            },
+            outputMode: "text",
+          },
+        ],
+        fields: {
+          out: {
+            kind: "valueOption",
+            longOption: "--out",
+            placeholder: "dir",
+            description:
+              "Output directory where archive.jsonl is written (refuses existing archive.jsonl, transcript.jsonl, or attachments without overwriting; keeps unrelated sibling files; rejects symlinks).",
+          },
+          node: {
+            kind: "valueOption",
+            longOption: "--node",
+            placeholder: "id",
+            description:
+              "Filter exported ticket observations by exact node ID.",
+          },
+          graph: {
+            kind: "valueOption",
+            longOption: "--graph",
+            placeholder: "ticketGraphId",
+            description:
+              "Filter exported ticket observations by exact ticketGraphId.",
+          },
+          from: {
+            kind: "valueOption",
+            longOption: "--from",
+            placeholder: "iso",
+            description:
+              "Inclusive start ISO-8601 timestamp with explicit offset (Z or +-HH:MM), matched on original observedAt.",
+          },
+          to: {
+            kind: "valueOption",
+            longOption: "--to",
+            placeholder: "iso",
+            description:
+              "Inclusive end ISO-8601 timestamp with explicit offset (Z or +-HH:MM), matched on original observedAt (requires from <= to).",
+          },
+          strict: {
+            kind: "flag",
+            longOption: "--strict",
+            description:
+              "Fail (EXPORT_INCOMPLETE) if any exported ticket record has completeness=incomplete_gap, non-empty gaps, or failed file/history state.",
+          },
+          ...connectionFields,
+        },
+        input: ticketsExportInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                exported: {
+                  description:
+                    "Verified offline ticket archive export summary (recordsCount may be 0 when no observations match)",
+                  exitCode: 0,
+                  schema: ticketsExportOutputSchema,
+                },
+              },
+            },
+            failures: { requestFailed: requestFailedDef },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTicketsExportCommand(
+                dependencies,
+                input,
+              );
+              return res.kind === "ok"
+                ? outcome.data.exported({
+                    ...res.data,
+                    attachmentPaths: [...res.data.attachmentPaths],
+                  })
+                : mapHubFailure(res, outcome);
+            },
+          });
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: { exported: presentTicketsExportText },
+                failures: { requestFailed: formatFailureLine },
               }),
             },
           };

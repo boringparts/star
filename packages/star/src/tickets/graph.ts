@@ -546,6 +546,7 @@ function tryRecordObservation(
   }
   const observationId = input.observationId ?? generateObservationId();
   const observedAt = input.observedAt ?? new Date().toISOString();
+  const origin = input.writeOrigin ?? historyContext.writeOrigin;
   const emitPending = (params: {
     readonly historyRecorded: boolean;
     readonly historyGap?: TicketHistoryGap | undefined;
@@ -571,6 +572,18 @@ function tryRecordObservation(
       error: input.details?.error,
       historyRecorded: params.historyRecorded,
       historyGap: params.historyGap,
+      ...(origin?.originSessionId !== undefined
+        ? { originSessionId: origin.originSessionId }
+        : {}),
+      ...(origin?.originTurnId !== undefined
+        ? { originTurnId: origin.originTurnId }
+        : {}),
+      ...(origin?.originArchiveMode !== undefined
+        ? { originArchiveMode: origin.originArchiveMode }
+        : {}),
+      ...(origin?.originArchiveHubUrl !== undefined
+        ? { originArchiveHubUrl: origin.originArchiveHubUrl }
+        : {}),
       items: input.items,
       archiveMode: params.archiveMeta.archiveMode,
       archiveHubUrl: params.archiveMeta.archiveHubUrl,

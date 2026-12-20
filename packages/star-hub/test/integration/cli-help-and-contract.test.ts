@@ -256,7 +256,10 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
           ["structured", "text"],
         );
         for (const ex of summaryDoc.examples) {
-          assert.equal(ex.argv[0], child.name);
+          assert.deepStrictEqual(
+            ex.argv.slice(0, expectedPath.length),
+            expectedPath,
+          );
           assert.notEqual(ex.argv[0], identity.commandName);
           assert.equal("shell" in ex, false);
         }
@@ -1598,6 +1601,51 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       );
       assert.ok(exportSummary.examples.length >= 1);
 
+      const ticketsExportHelpRun = testRuntime({
+        args: ["tickets", "export", "--help"],
+      });
+      assert.equal(await runCli(ticketsExportHelpRun.runtime), 0);
+      const ticketsExportHelp = ticketsExportHelpRun.stdout();
+      assert.match(ticketsExportHelp, /\[--strict\] \(default: false\)/u);
+      assert.match(ticketsExportHelp, /archive\.jsonl/u);
+      assert.match(ticketsExportHelp, /transcript\.jsonl/u);
+      assert.match(ticketsExportHelp, /attachments/u);
+      assert.match(ticketsExportHelp, /EXPORT_DESTINATION_EXISTS/u);
+      assert.match(ticketsExportHelp, /EXPORT_INCOMPLETE/u);
+      assert.match(ticketsExportHelp, /observedAt/u);
+      assert.match(ticketsExportHelp, /recordsCount: 0/u);
+      assert.doesNotMatch(
+        ticketsExportHelp,
+        /\b(?:outbox|workerPool|config\.json|compressedBlobBytes)\b/iu,
+      );
+
+      const ticketsExportInputRun = testRuntime({
+        args: ["tickets", "export", "--schema=input"],
+      });
+      assert.equal(await runCli(ticketsExportInputRun.runtime), 0);
+      const ticketsExportInput = schemaInputDocSchema.parse(
+        parseJsonUnknown(ticketsExportInputRun.stdout()),
+      );
+      assert.equal(
+        ticketsExportInput.fields.find((f) => f.key === "strict")?.default,
+        false,
+      );
+      assert.ok(
+        ticketsExportInput.fields.find((f) => f.key === "graph") !== undefined,
+      );
+      assert.ok(
+        ticketsExportInput.fields.find((f) => f.key === "node") !== undefined,
+      );
+
+      const ticketsExportSummaryRun = testRuntime({
+        args: ["tickets", "export", "--schema"],
+      });
+      assert.equal(await runCli(ticketsExportSummaryRun.runtime), 0);
+      const ticketsExportSummary = schemaSummaryDocSchema.parse(
+        parseJsonUnknown(ticketsExportSummaryRun.stdout()),
+      );
+      assert.ok(ticketsExportSummary.examples.length >= 1);
+
       const workDir = mkdtempSync(
         path.join(tmpdir(), "star-hub-contract-exp-"),
       );
@@ -2086,4 +2134,78 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       assert.equal(trap.requestCount(), 0);
     },
   );
+
+  void it("exposes ticket-changes in root --schema, --help, --schema=input, and rejects unknown options with exit 2", async () => {
+    const rootSchema = testRuntime({ args: ["--schema"] });
+    assert.equal(await runCli(rootSchema.runtime), 0, rootSchema.stderr());
+    const rootDoc = JSON.parse(rootSchema.stdout()) as {
+      readonly children: readonly {
+        readonly command?: string;
+        readonly name?: string;
+      }[];
+    };
+    assert.ok(
+      rootDoc.children.some(
+        (c) => c.command === "ticketChanges" && c.name === "ticket-changes",
+      ),
+    );
+
+    const summary = testRuntime({ args: ["ticket-changes", "--schema"] });
+    assert.equal(await runCli(summary.runtime), 0, summary.stderr());
+    const summaryDoc = schemaSummaryDocSchema.parse(
+      JSON.parse(summary.stdout()),
+    );
+    assert.ok(summaryDoc.examples.length >= 1);
+
+    const inputSchema = testRuntime({
+      args: ["ticket-changes", "--schema=input"],
+    });
+    assert.equal(await runCli(inputSchema.runtime), 0, inputSchema.stderr());
+    const inputDoc = schemaInputDocSchema.parse(
+      JSON.parse(inputSchema.stdout()),
+    );
+    assert.ok(inputDoc.fields.some((f) => f.key === "includeContent"));
+    assert.ok(inputDoc.fields.some((f) => f.key === "cursor"));
+    assert.ok(inputDoc.fields.some((f) => f.key === "limit"));
+
+    const help = testRuntime({ args: ["ticket-changes", "--help"] });
+    assert.equal(await runCli(help.runtime), 0, help.stderr());
+    assert.match(help.stdout(), /ticketChangeOrigin/u);
+    assert.match(help.stdout(), /dispatchOrigin/u);
+    assert.match(help.stdout(), /--include-content/u);
+
+    const badFlag = testRuntime({
+      args: ["ticket-changes", "trn_1", "--unknown-flag"],
+    });
+    assert.equal(await runCli(badFlag.runtime), 2);
+    assert.equal(badFlag.stdout(), "");
+  });
+
+  void it("exposes dispatched help, schema, and input validation contracts", async () => {
+    const helpRes = testRuntime({ args: ["dispatched", "--help"] });
+    assert.equal(await runCli(helpRes.runtime), 0);
+    assert.match(helpRes.stdout(), /--cursor <nextCursor>/u);
+    assert.match(helpRes.stdout(), /--limit <n>/u);
+    assert.match(helpRes.stdout(), /childArchived/u);
+
+    const schemaRes = testRuntime({ args: ["dispatched", "--schema"] });
+    assert.equal(await runCli(schemaRes.runtime), 0);
+    const summary = schemaSummaryDocSchema.parse(
+      JSON.parse(schemaRes.stdout()),
+    );
+    assert.ok(summary.examples.length >= 1);
+
+    const inputRes = testRuntime({ args: ["dispatched", "--schema=input"] });
+    assert.equal(await runCli(inputRes.runtime), 0);
+    const inputDoc = schemaInputDocSchema.parse(JSON.parse(inputRes.stdout()));
+    assert.ok(inputDoc.fields.some((f) => f.key === "id"));
+    assert.ok(inputDoc.fields.some((f) => f.key === "cursor"));
+    assert.ok(inputDoc.fields.some((f) => f.key === "limit"));
+
+    const badLimitRes = testRuntime({
+      args: ["dispatched", "ses_1", "--limit", "0"],
+    });
+    assert.equal(await runCli(badLimitRes.runtime), 2);
+    assert.equal(badLimitRes.stdout(), "");
+  });
 });

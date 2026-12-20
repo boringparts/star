@@ -85,6 +85,23 @@ export async function verifyStarHubRpcContracts(
     { headers },
   );
 
+  await client.api.v2.export.tickets.$get(
+    {
+      query: {
+        nodeId: "node-a",
+        ticketGraphId: "tg_111111111111111111111111",
+        from: "2026-12-20T00:00:00Z",
+        to: "2026-12-20T01:00:00Z",
+      },
+    },
+    { headers },
+  );
+
+  await client.api.v2.export.tickets.$get({
+    // @ts-expect-error misspelled query parameter `graph` instead of `ticketGraphId`
+    query: { graph: "tg_111111111111111111111111" },
+  });
+
   const sesMilRes = await client.api.v2.sessions[":sessionId"].milestones.$get(
     { param: { sessionId: "ses_1" }, query: { tail: "10", afterSeq: "0" } },
     { headers },
