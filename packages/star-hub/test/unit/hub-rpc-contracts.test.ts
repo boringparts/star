@@ -97,21 +97,27 @@ export async function verifyStarHubRpcContracts(
     { headers },
   );
 
+  await client.api.v2.export.tickets.$get(
+    {
+      query: {
+        ticketGraphId: "tg_111111111111111111111111",
+        includeWriteTurns: "true",
+      },
+    },
+    { headers },
+  );
+
   await client.api.v2.export.tickets.$get({
     // @ts-expect-error misspelled query parameter `graph` instead of `ticketGraphId`
     query: { graph: "tg_111111111111111111111111" },
   });
 
-  await client.api.v2.export["ticket-graph"][":ticketGraphId"].$get(
-    {
-      param: { ticketGraphId: "tg_111111111111111111111111" },
+  await client.api.v2.export.tickets.$get({
+    query: {
+      ticketGraphId: "tg_111111111111111111111111",
+      // @ts-expect-error includeWriteTurns only accepts "true" | "false"
+      includeWriteTurns: true,
     },
-    { headers },
-  );
-
-  await client.api.v2.export["ticket-graph"][":ticketGraphId"].$get({
-    // @ts-expect-error missing required `ticketGraphId` param
-    param: {},
   });
 
   const sesMilRes = await client.api.v2.sessions[":sessionId"].milestones.$get(

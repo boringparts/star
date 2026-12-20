@@ -9,7 +9,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import path from "node:path";
 
 import {
@@ -50,6 +50,10 @@ import {
   type WaitResponse,
   type Workspace,
 } from "@star/protocol";
+import {
+  ALL_VERIFICATION_HARNESSES,
+  buildIsolatedVerificationPath,
+} from "@star/tooling-config/verification-env";
 
 import type { RunningHub } from "./hub-compose.ts";
 
@@ -319,17 +323,15 @@ function parseArchiveSync(
   };
 }
 
-function buildLivePath(currentPath: string | undefined): string {
-  const userHome = homedir();
+function buildIsolatedLivePath(
+  currentPath: string | undefined,
+  scratchRoot: string,
+): string {
   const candidates = [
     ...(currentPath !== undefined && currentPath.length > 0
       ? currentPath.split(path.delimiter)
       : []),
     path.dirname(process.execPath),
-    path.join(userHome, ".local", "share", "pnpm", "bin"),
-    path.join(userHome, ".opencode", "bin"),
-    path.join(userHome, ".minimax-code", "bin"),
-    path.join(userHome, ".local", "bin"),
     "/usr/local/bin",
     "/usr/bin",
     "/bin",
@@ -342,7 +344,11 @@ function buildLivePath(currentPath: string | undefined): string {
       unique.push(entry);
     }
   }
-  return unique.join(path.delimiter);
+  return buildIsolatedVerificationPath({
+    env: { ...process.env, PATH: unique.join(path.delimiter) },
+    allowedHarnesses: new Set(ALL_VERIFICATION_HARNESSES),
+    scratchRoot,
+  });
 }
 
 /**
@@ -966,7 +972,7 @@ export async function createIsolatedNodeContext(options: {
           starEnv[key] = value;
         }
       }
-      starEnv.PATH = buildLivePath(process.env.PATH);
+      starEnv.PATH = buildIsolatedLivePath(process.env.PATH, rootDir);
       // Do not pass STAR_DISABLE_AGY_QUOTA=1 or inject mock model configs in live mode.
     } else {
       assert.ok(

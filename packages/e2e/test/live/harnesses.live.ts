@@ -22,6 +22,10 @@ import {
   type Turn,
 } from "@star/protocol";
 import { pinnedHarnessVersions } from "@star/tooling-config/harness-versions";
+import {
+  ALL_VERIFICATION_HARNESSES,
+  verifyAllIsolatedPinnedHarnesses,
+} from "@star/tooling-config/verification-env";
 
 import {
   installCliPackages,
@@ -572,6 +576,12 @@ void test("Live four-harness five-path release acceptance: Docker Hub + standalo
   let fatalErrorMessage: string | undefined;
 
   try {
+    // Preflight isolated pinned harnesses before packing CLIs or building Docker images.
+    const verifiedHarnesses = verifyAllIsolatedPinnedHarnesses(process.env);
+    for (const harnessName of ALL_VERIFICATION_HARNESSES) {
+      harnessVersions[harnessName] = verifiedHarnesses[harnessName].version;
+    }
+
     clis = await installCliPackages("star-live-clis-");
     images = await buildHubImages();
     hub = await startIsolatedHubCompose({
@@ -582,7 +592,7 @@ void test("Live four-harness five-path release acceptance: Docker Hub + standalo
     nodeCtx = await createIsolatedNodeContext({ mode: "live", hub });
     secrets = collectLiveRedactionSecrets(hub);
 
-    // 1. Preflight: verify all four pinned live harnesses on PATH and dynamically select five targets.
+    // 1. Preflight: verify all four pinned live harnesses via daemon doctor and dynamically select five targets.
     const doctorRes = await runCliSubprocess(clis.star.binPath, ["doctor"], {
       cwd: nodeCtx.repoDir,
       env: nodeCtx.starEnv,

@@ -24,6 +24,8 @@ import {
   archiveExportRecordSchema,
   buildSafeAttachmentExportPath,
   computeArchiveFactContentSha256,
+  HUB_ARCHIVE_PROTOCOL_HEADER,
+  HUB_ARCHIVE_PROTOCOL_VERSION,
   type ArchiveFact,
 } from "@star/protocol";
 import { z } from "zod";
@@ -775,8 +777,12 @@ void test(
       );
       assert.match(packedTicketsExportHelp, /--out <dir>/u);
       assert.match(packedTicketsExportHelp, /--graph <ticketGraphId>/u);
+      assert.match(packedTicketsExportHelp, /--include-write-turns/u);
+      assert.match(packedTicketsExportHelp, /ticketChangeOrigin/u);
+      assert.match(packedTicketsExportHelp, /EXPORT_DESTINATION_EXISTS/u);
       assert.match(packedTicketsExportHelp, /\[--strict\] \(default: false\)/u);
       assert.match(packedTicketsExportHelp, /archive\.jsonl/u);
+      assert.match(packedTicketsExportHelp, /\nExamples\n/u);
 
       const packedTicketsExportSchemaRaw: unknown = JSON.parse(
         runExec(packedBin, ["tickets", "export", "--schema"], consumerDir),
@@ -791,31 +797,19 @@ void test(
         .parse(packedTicketsExportSchemaRaw);
       assert.ok(packedTicketsExportSchema.examples.length >= 1);
 
-      const packedTicketsExportGraphHelp = runExec(
+      const removedExportGraphRun = spawnSync(
         packedBin,
-        ["tickets", "export-graph", "--help"],
-        consumerDir,
+        [
+          "tickets",
+          "export-graph",
+          "tg_1234567890abcdef12345678",
+          "--out",
+          path.join(consumerDir, "never-removed-export-graph"),
+        ],
+        { cwd: consumerDir, encoding: "utf8", env: isolatedEnv },
       );
-      assert.match(packedTicketsExportGraphHelp, /ticketChangeOrigin/u);
-      assert.match(packedTicketsExportGraphHelp, /EXPORT_DESTINATION_EXISTS/u);
-      assert.match(packedTicketsExportGraphHelp, /--strict/u);
-      assert.match(packedTicketsExportGraphHelp, /\nExamples\n/u);
-
-      const packedTicketsExportGraphSchemaRaw: unknown = JSON.parse(
-        runExec(
-          packedBin,
-          ["tickets", "export-graph", "--schema"],
-          consumerDir,
-        ),
-      );
-      const packedTicketsExportGraphSchema = z
-        .object({
-          command: z.literal("exportGraph"),
-          name: z.literal("export-graph"),
-          examples: z.array(z.unknown()),
-        })
-        .parse(packedTicketsExportGraphSchemaRaw);
-      assert.ok(packedTicketsExportGraphSchema.examples.length >= 1);
+      assert.equal(removedExportGraphRun.status, 2);
+      assert.equal(removedExportGraphRun.stdout, "");
 
       // Artifact-level X-Star-Archive-Protocol v2 guard: reject legacy/headerless responses without writing files,
       // and distinguish valid v2 404 (NOT_FOUND) across different component versions.
@@ -856,17 +850,6 @@ void test(
           return;
         }
         if (
-          compatMode === "v1_export" &&
-          reqPath.startsWith("/api/v2/export/ticket-graph/")
-        ) {
-          res.writeHead(200, {
-            "content-type": "application/x-ndjson",
-            "x-star-archive-protocol": "1",
-          });
-          res.end('{"shouldNot":"write"}\n');
-          return;
-        }
-        if (
           compatMode === "v1_attachment" &&
           reqPath.startsWith("/api/v2/attachments/")
         ) {
@@ -879,7 +862,7 @@ void test(
         }
         res.writeHead(404, {
           "content-type": "application/json",
-          "x-star-archive-protocol": "3",
+          [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
           "x-star-hub-version": "9.9.9",
         });
         res.end(
@@ -982,8 +965,10 @@ void test(
         );
         const v1GraphExportRun = await runPackedAsync([
           "tickets",
-          "export-graph",
+          "export",
+          "--graph",
           "tg_1234567890abcdef12345678",
+          "--include-write-turns",
           "--out",
           untouchedV1GraphExportDir,
         ]);
@@ -1034,7 +1019,7 @@ void test(
         });
       }
 
-      // Artifact-level offline `tickets export-graph` check against a real built Hub server
+      // Artifact-level offline `tickets export --include-write-turns` check against a real built Hub server
       // (multi-record observations/changes, inline attachment SHA-256 verification, and overwrite protection).
       const graphExportHub = await startBuiltHubServer({
         ingestToken: "tok_packed_tg_ingest",
@@ -1322,8 +1307,10 @@ void test(
           });
         const exportRes = await runPackedGraphAsync([
           "tickets",
-          "export-graph",
+          "export",
+          "--graph",
           graphId,
+          "--include-write-turns",
           "--out",
           packedGraphOut,
           "--strict",
@@ -1341,8 +1328,10 @@ void test(
         );
         const reexportRes = await runPackedGraphAsync([
           "tickets",
-          "export-graph",
+          "export",
+          "--graph",
           graphId,
+          "--include-write-turns",
           "--out",
           packedGraphOut,
         ]);
@@ -1434,8 +1423,10 @@ void test(
           ["tickets", "export", "--out", untouchedExportDir],
           [
             "tickets",
-            "export-graph",
+            "export",
+            "--graph",
             "tg_1234567890abcdef12345678",
+            "--include-write-turns",
             "--out",
             untouchedExportDir,
           ],

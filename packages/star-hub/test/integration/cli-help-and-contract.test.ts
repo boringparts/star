@@ -1607,11 +1607,13 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       assert.equal(await runCli(ticketsExportHelpRun.runtime), 0);
       const ticketsExportHelp = ticketsExportHelpRun.stdout();
       assert.match(ticketsExportHelp, /\[--strict\] \(default: false\)/u);
+      assert.match(ticketsExportHelp, /\[--include-write-turns\]/u);
       assert.match(ticketsExportHelp, /archive\.jsonl/u);
       assert.match(ticketsExportHelp, /transcript\.jsonl/u);
       assert.match(ticketsExportHelp, /attachments/u);
       assert.match(ticketsExportHelp, /EXPORT_DESTINATION_EXISTS/u);
       assert.match(ticketsExportHelp, /EXPORT_INCOMPLETE/u);
+      assert.match(ticketsExportHelp, /ticketChangeOrigin/u);
       assert.match(ticketsExportHelp, /observedAt/u);
       assert.match(ticketsExportHelp, /recordsCount: 0/u);
       assert.doesNotMatch(
@@ -1628,6 +1630,11 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       );
       assert.equal(
         ticketsExportInput.fields.find((f) => f.key === "strict")?.default,
+        false,
+      );
+      assert.equal(
+        ticketsExportInput.fields.find((f) => f.key === "includeWriteTurns")
+          ?.default,
         false,
       );
       assert.ok(
@@ -2209,7 +2216,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
     assert.equal(badLimitRes.stdout(), "");
   });
 
-  void it("exposes tickets export-graph help, schema, and input validation contracts", async () => {
+  void it("removes tickets export-graph and exposes unified tickets export scope validation contracts", async () => {
     const groupSchema = testRuntime({ args: ["tickets", "--schema"] });
     assert.equal(await runCli(groupSchema.runtime), 0, groupSchema.stderr());
     const groupDoc = JSON.parse(groupSchema.stdout()) as {
@@ -2218,42 +2225,52 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
         readonly name?: string;
       }[];
     };
+    assert.equal(
+      groupDoc.children.some(
+        (c) => c.command === "exportGraph" || c.name === "export-graph",
+      ),
+      false,
+    );
     assert.ok(
       groupDoc.children.some(
-        (c) => c.command === "exportGraph" && c.name === "export-graph",
+        (c) => c.command === "ticketsExport" && c.name === "export",
       ),
     );
 
-    const helpRes = testRuntime({
-      args: ["tickets", "export-graph", "--help"],
+    const removedRes = testRuntime({
+      args: [
+        "tickets",
+        "export-graph",
+        "tg_1234567890abcdef12345678",
+        "--out",
+        "./out",
+      ],
     });
-    assert.equal(await runCli(helpRes.runtime), 0, helpRes.stderr());
-    assert.match(helpRes.stdout(), /ticketChangeOrigin/u);
-    assert.match(helpRes.stdout(), /EXPORT_DESTINATION_EXISTS/u);
-    assert.match(helpRes.stdout(), /--strict/u);
-
-    const schemaRes = testRuntime({
-      args: ["tickets", "export-graph", "--schema"],
-    });
-    assert.equal(await runCli(schemaRes.runtime), 0, schemaRes.stderr());
-    const summary = schemaSummaryDocSchema.parse(
-      JSON.parse(schemaRes.stdout()),
-    );
-    assert.ok(summary.examples.length >= 1);
-
-    const inputRes = testRuntime({
-      args: ["tickets", "export-graph", "--schema=input"],
-    });
-    assert.equal(await runCli(inputRes.runtime), 0, inputRes.stderr());
-    const inputDoc = schemaInputDocSchema.parse(JSON.parse(inputRes.stdout()));
-    assert.ok(inputDoc.fields.some((f) => f.key === "ticketGraphId"));
-    assert.ok(inputDoc.fields.some((f) => f.key === "out"));
-    assert.ok(inputDoc.fields.some((f) => f.key === "strict"));
+    assert.equal(await runCli(removedRes.runtime), 2);
+    assert.equal(removedRes.stdout(), "");
 
     const badGraphRes = testRuntime({
-      args: ["tickets", "export-graph", "not-a-graph", "--out", "./out"],
+      args: [
+        "tickets",
+        "export",
+        "--graph",
+        "not-a-graph",
+        "--include-write-turns",
+        "--out",
+        "./out",
+      ],
     });
     assert.equal(await runCli(badGraphRes.runtime), 2);
     assert.equal(badGraphRes.stdout(), "");
+
+    const missingGraphRes = testRuntime({
+      args: ["tickets", "export", "--include-write-turns", "--out", "./out"],
+      env: {
+        STAR_HUB_READ_URL: "http://127.0.0.1:9",
+        STAR_HUB_READ_TOKEN: "tok_unused",
+      },
+    });
+    assert.equal(await runCli(missingGraphRes.runtime), 1);
+    assert.match(missingGraphRes.stderr(), /BAD_REQUEST/u);
   });
 });
