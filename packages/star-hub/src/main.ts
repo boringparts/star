@@ -34,7 +34,6 @@ import {
   executeSessionsCommand,
   executeTicketChangesCommand,
   executeTicketsExportCommand,
-  executeTicketsExportGraphCommand,
   executeTicketsGraphsCommand,
   executeTicketsHistoryCommand,
   executeTicketsListCommand,
@@ -64,7 +63,6 @@ import {
   presentSessionDetailText,
   presentSessionsText,
   presentTicketChangesText,
-  presentTicketsExportText,
   presentTicketsGraphsText,
   presentTicketsHistoryText,
   presentTicketsListText,
@@ -109,8 +107,6 @@ import {
   sessionsOutputSchema,
   ticketChangesInputSchema,
   ticketChangesOutputSchema,
-  ticketsExportGraphInputSchema,
-  ticketsExportGraphOutputSchema,
   ticketsExportInputSchema,
   ticketsExportOutputSchema,
   ticketsGraphsInputSchema,
@@ -1850,7 +1846,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         description:
           "Stream filtered execution history into a portable v2 archive.jsonl bundle with verified inline attachments.",
         helpSupplement: text.lines([
-          "Time filters --from and --to require an explicit timezone offset (Z or +-HH:MM), require from <= to, and match each archive fact's original observedAt (inclusive closed range) rather than Hub receivedAt. Ticket-graph records are never included in execution exports (use `star-hub tickets export` for ticket-only windows, or `star-hub tickets export-graph <ticketGraphId>` for a graph plus its deduplicated write-origin turns).",
+          "Time filters --from and --to require an explicit timezone offset (Z or +-HH:MM), require from <= to, and match each archive fact's original observedAt (inclusive closed range) rather than Hub receivedAt. Ticket-graph records are never included in execution exports (use `star-hub tickets export` for ticket-only windows, or `star-hub tickets export --graph <ticketGraphId> --include-write-turns` for a graph plus its deduplicated write-origin turns).",
           "Writes multi-record-type schemaVersion=2 records to archive.jsonl (one deduplicated context record per referenced session, turn, and tool_call, followed by matched execution facts and referenced quota snapshots; transcript_entry never embeds usageLedger, and turns never inherit session or catalog fields).",
           "Stages archive.jsonl and verified inline attachments before committing to a new directory or one without archive.jsonl, transcript.jsonl, or attachments/. Refuses with EXPORT_DESTINATION_EXISTS (without overwriting) if any of those three reserved names already exists under --out (including empty items or symlinks); keeps unrelated sibling files intact, rejects symlinks in --out or its ancestors, and leaves existing files untouched on failure or abort.",
           "Matching zero records into a non-conflicting directory is valid and succeeds with exit 0 (recordsCount: 0, empty archive.jsonl). external_reference attachments stay reference-only in archive.jsonl and are never fetched.",
@@ -2508,11 +2504,11 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         parent: "tickets",
         name: "export",
         description:
-          "Stream filtered ticket_graph_observation and ticket_change records to an offline archive.jsonl directory.",
+          "Export ticket-graph records to an offline archive.jsonl directory, optionally including deduplicated confirmed write-origin turns.",
         helpSupplement: text.lines([
-          "Time filters --from and --to require an explicit timezone offset (Z or +-HH:MM), require from <= to, and match each observation's original observedAt (inclusive closed range) rather than Hub receivedAt.",
-          "Writes <out>/archive.jsonl without mixing in execution records (use `star-hub export` for execution windows, or `star-hub tickets export-graph <ticketGraphId>` to include deduplicated write-origin turns). Stages output before committing and refuses with EXPORT_DESTINATION_EXISTS if archive.jsonl, transcript.jsonl, or attachments already exists under --out (preserving unrelated sibling files and rejecting symlinks in --out or its ancestors).",
-          "Matching zero records into a non-conflicting directory succeeds with exit 0 (recordsCount: 0, 0-byte archive.jsonl). --strict rejects incomplete_gap observations, non-empty gaps, or failed file/history states with EXPORT_INCOMPLETE before committing to --out.",
+          "Default mode (without --include-write-turns) writes `ticket_window` (`ticket_graph_observation` and `ticket_change` only, excluding execution records and attachments). Supports optional --graph, --node, --from, and --to; time filters require an explicit timezone offset (Z or +-HH:MM), require from <= to, and match original observedAt (inclusive closed range) rather than Hub receivedAt. Zero matching records succeed with exit 0 (recordsCount: 0, 0-byte archive.jsonl). Use `star-hub export` for standalone execution windows.",
+          'Passing --include-write-turns switches to `ticket_graph` mode: requires a single complete --graph <ticketGraphId> and rejects --node, --from, and --to so write-origin evidence is never truncated. Follows only confirmed `ticketChangeOrigin` links for written items (`fileState: "written"`). Same-session read-only turns, `dispatchOrigin` relatives, prompt mentions, overlapping timestamps, manual edits synced via `sync`, and unchanged/failed/not_attempted items do not expand the exported turn set. Downloads inline attachments into `<out>/attachments/...` while leaving external references unfetched; each record and sparse usage ledger appears once by original ID, and missing usage stays unset without allocation across tickets. Exits 1 (notFound / NOT_FOUND) if the graph is absent on this Hub.',
+          "Stages output before committing and refuses with EXPORT_DESTINATION_EXISTS if archive.jsonl, transcript.jsonl, or attachments already exists under --out (preserving unrelated sibling files and rejecting symlinks in --out or its ancestors). --strict rejects incomplete_gap observations, non-empty gaps, failed file/history states, incomplete execution records, and (with --include-write-turns) written ticket changes whose write-origin turn has not yet arrived on the Hub with EXPORT_INCOMPLETE before committing to --out.",
         ]),
         examples: [
           {
@@ -2527,6 +2523,14 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
           },
           {
             input: {
+              graph: "tg_1234567890abcdef12345678",
+              includeWriteTurns: true,
+              strict: true,
+              out: "./graph-export",
+            },
+          },
+          {
+            input: {
               node: "node-a",
               out: "./ticket-export",
             },
@@ -2539,41 +2543,47 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
             longOption: "--out",
             placeholder: "dir",
             description:
-              "Output directory where archive.jsonl is written (refuses existing archive.jsonl, transcript.jsonl, or attachments without overwriting; keeps unrelated sibling files; rejects symlinks).",
+              "Output directory where archive.jsonl (and attachments/ with --include-write-turns) is written (refuses existing archive.jsonl, transcript.jsonl, or attachments without overwriting; keeps unrelated sibling files; rejects symlinks).",
           },
           node: {
             kind: "valueOption",
             longOption: "--node",
             placeholder: "id",
             description:
-              "Filter exported ticket observations by exact node ID.",
+              "Filter exported ticket observations by exact node ID (disallowed with --include-write-turns).",
           },
           graph: {
             kind: "valueOption",
             longOption: "--graph",
             placeholder: "ticketGraphId",
             description:
-              "Filter exported ticket observations by exact ticketGraphId.",
+              "Filter by exact ticketGraphId (required with --include-write-turns).",
           },
           from: {
             kind: "valueOption",
             longOption: "--from",
             placeholder: "iso",
             description:
-              "Inclusive start ISO-8601 timestamp with explicit offset (Z or +-HH:MM), matched on original observedAt.",
+              "Inclusive start ISO-8601 timestamp with explicit offset (Z or +-HH:MM), matched on original observedAt (disallowed with --include-write-turns).",
           },
           to: {
             kind: "valueOption",
             longOption: "--to",
             placeholder: "iso",
             description:
-              "Inclusive end ISO-8601 timestamp with explicit offset (Z or +-HH:MM), matched on original observedAt (requires from <= to).",
+              "Inclusive end ISO-8601 timestamp with explicit offset (Z or +-HH:MM), matched on original observedAt (requires from <= to; disallowed with --include-write-turns).",
+          },
+          includeWriteTurns: {
+            kind: "flag",
+            longOption: "--include-write-turns",
+            description:
+              "Include confirmed written-origin turns (`ticketChangeOrigin` for `fileState: written`), their transcripts, inline attachments, and deduplicated sparse usage ledgers. Requires --graph and rejects --node, --from, and --to.",
           },
           strict: {
             kind: "flag",
             longOption: "--strict",
             description:
-              "Fail (EXPORT_INCOMPLETE) if any exported ticket record has completeness=incomplete_gap, non-empty gaps, or failed file/history state.",
+              "Fail (EXPORT_INCOMPLETE) if any exported ticket or execution record is incomplete, or (with --include-write-turns) if a written ticket change references a write turn not yet archived on the Hub.",
           },
           ...connectionFields,
         },
@@ -2585,13 +2595,16 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
               variants: {
                 exported: {
                   description:
-                    "Verified offline ticket archive export summary (recordsCount may be 0 when no observations match)",
+                    "Verified offline ticket archive export summary (ticket_window or ticket_graph; recordsCount may be 0 when no ticket_window observations match)",
                   exitCode: 0,
                   schema: ticketsExportOutputSchema,
                 },
               },
             },
-            failures: { requestFailed: requestFailedDef },
+            failures: {
+              notFound: notFoundDef,
+              requestFailed: requestFailedDef,
+            },
             handler: async ({ input, dependencies, outcome }) => {
               const res = await executeTicketsExportCommand(
                 dependencies,
@@ -2602,102 +2615,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
                     ...res.data,
                     attachmentPaths: [...res.data.attachmentPaths],
                   })
-                : mapHubFailure(res, outcome);
-            },
-          });
-          return {
-            default: "structured",
-            modes: {
-              structured: execution.structured({
-                description: "Machine-readable structured result",
-              }),
-              text: execution.text({
-                description: "Human-readable English text",
-                success: { exported: presentTicketsExportText },
-                failures: { requestFailed: formatFailureLine },
-              }),
-            },
-          };
-        },
-      }),
-
-      ...define.command("exportGraph")({
-        kind: "command",
-        parent: "tickets",
-        name: "export-graph",
-        description:
-          "Export full archived history for one ticket graph together with deduplicated write-origin turns, transcripts, attachments, and sparse usage ledgers.",
-        helpSupplement: text.lines([
-          'Follows only confirmed `ticketChangeOrigin` links for written ticket items (`fileState: "written"`). Same-session read-only turns, `dispatchOrigin` relatives, prompt mentions, overlapping timestamps, and failed write attempts are excluded (inspect excluded execution turns separately via `star-hub execution-events` or `star-hub export`).',
-          "Writes `<out>/archive.jsonl` and downloads inline attachments into `<out>/attachments/...` while preserving external references without fetching them. Each record and usage ledger appears once, linked strictly by original identifiers; missing usage remains unset and is never allocated across tickets.",
-          "Stages output before committing and refuses with EXPORT_DESTINATION_EXISTS if archive.jsonl, transcript.jsonl, or attachments already exists under --out (preserving unrelated sibling files and rejecting symlinks in --out or its ancestors). Exits 1 (notFound / NOT_FOUND) if the ticket graph is absent on this Hub. --strict rejects incomplete ticket observations, failed items, incomplete execution records, and written ticket changes whose write-origin turn has not yet arrived on the Hub.",
-        ]),
-        examples: [
-          {
-            input: {
-              ticketGraphId: "tg_1234567890abcdef12345678",
-              out: "./graph-export",
-              strict: true,
-            },
-          },
-          {
-            input: {
-              ticketGraphId: "tg_1234567890abcdef12345678",
-              out: "./graph-export",
-            },
-            outputMode: "text",
-          },
-        ],
-        fields: {
-          ticketGraphId: {
-            kind: "positional",
-            placeholder: "ticketGraphId",
-            description: "Exact ticket graph identifier (e.g. tg_...).",
-          },
-          out: {
-            kind: "valueOption",
-            longOption: "--out",
-            placeholder: "dir",
-            description:
-              "Output directory where archive.jsonl and attachments/ are written (refuses existing archive.jsonl, transcript.jsonl, or attachments without overwriting; keeps unrelated sibling files; rejects symlinks).",
-          },
-          strict: {
-            kind: "flag",
-            longOption: "--strict",
-            description:
-              "Fail (EXPORT_INCOMPLETE) if any exported ticket or execution record is incomplete, or if a written ticket change references a write turn not yet archived on the Hub.",
-          },
-          ...connectionFields,
-        },
-        input: ticketsExportGraphInputSchema,
-        outputs: (mode) => {
-          const execution = mode.atomic({
-            success: {
-              kind: "data",
-              variants: {
-                exported: {
-                  description:
-                    "Verified offline ticket-graph archive export summary",
-                  exitCode: 0,
-                  schema: ticketsExportGraphOutputSchema,
-                },
-              },
-            },
-            failures: {
-              notFound: notFoundDef,
-              requestFailed: requestFailedDef,
-            },
-            handler: async ({ input, dependencies, outcome }) => {
-              const res = await executeTicketsExportGraphCommand(
-                dependencies,
-                input,
-              );
-              return res.kind === "ok"
-                ? outcome.data.exported({
-                    ...res.data,
-                    attachmentPaths: [...res.data.attachmentPaths],
-                  })
-                : mapHubFailure(res, outcome, input.ticketGraphId);
+                : mapHubFailure(res, outcome, input.graph);
             },
           });
           return {

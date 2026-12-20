@@ -4410,4 +4410,78 @@ void describe("@star/protocol domain contracts", () => {
       true,
     );
   });
+
+  void it("validates unified hubExportTicketsQuerySchema scopes and rejects conflicting or unknown parameters", () => {
+    const graphId = "tg_0123456789abcdef01234567";
+
+    // Default ticket-only window accepts optional filters (including explicit false).
+    assert.equal(
+      protocolExports.hubExportTicketsQuerySchema.safeParse({}).success,
+      true,
+    );
+    assert.equal(
+      protocolExports.hubExportTicketsQuerySchema.safeParse({
+        nodeId: "node-a",
+        ticketGraphId: graphId,
+        from: "2026-12-20T00:00:00Z",
+        to: "2026-12-20T01:00:00Z",
+        includeWriteTurns: "false",
+      }).success,
+      true,
+    );
+    assert.equal(
+      protocolExports.hubExportTicketsQuerySchema.safeParse({
+        from: "2026-12-20T02:00:00Z",
+        to: "2026-12-20T01:00:00Z",
+      }).success,
+      false,
+    );
+
+    // Unified graph + write turns mode accepts only ticketGraphId + includeWriteTurns="true".
+    assert.equal(
+      protocolExports.hubExportTicketsQuerySchema.safeParse({
+        ticketGraphId: graphId,
+        includeWriteTurns: "true",
+      }).success,
+      true,
+    );
+    // Rejects missing ticketGraphId, nodeId, from, to, or unknown keys.
+    assert.equal(
+      protocolExports.hubExportTicketsQuerySchema.safeParse({
+        includeWriteTurns: "true",
+      }).success,
+      false,
+    );
+    assert.equal(
+      protocolExports.hubExportTicketsQuerySchema.safeParse({
+        ticketGraphId: graphId,
+        nodeId: "node-a",
+        includeWriteTurns: "true",
+      }).success,
+      false,
+    );
+    assert.equal(
+      protocolExports.hubExportTicketsQuerySchema.safeParse({
+        ticketGraphId: graphId,
+        from: "2026-12-20T00:00:00Z",
+        includeWriteTurns: "true",
+      }).success,
+      false,
+    );
+    assert.equal(
+      protocolExports.hubExportTicketsQuerySchema.safeParse({
+        ticketGraphId: graphId,
+        to: "2026-12-20T01:00:00Z",
+        includeWriteTurns: "true",
+      }).success,
+      false,
+    );
+    assert.equal(
+      protocolExports.hubExportTicketsQuerySchema.safeParse({
+        ticketGraphId: graphId,
+        unknownKey: "x",
+      }).success,
+      false,
+    );
+  });
 });
