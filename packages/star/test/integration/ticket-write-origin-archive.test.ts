@@ -274,6 +274,8 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
             ingestToken: INGEST_TOKEN,
           });
 
+          const issuesDir = path.join(projectDir, "issues");
+          mkdirSync(issuesDir, { recursive: true });
           const tickets = createTicketsClient({
             cwd: projectDir,
             env: cleanEnv,
@@ -288,24 +290,26 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
             ticketsDir: "issues",
             completedStatuses: ["resolved"],
           });
-          await tickets.createTicket({
-            configPath,
-            id: "01",
-            status: "resolved",
-            body: "# Prerequisite 01\n",
-          });
-          await tickets.createTicket({
-            configPath,
-            id: "04",
-            status: "open",
-            body: "# Ticket 04 Review Only\n\nMentioned in prompt and tool output only.\n",
-          });
-          await tickets.createTicket({
-            configPath,
-            id: "07",
-            status: "open",
-            body: "# Ticket 07 Initial\n\nInitial version.\n",
-          });
+          writeFileSync(
+            path.join(issuesDir, "01.md"),
+            '---\nid: "01"\nstatus: "resolved"\nblocked_by: []\n---\n\n# Prerequisite 01\n',
+            "utf8",
+          );
+          writeFileSync(
+            path.join(issuesDir, "04.md"),
+            '---\nid: "04"\nstatus: "open"\nblocked_by: []\n---\n\n# Ticket 04 Review Only\n\nMentioned in prompt and tool output only.\n',
+            "utf8",
+          );
+          writeFileSync(
+            path.join(issuesDir, "07.md"),
+            '---\nid: "07"\nstatus: "open"\nblocked_by: []\n---\n\n# Ticket 07 Initial\n\nInitial version.\n',
+            "utf8",
+          );
+          writeFileSync(
+            path.join(issuesDir, "08.md"),
+            '---\nid: "08"\nstatus: "open"\nblocked_by: ["07"]\n---\n\n# Ticket 08 Written By Unauth Turn\n',
+            "utf8",
+          );
 
           const pastedTicketText =
             '---\nid: "04"\nstatus: "open"\nblocked_by: []\n---\n\n# Pasted Ticket 04 Verbatim\n\nExact prompt text with https://example.invalid/pasted\n';
@@ -313,13 +317,12 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
             '---\nid: "04"\nstatus: "open"\nblocked_by: []\n---\n\n# Tool Output Ticket 04 Verbatim\n\nExact tool output with https://example.invalid/tool\n';
 
           const outs = {
-            show04: path.join(outDir, "show-04.json"),
             list: path.join(outDir, "list.json"),
             check: path.join(outDir, "check.json"),
             history: path.join(outDir, "history.json"),
             status07: path.join(outDir, "status-07.json"),
             status07Noop: path.join(outDir, "status-07-noop.json"),
-            create08: path.join(outDir, "create-08.json"),
+            status08: path.join(outDir, "status-08.json"),
             sync: path.join(outDir, "sync.json"),
             forkId: path.join(outDir, "fork-id.json"),
           };
@@ -339,6 +342,11 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
             turns: [
               {
                 matchPromptIncludes: "WRITE_07_AND_ECHO_04",
+                observedTarget: {
+                  provider: "acme",
+                  model: "acme/shared-model",
+                  effort: "medium",
+                },
                 resultText: "done-write-07",
                 writeFile: {
                   relativePath: "src/only-code.ts",
@@ -355,18 +363,6 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
                   },
                 ],
                 runCommands: [
-                  {
-                    bin: process.execPath,
-                    args: [
-                      ...CLI_PREFIX,
-                      "tickets",
-                      "show",
-                      "04",
-                      "--config",
-                      configPath,
-                    ],
-                    outputFile: outs.show04,
-                  },
                   {
                     bin: process.execPath,
                     args: [
@@ -433,19 +429,14 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
                     args: [
                       ...CLI_PREFIX,
                       "tickets",
-                      "create",
-                      "--id",
+                      "status",
                       "08",
                       "--status",
-                      "open",
-                      "--blocked-by",
-                      "07",
-                      "--body",
-                      "# Ticket 08 Written By Unauth Turn\n",
+                      "in_progress",
                       "--config",
                       configPath,
                     ],
-                    outputFile: outs.create08,
+                    outputFile: outs.status08,
                   },
                   {
                     bin: process.execPath,
@@ -824,6 +815,8 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
             cwd: ctx.repoDir,
             env: cleanEnv,
           });
+          const issuesDir = path.join(projectDir, "issues");
+          mkdirSync(issuesDir, { recursive: true });
           const tickets = createTicketsClient({
             cwd: projectDir,
             env: cleanEnv,
@@ -833,6 +826,21 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
             ticketsDir: "issues",
             completedStatuses: ["resolved"],
           });
+          writeFileSync(
+            path.join(issuesDir, "09.md"),
+            '---\nid: "09"\nstatus: "open"\nblocked_by: []\n---\n\n# Written by local_only session\n',
+            "utf8",
+          );
+          writeFileSync(
+            path.join(issuesDir, "10.md"),
+            '---\nid: "10"\nstatus: "open"\nblocked_by: []\n---\n\n# Written under destination conflict\n',
+            "utf8",
+          );
+          writeFileSync(
+            path.join(issuesDir, "11.md"),
+            '---\nid: "11"\nstatus: "open"\nblocked_by: []\n---\n\n# Written while node paused\n',
+            "utf8",
+          );
 
           const localWriteOut = path.join(outDir, "local-write.json");
           const conflictWriteOut = path.join(outDir, "conflict-write.json");
@@ -861,13 +869,10 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
                     args: [
                       ...CLI_PREFIX,
                       "tickets",
-                      "create",
-                      "--id",
+                      "status",
                       "09",
                       "--status",
-                      "open",
-                      "--body",
-                      "# Written by local_only session\n",
+                      "in_progress",
                       "--config",
                       configPath,
                     ],
@@ -885,13 +890,10 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
                     args: [
                       ...CLI_PREFIX,
                       "tickets",
-                      "create",
-                      "--id",
+                      "status",
                       "10",
                       "--status",
-                      "open",
-                      "--body",
-                      "# Written under destination conflict\n",
+                      "in_progress",
                       "--config",
                       configPath,
                     ],
@@ -912,13 +914,10 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
                     args: [
                       ...CLI_PREFIX,
                       "tickets",
-                      "create",
-                      "--id",
+                      "status",
                       "11",
                       "--status",
-                      "open",
-                      "--body",
-                      "# Written while node paused\n",
+                      "in_progress",
                       "--config",
                       configPath,
                     ],
@@ -1142,6 +1141,8 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
             ingestToken: INGEST_TOKEN,
           });
 
+          const issuesDir = path.join(projectDir, "issues");
+          mkdirSync(issuesDir, { recursive: true });
           const tickets = createTicketsClient({
             cwd: projectDir,
             env: cleanEnv,
@@ -1151,6 +1152,11 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
             ticketsDir: "issues",
             completedStatuses: ["resolved"],
           });
+          writeFileSync(
+            path.join(issuesDir, "31.md"),
+            '---\nid: "31"\nstatus: "open"\nblocked_by: []\n---\n\n# Written from ambiguous shared worker\n',
+            "utf8",
+          );
 
           const startedA = path.join(outDir, "started-a");
           const startedB = path.join(outDir, "started-b");
@@ -1187,13 +1193,10 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
                     args: [
                       ...CLI_PREFIX,
                       "tickets",
-                      "create",
-                      "--id",
+                      "status",
                       "31",
                       "--status",
-                      "open",
-                      "--body",
-                      "# Written from ambiguous shared worker\n",
+                      "in_progress",
                       "--config",
                       configPath,
                     ],

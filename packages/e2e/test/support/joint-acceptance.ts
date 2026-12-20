@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
+  cp,
   mkdir,
   mkdtemp,
   readdir,
@@ -260,27 +261,34 @@ type InstalledStarSdkFactory = (options: {
 }) => InstalledStarClient;
 
 type InstalledTicketsClient = {
-  batchCreateTickets(input: {
+  initGraph(input: {
     readonly configPath?: string;
-    readonly tickets: readonly {
-      readonly ref?: string;
-      readonly id?: string;
-      readonly status: string;
-      readonly blockedBy?: readonly string[];
-      readonly body: string;
-    }[];
+    readonly ticketsDir: string;
+    readonly completedStatuses: readonly string[];
   }): Promise<{
     readonly ticketGraphId: string;
-    readonly refToTicketId: Readonly<Record<string, string>>;
+    readonly configPath: string;
+    readonly historyRecorded: boolean;
+  }>;
+  checkGraph(input?: { readonly configPath?: string }): Promise<{
+    readonly ok: boolean;
+    readonly ticketGraphId: string;
+    readonly ticketCount: number;
+    readonly issues: readonly { readonly code: string }[];
+  }>;
+  listTickets(input?: {
+    readonly configPath?: string;
+    readonly filter?: "all" | "unblocked" | "blocked";
+    readonly status?: string;
+  }): Promise<{
+    readonly ticketGraphId: string;
     readonly items: readonly {
-      readonly ticketId: string;
-      readonly fileState: string;
-      readonly historyState: string;
+      readonly id: string;
+      readonly status: string;
+      readonly filePath: string;
+      readonly blockedBy: readonly string[];
+      readonly unfinishedDirectPrerequisites: readonly string[];
     }[];
-    readonly archiveStatus?: {
-      readonly archiveMode: string;
-      readonly queued: boolean;
-    };
   }>;
   updateTicketStatus(input: {
     readonly configPath?: string;
@@ -293,6 +301,34 @@ type InstalledTicketsClient = {
       readonly fileState: string;
       readonly historyState: string;
     }[];
+    readonly archiveStatus?: {
+      readonly archiveMode: string;
+      readonly queued: boolean;
+    };
+  }>;
+  updateTicketDeps(input: {
+    readonly configPath?: string;
+    readonly ticketId: string;
+    readonly blockedBy: readonly string[];
+  }): Promise<{
+    readonly ticketGraphId: string;
+    readonly fileWritten: boolean;
+    readonly historyRecorded: boolean;
+  }>;
+  listHistory(input?: {
+    readonly configPath?: string;
+    readonly graphId?: string;
+    readonly ticketId?: string;
+    readonly includeContent?: boolean;
+  }): Promise<{
+    readonly items: readonly { readonly archiveMode: string }[];
+  }>;
+  syncGraph(input?: { readonly configPath?: string }): Promise<{
+    readonly ticketGraphId: string;
+    readonly complete: boolean;
+    readonly completeness: string;
+    readonly manifestTicketIds?: readonly string[];
+    readonly historyRecorded: boolean;
     readonly archiveStatus?: {
       readonly archiveMode: string;
       readonly queued: boolean;
@@ -1292,72 +1328,146 @@ export async function runJointArtifactAcceptance(
     const ticketGraphId = initializedGraph.ticketGraphId;
     assert.equal(initializedGraph.historyRecorded, true);
 
-    const sdkBatchRes = await ticketsSdk.batchCreateTickets({
-      tickets: [
-        {
-          id: "01",
-          status: "open",
-          body: "# Ticket 01\n\nSeed explicit ticket.\n",
-        },
-        {
-          ref: "auto_prereq",
-          status: "open",
-          body: "# Auto prerequisite\n\nAssigned an automatic ID.\n",
-        },
-        {
-          id: "02",
-          status: "open",
-          blockedBy: ["auto_prereq"],
-          body: "# Ticket 02\n\nDepends on auto_prereq.\n",
-        },
-      ],
-    });
-    assert.equal(sdkBatchRes.ticketGraphId, ticketGraphId);
-    assert.ok(sdkBatchRes.refToTicketId.auto_prereq !== undefined);
-    assert.notEqual(sdkBatchRes.refToTicketId.auto_prereq, "05");
-    assert.equal(
-      sdkBatchRes.items.every(
-        (item) =>
-          item.fileState === "written" && item.historyState === "recorded",
+    const issuesDir = path.join(ticketsRepoDir, "issues");
+    await mkdir(issuesDir, { recursive: true });
+    await writeFile(
+      path.join(issuesDir, "01.md"),
+      '---\nid: "01"\nstatus: "open"\nblocked_by: []\n---\n\n# Ticket 01\n\nSeed explicit ticket.\n',
+      "utf8",
+    );
+    await writeFile(
+      path.join(issuesDir, "03.md"),
+      '---\nid: "03"\nstatus: "open"\nblocked_by: []\n---\n\n# Ticket 03\n\nManual prerequisite.\n',
+      "utf8",
+    );
+    await writeFile(
+      path.join(issuesDir, "02.md"),
+      '---\nid: "02"\nstatus: "open"\nowner: hand-authored\nblocked_by: ["03"]\n---\n\n# Ticket 02\n\nDepends on 03. Ref: https://127.0.0.1:1/never\n',
+      "utf8",
+    );
+    const localCheck = await ticketsSdk.checkGraph();
+    assert.equal(localCheck.ok, true);
+    assert.equal(localCheck.ticketGraphId, ticketGraphId);
+    assert.equal(localCheck.ticketCount, 3);
+    assert.deepStrictEqual(
+      (await ticketsSdk.listTickets({ filter: "unblocked" })).items.map(
+        (item) => item.id,
       ),
-      true,
+      ["01", "03"],
+    );
+    const localBlocked = await ticketsSdk.listTickets({ filter: "blocked" });
+    assert.deepStrictEqual(
+      localBlocked.items.map((item) => item.id),
+      ["02"],
+    );
+    assert.match(
+      await readFile(localBlocked.items[0]!.filePath, "utf8"),
+      /owner: hand-authored/u,
     );
 
-    const create05Res = await runCliSubprocess(
-      starBinPath,
-      [
-        "tickets",
-        "create",
-        "--id",
-        "05",
-        "--status",
-        "open",
-        "--blocked-by",
-        "01",
-        "--body-stdin",
-      ],
-      {
-        cwd: ticketsRepoDir,
-        env: nodeCtx.starEnv,
-        stdin: "# Ticket 05\n\nBODY_ALPHA_PRE_ENABLE\n",
-        redactSecrets: secrets,
-      },
+    // Verify both reuse modes: copy issues/ only + init (new graphId) and copy with config (shared graphId).
+    const reuseOnlyDir = await mkdtemp(
+      path.join(tmpdir(), "star-e2e-reuse-issues-"),
     );
-    assert.equal(create05Res.exitCode, 0, create05Res.stderr);
-    const created05 = parseCliDataEnvelope(
-      create05Res.stdout,
-      "star tickets create 05",
-      (raw) => {
-        const obj = asObjectRecord(raw, "create 05");
-        const ticket = asObjectRecord(obj.ticket, "create 05 ticket");
-        return {
-          filePath: String(ticket.filePath),
-        };
-      },
+    const parallelCopyDir = await mkdtemp(
+      path.join(tmpdir(), "star-e2e-parallel-copy-"),
     );
-    const ticket05Path = path.isAbsolute(created05.filePath)
-      ? created05.filePath
-      : path.join(ticketsRepoDir, created05.filePath);
+    try {
+      await cp(issuesDir, path.join(reuseOnlyDir, "issues"), {
+        recursive: true,
+      });
+      const reuseInitRes = await runCliSubprocess(
+        starBinPath,
+        [
+          "tickets",
+          "init",
+          "--tickets-dir",
+          "issues",
+          "--completed-status",
+          "resolved",
+        ],
+        { cwd: reuseOnlyDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+      );
+      assert.equal(reuseInitRes.exitCode, 0, reuseInitRes.stderr);
+      const reusedGraph = parseCliDataEnvelope(
+        reuseInitRes.stdout,
+        "reused tickets init",
+        (raw) => {
+          const obj = asObjectRecord(raw, "reused tickets init");
+          return { ticketGraphId: String(obj.ticketGraphId) };
+        },
+      );
+      assert.notEqual(reusedGraph.ticketGraphId, ticketGraphId);
+      const reusedListRes = await runCliSubprocess(
+        starBinPath,
+        ["tickets", "list"],
+        { cwd: reuseOnlyDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+      );
+      assert.equal(reusedListRes.exitCode, 0, reusedListRes.stderr);
+      const reusedList = parseCliDataEnvelope(
+        reusedListRes.stdout,
+        "reused tickets list",
+        (raw) => asObjectRecord(raw, "reused tickets list"),
+      );
+      assert.ok(Array.isArray(reusedList.items));
+      assert.deepStrictEqual(
+        reusedList.items.map((item) =>
+          String(asObjectRecord(item, "reused ticket").id),
+        ),
+        ["01", "02", "03"],
+      );
+
+      await cp(
+        path.join(ticketsRepoDir, "star-tickets.json"),
+        path.join(parallelCopyDir, "star-tickets.json"),
+      );
+      await cp(issuesDir, path.join(parallelCopyDir, "issues"), {
+        recursive: true,
+      });
+      const parallelListRes = await runCliSubprocess(
+        starBinPath,
+        ["tickets", "list"],
+        { cwd: parallelCopyDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+      );
+      assert.equal(parallelListRes.exitCode, 0, parallelListRes.stderr);
+      const parallelList = parseCliDataEnvelope(
+        parallelListRes.stdout,
+        "parallel replica list",
+        (raw) => asObjectRecord(raw, "parallel replica list"),
+      );
+      assert.equal(parallelList.ticketGraphId, ticketGraphId);
+      assert.ok(Array.isArray(parallelList.items));
+      assert.deepStrictEqual(
+        parallelList.items.map((item) =>
+          String(asObjectRecord(item, "parallel ticket").id),
+        ),
+        ["01", "02", "03"],
+      );
+    } finally {
+      await rm(reuseOnlyDir, { recursive: true, force: true });
+      await rm(parallelCopyDir, { recursive: true, force: true });
+    }
+
+    // Hand-write ticket 05 (Alpha draft) and unrelated ticket 09, then run a local-only sync
+    // before rewriting 05 to Beta so both pre-enable versions stay recorded locally only.
+    const ticket05Path = path.join(issuesDir, "05.md");
+    await writeFile(
+      ticket05Path,
+      '---\nid: "05"\nstatus: "open"\nblocked_by: ["01"]\n---\n\n# Ticket 05\n\nBODY_ALPHA_PRE_ENABLE\n',
+      "utf8",
+    );
+    await writeFile(
+      path.join(issuesDir, "09.md"),
+      '---\nid: "09"\nstatus: "open"\nblocked_by: []\n---\n\n# Ticket 09\n\nMentioned only in prompt prose.\n',
+      "utf8",
+    );
+    const preEnableSync = await ticketsSdk.syncGraph();
+    assert.equal(preEnableSync.complete, true);
+    assert.equal(preEnableSync.historyRecorded, true);
+    assert.equal(preEnableSync.archiveStatus, undefined);
+    assert.ok(preEnableSync.manifestTicketIds?.includes("05"));
+    assert.ok(preEnableSync.manifestTicketIds?.includes("09"));
+
     const ticket05Alpha = await readFile(ticket05Path, "utf8");
     await writeFile(
       ticket05Path,
@@ -1371,19 +1481,6 @@ export async function runJointArtifactAcceptance(
     assert.equal(betaStatusRes.items[0]?.fileState, "written");
     assert.equal(betaStatusRes.items[0]?.historyState, "recorded");
     assert.equal(betaStatusRes.archiveStatus, undefined);
-
-    // Unrelated ticket mentioned only in the outer prompt (never written during execution).
-    const create09Res = await runCliSubprocess(
-      starBinPath,
-      ["tickets", "create", "--id", "09", "--status", "open", "--body-stdin"],
-      {
-        cwd: ticketsRepoDir,
-        env: nodeCtx.starEnv,
-        stdin: "# Ticket 09\n\nMentioned only in prompt prose.\n",
-        redactSecrets: secrets,
-      },
-    );
-    assert.equal(create09Res.exitCode, 0, create09Res.stderr);
 
     const local05HistoryRes = await runCliSubprocess(
       starBinPath,
@@ -3052,31 +3149,29 @@ export async function runJointArtifactAcceptance(
     const outerWorktreePath = outerCreated.worktreePath;
     const sharedToolCallId = "shared-tool-call-01";
 
-    const fourTicketsBatchInput = JSON.stringify({
-      tickets: [
-        {
-          id: "10",
-          status: "open",
-          body: "# Ticket 10\n\nBatch ticket 1 of 4 written by outerTurn1.\n",
-        },
-        {
-          id: "11",
-          status: "open",
-          blockedBy: ["10"],
-          body: "# Ticket 11\n\nBatch ticket 2 of 4 written by outerTurn1.\n",
-        },
-        {
-          id: "12",
-          status: "open",
-          body: "# Ticket 12\n\nBatch ticket 3 of 4 written by outerTurn1.\n",
-        },
-        {
-          id: "13",
-          status: "open",
-          body: "# Ticket 13\n\nBatch ticket 4 of 4 written by outerTurn1.\n",
-        },
-      ],
-    });
+    // Pre-write sample tickets 10-13 in outerWorktreePath so outerTurn1 updates all 4 in one status call.
+    const outerIssuesDir = path.join(outerWorktreePath, "issues");
+    await mkdir(outerIssuesDir, { recursive: true });
+    await writeFile(
+      path.join(outerIssuesDir, "10.md"),
+      '---\nid: "10"\nstatus: "open"\nblocked_by: []\n---\n\n# Ticket 10\n\nTicket 1 of 4 updated by outerTurn1.\n',
+      "utf8",
+    );
+    await writeFile(
+      path.join(outerIssuesDir, "11.md"),
+      '---\nid: "11"\nstatus: "open"\nblocked_by: ["10"]\n---\n\n# Ticket 11\n\nTicket 2 of 4 updated by outerTurn1.\n',
+      "utf8",
+    );
+    await writeFile(
+      path.join(outerIssuesDir, "12.md"),
+      '---\nid: "12"\nstatus: "open"\nblocked_by: []\n---\n\n# Ticket 12\n\nTicket 3 of 4 updated by outerTurn1.\n',
+      "utf8",
+    );
+    await writeFile(
+      path.join(outerIssuesDir, "13.md"),
+      '---\nid: "13"\nstatus: "open"\nblocked_by: []\n---\n\n# Ticket 13\n\nTicket 4 of 4 updated by outerTurn1.\n',
+      "utf8",
+    );
     const childTicketReadDirective = `[RUN_STAR_TICKETS:${JSON.stringify({
       cwd: outerWorktreePath,
       commands: [{ args: ["list"] }],
@@ -3116,7 +3211,7 @@ export async function runJointArtifactAcceptance(
     const outerTicketsDirective = `[RUN_STAR_TICKETS:${JSON.stringify({
       cwd: outerWorktreePath,
       commands: [
-        { args: ["batch", "--input-stdin"], stdin: fourTicketsBatchInput },
+        { args: ["status", "10", "11", "12", "13", "--status", "in_progress"] },
       ],
     })}]`;
     const outerNestedDirective = `[RUN_NESTED_DISPATCH:${JSON.stringify({
@@ -3148,7 +3243,7 @@ export async function runJointArtifactAcceptance(
       ],
     })}]`;
     const outerTurn1Prompt = [
-      "Handoff: create tickets 10, 11, 12, and 13 and dispatch a read-only child review session.",
+      "Handoff: move tickets 10, 11, 12, and 13 to in_progress and dispatch a read-only child review session.",
       "Context mention only: ticket 09 is unrelated and must not be modified.",
       "[INLINE_ATTACHMENT]",
       "[TOOL_CALL_ID:outer-write-tool-call-01]",
@@ -3353,22 +3448,38 @@ export async function runJointArtifactAcceptance(
       pauseSummary.retainedArchivedWorktreeSessionIds.includes(outerSessionId),
     );
 
+    // Pre-write pause samples (14, 15) and outage sample (16) before updating them via status.
+    await writeFile(
+      path.join(outerIssuesDir, "14.md"),
+      '---\nid: "14"\nstatus: "open"\nblocked_by: []\n---\n\n# Ticket 14\n\nPAUSE_ONLY_LOCAL_14\n',
+      "utf8",
+    );
+    await writeFile(
+      path.join(outerIssuesDir, "15.md"),
+      '---\nid: "15"\nstatus: "open"\nblocked_by: []\n---\n\n# Ticket 15\n\nPAUSE_FROM_ARCHIVED_SESSION_15\n',
+      "utf8",
+    );
+    await writeFile(
+      path.join(outerIssuesDir, "16.md"),
+      '---\nid: "16"\nstatus: "open"\nblocked_by: []\n---\n\n# Ticket 16\n\nOUTAGE_QUEUED_16\n',
+      "utf8",
+    );
+
     const create14PausedRes = await runCliSubprocess(
       starBinPath,
-      ["tickets", "create", "--id", "14", "--status", "open", "--body-stdin"],
+      ["tickets", "status", "14", "--status", "in_progress"],
       {
         cwd: outerWorktreePath,
         env: nodeCtx.starEnv,
-        stdin: "# Ticket 14\n\nPAUSE_ONLY_LOCAL_14\n",
         redactSecrets: secrets,
       },
     );
     assert.equal(create14PausedRes.exitCode, 0, create14PausedRes.stderr);
     const created14 = parseCliDataEnvelope(
       create14PausedRes.stdout,
-      "create 14 during pause",
+      "status 14 during pause",
       (raw) => {
-        const obj = asObjectRecord(raw, "create 14");
+        const obj = asObjectRecord(raw, "status 14");
         return {
           hasArchiveStatus: obj.archiveStatus !== undefined,
         };
@@ -3402,19 +3513,7 @@ export async function runJointArtifactAcceptance(
     // inside that turn stays local_only (neither ticket nor ticketChangeOrigin goes to Hub).
     const childPauseWriteDirective = `[RUN_STAR_TICKETS:${JSON.stringify({
       cwd: outerWorktreePath,
-      commands: [
-        {
-          args: [
-            "create",
-            "--id",
-            "15",
-            "--status",
-            "open",
-            "--body",
-            "# Ticket 15\n\nPAUSE_FROM_ARCHIVED_SESSION_15\n",
-          ],
-        },
-      ],
+      commands: [{ args: ["status", "15", "--status", "in_progress"] }],
     })}]`;
     const childPauseSendRes = await runCliSubprocess(
       starBinPath,
@@ -3548,21 +3647,20 @@ export async function runJointArtifactAcceptance(
 
     const create16OutageRes = await runCliSubprocess(
       starBinPath,
-      ["tickets", "create", "--id", "16", "--status", "open", "--body-stdin"],
+      ["tickets", "status", "16", "--status", "in_progress"],
       {
         cwd: outerWorktreePath,
         env: nodeCtx.starEnv,
-        stdin: "# Ticket 16\n\nOUTAGE_QUEUED_16\n",
         redactSecrets: secrets,
       },
     );
     assert.equal(create16OutageRes.exitCode, 0, create16OutageRes.stderr);
     const created16 = parseCliDataEnvelope(
       create16OutageRes.stdout,
-      "create 16 during outage",
+      "status 16 during outage",
       (raw) => {
-        const obj = asObjectRecord(raw, "create 16");
-        const archive = asObjectRecord(obj.archiveStatus, "create 16 archive");
+        const obj = asObjectRecord(raw, "status 16");
+        const archive = asObjectRecord(obj.archiveStatus, "status 16 archive");
         return {
           archiveMode: String(archive.archiveMode),
           queued: Boolean(archive.queued),

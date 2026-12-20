@@ -241,6 +241,8 @@ void describe("managed sub-agent independent ticket read/write and dispatch deco
         mkdirSync(ticketProjectDir, { recursive: true });
         mkdirSync(outDir, { recursive: true });
 
+        const issuesDir = path.join(ticketProjectDir, "issues");
+        mkdirSync(issuesDir, { recursive: true });
         const ticketsClient = createTicketsClient({
           cwd: ticketProjectDir,
           env: ctx.env,
@@ -250,18 +252,21 @@ void describe("managed sub-agent independent ticket read/write and dispatch deco
           ticketsDir: "issues",
           completedStatuses: ["resolved"],
         });
-        await ticketsClient.createTicket({
-          configPath,
-          id: "01",
-          status: "resolved",
-          body: "# Prerequisite 01\n",
-        });
-        await ticketsClient.createTicket({
-          configPath,
-          id: "06",
-          status: "open",
-          body: "# Managed Tickets\n\nKeep body intact.\n",
-        });
+        writeFileSync(
+          path.join(issuesDir, "01.md"),
+          '---\nid: "01"\nstatus: "resolved"\nblocked_by: []\n---\n\n# Prerequisite 01\n',
+          "utf8",
+        );
+        writeFileSync(
+          path.join(issuesDir, "06.md"),
+          '---\nid: "06"\nstatus: "open"\nblocked_by: []\n---\n\n# Managed Tickets\n\nKeep body intact.\n',
+          "utf8",
+        );
+        writeFileSync(
+          path.join(issuesDir, "08.md"),
+          '---\nid: "08"\nstatus: "open"\nblocked_by: []\n---\n\n# Prewritten 08 for SDK update in managed env\n',
+          "utf8",
+        );
 
         const client = createStarClient({ cwd: ctx.repoDir, env: ctx.env });
         const otherSession = await client.createSession({
@@ -280,6 +285,7 @@ void describe("managed sub-agent independent ticket read/write and dispatch deco
           sdkProbePath,
           `
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createTicketsClient } from ${JSON.stringify(new URL(`file://${TICKETS_SDK_PATH}`).href)};
 import { createStarClient, isStarClientError } from ${JSON.stringify(new URL(`file://${STAR_CLIENT_SDK_PATH}`).href)};
 
@@ -287,8 +293,11 @@ const configPath = process.argv[2];
 const cwd = process.argv[3];
 
 const tickets = createTicketsClient({ cwd, env: process.env });
-const shown = await tickets.showTicket({ configPath, ticketId: "06" });
-assert.equal(shown.ticket.status, "in_progress");
+const listed = await tickets.listTickets({ configPath });
+const entry06 = listed.items.find((item) => item.id === "06");
+assert.ok(entry06 !== undefined);
+assert.equal(entry06.status, "in_progress");
+assert.match(readFileSync(entry06.filePath, "utf8"), /Keep body intact\\./u);
 const updated = await tickets.updateTicketStatus({
   configPath,
   ticketIds: ["06"],
@@ -296,15 +305,19 @@ const updated = await tickets.updateTicketStatus({
 });
 assert.equal(updated.items[0].fileState, "written");
 assert.equal(updated.items[0].historyState, "recorded");
-const created = await tickets.createTicket({
+const updated08 = await tickets.updateTicketStatus({
   configPath,
-  id: "08",
-  status: "open",
-  blockedBy: ["06"],
-  body: "# Created via SDK in managed env\\n",
+  ticketIds: ["08"],
+  status: "in_progress",
 });
-assert.equal(created.ticket.id, "08");
-assert.equal(created.historyRecorded, true);
+assert.equal(updated08.items[0].fileState, "written");
+assert.equal(updated08.historyRecorded, true);
+const deps08 = await tickets.updateTicketDeps({
+  configPath,
+  ticketId: "08",
+  blockedBy: ["06"],
+});
+assert.deepStrictEqual(deps08.afterBlockedBy, ["06"]);
 const hist = await tickets.listHistory({ configPath, ticketId: "06" });
 assert.equal(hist.items.length >= 2, true);
 
@@ -315,7 +328,7 @@ assert.throws(
     err.category === "managed_forbidden" &&
     err.code === "MANAGED_RECURSION_FORBIDDEN",
 );
-console.log(JSON.stringify({ ok: true, createdId: created.ticket.id }));
+console.log(JSON.stringify({ ok: true, updatedId: "08" }));
 `,
           "utf8",
         );
@@ -323,7 +336,7 @@ console.log(JSON.stringify({ ok: true, createdId: created.ticket.id }));
         const cliOutputs: Record<string, string> = {
           ticketsHelp: path.join(outDir, "tickets-help.json"),
           ticketsSchema: path.join(outDir, "tickets-schema.json"),
-          ticketsShow: path.join(outDir, "tickets-show.json"),
+          ticketsCheck: path.join(outDir, "tickets-check.json"),
           ticketsStatus: path.join(outDir, "tickets-status.json"),
           ticketsDeps: path.join(outDir, "tickets-deps.json"),
           ticketsList: path.join(outDir, "tickets-list.json"),
@@ -403,12 +416,11 @@ console.log(JSON.stringify({ ok: true, createdId: created.ticket.id }));
                   args: [
                     ...cliPrefix,
                     "tickets",
-                    "show",
-                    "06",
+                    "check",
                     "--config",
                     configPath,
                   ],
-                  outputFile: cliOutputs.ticketsShow!,
+                  outputFile: cliOutputs.ticketsCheck!,
                 },
                 {
                   bin: process.execPath,
@@ -666,13 +678,13 @@ console.log(JSON.stringify({ ok: true, createdId: created.ticket.id }));
         const schemaRes = readCapturedResult(cliOutputs.ticketsSchema!);
         assert.equal(schemaRes.status, 0, schemaRes.stderr);
 
-        const showRes = readCapturedResult(cliOutputs.ticketsShow!);
-        assert.equal(showRes.status, 0, showRes.stderr);
+        const checkRes = readCapturedResult(cliOutputs.ticketsCheck!);
+        assert.equal(checkRes.status, 0, checkRes.stderr);
         assert.equal(
-          parseJson<{
-            readonly data: { readonly ticket: { readonly id: string } };
-          }>(showRes.stdout).data.ticket.id,
-          "06",
+          parseJson<{ readonly data: { readonly ok: boolean } }>(
+            checkRes.stdout,
+          ).data.ok,
+          true,
         );
 
         const statusRes = readCapturedResult(cliOutputs.ticketsStatus!);
@@ -696,7 +708,7 @@ console.log(JSON.stringify({ ok: true, createdId: created.ticket.id }));
               readonly items: readonly { readonly id: string }[];
             };
           }>(listRes.stdout).data.items.map((item) => item.id),
-          ["01", "06"],
+          ["01", "06", "08"],
         );
 
         const histRes = readCapturedResult(cliOutputs.ticketsHistory!);
@@ -705,31 +717,29 @@ console.log(JSON.stringify({ ok: true, createdId: created.ticket.id }));
           parseJson<{ readonly data: { readonly items: readonly unknown[] } }>(
             histRes.stdout,
           ).data.items.length,
-          3,
+          2,
         );
 
         const sdkRes = readCapturedResult(cliOutputs.sdkProbe!);
         assert.equal(sdkRes.status, 0, `${sdkRes.stdout}\n${sdkRes.stderr}`);
         assert.equal(
-          parseJson<{ readonly ok: boolean; readonly createdId: string }>(
+          parseJson<{ readonly ok: boolean; readonly updatedId: string }>(
             sdkRes.stdout,
-          ).createdId,
+          ).updatedId,
           "08",
         );
 
-        const final06 = await ticketsClient.showTicket({
-          configPath,
-          ticketId: "06",
-        });
-        assert.equal(final06.ticket.status, "review");
-        assert.deepStrictEqual(final06.ticket.blockedBy, ["01"]);
-        assert.match(final06.ticket.body, /Keep body intact\./u);
+        const finalListed = await ticketsClient.listTickets({ configPath });
+        const final06 = finalListed.items.find((item) => item.id === "06")!;
+        assert.equal(final06.status, "review");
+        assert.deepStrictEqual(final06.blockedBy, ["01"]);
+        assert.match(
+          readFileSync(final06.filePath, "utf8"),
+          /Keep body intact\./u,
+        );
 
-        const final08 = await ticketsClient.showTicket({
-          configPath,
-          ticketId: "08",
-        });
-        assert.deepStrictEqual(final08.ticket.blockedBy, ["06"]);
+        const final08 = finalListed.items.find((item) => item.id === "08")!;
+        assert.deepStrictEqual(final08.blockedBy, ["06"]);
 
         for (const key of [
           "rootHelp",
@@ -897,17 +907,23 @@ console.log(JSON.stringify({ ok: true, createdId: created.ticket.id }));
       const graphDir = path.join(ctx.rootDir, "later-graph");
       const configPath = path.join(graphDir, "star-tickets.json");
       mkdirSync(graphDir, { recursive: true });
+      const graphIssuesDir = path.join(graphDir, "issues");
+      mkdirSync(graphIssuesDir, { recursive: true });
       const ticketsSdk = createTicketsClient({ cwd: graphDir, env });
       await ticketsSdk.initGraph({
         configPath,
         ticketsDir: "issues",
         completedStatuses: ["resolved"],
       });
-      await ticketsSdk.createTicket({
+      writeFileSync(
+        path.join(graphIssuesDir, "01.md"),
+        '---\nid: "01"\nstatus: "open"\nblocked_by: []\n---\n\n# Created after dispatch\n',
+        "utf8",
+      );
+      await ticketsSdk.updateTicketStatus({
         configPath,
-        id: "01",
-        status: "open",
-        body: "# Created after dispatch\n",
+        ticketIds: ["01"],
+        status: "in_progress",
       });
 
       const beforeGraphFollow = await client.sendTurnAndWait({
@@ -976,6 +992,8 @@ console.log(JSON.stringify({ ok: true, createdId: created.ticket.id }));
         const configPath = path.join(graphDir, "star-tickets.json");
         mkdirSync(graphDir, { recursive: true });
 
+        const verbatimIssuesDir = path.join(graphDir, "issues");
+        mkdirSync(verbatimIssuesDir, { recursive: true });
         const ticketsSdk = createTicketsClient({ cwd: graphDir, env: ctx.env });
         await ticketsSdk.initGraph({
           configPath,
@@ -984,21 +1002,23 @@ console.log(JSON.stringify({ ok: true, createdId: created.ticket.id }));
         });
         const ticketPaths: string[] = [];
         for (const id of ["01", "02", "03", "04", "05", "06", "07"]) {
-          const created = await ticketsSdk.createTicket({
-            configPath,
-            id,
-            status: id === "06" ? "open" : "resolved",
-            body: `# Ticket ${id}\n\nRef: ${missingLocalPath} and ${trapUrl} and ${unreachableUrl}\n`,
-          });
-          ticketPaths.push(created.ticket.filePath);
+          const status = id === "06" ? "open" : "resolved";
+          const filePath = path.join(verbatimIssuesDir, `${id}.md`);
+          writeFileSync(
+            filePath,
+            `---\nid: "${id}"\nstatus: "${status}"\nblocked_by: []\n---\n\n# Ticket ${id}\n\nRef: ${missingLocalPath} and ${trapUrl} and ${unreachableUrl}\n`,
+            "utf8",
+          );
+          ticketPaths.push(filePath);
         }
+        await ticketsSdk.syncGraph({ configPath });
 
         const snapshotsBefore = new Map<string, string>(
           ticketPaths.map((filePath) => [filePath, sha256File(filePath)]),
         );
         const configBefore = sha256File(configPath);
         const historyBefore = await ticketsSdk.listHistory({ configPath });
-        assert.equal(historyBefore.items.length, 8);
+        assert.equal(historyBefore.items.length, 2);
 
         const exactPrompt = [
           "Take over ticket 06 while referencing 01, 02, 03, 04, 05, and 07.",
@@ -1092,18 +1112,20 @@ console.log(JSON.stringify({ ok: true, createdId: created.ticket.id }));
       mkdirSync(altDir, { recursive: true });
       mkdirSync(movedTicketsDir, { recursive: true });
 
+      const decoupleIssuesDir = path.join(graphDir, "issues");
+      mkdirSync(decoupleIssuesDir, { recursive: true });
       const ticketsSdk = createTicketsClient({ cwd: graphDir, env: ctx.env });
       await ticketsSdk.initGraph({
         configPath,
         ticketsDir: "issues",
         completedStatuses: ["resolved"],
       });
-      const createdTicket = await ticketsSdk.createTicket({
-        configPath,
-        id: "06",
-        status: "open",
-        body: "# Original 06\n",
-      });
+      const ticket06Path = path.join(decoupleIssuesDir, "06.md");
+      writeFileSync(
+        ticket06Path,
+        '---\nid: "06"\nstatus: "open"\nblocked_by: []\n---\n\n# Original 06\n',
+        "utf8",
+      );
 
       ctx.writeFakeConfig({
         harnessVersion: "0.8.8",
@@ -1223,10 +1245,7 @@ console.log(JSON.stringify({ ok: true, createdId: created.ticket.id }));
       assert.equal(readTurnExecLog(turnExecLogPath).length, 1);
 
       // 4. Move the ticket file out, corrupt star-tickets.json, and switch caller cwd to an empty directory.
-      renameSync(
-        createdTicket.ticket.filePath,
-        path.join(movedTicketsDir, "relocated-06.md"),
-      );
+      renameSync(ticket06Path, path.join(movedTicketsDir, "relocated-06.md"));
       writeFileSync(configPath, "{broken-json", "utf8");
 
       const followUp = await runStarCli(
@@ -1309,18 +1328,19 @@ console.log(JSON.stringify({ ok: true, createdId: created.ticket.id }));
       assert.equal(env.STAR_HUB_INGEST_URL, undefined);
       assert.equal(env.STAR_HUB_INGEST_TOKEN, undefined);
 
+      const localIssuesDir = path.join(graphDir, "issues");
+      mkdirSync(localIssuesDir, { recursive: true });
       const ticketsSdk = createTicketsClient({ cwd: graphDir, env });
       await ticketsSdk.initGraph({
         configPath,
         ticketsDir: "issues",
         completedStatuses: ["resolved"],
       });
-      await ticketsSdk.createTicket({
-        configPath,
-        id: "06",
-        status: "open",
-        body: "# Local orchestration target\n",
-      });
+      writeFileSync(
+        path.join(localIssuesDir, "06.md"),
+        '---\nid: "06"\nstatus: "open"\nblocked_by: []\n---\n\n# Local orchestration target\n',
+        "utf8",
+      );
 
       const prompt = `Update ticket 06 in ${configPath} to resolved.`;
       const cliPrefix = [
@@ -1439,11 +1459,11 @@ console.log(JSON.stringify({ ok: true, createdId: created.ticket.id }));
       assert.equal(logged.length, 1);
       assert.equal(logged[0]?.prompt, prompt);
 
-      const ticketAfter = await ticketsSdk.showTicket({
-        configPath,
-        ticketId: "06",
-      });
-      assert.equal(ticketAfter.ticket.status, "resolved");
+      const localListAfter = await ticketsSdk.listTickets({ configPath });
+      assert.equal(
+        localListAfter.items.find((item) => item.id === "06")?.status,
+        "resolved",
+      );
 
       const client = createStarClient({ cwd: graphDir, env });
       await closeAllOpenSessions(client);
@@ -1458,18 +1478,19 @@ console.log(JSON.stringify({ ok: true, createdId: created.ticket.id }));
       mkdirSync(graphDir, { recursive: true });
       mkdirSync(outDir, { recursive: true });
 
+      const nestedIssuesDir = path.join(graphDir, "issues");
+      mkdirSync(nestedIssuesDir, { recursive: true });
       const ticketsSdk = createTicketsClient({ cwd: graphDir, env: ctx.env });
       await ticketsSdk.initGraph({
         configPath,
         ticketsDir: "issues",
         completedStatuses: ["resolved"],
       });
-      await ticketsSdk.createTicket({
-        configPath,
-        id: "06",
-        status: "open",
-        body: "# Nested ticket edit\n",
-      });
+      writeFileSync(
+        path.join(nestedIssuesDir, "06.md"),
+        '---\nid: "06"\nstatus: "open"\nblocked_by: []\n---\n\n# Nested ticket edit\n',
+        "utf8",
+      );
 
       const cliPrefix = [
         "--disable-warning=ExperimentalWarning",
@@ -1542,8 +1563,9 @@ console.log(JSON.stringify({ ok: true, createdId: created.ticket.id }));
       assert.equal(tRes.hasCallerToken, true);
       assert.equal(tRes.status, 0, tRes.stderr);
       assert.equal(
-        (await ticketsSdk.showTicket({ configPath, ticketId: "06" })).ticket
-          .status,
+        (await ticketsSdk.listTickets({ configPath })).items.find(
+          (item) => item.id === "06",
+        )?.status,
         "resolved",
       );
 
