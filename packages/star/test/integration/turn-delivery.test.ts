@@ -13,7 +13,7 @@ import {
 
 void describe("Turn reply delivery, observation gaps, startup failure, and idempotency", () => {
   void it(
-    "separately reports status, replyDeliveryStatus, hasTranscriptGap/observationGaps, and archiveSync across invoke, send, wait, status, and turns in structured and text modes",
+    "separately reports status, replyDeliveryStatus, and observationGaps while restricting archiveSync to status across invoke, send, wait, status, and turns",
     { timeout: 60_000 },
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
@@ -93,7 +93,8 @@ void describe("Turn reply delivery, observation gaps, startup failure, and idemp
         assert.match(invDelivered.stdout, /Status:\s*completed/u);
         assert.match(invDelivered.stdout, /ReplyDelivery:\s*delivered/u);
         assert.match(invDelivered.stdout, /TranscriptGap:\s*false/u);
-        assert.match(invDelivered.stdout, /ArchiveSync:\s*local_only/u);
+        assert.match(invDelivered.stdout, /Archive:\s*local_only/u);
+        assert.doesNotMatch(invDelivered.stdout, /ArchiveSync:/u);
         assert.match(
           invDelivered.stdout,
           /Looks good; one minor typo in README\./u,
@@ -121,19 +122,45 @@ void describe("Turn reply delivery, observation gaps, startup failure, and idemp
         });
         assert.equal(retryStruct.exitCode, 0, retryStruct.stderr);
         const retryParsed = JSON.parse(retryStruct.stdout) as {
-          readonly data: {
+          readonly data: Record<string, unknown> & {
             readonly sessionId: string;
             readonly turnId: string;
             readonly reused: boolean;
             readonly replyDeliveryStatus: string;
             readonly hasTranscriptGap: boolean;
-            readonly archiveSync?: { readonly state: string };
           };
         };
         assert.equal(retryParsed.data.reused, true);
         assert.equal(retryParsed.data.replyDeliveryStatus, "delivered");
         assert.equal(retryParsed.data.hasTranscriptGap, false);
-        assert.equal(retryParsed.data.archiveSync?.state, "local_only");
+        assert.equal("archiveSync" in retryParsed.data, false);
+
+        // Detached invoke omits archiveSync / ArchiveSync: while keeping Archive destination.
+        const detachText = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/review-model",
+            "--workspace",
+            "inherit",
+            "--cwd",
+            envCtx.repoDir,
+            "--prompt",
+            "delivered-reply",
+            "--request-id",
+            "req_deliv_1",
+            "--detach",
+            "--output",
+            "text",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(detachText.exitCode, 0, detachText.stderr);
+        assert.match(detachText.stdout, /Archive:\s*local_only/u);
+        assert.doesNotMatch(detachText.stdout, /ArchiveSync:/u);
 
         const sessionId = retryParsed.data.sessionId;
         const turn1Id = retryParsed.data.turnId;
@@ -141,6 +168,7 @@ void describe("Turn reply delivery, observation gaps, startup failure, and idemp
         // Pure reads: repeated wait/status/turns must not increase turns or milestone count.
         const status1 = await sdk.getTurnStatus({ turnId: turn1Id });
         assert.equal(status1.turn.replyDeliveryStatus, "delivered");
+        assert.equal(status1.archiveSync?.scope, "session");
         assert.equal(status1.archiveSync?.state, "local_only");
         const dbPath = path.join(envCtx.stateDir, "star.sqlite");
         const countMilestones = () => {
@@ -183,10 +211,26 @@ void describe("Turn reply delivery, observation gaps, startup failure, and idemp
         assert.match(sendNoBody.stdout, /Status:\s*completed/u);
         assert.match(sendNoBody.stdout, /ReplyDelivery:\s*no_reply_body/u);
         assert.match(sendNoBody.stdout, /TranscriptGap:\s*false/u);
+        assert.doesNotMatch(sendNoBody.stdout, /ArchiveSync:/u);
         assert.match(
           sendNoBody.stdout,
           /\(No reply body returned by harness\.\)/u,
         );
+        const noBodyTurnId = (await sdk.listTurns({ sessionId })).items.at(
+          -1,
+        )!.turnId;
+        const waitNoBodyText = await runSourceCliCommand({
+          args: ["wait", noBodyTurnId, "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(waitNoBodyText.exitCode, 0, waitNoBodyText.stderr);
+        assert.match(waitNoBodyText.stdout, /ReplyDelivery:\s*no_reply_body/u);
+        assert.match(
+          waitNoBodyText.stdout,
+          /\(No reply body returned by harness\.\)/u,
+        );
+        assert.doesNotMatch(waitNoBodyText.stdout, /ArchiveSync:/u);
 
         // 3. Gap WITH reply available -> delivered + hasTranscriptGap=true + observationGaps, no re-run.
         const execCountBeforeGapReply = readFileSync(execLogPath, "utf8")
@@ -208,7 +252,21 @@ void describe("Turn reply delivery, observation gaps, startup failure, and idemp
             (g) => g.scope === "transcript",
           ),
         );
-        assert.equal(sendGapReply.archiveSync?.state, "local_only");
+        assert.equal("archiveSync" in sendGapReply, false);
+        assert.equal("archiveSyncBySessionId" in sendGapReply.wait, false);
+        const waitGapReplyText = await runSourceCliCommand({
+          args: ["wait", sendGapReply.turn.turnId, "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(waitGapReplyText.exitCode, 0, waitGapReplyText.stderr);
+        assert.match(waitGapReplyText.stdout, /ReplyDelivery:\s*delivered/u);
+        assert.match(waitGapReplyText.stdout, /TranscriptGap:\s*true/u);
+        assert.match(
+          waitGapReplyText.stdout,
+          /Reply preserved despite transcript gap\./u,
+        );
+        assert.doesNotMatch(waitGapReplyText.stdout, /ArchiveSync:/u);
         assert.equal(
           readFileSync(execLogPath, "utf8").trim().split("\n").length,
           execCountBeforeGapReply + 1,
@@ -232,7 +290,11 @@ void describe("Turn reply delivery, observation gaps, startup failure, and idemp
         assert.equal(waitGapNoBodyText.exitCode, 0, waitGapNoBodyText.stderr);
         assert.match(waitGapNoBodyText.stdout, /ReplyDelivery:\s*unknown/u);
         assert.match(waitGapNoBodyText.stdout, /TranscriptGap:\s*true/u);
-        assert.match(waitGapNoBodyText.stdout, /ArchiveSync:\s*local_only/u);
+        assert.match(
+          waitGapNoBodyText.stdout,
+          /\(Reply delivery status is unknown; cannot confirm whether harness returned a reply body\.\)/u,
+        );
+        assert.doesNotMatch(waitGapNoBodyText.stdout, /ArchiveSync:/u);
 
         // 5. Read-back failure on a saved reply -> delivery_failed in status, wait, and turns text & structured.
         const sendReadFail = await sdk.sendTurnAndWait({
@@ -264,13 +326,31 @@ void describe("Turn reply delivery, observation gaps, startup failure, and idemp
         );
         assert.match(statusReadFailText.stdout, /reply_read_failed/u);
 
+        const waitReadFailText = await runSourceCliCommand({
+          args: ["wait", sendReadFail.turn.turnId, "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(waitReadFailText.exitCode, 0, waitReadFailText.stderr);
+        assert.match(
+          waitReadFailText.stdout,
+          /ReplyDelivery:\s*delivery_failed/u,
+        );
+        assert.match(
+          waitReadFailText.stdout,
+          /\(Reply delivery failed; see ReplyDelivery detail above\.\)/u,
+        );
+        assert.doesNotMatch(waitReadFailText.stdout, /ArchiveSync:/u);
+
+        const turnsPageSdk = await sdk.listTurns({ sessionId });
+        assert.equal("archiveSync" in turnsPageSdk, false);
         const turnsText = await runSourceCliCommand({
           args: ["turns", sessionId, "--output", "text"],
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
         assert.equal(turnsText.exitCode, 0, turnsText.stderr);
-        assert.match(turnsText.stdout, /archiveSync=local_only/u);
+        assert.doesNotMatch(turnsText.stdout, /archiveSync=/u);
         assert.match(turnsText.stdout, /ReplyDelivery:\s*delivered/u);
         assert.match(turnsText.stdout, /ReplyDelivery:\s*no_reply_body/u);
         assert.match(turnsText.stdout, /ReplyDelivery:\s*unknown/u);
@@ -293,6 +373,36 @@ void describe("Turn reply delivery, observation gaps, startup failure, and idemp
         assert.match(sendCrash.stderr, /\(lost\)/u);
         assert.match(sendCrash.stderr, /ReplyDelivery:\s*unknown/u);
         assert.match(sendCrash.stderr, /TranscriptGap:\s*true/u);
+        assert.doesNotMatch(sendCrash.stderr, /ArchiveSync:/u);
+
+        const crashTurnId = (await sdk.listTurns({ sessionId })).items.at(
+          -1,
+        )!.turnId;
+        const multiWaitSdk = await sdk.waitForTurns({
+          ids: [turn1Id, crashTurnId],
+          mode: "all",
+        });
+        assert.equal(multiWaitSdk.satisfied, true);
+        assert.equal("archiveSyncBySessionId" in multiWaitSdk, false);
+        const multiWaitText = await runSourceCliCommand({
+          args: ["wait", turn1Id, crashTurnId, "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(multiWaitText.exitCode, 0, multiWaitText.stderr);
+        assert.match(
+          multiWaitText.stdout,
+          /Outcomes:\s*completed=1 failed=0 interrupted=0 lost=1/u,
+        );
+        assert.match(
+          multiWaitText.stdout,
+          /Looks good; one minor typo in README\./u,
+        );
+        assert.match(
+          multiWaitText.stdout,
+          /\(Reply delivery status is unknown; cannot confirm whether harness returned a reply body\.\)/u,
+        );
+        assert.doesNotMatch(multiWaitText.stdout, /ArchiveSync:/u);
 
         const statusSessionText = await runSourceCliCommand({
           args: ["status", sessionId, "--output", "text"],
@@ -463,6 +573,177 @@ void describe("Turn reply delivery, observation gaps, startup failure, and idemp
       } finally {
         storage.close();
       }
+    },
+  );
+
+  void it(
+    "always prints ArchiveScopeNote on turn status for hub sessions even before contact, and surfaces ARCHIVE_DESTINATION_CONFLICT without archiveSync on dispatch",
+    { timeout: 60_000 },
+    async (t) => {
+      const unreachableHubUrl = "http://127.0.0.1:19997";
+      const conflictingHubUrl = "http://127.0.0.1:19998";
+      await withIsolatedTestEnv(
+        t,
+        {
+          extraEnv: {
+            STAR_HUB_INGEST_URL: unreachableHubUrl,
+            STAR_HUB_INGEST_TOKEN: "tok-unreachable-primary",
+            STAR_HUB_SYNC_INTERVAL_MS: "60000",
+          },
+        },
+        async (envCtx) => {
+          envCtx.writeFakeConfig({
+            harnessVersion: "0.9.1",
+            authenticated: true,
+            models: [
+              {
+                model: "acme/review-model",
+                provider: "acme",
+                supportedEfforts: ["medium"],
+                defaultEffort: "medium",
+                enabled: true,
+              },
+            ],
+            turns: [
+              {
+                matchPrompt: "hub-offline-turn",
+                resultText: "Offline hub reply preserved.",
+              },
+              {
+                matchPrompt: "conflict-turn",
+                resultText: "Local fallback reply preserved.",
+              },
+            ],
+          });
+
+          const sdk = createStarClient({
+            env: envCtx.env,
+            cwd: envCtx.repoDir,
+          });
+          const invHubText = await runSourceCliCommand({
+            args: [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/review-model",
+              "--workspace",
+              "inherit",
+              "--cwd",
+              envCtx.repoDir,
+              "--prompt",
+              "hub-offline-turn",
+              "--detach",
+              "--output",
+              "text",
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(invHubText.exitCode, 0, invHubText.stderr);
+          assert.match(
+            invHubText.stdout,
+            new RegExp(`Archive:\\s*hub \\(${unreachableHubUrl}\\)`, "u"),
+          );
+          assert.doesNotMatch(invHubText.stdout, /ArchiveSync:/u);
+
+          const sessionId = invHubText.stdout.match(/Session:\s*(\S+)/u)?.[1];
+          const turnId = invHubText.stdout.match(/Turn:\s*(\S+)/u)?.[1];
+          assert.ok(sessionId !== undefined && turnId !== undefined);
+
+          const waited = await sdk.waitForTurns({ ids: [turnId] });
+          assert.equal(waited.satisfied, true);
+          assert.equal("archiveSyncBySessionId" in waited, false);
+          assert.equal(
+            waited.turns[0]?.resultText,
+            "Offline hub reply preserved.",
+          );
+
+          const turnStatus = await sdk.getTurnStatus({ turnId });
+          assert.equal(turnStatus.archiveSync?.scope, "session");
+          assert.equal(turnStatus.archiveSync?.state, "pending");
+          assert.equal(turnStatus.archiveSync?.lastNodeContactAt, undefined);
+          assert.equal(turnStatus.archiveSync?.lastSyncAt, undefined);
+
+          const statusTurnText = await runSourceCliCommand({
+            args: ["status", turnId, "--output", "text"],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(statusTurnText.exitCode, 0, statusTurnText.stderr);
+          assert.match(
+            statusTurnText.stdout,
+            /ArchiveScopeNote:\s*sessionSync reflects session-wide local outbox state, not per-turn Hub delivery proof\./u,
+          );
+
+          // Conflicting caller env falls back to local_only and emits ArchiveNotice immediately without ArchiveSync.
+          const conflictEnv = {
+            ...envCtx.env,
+            STAR_HUB_INGEST_URL: conflictingHubUrl,
+            STAR_HUB_INGEST_TOKEN: "tok-conflicting-caller",
+          };
+          const invConflictText = await runSourceCliCommand({
+            args: [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/review-model",
+              "--workspace",
+              "inherit",
+              "--cwd",
+              envCtx.repoDir,
+              "--prompt",
+              "conflict-turn",
+              "--output",
+              "text",
+            ],
+            cwd: envCtx.repoDir,
+            env: conflictEnv,
+          });
+          assert.equal(invConflictText.exitCode, 0, invConflictText.stderr);
+          assert.match(invConflictText.stdout, /Archive:\s*local_only/u);
+          assert.match(
+            invConflictText.stdout,
+            /ArchiveNotice:\s*\[ARCHIVE_DESTINATION_CONFLICT\] queued=false/u,
+          );
+          assert.doesNotMatch(invConflictText.stdout, /ArchiveSync:/u);
+          assert.match(
+            invConflictText.stdout,
+            /Local fallback reply preserved\./u,
+          );
+
+          const conflictSdk = createStarClient({
+            env: conflictEnv,
+            cwd: envCtx.repoDir,
+          });
+          const invConflictSdk = await conflictSdk.invokeAndWait({
+            harness: "mcode",
+            model: "acme/review-model",
+            workspace: "inherit",
+            cwd: envCtx.repoDir,
+            prompt: "conflict-turn",
+          });
+          assert.equal(invConflictSdk.session.archiveMode, "local_only");
+          assert.equal(
+            invConflictSdk.archiveNotice?.code,
+            "ARCHIVE_DESTINATION_CONFLICT",
+          );
+          assert.equal(invConflictSdk.archiveNotice?.queued, false);
+          assert.equal("archiveSync" in invConflictSdk, false);
+          assert.equal("archiveSyncBySessionId" in invConflictSdk.wait, false);
+
+          const conflictCliSessionId =
+            invConflictText.stdout.match(/Session:\s*(\S+)/u)?.[1];
+          assert.ok(conflictCliSessionId !== undefined);
+          await sdk.closeSession({ sessionId });
+          await conflictSdk.closeSession({ sessionId: conflictCliSessionId });
+          await conflictSdk.closeSession({
+            sessionId: invConflictSdk.session.sessionId,
+          });
+          await sdk.gc({ idleMs: 0 });
+        },
+      );
     },
   );
 });

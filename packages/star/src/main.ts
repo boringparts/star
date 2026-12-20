@@ -505,6 +505,16 @@ function formatReplyDeliveryLine(
     : `ReplyDelivery: ${replyDeliveryStatus}`;
 }
 
+function formatReplyDeliveryFallback(
+  replyDeliveryStatus: ReplyDeliveryStatus,
+): string {
+  return replyDeliveryStatus === "delivery_failed"
+    ? "(Reply delivery failed; see ReplyDelivery detail above.)"
+    : replyDeliveryStatus === "unknown"
+      ? "(Reply delivery status is unknown; cannot confirm whether harness returned a reply body.)"
+      : "(No reply body returned by harness.)";
+}
+
 function formatTranscriptGapLine(
   hasTranscriptGap: boolean,
   observationGaps?: readonly ObservationGap[],
@@ -538,8 +548,6 @@ function formatTurnOutcomeFailureText(payload: {
   readonly replyDeliveryDetail?: string | undefined;
   readonly hasTranscriptGap?: boolean | undefined;
   readonly observationGaps?: readonly ObservationGap[] | undefined;
-  readonly archiveMode?: AgentSession["archiveMode"] | undefined;
-  readonly archiveSync?: SessionArchiveSyncStatus | undefined;
   readonly observedTarget?: ObservedTarget | undefined;
   readonly targetDivergence?: TargetDivergence | undefined;
   readonly archiveNotice?: ArchiveNotice | undefined;
@@ -568,11 +576,6 @@ function formatTurnOutcomeFailureText(payload: {
         payload.hasTranscriptGap,
         payload.observationGaps,
       ),
-    );
-  }
-  if (payload.archiveSync !== undefined) {
-    lines.push(
-      `ArchiveSync: ${formatSessionArchiveSyncSummary(payload.archiveMode ?? payload.archiveSync.archiveMode, payload.archiveSync)}`,
     );
   }
   lines.push(
@@ -1427,7 +1430,6 @@ function buildAcceptedTurnText(payload: {
   readonly targetDivergence?: TargetDivergence | undefined;
   readonly archiveMode: AgentSession["archiveMode"];
   readonly archiveHubUrl?: string | undefined;
-  readonly archiveSync?: SessionArchiveSyncStatus | undefined;
   readonly archiveNotice?: ArchiveNotice | undefined;
   readonly allowNestedDispatch?: boolean | undefined;
   readonly dispatchOrigin?: DispatchOrigin | undefined;
@@ -1443,7 +1445,7 @@ function buildAcceptedTurnText(payload: {
       payload.replyDeliveryDetail,
     ),
     formatTranscriptGapLine(payload.hasTranscriptGap, payload.observationGaps),
-    `RequestedTarget: ${formatRequestedTargetSummary(payload.executionTarget, payload.effortSelection)} | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)} | ArchiveSync: ${formatSessionArchiveSyncSummary(payload.archiveMode, payload.archiveSync)}${nestedLabel}`,
+    `RequestedTarget: ${formatRequestedTargetSummary(payload.executionTarget, payload.effortSelection)} | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)}${nestedLabel}`,
     ...formatDispatchOriginLines(payload.dispatchOrigin),
     ...formatArchiveNoticeLines(payload.archiveNotice),
     ...formatTargetObservationLines({
@@ -1470,7 +1472,6 @@ function buildCompletedTurnText(payload: {
   readonly resultText?: string | undefined;
   readonly archiveMode: AgentSession["archiveMode"];
   readonly archiveHubUrl?: string | undefined;
-  readonly archiveSync?: SessionArchiveSyncStatus | undefined;
   readonly archiveNotice?: ArchiveNotice | undefined;
   readonly allowNestedDispatch?: boolean | undefined;
   readonly dispatchOrigin?: DispatchOrigin | undefined;
@@ -1479,7 +1480,7 @@ function buildCompletedTurnText(payload: {
     payload.allowNestedDispatch !== undefined
       ? ` | NestedDispatch: ${String(payload.allowNestedDispatch)}`
       : "";
-  const header = `Session: ${payload.sessionId} | Turn: ${payload.turnId} | Status: completed | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)} | ArchiveSync: ${formatSessionArchiveSyncSummary(payload.archiveMode, payload.archiveSync)}${nestedLabel}`;
+  const header = `Session: ${payload.sessionId} | Turn: ${payload.turnId} | Status: completed | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)}${nestedLabel}`;
   const requestedLine =
     payload.effortSelection !== undefined
       ? [
@@ -1493,12 +1494,9 @@ function buildCompletedTurnText(payload: {
     targetDivergence: payload.targetDivergence,
   });
   const workspaceLines = buildWorkspaceStatusLines(payload.workspace);
-  const emptyFallback =
-    payload.replyDeliveryStatus === "delivery_failed"
-      ? "(Reply delivery failed; see ReplyDelivery detail above.)"
-      : payload.replyDeliveryStatus === "unknown"
-        ? "(Reply delivery status is unknown; cannot confirm whether harness returned a reply body.)"
-        : "(No reply body returned by harness.)";
+  const emptyFallback = formatReplyDeliveryFallback(
+    payload.replyDeliveryStatus,
+  );
   const replyLines = toSafeTextLines(payload.resultText, emptyFallback);
   return text.lines([
     header,
@@ -1543,7 +1541,6 @@ function presentInvokeOrSendResult<
         readonly targetDivergence?: TargetDivergence;
         readonly archiveMode: AgentSession["archiveMode"];
         readonly archiveHubUrl?: string;
-        readonly archiveSync?: SessionArchiveSyncStatus;
         readonly archiveNotice?: ArchiveNotice;
         readonly allowNestedDispatch: boolean;
         readonly dispatchOrigin?: DispatchOrigin;
@@ -1566,7 +1563,6 @@ function presentInvokeOrSendResult<
         readonly resultText?: string;
         readonly archiveMode: AgentSession["archiveMode"];
         readonly archiveHubUrl?: string;
-        readonly archiveSync?: SessionArchiveSyncStatus;
         readonly archiveNotice?: ArchiveNotice;
         readonly allowNestedDispatch: boolean;
         readonly dispatchOrigin?: DispatchOrigin;
@@ -1607,7 +1603,6 @@ function presentInvokeOrSendResult<
         readonly replyDeliveryDetail?: string;
         readonly hasTranscriptGap: boolean;
         readonly observationGaps?: ObservationGap[];
-        readonly archiveSync?: SessionArchiveSyncStatus;
         readonly observedTarget?: ObservedTarget;
         readonly targetDivergence?: TargetDivergence;
         readonly archiveNotice?: ArchiveNotice;
@@ -1700,9 +1695,6 @@ function presentInvokeOrSendResult<
       ...(result.session.archiveHubUrl !== undefined
         ? { archiveHubUrl: result.session.archiveHubUrl }
         : {}),
-      ...(result.archiveSync !== undefined
-        ? { archiveSync: result.archiveSync }
-        : {}),
       ...(result.archiveNotice !== undefined
         ? { archiveNotice: result.archiveNotice }
         : {}),
@@ -1744,9 +1736,6 @@ function presentInvokeOrSendResult<
       ...(result.session.archiveHubUrl !== undefined
         ? { archiveHubUrl: result.session.archiveHubUrl }
         : {}),
-      ...(result.archiveSync !== undefined
-        ? { archiveSync: result.archiveSync }
-        : {}),
       ...(result.archiveNotice !== undefined
         ? { archiveNotice: result.archiveNotice }
         : {}),
@@ -1779,9 +1768,6 @@ function presentInvokeOrSendResult<
     hasTranscriptGap: result.turn.hasTranscriptGap,
     ...(result.turn.observationGaps !== undefined
       ? { observationGaps: [...result.turn.observationGaps] }
-      : {}),
-    ...(result.archiveSync !== undefined
-      ? { archiveSync: result.archiveSync }
       : {}),
     ...(result.turn.observedTarget !== undefined
       ? { observedTarget: result.turn.observedTarget }
@@ -2793,9 +2779,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
             readonly blockedByUnknown?: boolean | undefined;
             readonly timedOut?: boolean | undefined;
             readonly turns: readonly Turn[];
-            readonly archiveSyncBySessionId?:
-              | Readonly<Record<string, SessionArchiveSyncStatus>>
-              | undefined;
           }) => {
             const counts: Record<string, number> = {
               completed: 0,
@@ -2856,19 +2839,24 @@ function createStarCliContract(identity: CliCommandIdentity) {
               lines.push(
                 `  ${formatTranscriptGapLine(turn.hasTranscriptGap, turn.observationGaps)}`,
               );
-              const sessionSync =
-                payload.archiveSyncBySessionId?.[turn.sessionId];
-              if (sessionSync !== undefined) {
-                lines.push(
-                  `  ArchiveSync: ${formatSessionArchiveSyncSummary(sessionSync.archiveMode, sessionSync)}`,
-                );
-              }
               lines.push(
                 ...formatTargetObservationLines({
                   observedTarget: turn.observedTarget,
                   targetDivergence: turn.targetDivergence,
                 }),
               );
+              if (isTerminalTurnStatus(turn.status)) {
+                const replyLines = toSafeTextLines(
+                  turn.replyDeliveryStatus === "delivered"
+                    ? turn.resultText
+                    : undefined,
+                  formatReplyDeliveryFallback(turn.replyDeliveryStatus),
+                );
+                lines.push("  Reply:");
+                for (const replyLine of replyLines) {
+                  lines.push(`    ${replyLine}`);
+                }
+              }
             }
             if (payload.blockedByUnknown) {
               lines.push(
@@ -2918,7 +2906,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Lookup scope:",
           "  Passing a session ID returns the session record (including `lifecycle`, `nativeContextRecoverable`, and `archiveSync`) plus its latest turn summary (if any); passing a turn ID returns that specific turn alongside its parent session summary.",
-          "  Reports turn status (`running`, `stopping`, `unknown`, `completed`, `interrupted`, `failed`, `lost`), `replyDeliveryStatus`, `observationGaps`, `effortSelection` vs `observedTarget` (`unobserved` means not observed by the harness, never catalog `defaultEffort`), and `targetDivergence`. `archiveSync` tracks Hub upload progress (`state: confirmed`, `pendingCount: 0`; `lastNodeContactAt` is node-level contact, not per-turn proof). `baseCommit` and `reclamation` (`commitHash`, `preservedGitRef`) are historical boundary markers—inspect live edits and commits directly with `git` in the workspace. Auto-starts the local node daemon if stopped.",
+          '  Reports turn status (`running`, `stopping`, `unknown`, `completed`, `interrupted`, `failed`, `lost`), `replyDeliveryStatus`, `observationGaps`, `effortSelection` vs `observedTarget` (`unobserved` means not observed by the harness, never catalog `defaultEffort`), and `targetDivergence`. `archiveSync` (`scope: "session"`) reflects session-wide pending upload state (`state: confirmed`, `pendingCount: 0`; `lastNodeContactAt` is node-level contact) and is not per-turn Hub delivery proof—verify Hub-persisted records via `star-hub turn <turnId>` or `star-hub execution-events --turn <turnId>`. `baseCommit` and `reclamation` (`commitHash`, `preservedGitRef`) are historical boundary markers—inspect live edits and commits directly with `git` in the workspace. Auto-starts the local node daemon if stopped.',
           "",
           "Unknown turn inspection & resolution:",
           "  A turn enters `unknown` (`unknownReason`: `daemon_restarted`, `dispatch_ack_timeout`, or `adapter_stream_disconnected`, with diagnostic `unknownDetail`) when worker exit or stream completion could not be confirmed. Querying `status` re-verifies the recorded worker process/group and automatically settles `unknown` to a recovered terminal state or `lost` once exited; if still `unknown`, inspect `unknownReason`/`unknownDetail` (and `star daemon status` for live stop blockers), wait for or stop a single-session worker via `star close <sessionId> --force` / `star kill <sessionId>` (marks the turn `lost` and session `aborted`, or refuses with `ACTIVE_TURN_UNCONFIRMED` / `SHARED_WORKER_FORCE_CLOSE_REFUSED`), or confirm process exit and re-query `status`.",
@@ -3130,12 +3118,12 @@ function createStarCliContract(identity: CliCommandIdentity) {
                         "SessionWorkspace (session)",
                       ),
                     ];
-                    if (
-                      payload.archiveSync?.lastNodeContactAt !== undefined ||
-                      payload.archiveSync?.lastSyncAt !== undefined
-                    ) {
+                    if (payload.session.archiveMode === "hub") {
                       lines.push(
-                        "ArchiveScopeNote: sessionSync reflects session-wide outbox state; lastNodeContactAt is node-level Hub contact, not per-turn archive proof.",
+                        payload.archiveSync?.lastNodeContactAt !== undefined ||
+                          payload.archiveSync?.lastSyncAt !== undefined
+                          ? "ArchiveScopeNote: sessionSync reflects session-wide local outbox state; lastNodeContactAt is node-level Hub contact, not per-turn Hub delivery proof."
+                          : "ArchiveScopeNote: sessionSync reflects session-wide local outbox state, not per-turn Hub delivery proof.",
                       );
                     }
                     if (
@@ -3504,9 +3492,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 items: [...res.data.items],
                 ...(res.data.nextCursor !== undefined
                   ? { nextCursor: res.data.nextCursor }
-                  : {}),
-                ...(res.data.archiveSync !== undefined
-                  ? { archiveSync: res.data.archiveSync }
                   : {}),
               });
             },

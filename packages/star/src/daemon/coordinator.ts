@@ -353,9 +353,6 @@ function buildWaitBody(
     pendingTurnIds: state.pendingTurnIds,
     blockedByUnknown: state.blockedByUnknown,
     timedOut,
-    ...(state.archiveSyncBySessionId !== undefined
-      ? { archiveSyncBySessionId: state.archiveSyncBySessionId }
-      : {}),
   };
 }
 
@@ -3981,9 +3978,6 @@ export class DaemonCoordinator {
                 session: accepted.session,
                 idempotentReplay: false,
                 reused: false,
-                archiveSync: this.#resolveSessionArchiveSyncStatus(
-                  accepted.session,
-                ),
                 ...(archiveResolution.archiveNotice !== undefined
                   ? { archiveNotice: archiveResolution.archiveNotice }
                   : {}),
@@ -4277,9 +4271,6 @@ export class DaemonCoordinator {
               turn: accepted.turn,
               idempotentReplay: true,
               reused: true,
-              archiveSync: this.#resolveSessionArchiveSyncStatus(
-                accepted.session,
-              ),
             },
           };
         }
@@ -4296,9 +4287,6 @@ export class DaemonCoordinator {
             turn: accepted.turn,
             idempotentReplay: false,
             reused: false,
-            archiveSync: this.#resolveSessionArchiveSyncStatus(
-              accepted.session,
-            ),
           },
         };
       });
@@ -4602,9 +4590,6 @@ export class DaemonCoordinator {
                   turn: accepted.turn,
                   idempotentReplay: true,
                   reused: true,
-                  archiveSync: this.#resolveSessionArchiveSyncStatus(
-                    accepted.session,
-                  ),
                 },
               };
             }
@@ -4627,9 +4612,6 @@ export class DaemonCoordinator {
                 turn: accepted.turn,
                 idempotentReplay: false,
                 reused: false,
-                archiveSync: this.#resolveSessionArchiveSyncStatus(
-                  accepted.session,
-                ),
                 ...(archiveResolution.archiveNotice !== undefined
                   ? { archiveNotice: archiveResolution.archiveNotice }
                   : {}),
@@ -5755,7 +5737,6 @@ export class DaemonCoordinator {
         },
       };
     }
-    const session = this.#storage.getSession(sessionId);
     return {
       ok: true,
       body: {
@@ -5763,9 +5744,6 @@ export class DaemonCoordinator {
         items: [...page.items],
         ...(page.nextCursor !== undefined
           ? { nextCursor: page.nextCursor }
-          : {}),
-        ...(session !== undefined
-          ? { archiveSync: this.#resolveSessionArchiveSyncStatus(session) }
           : {}),
       },
     };
@@ -6567,18 +6545,6 @@ export class DaemonCoordinator {
         unknownTurnIds,
         hasPendingRunning,
       });
-      const archiveSyncBySessionId: Record<string, SessionArchiveSyncStatus> =
-        {};
-      for (const turn of turns) {
-        if (archiveSyncBySessionId[turn.sessionId] !== undefined) {
-          continue;
-        }
-        const session = this.#storage.getSession(turn.sessionId);
-        if (session !== undefined) {
-          archiveSyncBySessionId[turn.sessionId] =
-            this.#resolveSessionArchiveSyncStatus(session);
-        }
-      }
 
       return {
         satisfied,
@@ -6589,9 +6555,6 @@ export class DaemonCoordinator {
         pendingTurnIds,
         blockedByUnknown,
         timedOut: false,
-        ...(Object.keys(archiveSyncBySessionId).length > 0
-          ? { archiveSyncBySessionId }
-          : {}),
         hasPendingRunning,
       };
     };
