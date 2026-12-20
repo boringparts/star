@@ -2267,10 +2267,10 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           let synced = false;
           while (Date.now() < drainDeadline) {
             const diag = await ctx.readDiagnostics();
-            const resA = await fetch(`${hubA.realHubUrl}/api/v1/sessions`, {
+            const resA = await fetch(`${hubA.realHubUrl}/api/v2/sessions`, {
               headers: { authorization: `Bearer ${hubA.readToken}` },
             });
-            const resB = await fetch(`${hubB.realHubUrl}/api/v1/sessions`, {
+            const resB = await fetch(`${hubB.realHubUrl}/api/v2/sessions`, {
               headers: { authorization: `Bearer ${hubB.readToken}` },
             });
             const bodyA = (await resA.json()) as {
@@ -2307,11 +2307,11 @@ void describe("Archive intent adjudication and local-only isolation", () => {
               authorization: `Bearer ${hub.readToken}`,
             };
             for (const route of [
-              "/api/v1/diagnostics",
-              "/api/v1/nodes",
-              "/api/v1/models",
-              "/api/v1/sessions",
-              "/api/v1/export/jsonl",
+              "/api/v2/diagnostics",
+              "/api/v2/nodes",
+              "/api/v2/models",
+              "/api/v2/sessions",
+              "/api/v2/export/jsonl",
             ]) {
               const r = await fetch(`${hub.realHubUrl}${route}`, {
                 headers: authHeaders,
@@ -2327,7 +2327,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
             };
             for (const s of sessionsPayload.items) {
               const detailRes = await fetch(
-                `${hub.realHubUrl}/api/v1/sessions/${encodeURIComponent(s.sessionId)}`,
+                `${hub.realHubUrl}/api/v2/sessions/${encodeURIComponent(s.sessionId)}`,
                 { headers: authHeaders },
               );
               assert.equal(detailRes.status, 200);
@@ -2337,7 +2337,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
                 readonly turnsCount: number;
               };
               const turnsRes = await fetch(
-                `${hub.realHubUrl}/api/v1/sessions/${encodeURIComponent(s.sessionId)}/turns?limit=1000`,
+                `${hub.realHubUrl}/api/v2/sessions/${encodeURIComponent(s.sessionId)}/turns?limit=1000`,
                 { headers: authHeaders },
               );
               assert.equal(turnsRes.status, 200);
@@ -2354,7 +2354,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
                 "transcript?limit=1000",
               ]) {
                 const subRes = await fetch(
-                  `${hub.realHubUrl}/api/v1/sessions/${encodeURIComponent(s.sessionId)}/${subRoute}`,
+                  `${hub.realHubUrl}/api/v2/sessions/${encodeURIComponent(s.sessionId)}/${subRoute}`,
                   { headers: authHeaders },
                 );
                 assert.equal(subRes.status, 200);
@@ -2362,7 +2362,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
               }
               for (const trn of turnsJson.items) {
                 const trnRes = await fetch(
-                  `${hub.realHubUrl}/api/v1/turns/${encodeURIComponent(trn.turnId)}`,
+                  `${hub.realHubUrl}/api/v2/turns/${encodeURIComponent(trn.turnId)}`,
                   { headers: authHeaders },
                 );
                 assert.equal(trnRes.status, 200);
@@ -2398,12 +2398,12 @@ void describe("Archive intent adjudication and local-only isolation", () => {
 
           // Positive check: Hub A has LEGITIMATE_HUB_A_REPLY + quota windows, Hub B has LEGITIMATE_HUB_B_REPLY + quota windows.
           const hubAExport = await (
-            await fetch(`${hubA.realHubUrl}/api/v1/export/jsonl`, {
+            await fetch(`${hubA.realHubUrl}/api/v2/export/jsonl`, {
               headers: { authorization: `Bearer ${hubA.readToken}` },
             })
           ).text();
           const hubBExport = await (
-            await fetch(`${hubB.realHubUrl}/api/v1/export/jsonl`, {
+            await fetch(`${hubB.realHubUrl}/api/v2/export/jsonl`, {
               headers: { authorization: `Bearer ${hubB.readToken}` },
             })
           ).text();
@@ -2413,7 +2413,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           assert.equal(hubBExport.includes("LEGITIMATE_HUB_A_REPLY"), false);
 
           const hubBNodes = (await (
-            await fetch(`${hubB.realHubUrl}/api/v1/nodes`, {
+            await fetch(`${hubB.realHubUrl}/api/v2/nodes`, {
               headers: { authorization: `Bearer ${hubB.readToken}` },
             })
           ).json()) as {
@@ -2423,7 +2423,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           assert.ok(nodeIdB !== undefined);
           const hubBNodeDetail = (await (
             await fetch(
-              `${hubB.realHubUrl}/api/v1/nodes/${encodeURIComponent(nodeIdB)}`,
+              `${hubB.realHubUrl}/api/v2/nodes/${encodeURIComponent(nodeIdB)}`,
               { headers: { authorization: `Bearer ${hubB.readToken}` } },
             )
           ).json()) as {
@@ -2461,10 +2461,13 @@ void describe("Archive intent adjudication and local-only isolation", () => {
       const chunks: Buffer[] = [];
       req.on("data", (c: Buffer) => chunks.push(c));
       req.on("end", () => {
-        if (req.url === "/api/v1/ingest/batch" && req.method === "POST") {
+        if (req.url === "/api/v2/ingest/batch" && req.method === "POST") {
           ingestBatchCount += 1;
           if (rejectWith503) {
-            res.writeHead(503, { "content-type": "text/plain" });
+            res.writeHead(503, {
+              "content-type": "text/plain",
+              "x-star-archive-protocol": "2",
+            });
             res.end("temporary maintenance");
             return;
           }
@@ -2505,7 +2508,10 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           for (const s of body.sessions) {
             ackedSessionIds.add(s.session.sessionId);
           }
-          res.writeHead(200, { "content-type": "application/json" });
+          res.writeHead(200, {
+            "content-type": "application/json",
+            "x-star-archive-protocol": "2",
+          });
           res.end(
             JSON.stringify({
               acked: [
@@ -3040,7 +3046,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
         const confirmDeadline = Date.now() + 8000;
         let hubASessionIds: string[] = [];
         while (Date.now() < confirmDeadline) {
-          const res = await fetch(`${hubA.realUrl}/api/v1/sessions`, {
+          const res = await fetch(`${hubA.realUrl}/api/v2/sessions`, {
             headers: { authorization: `Bearer ${hubA.readToken}` },
           });
           if (res.status === 200) {
@@ -3069,7 +3075,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
         // Hub B must receive ZERO requests from the node and hold ZERO sessions/nodes.
         assert.equal(hubB.observedRequests.length, 0);
         const hubBSessions = (await (
-          await fetch(`${hubB.realUrl}/api/v1/sessions`, {
+          await fetch(`${hubB.realUrl}/api/v2/sessions`, {
             headers: { authorization: `Bearer ${hubB.readToken}` },
           })
         ).json()) as { readonly items: readonly unknown[] };

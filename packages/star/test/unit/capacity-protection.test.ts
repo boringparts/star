@@ -878,7 +878,7 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
             assert.equal(outboxStats.pendingCount, 0);
             assert.equal(outboxStats.lastSyncError, undefined);
 
-            const reingestRes = await fetch(`${hubUrl}/api/v1/ingest/batch`, {
+            const reingestRes = await fetch(`${hubUrl}/api/v2/ingest/batch`, {
               method: "POST",
               headers: {
                 authorization: `Bearer ${ingestToken}`,
@@ -893,7 +893,7 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
             assert.deepStrictEqual(reingestBody.conflicts, []);
 
             const hubTurnRes = await fetch(
-              `${hubUrl}/api/v1/turns/${encodeURIComponent(accepted.turn.turnId)}`,
+              `${hubUrl}/api/v2/turns/${encodeURIComponent(accepted.turn.turnId)}`,
               { headers: { authorization: `Bearer ${readToken}` } },
             );
             assert.equal(hubTurnRes.status, 200);
@@ -1200,7 +1200,7 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
             assert.equal(outboxStats.lastSyncError, undefined);
             assert.equal(outboxStats.pendingCount, 0);
 
-            const replayRes = await fetch(`${hubUrl}/api/v1/ingest/batch`, {
+            const replayRes = await fetch(`${hubUrl}/api/v2/ingest/batch`, {
               method: "POST",
               headers: {
                 authorization: `Bearer ${ingestToken}`,
@@ -1219,7 +1219,7 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
               turnDeferred.turn.turnId,
             ]) {
               const hubRes = await fetch(
-                `${hubUrl}/api/v1/turns/${encodeURIComponent(tid)}`,
+                `${hubUrl}/api/v2/turns/${encodeURIComponent(tid)}`,
                 { headers: { authorization: `Bearer ${readToken}` } },
               );
               assert.equal(hubRes.status, 200);

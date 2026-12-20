@@ -7,6 +7,7 @@ export * from "./session.ts";
 export * from "./transcript.ts";
 export * from "./milestone.ts";
 export * from "./usage.ts";
+export * from "./archive-fact.ts";
 export * from "./diagnostics.ts";
 export * from "./export.ts";
 export * from "./tickets.ts";

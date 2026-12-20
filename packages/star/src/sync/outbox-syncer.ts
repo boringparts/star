@@ -1,6 +1,7 @@
 import type { HubApi } from "@star/api/rpc";
 import {
   hubIngestBatchAckSchema,
+  verifyHubArchiveProtocolHeader,
   type DaemonDiagnostics,
   type HubIngestBatchAck,
   type HubOutboxAuthSource,
@@ -639,10 +640,24 @@ export class OutboxSyncer {
           authorization: `Bearer ${ingestToken}`,
         },
       });
-      const response = await client.api.v1.ingest.batch.$post(
+      const response = await client.api.v2.ingest.batch.$post(
         { json: batch.request },
         { init: { signal: timeoutController.signal } },
       );
+
+      const protocolCheck = verifyHubArchiveProtocolHeader(response.headers);
+      if (!protocolCheck.ok) {
+        await response.body?.cancel().catch(() => {});
+        const sanitizedMessage = redactIngestToken(
+          protocolCheck.message,
+          ingestToken,
+        );
+        return {
+          kind: "transient_error",
+          authRejected: false,
+          message: `Hub ingest HTTP ${String(response.status)} protocol incompatible (${protocolCheck.code}): ${sanitizedMessage}`,
+        };
+      }
 
       let parsedBody: unknown;
       const rawText = await response.text();

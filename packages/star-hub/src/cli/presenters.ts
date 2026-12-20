@@ -344,6 +344,8 @@ const HUB_FAILURE_NEXT_STEPS: Readonly<Record<string, string>> = {
     "Provide a valid read-only bearer token via '--token' or 'STAR_HUB_READ_TOKEN'.",
   FORBIDDEN:
     "Use a read-only token via '--token' or 'STAR_HUB_READ_TOKEN' (node ingest tokens are rejected).",
+  PROTOCOL_INCOMPATIBLE:
+    "Verify '--hub-url' or 'STAR_HUB_READ_URL' points to a Star Hub serving archive protocol v2 ('X-Star-Archive-Protocol: 2'), and upgrade the Hub if needed.",
   TOOL_CALL_TURN_MISMATCH:
     "Query with the matching turn ID from 'star-hub tools <sessionId>' or inspect the session via 'star-hub tool <sessionId> <toolCallId>'.",
   CONFLICT:

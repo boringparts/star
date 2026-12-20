@@ -42,6 +42,7 @@ import {
 import type { z } from "zod";
 
 import {
+  checkHubProtocolResponse,
   createAbortedFailure,
   formatHubErrorDetail,
   formatHubValidationIssues,
@@ -124,6 +125,7 @@ async function withHubRequest<T>(
 async function parseHubJsonResponse<Schema extends z.ZodType>(options: {
   readonly response: {
     readonly status: number;
+    readonly headers: Headers | Readonly<Record<string, string | undefined>>;
     readonly body?: { cancel(): Promise<unknown> } | null;
     text(): Promise<string>;
     json(): Promise<unknown>;
@@ -133,6 +135,10 @@ async function parseHubJsonResponse<Schema extends z.ZodType>(options: {
   readonly schema: Schema;
 }): Promise<HubQueryResult<z.output<Schema>>> {
   const { response, baseUrl, signal, schema } = options;
+  const protocolFailure = await checkHubProtocolResponse(response, baseUrl);
+  if (protocolFailure !== undefined) {
+    return protocolFailure;
+  }
   if (response.status !== 200) {
     return readHubHttpFailure(response, baseUrl, signal);
   }
@@ -179,10 +185,10 @@ async function openHubAttachmentPayload(options: {
   readonly expectedSha256?: string | undefined;
 }): Promise<ExportAttachmentPayload> {
   let response: Awaited<
-    ReturnType<HubClient["api"]["v1"]["attachments"][":attachmentId"]["$get"]>
+    ReturnType<HubClient["api"]["v2"]["attachments"][":attachmentId"]["$get"]>
   >;
   try {
-    response = await options.client.api.v1.attachments[":attachmentId"].$get(
+    response = await options.client.api.v2.attachments[":attachmentId"].$get(
       { param: { attachmentId: options.attachmentId } },
       requestInit(options.headers, options.signal),
     );
@@ -192,6 +198,13 @@ async function openHubAttachmentPayload(options: {
     );
   }
 
+  const protocolFailure = await checkHubProtocolResponse(
+    response,
+    options.baseUrl,
+  );
+  if (protocolFailure !== undefined) {
+    throw new HubAttachmentFetchFailure(protocolFailure);
+  }
   if (response.status !== 200) {
     throw new HubAttachmentFetchFailure(
       await readHubHttpFailure(response, options.baseUrl, options.signal),
@@ -342,7 +355,7 @@ function mapExportDeliveryFailure(
   };
 }
 
-/** Queries `GET /api/v1/nodes` via `hc<HubApi>`. */
+/** Queries `GET /api/v2/nodes` via `hc<HubApi>`. */
 export async function executeNodesCommand(
   deps: HubCliDependencies,
   input: ConnectionInput & {
@@ -355,7 +368,7 @@ export async function executeNodesCommand(
     deps,
     input,
     async ({ client, baseUrl, headers, signal }) => {
-      const res = await client.api.v1.nodes.$get(
+      const res = await client.api.v2.nodes.$get(
         {
           query: {
             ...(input.node !== undefined ? { nodeId: input.node } : {}),
@@ -375,7 +388,7 @@ export async function executeNodesCommand(
   );
 }
 
-/** Queries `GET /api/v1/nodes/:nodeId` via `hc<HubApi>`. */
+/** Queries `GET /api/v2/nodes/:nodeId` via `hc<HubApi>`. */
 export async function executeNodeCommand(
   deps: HubCliDependencies,
   input: ConnectionInput & { readonly nodeId: string },
@@ -384,7 +397,7 @@ export async function executeNodeCommand(
     deps,
     input,
     async ({ client, baseUrl, headers, signal }) => {
-      const res = await client.api.v1.nodes[":nodeId"].$get(
+      const res = await client.api.v2.nodes[":nodeId"].$get(
         { param: { nodeId: input.nodeId } },
         requestInit(headers, signal),
       );
@@ -398,7 +411,7 @@ export async function executeNodeCommand(
   );
 }
 
-/** Queries `GET /api/v1/models` via `hc<HubApi>` preserving multi-slash model IDs. */
+/** Queries `GET /api/v2/models` via `hc<HubApi>` preserving multi-slash model IDs. */
 export async function executeModelsCommand(
   deps: HubCliDependencies,
   input: ConnectionInput & {
@@ -414,7 +427,7 @@ export async function executeModelsCommand(
     deps,
     input,
     async ({ client, baseUrl, headers, signal }) => {
-      const res = await client.api.v1.models.$get(
+      const res = await client.api.v2.models.$get(
         {
           query: {
             ...(input.node !== undefined ? { nodeId: input.node } : {}),
@@ -439,7 +452,7 @@ export async function executeModelsCommand(
   );
 }
 
-/** Queries `GET /api/v1/sessions` via `hc<HubApi>`. */
+/** Queries `GET /api/v2/sessions` via `hc<HubApi>`. */
 export async function executeSessionsCommand(
   deps: HubCliDependencies,
   input: ConnectionInput & {
@@ -456,7 +469,7 @@ export async function executeSessionsCommand(
     deps,
     input,
     async ({ client, baseUrl, headers, signal }) => {
-      const res = await client.api.v1.sessions.$get(
+      const res = await client.api.v2.sessions.$get(
         {
           query: {
             ...(input.node !== undefined ? { nodeId: input.node } : {}),
@@ -484,7 +497,7 @@ export async function executeSessionsCommand(
   );
 }
 
-/** Queries `GET /api/v1/sessions/:sessionId/turns` via `hc<HubApi>`. */
+/** Queries `GET /api/v2/sessions/:sessionId/turns` via `hc<HubApi>`. */
 export async function executeTurnsCommand(
   deps: HubCliDependencies,
   input: ConnectionInput & {
@@ -497,7 +510,7 @@ export async function executeTurnsCommand(
     deps,
     input,
     async ({ client, baseUrl, headers, signal }) => {
-      const res = await client.api.v1.sessions[":sessionId"].turns.$get(
+      const res = await client.api.v2.sessions[":sessionId"].turns.$get(
         {
           param: { sessionId: input.sessionId },
           query: {
@@ -517,7 +530,7 @@ export async function executeTurnsCommand(
   );
 }
 
-/** Queries `GET /api/v1/sessions/:sessionId` via `hc<HubApi>`. */
+/** Queries `GET /api/v2/sessions/:sessionId` via `hc<HubApi>`. */
 export async function executeSessionCommand(
   deps: HubCliDependencies,
   input: ConnectionInput & {
@@ -528,7 +541,7 @@ export async function executeSessionCommand(
     deps,
     input,
     async ({ client, baseUrl, headers, signal }) => {
-      const res = await client.api.v1.sessions[":sessionId"].$get(
+      const res = await client.api.v2.sessions[":sessionId"].$get(
         {
           param: { sessionId: input.sessionId },
         },
@@ -544,7 +557,7 @@ export async function executeSessionCommand(
   );
 }
 
-/** Queries `GET /api/v1/turns/:turnId` via `hc<HubApi>`. */
+/** Queries `GET /api/v2/turns/:turnId` via `hc<HubApi>`. */
 export async function executeTurnCommand(
   deps: HubCliDependencies,
   input: ConnectionInput & {
@@ -555,7 +568,7 @@ export async function executeTurnCommand(
     deps,
     input,
     async ({ client, baseUrl, headers, signal }) => {
-      const res = await client.api.v1.turns[":turnId"].$get(
+      const res = await client.api.v2.turns[":turnId"].$get(
         {
           param: { turnId: input.turnId },
         },
@@ -617,7 +630,7 @@ async function executeScopedHubQuery<T>(options: {
   return first;
 }
 
-/** Queries `GET /api/v1/{sessions/:id|turns/:id}/ledger` via `hc<HubApi>` with prefix-hint fallback. */
+/** Queries `GET /api/v2/{sessions/:id|turns/:id}/ledger` via `hc<HubApi>` with prefix-hint fallback. */
 export async function executeLedgerCommand(
   deps: HubCliDependencies,
   input: ConnectionInput & {
@@ -639,7 +652,7 @@ export async function executeLedgerCommand(
         id: input.id,
         fetchBySession: async () =>
           parseHubJsonResponse({
-            response: await client.api.v1.sessions[":sessionId"].ledger.$get(
+            response: await client.api.v2.sessions[":sessionId"].ledger.$get(
               { param: { sessionId: input.id }, query },
               init,
             ),
@@ -649,7 +662,7 @@ export async function executeLedgerCommand(
           }),
         fetchByTurn: async () =>
           parseHubJsonResponse({
-            response: await client.api.v1.turns[":turnId"].ledger.$get(
+            response: await client.api.v2.turns[":turnId"].ledger.$get(
               { param: { turnId: input.id }, query },
               init,
             ),
@@ -667,7 +680,7 @@ export type HubMilestoneStreamItem =
   | HubConnectionFailure;
 
 /**
- * Streams archived milestones from `GET /api/v1/{sessions|turns}/:id/milestones`
+ * Streams archived milestones from `GET /api/v2/{sessions|turns}/:id/milestones`
  * using prefix-hinted dual lookup and automatic ascending batch continuation
  * when `--after-seq` is given without `--tail`.
  */
@@ -708,11 +721,11 @@ export async function* streamHubMilestones(
     try {
       const res =
         scope === "turn"
-          ? await conn.client.api.v1.turns[":turnId"].milestones.$get(
+          ? await conn.client.api.v2.turns[":turnId"].milestones.$get(
               { param: { turnId: input.id }, query },
               requestInit(conn.headers, deps.signal),
             )
-          : await conn.client.api.v1.sessions[":sessionId"].milestones.$get(
+          : await conn.client.api.v2.sessions[":sessionId"].milestones.$get(
               { param: { sessionId: input.id }, query },
               requestInit(conn.headers, deps.signal),
             );
@@ -830,7 +843,7 @@ export async function* streamHubMilestones(
   }
 }
 
-/** Queries `GET /api/v1/{sessions/:id|turns/:id}/tools` via `hc<HubApi>` with prefix-hint fallback. */
+/** Queries `GET /api/v2/{sessions/:id|turns/:id}/tools` via `hc<HubApi>` with prefix-hint fallback. */
 export async function executeToolsCommand(
   deps: HubCliDependencies,
   input: ConnectionInput & {
@@ -852,7 +865,7 @@ export async function executeToolsCommand(
         id: input.id,
         fetchBySession: async () =>
           parseHubJsonResponse({
-            response: await client.api.v1.sessions[":sessionId"].tools.$get(
+            response: await client.api.v2.sessions[":sessionId"].tools.$get(
               { param: { sessionId: input.id }, query },
               init,
             ),
@@ -862,7 +875,7 @@ export async function executeToolsCommand(
           }),
         fetchByTurn: async () =>
           parseHubJsonResponse({
-            response: await client.api.v1.turns[":turnId"].tools.$get(
+            response: await client.api.v2.turns[":turnId"].tools.$get(
               { param: { turnId: input.id }, query },
               init,
             ),
@@ -876,7 +889,7 @@ export async function executeToolsCommand(
 }
 
 /**
- * Queries `GET /api/v1/{sessions/:id|turns/:id}/tool?toolCallId=...` via `hc<HubApi>`.
+ * Queries `GET /api/v2/{sessions/:id|turns/:id}/tool?toolCallId=...` via `hc<HubApi>`.
  *
  * Strictly never falls back across scope on `TOOL_CALL_NOT_FOUND` (404) or
  * `TOOL_CALL_TURN_MISMATCH` (409).
@@ -898,7 +911,7 @@ export async function executeToolCommand(
         id: input.id,
         fetchBySession: async () =>
           parseHubJsonResponse({
-            response: await client.api.v1.sessions[":sessionId"].tool.$get(
+            response: await client.api.v2.sessions[":sessionId"].tool.$get(
               { param: { sessionId: input.id }, query },
               init,
             ),
@@ -908,7 +921,7 @@ export async function executeToolCommand(
           }),
         fetchByTurn: async () =>
           parseHubJsonResponse({
-            response: await client.api.v1.turns[":turnId"].tool.$get(
+            response: await client.api.v2.turns[":turnId"].tool.$get(
               { param: { turnId: input.id }, query },
               init,
             ),
@@ -921,7 +934,7 @@ export async function executeToolCommand(
   );
 }
 
-/** Queries `GET /api/v1/{sessions/:id|turns/:id}/transcript` via `hc<HubApi>` with prefix-hint fallback. */
+/** Queries `GET /api/v2/{sessions/:id|turns/:id}/transcript` via `hc<HubApi>` with prefix-hint fallback. */
 export async function executeTranscriptCommand(
   deps: HubCliDependencies,
   input: ConnectionInput & {
@@ -943,7 +956,7 @@ export async function executeTranscriptCommand(
         id: input.id,
         fetchBySession: async () =>
           parseHubJsonResponse({
-            response: await client.api.v1.sessions[
+            response: await client.api.v2.sessions[
               ":sessionId"
             ].transcript.$get({ param: { sessionId: input.id }, query }, init),
             baseUrl,
@@ -952,7 +965,7 @@ export async function executeTranscriptCommand(
           }),
         fetchByTurn: async () =>
           parseHubJsonResponse({
-            response: await client.api.v1.turns[":turnId"].transcript.$get(
+            response: await client.api.v2.turns[":turnId"].transcript.$get(
               { param: { turnId: input.id }, query },
               init,
             ),
@@ -965,7 +978,7 @@ export async function executeTranscriptCommand(
   );
 }
 
-/** Queries `GET /api/v1/transcript-entries/:entryId` via `hc<HubApi>`. */
+/** Queries `GET /api/v2/transcript-entries/:entryId` via `hc<HubApi>`. */
 export async function executeEntryCommand(
   deps: HubCliDependencies,
   input: ConnectionInput & { readonly entryId: string },
@@ -974,7 +987,7 @@ export async function executeEntryCommand(
     deps,
     input,
     async ({ client, baseUrl, headers, signal }) => {
-      const res = await client.api.v1["transcript-entries"][":entryId"].$get(
+      const res = await client.api.v2["transcript-entries"][":entryId"].$get(
         { param: { entryId: input.entryId } },
         requestInit(headers, signal),
       );
@@ -988,7 +1001,7 @@ export async function executeEntryCommand(
   );
 }
 
-/** Downloads an inline attachment via `GET /api/v1/attachments/:attachmentId` with byte & SHA-256 verification. */
+/** Downloads an inline attachment via `GET /api/v2/attachments/:attachmentId` with byte & SHA-256 verification. */
 export async function executeAttachmentCommand(
   deps: HubCliDependencies,
   input: ConnectionInput & {
@@ -1050,7 +1063,7 @@ export async function executeAttachmentCommand(
   }
 }
 
-/** Queries `GET /api/v1/diagnostics` via `hc<HubApi>`. */
+/** Queries `GET /api/v2/diagnostics` via `hc<HubApi>`. */
 export async function executeDiagnosticsCommand(
   deps: HubCliDependencies,
   input: ConnectionInput,
@@ -1059,7 +1072,7 @@ export async function executeDiagnosticsCommand(
     deps,
     input,
     async ({ client, baseUrl, headers, signal }) => {
-      const res = await client.api.v1.diagnostics.$get(
+      const res = await client.api.v2.diagnostics.$get(
         undefined,
         requestInit(headers, signal),
       );
@@ -1085,8 +1098,8 @@ export type ExportCommandData = {
 };
 
 /**
- * Incrementally streams `GET /api/v1/export/jsonl` to disk, downloads each
- * inline attachment via `GET /api/v1/attachments/:attachmentId` with byte/hash
+ * Incrementally streams `GET /api/v2/export/jsonl` to disk, downloads each
+ * inline attachment via `GET /api/v2/attachments/:attachmentId` with byte/hash
  * verification, preserves external references without fetching them, and commits
  * files atomically only after full completion.
  */
@@ -1132,10 +1145,10 @@ export async function executeExportCommand(
   }
 
   let exportResponse: Awaited<
-    ReturnType<HubClient["api"]["v1"]["export"]["jsonl"]["$get"]>
+    ReturnType<HubClient["api"]["v2"]["export"]["jsonl"]["$get"]>
   >;
   try {
-    exportResponse = await conn.client.api.v1.export.jsonl.$get(
+    exportResponse = await conn.client.api.v2.export.jsonl.$get(
       {
         query: parsedQuery.data,
       },
@@ -1148,6 +1161,13 @@ export async function executeExportCommand(
     );
   }
 
+  const protocolFailure = await checkHubProtocolResponse(
+    exportResponse,
+    conn.baseUrl,
+  );
+  if (protocolFailure !== undefined) {
+    return redactHubFailure(protocolFailure, conn.headers);
+  }
   if (exportResponse.status !== 200) {
     return redactHubFailure(
       await readHubHttpFailure(exportResponse, conn.baseUrl, deps.signal),

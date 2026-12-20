@@ -930,7 +930,7 @@ void describe("Local tool calls pagination and detail queries (SDK & storage)", 
             const hubRpc = hc<HubApi>(hub.baseUrl);
             const readHeaders = { authorization: `Bearer ${readToken}` };
 
-            const hubSesPage1Res = await hubRpc.api.v1.sessions[
+            const hubSesPage1Res = await hubRpc.api.v2.sessions[
               ":sessionId"
             ].tools.$get(
               { param: { sessionId }, query: {} },
@@ -943,7 +943,7 @@ void describe("Local tool calls pagination and detail queries (SDK & storage)", 
             assert.deepStrictEqual(hubSesPage1.items, localSessionPage1.items);
             assert.ok(hubSesPage1.nextCursor !== undefined);
 
-            const hubSesPage2Res = await hubRpc.api.v1.sessions[
+            const hubSesPage2Res = await hubRpc.api.v2.sessions[
               ":sessionId"
             ].tools.$get(
               {
@@ -959,7 +959,7 @@ void describe("Local tool calls pagination and detail queries (SDK & storage)", 
             assert.deepStrictEqual(hubSesPage2.items, localSessionPage2.items);
             assert.equal(hubSesPage2.nextCursor, undefined);
 
-            const hubTurn1Res = await hubRpc.api.v1.turns[":turnId"].tools.$get(
+            const hubTurn1Res = await hubRpc.api.v2.turns[":turnId"].tools.$get(
               { param: { turnId: turn1Id }, query: { limit: "5" } },
               { headers: readHeaders },
             );
@@ -971,7 +971,7 @@ void describe("Local tool calls pagination and detail queries (SDK & storage)", 
 
             // Every single detail response matches identically between local daemon and Hub after node stop!
             for (const tcId of inspectedIds) {
-              const hubDetRes = await hubRpc.api.v1.sessions[
+              const hubDetRes = await hubRpc.api.v2.sessions[
                 ":sessionId"
               ].tool.$get(
                 { param: { sessionId }, query: { toolCallId: tcId } },
@@ -985,7 +985,7 @@ void describe("Local tool calls pagination and detail queries (SDK & storage)", 
             }
 
             // Cross-turn ownership check on Hub also returns 409 TOOL_CALL_TURN_MISMATCH.
-            const hubMismatchRes = await hubRpc.api.v1.turns[
+            const hubMismatchRes = await hubRpc.api.v2.turns[
               ":turnId"
             ].tool.$get(
               { param: { turnId: turn2Id }, query: { toolCallId: parentId } },

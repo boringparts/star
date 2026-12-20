@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
   lstatSync,
@@ -556,6 +556,155 @@ void test(
         .object({ examples: z.array(z.unknown()) })
         .parse(packedExportSummaryRaw);
       assert.ok(packedExportSummary.examples.length >= 1);
+
+      // Artifact-level X-Star-Archive-Protocol v2 guard: reject legacy/headerless responses without writing files,
+      // and distinguish valid v2 404 (NOT_FOUND) across different component versions.
+      let compatMode:
+        | "headerless_404"
+        | "v1_export"
+        | "v1_attachment"
+        | "v2_404" = "headerless_404";
+      const compatServer = http.createServer((req, res) => {
+        const reqPath = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+        if (compatMode === "headerless_404") {
+          res.writeHead(404, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({ code: "NODE_NOT_FOUND", message: "Not found" }),
+          );
+          return;
+        }
+        if (compatMode === "v1_export" && reqPath === "/api/v2/export/jsonl") {
+          res.writeHead(200, {
+            "content-type": "application/x-ndjson",
+            "x-star-archive-protocol": "1",
+          });
+          res.end('{"shouldNot":"write"}\n');
+          return;
+        }
+        if (
+          compatMode === "v1_attachment" &&
+          reqPath.startsWith("/api/v2/attachments/")
+        ) {
+          res.writeHead(200, {
+            "content-type": "application/octet-stream",
+            "x-star-archive-protocol": "1",
+          });
+          res.end(Buffer.from("do-not-overwrite", "utf8"));
+          return;
+        }
+        res.writeHead(404, {
+          "content-type": "application/json",
+          "x-star-archive-protocol": "2",
+          "x-star-hub-version": "9.9.9",
+        });
+        res.end(
+          JSON.stringify({
+            code: "NODE_NOT_FOUND",
+            message: "Node 'node_absent' not found.",
+          }),
+        );
+      });
+      await new Promise<void>((resolve) =>
+        compatServer.listen(0, "127.0.0.1", resolve),
+      );
+      try {
+        const addr = compatServer.address();
+        assert.ok(addr !== null && typeof addr !== "string");
+        const compatEnv = {
+          ...isolatedEnv,
+          STAR_HUB_READ_URL: `http://127.0.0.1:${String(addr.port)}`,
+          STAR_HUB_READ_TOKEN: "tok_packed_compat",
+        };
+        const runPackedAsync = async (
+          args: readonly string[],
+        ): Promise<{
+          readonly status: number | null;
+          readonly stdout: string;
+          readonly stderr: string;
+        }> =>
+          await new Promise((resolve, reject) => {
+            const child = spawn(packedBin, args, {
+              cwd: consumerDir,
+              env: compatEnv,
+              stdio: ["ignore", "pipe", "pipe"],
+            });
+            let stdout = "";
+            let stderr = "";
+            child.stdout.setEncoding("utf8");
+            child.stderr.setEncoding("utf8");
+            child.stdout.on("data", (chunk: string) => {
+              stdout += chunk;
+            });
+            child.stderr.on("data", (chunk: string) => {
+              stderr += chunk;
+            });
+            child.once("error", reject);
+            child.once("close", (status) => {
+              resolve({ status, stdout, stderr });
+            });
+          });
+
+        const noHeaderRun = await runPackedAsync(["node", "node_absent"]);
+        assert.equal(noHeaderRun.status, 1);
+        assert.equal(noHeaderRun.stdout, "");
+        const noHeaderErr = JSON.parse(noHeaderRun.stderr) as {
+          readonly data: { readonly code: string };
+        };
+        assert.equal(noHeaderErr.data.code, "PROTOCOL_INCOMPATIBLE");
+
+        compatMode = "v1_export";
+        const untouchedV1ExportDir = path.join(consumerDir, "never-v1-export");
+        const v1ExportRun = await runPackedAsync([
+          "export",
+          "--out",
+          untouchedV1ExportDir,
+        ]);
+        assert.equal(v1ExportRun.status, 1);
+        assert.equal(existsSync(untouchedV1ExportDir), false);
+        assert.equal(
+          (
+            JSON.parse(v1ExportRun.stderr) as {
+              readonly data: { readonly code: string };
+            }
+          ).data.code,
+          "PROTOCOL_INCOMPATIBLE",
+        );
+
+        compatMode = "v1_attachment";
+        const existingAttFile = path.join(consumerDir, "existing-v1-att.bin");
+        writeFileSync(existingAttFile, "preserve-me", "utf8");
+        const v1AttRun = await runPackedAsync([
+          "attachment",
+          "att_v1_1",
+          "--out",
+          existingAttFile,
+        ]);
+        assert.equal(v1AttRun.status, 1);
+        assert.equal(readFileSync(existingAttFile, "utf8"), "preserve-me");
+        assert.equal(
+          (
+            JSON.parse(v1AttRun.stderr) as {
+              readonly data: { readonly code: string };
+            }
+          ).data.code,
+          "PROTOCOL_INCOMPATIBLE",
+        );
+
+        compatMode = "v2_404";
+        const v2NotFoundRun = await runPackedAsync(["node", "node_absent"]);
+        assert.equal(v2NotFoundRun.status, 1);
+        const v2NotFoundErr = JSON.parse(v2NotFoundRun.stderr) as {
+          readonly variant: string;
+          readonly data: { readonly code: string };
+        };
+        assert.equal(v2NotFoundErr.variant, "notFound");
+        assert.equal(v2NotFoundErr.data.code, "NOT_FOUND");
+      } finally {
+        await new Promise<void>((resolve) => {
+          compatServer.close(() => resolve());
+          compatServer.closeAllConnections();
+        });
+      }
 
       // Artifact-level STAR_MANAGED=1 guard on packed `star-hub`: zero network hits, zero file writes.
       let managedHttpHits = 0;

@@ -159,7 +159,7 @@ void describe("Hub API tool calls pagination and detail routes", () => {
         });
       }
 
-      const ingestRes = await hub.app.request("/api/v1/ingest/batch", {
+      const ingestRes = await hub.app.request("/api/v2/ingest/batch", {
         method: "POST",
         headers: {
           ...authHeaders(INGEST_TOKEN),
@@ -189,7 +189,7 @@ void describe("Hub API tool calls pagination and detail routes", () => {
 
       // Default limit = 50 on session scope.
       const page1Res = await hub.app.request(
-        "/api/v1/sessions/ses_page_1/tools",
+        "/api/v2/sessions/ses_page_1/tools",
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(page1Res.status, 200);
@@ -210,7 +210,7 @@ void describe("Hub API tool calls pagination and detail routes", () => {
 
       // Page 2 resumes without overlap or omission.
       const page2Res = await hub.app.request(
-        `/api/v1/sessions/ses_page_1/tools?cursor=${encodeURIComponent(page1.nextCursor)}`,
+        `/api/v2/sessions/ses_page_1/tools?cursor=${encodeURIComponent(page1.nextCursor)}`,
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(page2Res.status, 200);
@@ -224,7 +224,7 @@ void describe("Hub API tool calls pagination and detail routes", () => {
 
       // Turn-scoped pagination preserves cross-turn childToolCallIds.
       const turn1Res = await hub.app.request(
-        "/api/v1/turns/trn_page_1/tools?limit=2",
+        "/api/v2/turns/trn_page_1/tools?limit=2",
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(turn1Res.status, 200);
@@ -239,7 +239,7 @@ void describe("Hub API tool calls pagination and detail routes", () => {
 
       // Existence check runs BEFORE cursor validation -> 404.
       const missingSessionRes = await hub.app.request(
-        "/api/v1/sessions/ses_missing/tools?cursor=not-valid-cursor",
+        "/api/v2/sessions/ses_missing/tools?cursor=not-valid-cursor",
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(missingSessionRes.status, 404);
@@ -249,7 +249,7 @@ void describe("Hub API tool calls pagination and detail routes", () => {
       );
 
       const missingTurnRes = await hub.app.request(
-        "/api/v1/turns/trn_missing/tools?cursor=not-valid-cursor",
+        "/api/v2/turns/trn_missing/tools?cursor=not-valid-cursor",
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(missingTurnRes.status, 404);
@@ -260,20 +260,20 @@ void describe("Hub API tool calls pagination and detail routes", () => {
 
       // Wrong-scope cursor (ses_page_1 cursor used on ses_page_2 or trn_page_1) -> 400.
       const wrongSessionCursorRes = await hub.app.request(
-        `/api/v1/sessions/ses_page_2/tools?cursor=${encodeURIComponent(page1.nextCursor)}`,
+        `/api/v2/sessions/ses_page_2/tools?cursor=${encodeURIComponent(page1.nextCursor)}`,
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(wrongSessionCursorRes.status, 400);
 
       const wrongScopeCursorRes = await hub.app.request(
-        `/api/v1/turns/trn_page_1/tools?cursor=${encodeURIComponent(page1.nextCursor)}`,
+        `/api/v2/turns/trn_page_1/tools?cursor=${encodeURIComponent(page1.nextCursor)}`,
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(wrongScopeCursorRes.status, 400);
 
       // Limit > 1000 -> 400.
       const overLimitRes = await hub.app.request(
-        "/api/v1/sessions/ses_page_1/tools?limit=1001",
+        "/api/v2/sessions/ses_page_1/tools?limit=1001",
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(overLimitRes.status, 400);
@@ -455,7 +455,7 @@ void describe("Hub API tool calls pagination and detail routes", () => {
         },
       ];
 
-      const ingestRes = await hub.app.request("/api/v1/ingest/batch", {
+      const ingestRes = await hub.app.request("/api/v2/ingest/batch", {
         method: "POST",
         headers: {
           ...authHeaders(INGEST_TOKEN),
@@ -487,7 +487,7 @@ void describe("Hub API tool calls pagination and detail routes", () => {
 
       // 1. Two sessions with identical toolCallId (including `/`, `:`, `..`) stay strictly isolated.
       const detARes = await hub.app.request(
-        `/api/v1/sessions/ses_a/tool?toolCallId=${encodeURIComponent(sharedId)}`,
+        `/api/v2/sessions/ses_a/tool?toolCallId=${encodeURIComponent(sharedId)}`,
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(detARes.status, 200);
@@ -504,7 +504,7 @@ void describe("Hub API tool calls pagination and detail routes", () => {
       ]);
 
       const detBRes = await hub.app.request(
-        `/api/v1/sessions/ses_b/tool?toolCallId=${encodeURIComponent(sharedId)}`,
+        `/api/v2/sessions/ses_b/tool?toolCallId=${encodeURIComponent(sharedId)}`,
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(detBRes.status, 200);
@@ -517,7 +517,7 @@ void describe("Hub API tool calls pagination and detail routes", () => {
 
       // 2. Same session, different turn -> 409 TOOL_CALL_TURN_MISMATCH.
       const mismatchRes = await hub.app.request(
-        `/api/v1/turns/trn_a2/tool?toolCallId=${encodeURIComponent(sharedId)}`,
+        `/api/v2/turns/trn_a2/tool?toolCallId=${encodeURIComponent(sharedId)}`,
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(mismatchRes.status, 409);
@@ -528,7 +528,7 @@ void describe("Hub API tool calls pagination and detail routes", () => {
 
       // 3. Non-existent tool call in existing turn / session -> 404 TOOL_CALL_NOT_FOUND.
       const missingInTurnRes = await hub.app.request(
-        "/api/v1/turns/trn_b1/tool?toolCallId=tc_unlinked",
+        "/api/v2/turns/trn_b1/tool?toolCallId=tc_unlinked",
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(missingInTurnRes.status, 404);
@@ -539,7 +539,7 @@ void describe("Hub API tool calls pagination and detail routes", () => {
 
       // 4. Hub missing referenced output entry -> entry_not_found + partial input preserved.
       const missingEntryRes = await hub.app.request(
-        "/api/v1/turns/trn_a2/tool?toolCallId=tc_missing_out",
+        "/api/v2/turns/trn_a2/tool?toolCallId=tc_missing_out",
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(missingEntryRes.status, 200);
@@ -555,7 +555,7 @@ void describe("Hub API tool calls pagination and detail routes", () => {
 
       // 5. Known gap & unlinked states.
       const gappedRes = await hub.app.request(
-        "/api/v1/turns/trn_a2/tool?toolCallId=tc_gapped",
+        "/api/v2/turns/trn_a2/tool?toolCallId=tc_gapped",
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(gappedRes.status, 200);
@@ -565,7 +565,7 @@ void describe("Hub API tool calls pagination and detail routes", () => {
       assert.deepStrictEqual(gapped.transcriptEntryIds, ["gap_a2"]);
 
       const unlinkedRes = await hub.app.request(
-        "/api/v1/turns/trn_a2/tool?toolCallId=tc_unlinked",
+        "/api/v2/turns/trn_a2/tool?toolCallId=tc_unlinked",
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(unlinkedRes.status, 200);
