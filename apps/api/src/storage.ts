@@ -1359,7 +1359,6 @@ export class HubStorage {
         content_sha256 TEXT NOT NULL,
         completeness TEXT NOT NULL,
         graph_config_json TEXT,
-        previous_ticket_graph_id TEXT,
         manifest_ticket_ids_json TEXT,
         gaps_json TEXT,
         origin_session_id TEXT,
@@ -2264,10 +2263,10 @@ export class HubStorage {
         `INSERT INTO hub_ticket_observations (
           fact_id, observation_id, node_id, ticket_graph_id, operation,
           copy_root, config_path, observed_at, observed_at_ms, content_sha256,
-          completeness, graph_config_json, previous_ticket_graph_id,
+          completeness, graph_config_json,
           manifest_ticket_ids_json, gaps_json, origin_session_id,
           origin_turn_id, received_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         factId,
@@ -2284,7 +2283,6 @@ export class HubStorage {
         payload.graphConfig !== undefined
           ? JSON.stringify(payload.graphConfig)
           : null,
-        payload.previousTicketGraphId ?? null,
         payload.manifestTicketIds !== undefined
           ? JSON.stringify(payload.manifestTicketIds)
           : null,
@@ -2305,8 +2303,8 @@ export class HubStorage {
     );
 
     const selectHeadStmt = this.#db.prepare(
-      `SELECT latest_change_id, latest_observed_at_ms, file_state,
-              absent_in_latest_manifest, latest_manifest_observed_at_ms
+      `SELECT latest_change_id, latest_observation_fact_id,
+              latest_observed_at_ms, file_state
        FROM hub_ticket_replica_heads
        WHERE ticket_graph_id = ? AND node_id = ? AND copy_root = ? AND ticket_id = ?`,
     );
@@ -2318,7 +2316,7 @@ export class HubStorage {
         file_path, file_state, history_state, status, blocked_by_json,
         content_blob_hash, absent_in_latest_manifest,
         latest_manifest_observed_at_ms
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL)
       ON CONFLICT (ticket_graph_id, node_id, copy_root, ticket_id) DO UPDATE SET
         latest_change_id = excluded.latest_change_id,
         latest_observation_fact_id = excluded.latest_observation_fact_id,
@@ -2329,9 +2327,7 @@ export class HubStorage {
         history_state = excluded.history_state,
         status = excluded.status,
         blocked_by_json = excluded.blocked_by_json,
-        content_blob_hash = excluded.content_blob_hash,
-        absent_in_latest_manifest = excluded.absent_in_latest_manifest,
-        latest_manifest_observed_at_ms = excluded.latest_manifest_observed_at_ms`,
+        content_blob_hash = excluded.content_blob_hash`,
     );
 
     for (const item of payload.items) {
@@ -2397,37 +2393,28 @@ export class HubStorage {
               ? JSON.stringify(item.blockedByBefore)
               : null,
           item.contentBlobHash ?? null,
-          0,
-          isCompleteManifest ? observedAtMs : null,
         );
         continue;
       }
 
       const head = asPlainRow(headRaw);
       const prevMs = reqNum(head, "latest_observed_at_ms");
+      const prevFactId = reqStr(head, "latest_observation_fact_id");
       const prevChangeId = reqStr(head, "latest_change_id");
       const prevState = reqStr(head, "file_state");
       const prevIsPresent = prevState === "written" || prevState === "observed";
-      const prevManifestMs = optNum(head, "latest_manifest_observed_at_ms");
+      // Match the manifest total order (observed_at_ms, fact_id) so same-ms tie-breaks are arrival-order independent.
       const isNewer =
         observedAtMs > prevMs ||
         (observedAtMs === prevMs &&
-          compareStrings(item.changeId, prevChangeId) > 0);
+          (compareStrings(factId, prevFactId) > 0 ||
+            (factId === prevFactId &&
+              compareStrings(item.changeId, prevChangeId) > 0)));
       const shouldReplace =
         (isPresentState && (!prevIsPresent || isNewer)) ||
         (!isPresentState && !prevIsPresent && isNewer);
 
       if (shouldReplace) {
-        const nextManifestMs = isCompleteManifest
-          ? prevManifestMs === undefined || observedAtMs >= prevManifestMs
-            ? observedAtMs
-            : prevManifestMs
-          : (prevManifestMs ?? null);
-        const nextAbsent =
-          isCompleteManifest &&
-          (prevManifestMs === undefined || observedAtMs >= prevManifestMs)
-            ? 0
-            : reqNum(head, "absent_in_latest_manifest");
         upsertHeadStmt.run(
           ticketGraphId,
           nodeId,
@@ -2447,17 +2434,28 @@ export class HubStorage {
               ? JSON.stringify(item.blockedByBefore)
               : null,
           item.contentBlobHash ?? null,
-          nextAbsent,
-          nextManifestMs,
         );
       }
     }
 
-    if (isCompleteManifest) {
-      const manifestSet = new Set(payload.manifestTicketIds);
+    // Recompute replica head absence purely from persisted facts so retries and
+    // arbitrary out-of-order arrivals always converge to the same state.
+    if (isCompleteManifest || payload.items.length > 0) {
+      const latestManifestRaw = this.#db
+        .prepare(
+          `SELECT fact_id, observed_at_ms, manifest_ticket_ids_json
+           FROM hub_ticket_observations
+           WHERE ticket_graph_id = ? AND node_id = ? AND copy_root = ?
+             AND completeness = 'complete_manifest'
+             AND manifest_ticket_ids_json IS NOT NULL
+           ORDER BY observed_at_ms DESC, fact_id DESC
+           LIMIT 1`,
+        )
+        .get(ticketGraphId, nodeId, payload.replica.copyRoot);
       const replicaHeads = this.#db
         .prepare(
-          `SELECT ticket_id, latest_manifest_observed_at_ms
+          `SELECT ticket_id, file_state, latest_observed_at_ms,
+                  latest_observation_fact_id
            FROM hub_ticket_replica_heads
            WHERE ticket_graph_id = ? AND node_id = ? AND copy_root = ?`,
         )
@@ -2468,20 +2466,48 @@ export class HubStorage {
          SET absent_in_latest_manifest = ?, latest_manifest_observed_at_ms = ?
          WHERE ticket_graph_id = ? AND node_id = ? AND copy_root = ? AND ticket_id = ?`,
       );
-      for (const head of replicaHeads) {
-        const prevManifestMs = optNum(head, "latest_manifest_observed_at_ms");
-        if (prevManifestMs !== undefined && observedAtMs < prevManifestMs) {
-          continue;
+      if (latestManifestRaw === undefined) {
+        for (const head of replicaHeads) {
+          updateAbsentStmt.run(
+            0,
+            null,
+            ticketGraphId,
+            nodeId,
+            payload.replica.copyRoot,
+            reqStr(head, "ticket_id"),
+          );
         }
-        const ticketId = reqStr(head, "ticket_id");
-        updateAbsentStmt.run(
-          manifestSet.has(ticketId) ? 0 : 1,
-          observedAtMs,
-          ticketGraphId,
-          nodeId,
-          payload.replica.copyRoot,
-          ticketId,
-        );
+      } else {
+        const latestManifest = asPlainRow(latestManifestRaw);
+        const manifestObservedAtMs = reqNum(latestManifest, "observed_at_ms");
+        const manifestFactId = reqStr(latestManifest, "fact_id");
+        const manifestTicketIds =
+          parseJsonWithSchema(
+            optStr(latestManifest, "manifest_ticket_ids_json"),
+            stringArraySchema,
+          ) ?? [];
+        const manifestSet = new Set(manifestTicketIds);
+        for (const head of replicaHeads) {
+          const ticketId = reqStr(head, "ticket_id");
+          const fileState = reqStr(head, "file_state");
+          const headObservedAtMs = reqNum(head, "latest_observed_at_ms");
+          const headFactId = reqStr(head, "latest_observation_fact_id");
+          const isPresentState =
+            fileState === "written" || fileState === "observed";
+          const isObservedAfterManifest =
+            isPresentState &&
+            (headObservedAtMs > manifestObservedAtMs ||
+              (headObservedAtMs === manifestObservedAtMs &&
+                compareStrings(headFactId, manifestFactId) > 0));
+          updateAbsentStmt.run(
+            manifestSet.has(ticketId) || isObservedAfterManifest ? 0 : 1,
+            manifestObservedAtMs,
+            ticketGraphId,
+            nodeId,
+            payload.replica.copyRoot,
+            ticketId,
+          );
+        }
       }
     }
 
@@ -8405,7 +8431,6 @@ export class HubStorage {
       optStr(row, "graph_config_json"),
       ticketObservationGraphConfigSchema,
     );
-    const previousTicketGraphId = optStr(row, "previous_ticket_graph_id");
     const manifestTicketIds = parseJsonWithSchema(
       optStr(row, "manifest_ticket_ids_json"),
       stringArraySchema,
@@ -8429,7 +8454,6 @@ export class HubStorage {
         configPath: reqStr(row, "config_path"),
       },
       ...(graphConfig !== undefined ? { graphConfig } : {}),
-      ...(previousTicketGraphId !== undefined ? { previousTicketGraphId } : {}),
       observedAt: reqStr(row, "observed_at"),
       receivedAt: reqStr(row, "received_at"),
       contentSha256: reqStr(row, "content_sha256"),
@@ -8512,7 +8536,6 @@ export class HubStorage {
         optStr(row, "graph_config_json"),
         ticketObservationGraphConfigSchema,
       );
-      const previousTicketGraphId = optStr(row, "previous_ticket_graph_id");
       const manifestTicketIds = parseJsonWithSchema(
         optStr(row, "manifest_ticket_ids_json"),
         stringArraySchema,
@@ -8538,9 +8561,6 @@ export class HubStorage {
         operation,
         replica,
         ...(graphConfig !== undefined ? { graphConfig } : {}),
-        ...(previousTicketGraphId !== undefined
-          ? { previousTicketGraphId: previousTicketGraphId as `tg_${string}` }
-          : {}),
         completeness,
         ...(completeness === "complete_manifest" &&
         manifestTicketIds !== undefined

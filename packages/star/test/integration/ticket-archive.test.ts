@@ -832,7 +832,7 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
       assert.equal(gapDetail.items[0]?.historyState, "failed");
       assert.ok((gapDetail.gaps?.length ?? 0) >= 1);
 
-      // Graph B init observation kept complete_manifest with empty manifestTicketIds
+      // Graph B init observation records only graph definition (partial_write, no manifestTicketIds).
       assert.ok(repoBInit.data.archiveStatus?.factId !== undefined);
       const initDetailRes = await hubRead.api.v2["ticket-observations"][
         ":factId"
@@ -845,8 +845,8 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
       const initDetail = hubTicketObservationDetailResponseSchema.parse(
         await initDetailRes.json(),
       );
-      assert.equal(initDetail.completeness, "complete_manifest");
-      assert.deepStrictEqual(initDetail.manifestTicketIds, []);
+      assert.equal(initDetail.completeness, "partial_write");
+      assert.equal(initDetail.manifestTicketIds, undefined);
       assert.deepStrictEqual(initDetail.graphConfig?.completedStatuses, [
         "done",
       ]);

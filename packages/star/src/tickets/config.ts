@@ -1,13 +1,5 @@
 import { randomBytes } from "node:crypto";
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import {
@@ -308,82 +300,5 @@ export function initTicketGraph(
     ticketGraphId: config.ticketGraphId,
     ticketsDir: config.ticketsDir,
     completedStatuses: config.completedStatuses,
-  };
-}
-
-export type ForkedTicketGraphConfig = {
-  readonly configPath: string;
-  readonly configDir: string;
-  readonly previousTicketGraphId: TicketGraphId;
-  readonly ticketGraphId: TicketGraphId;
-  readonly ticketsDir: string;
-  readonly completedStatuses: string[];
-};
-
-export function forkTicketGraphConfig(
-  cwd: string,
-  configPathInput?: string,
-): ForkedTicketGraphConfig {
-  const configPath = resolveTicketGraphConfigPath(cwd, configPathInput);
-  const loaded = loadTicketGraphConfig(configPath);
-  const previousTicketGraphId = loaded.config.ticketGraphId;
-  let nextTicketGraphId = generateTicketGraphId();
-  while (nextTicketGraphId === previousTicketGraphId) {
-    nextTicketGraphId = generateTicketGraphId();
-  }
-
-  const nextConfig: TicketGraphConfig = {
-    ...loaded.config,
-    ticketGraphId: nextTicketGraphId,
-  };
-
-  let mode = 0o644;
-  try {
-    mode = statSync(loaded.configPath).mode & 0o777;
-  } catch {
-    // Keep default mode if stat fails; write below surfaces real errors.
-  }
-
-  const tempPath = path.join(
-    loaded.configDir,
-    `.${path.basename(loaded.configPath)}.${String(process.pid)}.${randomBytes(6).toString("hex")}.tmp`,
-  );
-  let tempCreated = false;
-  try {
-    writeFileSync(tempPath, `${JSON.stringify(nextConfig, null, 2)}\n`, {
-      encoding: "utf8",
-      flag: "wx",
-      mode,
-    });
-    tempCreated = true;
-    renameSync(tempPath, loaded.configPath);
-  } catch (error) {
-    if (tempCreated) {
-      try {
-        rmSync(tempPath, { force: true });
-      } catch {
-        // Ignore cleanup failure while reporting the original error.
-      }
-    }
-    throw new StarTicketsError({
-      category: "storage_error",
-      code: "TICKET_STORAGE_ERROR",
-      message: `Failed to update ticket graph configuration at '${loaded.configPath}'.`,
-      details: {
-        configPath: loaded.configPath,
-        previousTicketGraphId,
-        fileWritten: false,
-      },
-      cause: error,
-    });
-  }
-
-  return {
-    configPath: loaded.configPath,
-    configDir: loaded.configDir,
-    previousTicketGraphId,
-    ticketGraphId: nextTicketGraphId,
-    ticketsDir: loaded.config.ticketsDir,
-    completedStatuses: [...loaded.config.completedStatuses],
   };
 }

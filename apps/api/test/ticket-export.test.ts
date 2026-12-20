@@ -219,8 +219,8 @@ void describe("GET /api/v2/export/tickets and multi-replica isolation", () => {
         },
       });
 
-      // Different graph (forked from graphA) and different node inside same window.
-      const obsForked = makeFact({
+      // Independent graph (re-initialized from copied tickets dir) inside same window.
+      const obsIndependent = makeFact({
         factId: "obs_100000000000000000000004",
         factType: "ticket_graph_observation",
         nodeId: "node-a",
@@ -228,14 +228,13 @@ void describe("GET /api/v2/export/tickets and multi-replica isolation", () => {
         subject: { ticketGraphId: graphB },
         payload: {
           observationId: "obs_100000000000000000000004",
-          operation: "fork_id",
-          replica: { copyRoot: "/wt-fork", configPath: "star-tickets.json" },
+          operation: "init",
+          replica: { copyRoot: "/wt-reused", configPath: "star-tickets.json" },
           graphConfig: {
             ticketGraphId: graphB,
             ticketsDir: "issues",
-            completedStatuses: ["resolved"],
+            completedStatuses: ["done"],
           },
-          previousTicketGraphId: graphA,
           completeness: "partial_write",
           items: [],
         },
@@ -305,7 +304,13 @@ void describe("GET /api/v2/export/tickets and multi-replica isolation", () => {
           nodeId: "node-a",
           sentAt: "2026-12-20T02:20:00.000Z",
           blobs: [blob07, blob08, blobPrompt],
-          facts: [obsEarly, obsSyncComplete, obsForked, sessionFact, turnFact],
+          facts: [
+            obsEarly,
+            obsSyncComplete,
+            obsIndependent,
+            sessionFact,
+            turnFact,
+          ],
         }),
       });
       assert.equal(batch1.status, 200);
@@ -405,16 +410,29 @@ void describe("GET /api/v2/export/tickets and multi-replica isolation", () => {
       assert.equal(obs2.manifestTicketIds, undefined);
       assert.equal(obs2.gaps?.[0]?.filePath, "issues/08.md");
 
-      // Export graphB preserves previousTicketGraphId and isolates from graphA.
-      const forkExportRes = await hub.app.request(
+      // Export graphB stays independent of graphA and records only the init definition.
+      const independentExportRes = await hub.app.request(
         `/api/v2/export/tickets?ticketGraphId=${graphB}`,
         { headers: { authorization: `Bearer ${READ_TOKEN}` } },
       );
-      assert.equal(forkExportRes.status, 200);
-      const forkRecords = parseNdjson(await forkExportRes.text());
-      assert.equal(forkRecords.length, 1);
-      assert.equal(forkRecords[0]?.recordType, "ticket_graph_observation");
-      assert.equal(forkRecords[0]?.previousTicketGraphId, graphA);
+      assert.equal(independentExportRes.status, 200);
+      const independentRecords = parseNdjson(await independentExportRes.text());
+      assert.equal(independentRecords.length, 1);
+      assert.equal(
+        independentRecords[0]?.recordType,
+        "ticket_graph_observation",
+      );
+      assert.equal(independentRecords[0]?.operation, "init");
+      assert.equal(independentRecords[0]?.completeness, "partial_write");
+      assert.equal(independentRecords[0]?.manifestTicketIds, undefined);
+      assert.deepStrictEqual(
+        independentRecords[0]?.graphConfig?.completedStatuses,
+        ["done"],
+      );
+      assert.equal(
+        "previousTicketGraphId" in (independentRecords[0] ?? {}),
+        false,
+      );
 
       // Empty time window returns 200 with 0 bytes.
       const emptyRes = await hub.app.request(
@@ -609,6 +627,273 @@ void describe("GET /api/v2/export/tickets and multi-replica isolation", () => {
       );
     } finally {
       hub.cleanup();
+    }
+  });
+
+  void it("recomputes replica head absence commutatively under out-of-order arrival, retries, recreation, and same-ms tie-breaks", async () => {
+    const graphId = "tg_dddddddddddddddddddddddd";
+    const md07 = "---\nid: '07'\nstatus: 'open'\n---\n\n# 07\n";
+    const md08V1 = "---\nid: '08'\nstatus: 'open'\n---\n\n# 08 v1\n";
+    const md08V3 = "---\nid: '08'\nstatus: 'in_progress'\n---\n\n# 08 v3\n";
+    const blob07 = makeBlob(md07);
+    const blob08V1 = makeBlob(md08V1);
+    const blob08V3 = makeBlob(md08V3);
+
+    const writeT1 = makeFact({
+      factId: "obs_300000000000000000000001",
+      factType: "ticket_graph_observation",
+      nodeId: "node-ooo",
+      observedAt: "2026-12-20T04:00:00.000Z",
+      subject: { ticketGraphId: graphId },
+      payload: {
+        observationId: "obs_300000000000000000000001",
+        operation: "status",
+        replica: { copyRoot: "/wt-ooo", configPath: "star-tickets.json" },
+        completeness: "partial_write",
+        items: [
+          {
+            changeId: "tch_300000000000000000000001",
+            seq: 1,
+            ticketId: "08",
+            filePath: "issues/08.md",
+            fileState: "written",
+            historyState: "recorded",
+            statusAfter: "open",
+            blockedByAfter: [],
+            contentBlobHash: blob08V1.blobHash,
+          },
+        ],
+      },
+    });
+    const syncDeleteT2 = makeFact({
+      factId: "obs_300000000000000000000002",
+      factType: "ticket_graph_observation",
+      nodeId: "node-ooo",
+      observedAt: "2026-12-20T04:01:00.000Z",
+      subject: { ticketGraphId: graphId },
+      payload: {
+        observationId: "obs_300000000000000000000002",
+        operation: "sync",
+        replica: { copyRoot: "/wt-ooo", configPath: "star-tickets.json" },
+        graphConfig: {
+          ticketGraphId: graphId,
+          ticketsDir: "issues",
+          completedStatuses: ["resolved"],
+        },
+        completeness: "complete_manifest",
+        manifestTicketIds: ["07"],
+        items: [
+          {
+            changeId: "tch_300000000000000000000002",
+            seq: 1,
+            ticketId: "07",
+            filePath: "issues/07.md",
+            fileState: "observed",
+            historyState: "recorded",
+            statusAfter: "open",
+            blockedByAfter: [],
+            contentBlobHash: blob07.blobHash,
+          },
+        ],
+      },
+    });
+    const recreateT3 = makeFact({
+      factId: "obs_300000000000000000000003",
+      factType: "ticket_graph_observation",
+      nodeId: "node-ooo",
+      observedAt: "2026-12-20T04:02:00.000Z",
+      subject: { ticketGraphId: graphId },
+      payload: {
+        observationId: "obs_300000000000000000000003",
+        operation: "status",
+        replica: { copyRoot: "/wt-ooo", configPath: "star-tickets.json" },
+        completeness: "partial_write",
+        items: [
+          {
+            changeId: "tch_300000000000000000000003",
+            seq: 1,
+            ticketId: "08",
+            filePath: "issues/08.md",
+            fileState: "written",
+            historyState: "recorded",
+            statusBefore: "open",
+            statusAfter: "in_progress",
+            blockedByAfter: [],
+            contentBlobHash: blob08V3.blobHash,
+          },
+        ],
+      },
+    });
+    const otherReplica08 = makeFact({
+      factId: "obs_300000000000000000000004",
+      factType: "ticket_graph_observation",
+      nodeId: "node-ooo",
+      observedAt: "2026-12-20T04:00:00.000Z",
+      subject: { ticketGraphId: graphId },
+      payload: {
+        observationId: "obs_300000000000000000000004",
+        operation: "status",
+        replica: { copyRoot: "/wt-peer", configPath: "star-tickets.json" },
+        completeness: "partial_write",
+        items: [
+          {
+            changeId: "tch_300000000000000000000004",
+            seq: 1,
+            ticketId: "08",
+            filePath: "issues/08.md",
+            fileState: "written",
+            historyState: "recorded",
+            statusAfter: "open",
+            blockedByAfter: [],
+            contentBlobHash: blob08V1.blobHash,
+          },
+        ],
+      },
+    });
+
+    const ingest = async (
+      hub: ReturnType<typeof createTestHub>,
+      facts: readonly unknown[],
+      blobs: readonly unknown[],
+    ) => {
+      const res = await hub.app.request("/api/v2/ingest/batch", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${INGEST_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          nodeId: "node-ooo",
+          sentAt: "2026-12-20T04:05:00.000Z",
+          blobs,
+          facts,
+        }),
+      });
+      assert.equal(res.status, 200);
+    };
+    const readHead08 = async (
+      hub: ReturnType<typeof createTestHub>,
+      copyRoot: string,
+    ) => {
+      const page = hubGraphTicketsPageResponseSchema.parse(
+        await (
+          await hub.app.request(
+            `/api/v2/ticket-graphs/${graphId}/tickets?copyRoot=${encodeURIComponent(copyRoot)}`,
+            { headers: { authorization: `Bearer ${READ_TOKEN}` } },
+          )
+        ).json(),
+      );
+      return page.items.find((item) => item.ticketId === "08");
+    };
+
+    // Case 1: complete_manifest omitting 08 arrives BEFORE older partial_write of 08.
+    // Late old write must NOT overturn the newer complete_manifest, and peer replica stays present.
+    const hubLateOld = createTestHub();
+    try {
+      await ingest(
+        hubLateOld,
+        [syncDeleteT2, otherReplica08],
+        [blob07, blob08V1],
+      );
+      await ingest(hubLateOld, [writeT1], [blob08V1]);
+      // Duplicate retry of writeT1 remains idempotent.
+      await ingest(hubLateOld, [writeT1], [blob08V1]);
+      assert.equal(
+        (await readHead08(hubLateOld, "/wt-ooo"))?.absentInLatestManifest,
+        true,
+      );
+      assert.equal(
+        (await readHead08(hubLateOld, "/wt-peer"))?.absentInLatestManifest,
+        false,
+      );
+
+      // Case 2: recreating 08 and updating status at t3 > t2 clears absentInLatestManifest.
+      await ingest(hubLateOld, [recreateT3], [blob08V3]);
+      const headAfterRecreate = await readHead08(hubLateOld, "/wt-ooo");
+      assert.equal(headAfterRecreate?.absentInLatestManifest, false);
+      assert.equal(headAfterRecreate?.status, "in_progress");
+
+      // Replaying old syncDeleteT2 after recreation must NOT flip 08 back to absent.
+      await ingest(hubLateOld, [syncDeleteT2], [blob07]);
+      assert.equal(
+        (await readHead08(hubLateOld, "/wt-ooo"))?.absentInLatestManifest,
+        false,
+      );
+    } finally {
+      hubLateOld.cleanup();
+    }
+
+    // Case 3: reverse arrival (t3 -> t2 -> t1) converges to the exact same replica head state.
+    const hubReverse = createTestHub();
+    try {
+      await ingest(hubReverse, [recreateT3], [blob08V3]);
+      await ingest(hubReverse, [syncDeleteT2], [blob07]);
+      await ingest(hubReverse, [writeT1], [blob08V1]);
+      const head = await readHead08(hubReverse, "/wt-ooo");
+      assert.equal(head?.absentInLatestManifest, false);
+      assert.equal(head?.status, "in_progress");
+      assert.equal(head?.latestObservationFactId, recreateT3.factId);
+    } finally {
+      hubReverse.cleanup();
+    }
+
+    // Case 4: same-millisecond tie-breaking uses factId identically regardless of arrival order.
+    const sameMsWriteOlder = makeFact({
+      factId: "obs_300000000000000000000010",
+      factType: "ticket_graph_observation",
+      nodeId: "node-ooo",
+      observedAt: "2026-12-20T05:00:00.000Z",
+      subject: { ticketGraphId: graphId },
+      payload: {
+        observationId: "obs_300000000000000000000010",
+        operation: "status",
+        replica: { copyRoot: "/wt-tie", configPath: "star-tickets.json" },
+        completeness: "partial_write",
+        items: [
+          {
+            changeId: "tch_300000000000000000000099",
+            seq: 1,
+            ticketId: "08",
+            filePath: "issues/08.md",
+            fileState: "written",
+            historyState: "recorded",
+            statusAfter: "open",
+            blockedByAfter: [],
+            contentBlobHash: blob08V1.blobHash,
+          },
+        ],
+      },
+    });
+    const sameMsManifestNewer = makeFact({
+      factId: "obs_300000000000000000000020",
+      factType: "ticket_graph_observation",
+      nodeId: "node-ooo",
+      observedAt: "2026-12-20T05:00:00.000Z",
+      subject: { ticketGraphId: graphId },
+      payload: {
+        observationId: "obs_300000000000000000000020",
+        operation: "sync",
+        replica: { copyRoot: "/wt-tie", configPath: "star-tickets.json" },
+        graphConfig: {
+          ticketGraphId: graphId,
+          ticketsDir: "issues",
+          completedStatuses: ["resolved"],
+        },
+        completeness: "complete_manifest",
+        manifestTicketIds: [],
+        items: [],
+      },
+    });
+    const hubTie = createTestHub();
+    try {
+      await ingest(hubTie, [sameMsManifestNewer], []);
+      await ingest(hubTie, [sameMsWriteOlder], [blob08V1]);
+      assert.equal(
+        (await readHead08(hubTie, "/wt-tie"))?.absentInLatestManifest,
+        true,
+      );
+    } finally {
+      hubTie.cleanup();
     }
   });
 });

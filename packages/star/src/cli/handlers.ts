@@ -46,7 +46,6 @@ import {
   type BatchCreateTicketsResult,
   type CheckTicketGraphResult,
   type CreateTicketResult,
-  type ForkTicketGraphIdResult,
   type InitTicketGraphResult,
   type ListTicketHistoryResult,
   type ListTicketsResult,
@@ -2447,19 +2446,6 @@ export function executeTicketsHistoryCommand(
       ...(limit !== undefined ? { limit } : {}),
       ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
     }),
-  );
-}
-
-export function executeTicketsForkIdCommand(
-  deps: StarCliDependencies,
-  input: {
-    readonly config?: string | undefined;
-  },
-): Promise<TicketsCliResult<ForkTicketGraphIdResult>> {
-  return runTicketsSdkCall(deps, (client) =>
-    client.forkGraphId(
-      input.config !== undefined ? { configPath: input.config } : {},
-    ),
   );
 }
 

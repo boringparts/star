@@ -1951,12 +1951,32 @@ void describe("deliverTicketArchiveExport and ticket export schemas", () => {
     assert.equal(isTicketExportRecordIncomplete(obsRecord), false);
     assert.equal(isTicketExportRecordIncomplete(changeRecord), false);
 
-    // manifestTicketIds must be absent when completeness !== complete_manifest.
+    // manifestTicketIds must be absent when completeness !== complete_manifest,
+    // and complete_manifest is only valid for sync observations.
     assert.equal(
       ticketExportRecordSchema.safeParse({
         ...obsRecord,
         completeness: "incomplete_gap",
         manifestTicketIds: ["07"],
+      }).success,
+      false,
+    );
+    assert.equal(
+      ticketExportRecordSchema.safeParse({
+        ...obsRecord,
+        operation: "init",
+        completeness: "complete_manifest",
+        manifestTicketIds: [],
+      }).success,
+      false,
+    );
+    assert.equal(
+      ticketExportRecordSchema.safeParse({
+        ...obsRecord,
+        operation: "init",
+        completeness: "partial_write",
+        manifestTicketIds: undefined,
+        previousTicketGraphId: "tg_999999999999999999999999",
       }).success,
       false,
     );

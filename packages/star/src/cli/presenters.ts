@@ -6,7 +6,6 @@ import {
   type CheckTicketGraphResult,
   type CreateTicketResult,
   type DoctorResponse,
-  type ForkTicketGraphIdResult,
   type InitTicketGraphResult,
   type LedgerPageResponse,
   type ListTicketHistoryResult,
@@ -1357,11 +1356,6 @@ export function presentTicketsHistoryText(payload: ListTicketHistoryResult) {
         }
         lines.push(`    Origin: ${originParts.join(" ")}`);
       }
-      if (obs.details?.previousTicketGraphId !== undefined) {
-        lines.push(
-          `    PreviousTicketGraph: ${obs.details.previousTicketGraphId}`,
-        );
-      }
       if (obs.details?.manifestTicketIds !== undefined) {
         const manifestText =
           obs.details.manifestTicketIds.length > 0
@@ -1435,27 +1429,6 @@ export function presentTicketsHistoryText(payload: ListTicketHistoryResult) {
   if (payload.nextCursor !== undefined) {
     lines.push(`NextCursor: ${payload.nextCursor}`);
   }
-  return text.lines(lines);
-}
-
-export function presentTicketsForkIdText(payload: ForkTicketGraphIdResult) {
-  const lines: [string, ...string[]] = [
-    `TicketGraph: ${payload.ticketGraphId}`,
-    `PreviousTicketGraph: ${payload.previousTicketGraphId}`,
-    `CopyRoot: ${toSingleSafeLine(payload.copyRoot, "-")}`,
-    `Config: ${toSingleSafeLine(payload.configPath, "star-tickets.json")}`,
-    `ObservedAt: ${payload.observedAt}`,
-  ];
-  if (payload.observationId !== undefined) {
-    lines.push(`Observation: ${payload.observationId}`);
-  }
-  appendTicketHistoryStatusLines(
-    lines,
-    payload.historyRecorded,
-    payload.historyGap,
-    payload.archiveStatus,
-    payload.archiveNotice,
-  );
   return text.lines(lines);
 }
 

@@ -549,7 +549,6 @@ export const ticketGraphObservationExportRecordSchema = z
     operation: ticketObservationOperationSchema,
     replica: ticketObservationReplicaSchema,
     graphConfig: ticketObservationGraphConfigSchema.optional(),
-    previousTicketGraphId: ticketGraphIdSchema.optional(),
     completeness: archivedTicketObservationCompletenessSchema,
     manifestTicketIds: z.array(ticketIdSchema).optional(),
     gaps: z.array(archivedTicketGapSchema).optional(),
@@ -564,6 +563,17 @@ export const ticketGraphObservationExportRecordSchema = z
         code: "custom",
         path: ["graphConfig"],
         message: `graphConfig is required for '${record.operation}' ticket graph observations.`,
+      });
+    }
+    if (
+      record.completeness === "complete_manifest" &&
+      record.operation !== "sync"
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["completeness"],
+        message:
+          "completeness 'complete_manifest' is only allowed for 'sync' ticket graph observations.",
       });
     }
     if (
