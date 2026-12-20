@@ -6,9 +6,11 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 
-import type { HubIngestBatchRequest } from "@star/protocol";
-
 import { HubStorage } from "../src/storage.ts";
+import {
+  buildTestBatch,
+  type TestBatchInput,
+} from "./support/archive-facts.ts";
 
 function sha256Hex(input: string | Uint8Array): string {
   return createHash("sha256").update(input).digest("hex");
@@ -39,7 +41,7 @@ void describe("HubStorage SQLite archive engine", () => {
         const attHash = sha256Hex(attBytes);
 
         // 1. Index-only batch without blobs must leave entries unconfirmed.
-        const missingBatch: HubIngestBatchRequest = {
+        const missingBatch: TestBatchInput = {
           nodeId: "node-1",
           sentAt: now,
           blobs: [],
@@ -110,56 +112,68 @@ void describe("HubStorage SQLite archive engine", () => {
           quotaSnapshots: [],
         };
 
-        const missingOutcome = storage.ingestBatch(missingBatch);
+        const missingOutcome = storage.ingestBatch(
+          buildTestBatch(missingBatch),
+        );
         if (!missingOutcome.ok) {
           assert.fail(missingOutcome.message);
         }
         assert.equal(missingOutcome.ack.acked.length, 0);
         assert.equal(missingOutcome.ack.conflicts.length, 0);
-        assert.deepStrictEqual(missingOutcome.ack.unconfirmed, [
-          {
-            factKind: "attachment",
-            factId: "att_1",
-            reason: "MISSING_BLOB_OR_ATTACHMENT",
-          },
-          {
-            factKind: "transcript_entry",
-            factId: "ent_text_1",
-            reason: "MISSING_BLOB_OR_ATTACHMENT",
-          },
-          {
-            factKind: "transcript_entry",
-            factId: "ent_att_1",
-            reason: "MISSING_BLOB_OR_ATTACHMENT",
-          },
-        ]);
+        assert.deepStrictEqual(
+          missingOutcome.ack.unconfirmed.map((u) => ({
+            factType: u.factType,
+            reason: u.reason,
+            missingId: u.missingId,
+          })),
+          [
+            {
+              factType: "attachment",
+              reason: "MISSING_BLOB",
+              missingId: attHash,
+            },
+            {
+              factType: "transcript_entry",
+              reason: "MISSING_BLOB",
+              missingId: largeHash,
+            },
+            {
+              factType: "transcript_entry",
+              reason: "MISSING_BLOB",
+              missingId: attHash,
+            },
+          ],
+        );
         assert.equal(storage.getTranscriptRecord("ent_text_1"), undefined);
         assert.equal(storage.getAttachmentContent("att_1"), undefined);
 
         // 2. Retry with blobs delivered -> confirms all and compresses large payloads.
-        const fullOutcome = storage.ingestBatch({
-          ...missingBatch,
-          blobs: [
-            {
-              blobHash: largeHash,
-              byteLength: largeBuf.byteLength,
-              encoding: "base64",
-              contentBase64: largeBuf.toString("base64"),
-            },
-            {
-              blobHash: attHash,
-              byteLength: attBytes.byteLength,
-              encoding: "base64",
-              contentBase64: attBytes.toString("base64"),
-            },
-          ],
-        });
+        const fullOutcome = storage.ingestBatch(
+          buildTestBatch({
+            ...missingBatch,
+            blobs: [
+              {
+                blobHash: largeHash,
+                byteLength: largeBuf.byteLength,
+                encoding: "base64",
+                contentBase64: largeBuf.toString("base64"),
+              },
+              {
+                blobHash: attHash,
+                byteLength: attBytes.byteLength,
+                encoding: "base64",
+                contentBase64: attBytes.toString("base64"),
+              },
+            ],
+          }),
+        );
         if (!fullOutcome.ok) {
           assert.fail(fullOutcome.message);
         }
         assert.equal(fullOutcome.ack.unconfirmed.length, 0);
         assert.equal(fullOutcome.ack.conflicts.length, 0);
-        assert.equal(fullOutcome.ack.acked.length, 5);
+        assert.equal(fullOutcome.ack.ackedBlobs.length, 2);
+        assert.equal(fullOutcome.ack.acked.length, 3);
 
         const rec = storage.getTranscriptRecord("ent_text_1");
         assert.equal(rec?.contentText, largeText);
@@ -178,18 +192,20 @@ void describe("HubStorage SQLite archive engine", () => {
           "Expected gzip compression to shrink stored blob bytes",
         );
 
-        // 3. Idempotent replay with same factHash succeeds.
-        const replayOutcome = storage.ingestBatch({
-          ...missingBatch,
-          blobs: [
-            {
-              blobHash: largeHash,
-              byteLength: largeBuf.byteLength,
-              encoding: "base64",
-              contentBase64: largeBuf.toString("base64"),
-            },
-          ],
-        });
+        // 3. Idempotent replay with same factId/contentSha256 succeeds.
+        const replayOutcome = storage.ingestBatch(
+          buildTestBatch({
+            ...missingBatch,
+            blobs: [
+              {
+                blobHash: largeHash,
+                byteLength: largeBuf.byteLength,
+                encoding: "base64",
+                contentBase64: largeBuf.toString("base64"),
+              },
+            ],
+          }),
+        );
         if (!replayOutcome.ok) {
           assert.fail(replayOutcome.message);
         }
@@ -197,25 +213,34 @@ void describe("HubStorage SQLite archive engine", () => {
         assert.equal(replayOutcome.ack.unconfirmed.length, 0);
 
         // 4. Conflicting immutable transcript_entry returns conflict and keeps original intact.
-        const conflictOutcome = storage.ingestBatch({
-          ...missingBatch,
-          blobs: [],
-          attachments: [],
-          transcriptEntries: [
-            {
-              factHash: sha256Hex("tampered"),
-              entry: {
-                ...missingBatch.transcriptEntries[0]!.entry,
-                summary: "tampered summary",
+        const conflictOutcome = storage.ingestBatch(
+          buildTestBatch({
+            ...missingBatch,
+            blobs: [],
+            attachments: [],
+            transcriptEntries: [
+              {
+                factHash: sha256Hex("tampered"),
+                entry: {
+                  ...missingBatch.transcriptEntries![0]!.entry,
+                  summary: "tampered summary",
+                },
               },
-            },
-          ],
-        });
+            ],
+          }),
+        );
         if (!conflictOutcome.ok) {
           assert.fail(conflictOutcome.message);
         }
         assert.equal(conflictOutcome.ack.conflicts.length, 1);
-        assert.equal(conflictOutcome.ack.conflicts[0]?.factId, "ent_text_1");
+        assert.equal(
+          conflictOutcome.ack.conflicts[0]?.factType,
+          "transcript_entry",
+        );
+        assert.equal(
+          conflictOutcome.ack.conflicts[0]?.reason,
+          "OBJECT_INVARIANT_CONFLICT",
+        );
         assert.equal(
           storage.getTranscriptRecord("ent_text_1")?.summary,
           undefined,
@@ -228,7 +253,7 @@ void describe("HubStorage SQLite archive engine", () => {
   );
 
   void it(
-    "detects forged factHash tampering on immutable facts, accepts replayed merged terminal turns/toolCalls, and rolls back 409 batches atomically",
+    "detects tampered immutable facts under distinct factIds, accepts replayed merged terminal turns/toolCalls, and isolates conflicts per fact via SAVEPOINT",
     { timeout: 15_000 },
     () => {
       const { dir, dbPath } = makeTempDbPath();
@@ -246,269 +271,277 @@ void describe("HubStorage SQLite archive engine", () => {
         };
 
         // 1. Forged identical client factHash on tampered immutable entries must still conflict (409).
-        const initialImmutable = storage.ingestBatch({
-          nodeId: "node-1",
-          sentAt: t0,
-          blobs: [],
-          attachments: [],
-          sessions: [
-            {
-              factHash: "same-session-hash",
-              session: {
-                sessionId: "ses_imm",
-                nodeId: "node-1",
-                lifecycle: "open",
-                summaryStatus: "running",
-                executionTarget: target,
-                effortSelection: "harness_default",
-                workspace,
-                archiveMode: "hub",
-                nativeContextRecoverable: false,
-                turnCount: 1,
-                latestTurnId: "trn_imm",
-                latestTurnStatus: "running",
-                createdAt: t0,
-                updatedAt: t0,
-              },
-            },
-          ],
-          turns: [
-            {
-              factHash: "h_trn_running",
-              turn: {
-                turnId: "trn_imm",
-                sessionId: "ses_imm",
-                turnSeq: 1,
-                status: "running",
-                requestedTarget: target,
-                effortSelection: "harness_default",
-                observedTarget: {
-                  harnessVersion: "0.177.0",
-                  nativeSessionId: "thr_1",
+        const initialImmutable = storage.ingestBatch(
+          buildTestBatch({
+            nodeId: "node-1",
+            sentAt: t0,
+            blobs: [],
+            attachments: [],
+            sessions: [
+              {
+                factHash: "same-session-hash",
+                session: {
+                  sessionId: "ses_imm",
+                  nodeId: "node-1",
+                  lifecycle: "open",
+                  summaryStatus: "running",
+                  executionTarget: target,
+                  effortSelection: "harness_default",
+                  workspace,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: false,
+                  turnCount: 1,
+                  latestTurnId: "trn_imm",
+                  latestTurnStatus: "running",
+                  createdAt: t0,
+                  updatedAt: t0,
                 },
-                promptText: "Hello",
-                replyDeliveryStatus: "pending",
-                hasTranscriptGap: false,
-                startedAt: t0,
               },
-            },
-          ],
-          transcriptEntries: [
-            {
-              factHash: "same-client-hash",
-              entry: {
-                entryId: "ent_c1",
-                sessionId: "ses_imm",
-                sequence: 1,
-                turnId: "trn_imm",
-                observedAt: t0,
-                source: "harness",
-                harness: "codex",
-                kind: "user_prompt",
-                role: "standalone",
-                contentText: "Original prompt",
-                byteLength: 15,
-                completeness: "complete",
+            ],
+            turns: [
+              {
+                factHash: "h_trn_running",
+                turn: {
+                  turnId: "trn_imm",
+                  sessionId: "ses_imm",
+                  turnSeq: 1,
+                  status: "running",
+                  requestedTarget: target,
+                  effortSelection: "harness_default",
+                  observedTarget: {
+                    harnessVersion: "0.177.0",
+                    nativeSessionId: "thr_1",
+                  },
+                  promptText: "Hello",
+                  replyDeliveryStatus: "pending",
+                  hasTranscriptGap: false,
+                  startedAt: t0,
+                },
               },
-            },
-          ],
-          toolCalls: [
-            {
-              factHash: "h_tc_started",
-              toolCall: {
-                toolCallId: "tc_imm",
-                sessionId: "ses_imm",
-                turnId: "trn_imm",
-                toolName: "exec_command",
-                status: "started",
-                startedAt: t0,
-                inputEntryId: "ent_c1",
-                completeness: "unknown",
+            ],
+            transcriptEntries: [
+              {
+                factHash: "same-client-hash",
+                entry: {
+                  entryId: "ent_c1",
+                  sessionId: "ses_imm",
+                  sequence: 1,
+                  turnId: "trn_imm",
+                  observedAt: t0,
+                  source: "harness",
+                  harness: "codex",
+                  kind: "user_prompt",
+                  role: "standalone",
+                  contentText: "Original prompt",
+                  byteLength: 15,
+                  completeness: "complete",
+                },
               },
-            },
-          ],
-          milestones: [
-            {
-              factHash: "same-mil-hash",
-              milestone: {
-                milestoneId: "mil_c1",
-                sessionId: "ses_imm",
-                sequence: 1,
-                turnId: "trn_imm",
-                kind: "turn.accepted",
-                observedAt: t0,
-                summary: "Original milestone",
+            ],
+            toolCalls: [
+              {
+                factHash: "h_tc_started",
+                toolCall: {
+                  toolCallId: "tc_imm",
+                  sessionId: "ses_imm",
+                  turnId: "trn_imm",
+                  toolName: "exec_command",
+                  status: "started",
+                  startedAt: t0,
+                  inputEntryId: "ent_c1",
+                  completeness: "unknown",
+                },
               },
-            },
-          ],
-          usageLedger: [
-            {
-              factHash: "same-ldg-hash",
-              entry: {
-                ledgerId: "ldg_c1",
-                nodeId: "node-1",
-                sessionId: "ses_imm",
-                turnId: "trn_imm",
-                harness: "codex",
-                observedAt: t0,
-                tokens: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+            ],
+            milestones: [
+              {
+                factHash: "same-mil-hash",
+                milestone: {
+                  milestoneId: "mil_c1",
+                  sessionId: "ses_imm",
+                  sequence: 1,
+                  turnId: "trn_imm",
+                  kind: "turn.accepted",
+                  observedAt: t0,
+                  summary: "Original milestone",
+                },
               },
-            },
-          ],
-          quotaSnapshots: [],
-        });
+            ],
+            usageLedger: [
+              {
+                factHash: "same-ldg-hash",
+                entry: {
+                  ledgerId: "ldg_c1",
+                  nodeId: "node-1",
+                  sessionId: "ses_imm",
+                  turnId: "trn_imm",
+                  harness: "codex",
+                  observedAt: t0,
+                  tokens: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+                },
+              },
+            ],
+            quotaSnapshots: [],
+          }),
+        );
         assert.equal(initialImmutable.ok, true);
         if (initialImmutable.ok) {
           assert.equal(initialImmutable.ack.conflicts.length, 0);
         }
 
         // Replaying identical immutable entries with a different client factHash succeeds.
-        const replayDiffHash = storage.ingestBatch({
-          nodeId: "node-1",
-          sentAt: t0,
-          blobs: [],
-          attachments: [],
-          sessions: [],
-          turns: [],
-          transcriptEntries: [
-            {
-              factHash: "different-client-hash",
-              entry: {
-                entryId: "ent_c1",
-                sessionId: "ses_imm",
-                sequence: 1,
-                turnId: "trn_imm",
-                observedAt: t0,
-                source: "harness",
-                harness: "codex",
-                kind: "user_prompt",
-                role: "standalone",
-                contentText: "Original prompt",
-                byteLength: 15,
-                completeness: "complete",
+        const replayDiffHash = storage.ingestBatch(
+          buildTestBatch({
+            nodeId: "node-1",
+            sentAt: t0,
+            blobs: [],
+            attachments: [],
+            sessions: [],
+            turns: [],
+            transcriptEntries: [
+              {
+                factHash: "different-client-hash",
+                entry: {
+                  entryId: "ent_c1",
+                  sessionId: "ses_imm",
+                  sequence: 1,
+                  turnId: "trn_imm",
+                  observedAt: t0,
+                  source: "harness",
+                  harness: "codex",
+                  kind: "user_prompt",
+                  role: "standalone",
+                  contentText: "Original prompt",
+                  byteLength: 15,
+                  completeness: "complete",
+                },
               },
-            },
-          ],
-          toolCalls: [],
-          milestones: [
-            {
-              factHash: "different-mil-hash",
-              milestone: {
-                milestoneId: "mil_c1",
-                sessionId: "ses_imm",
-                sequence: 1,
-                turnId: "trn_imm",
-                kind: "turn.accepted",
-                observedAt: t0,
-                summary: "Original milestone",
+            ],
+            toolCalls: [],
+            milestones: [
+              {
+                factHash: "different-mil-hash",
+                milestone: {
+                  milestoneId: "mil_c1",
+                  sessionId: "ses_imm",
+                  sequence: 1,
+                  turnId: "trn_imm",
+                  kind: "turn.accepted",
+                  observedAt: t0,
+                  summary: "Original milestone",
+                },
               },
-            },
-          ],
-          usageLedger: [
-            {
-              factHash: "different-ldg-hash",
-              entry: {
-                ledgerId: "ldg_c1",
-                nodeId: "node-1",
-                sessionId: "ses_imm",
-                turnId: "trn_imm",
-                harness: "codex",
-                observedAt: t0,
-                tokens: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+            ],
+            usageLedger: [
+              {
+                factHash: "different-ldg-hash",
+                entry: {
+                  ledgerId: "ldg_c1",
+                  nodeId: "node-1",
+                  sessionId: "ses_imm",
+                  turnId: "trn_imm",
+                  harness: "codex",
+                  observedAt: t0,
+                  tokens: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+                },
               },
-            },
-          ],
-          quotaSnapshots: [],
-        });
+            ],
+            quotaSnapshots: [],
+          }),
+        );
         assert.equal(replayDiffHash.ok, true);
         if (replayDiffHash.ok) {
           assert.equal(replayDiffHash.ack.conflicts.length, 0);
           assert.equal(replayDiffHash.ack.acked.length, 3);
         }
 
-        // Tampering immutable facts while reusing the original client factHash must conflict and roll back!
-        const forgedConflict = storage.ingestBatch({
-          nodeId: "node-1",
-          sentAt: t1,
-          blobs: [],
-          attachments: [],
-          sessions: [
-            {
-              factHash: "h_ses_new_should_rollback",
-              session: {
-                sessionId: "ses_should_rollback",
-                nodeId: "node-1",
-                lifecycle: "open",
-                summaryStatus: "created",
-                executionTarget: target,
-                effortSelection: "harness_default",
-                workspace,
-                archiveMode: "hub",
-                nativeContextRecoverable: false,
-                turnCount: 0,
-                createdAt: t1,
-                updatedAt: t1,
-              },
-            },
-          ],
-          turns: [],
-          transcriptEntries: [
-            {
-              factHash: "same-client-hash",
-              entry: {
-                entryId: "ent_c1",
-                sessionId: "ses_imm",
-                sequence: 1,
-                turnId: "trn_imm",
-                observedAt: t0,
-                source: "harness",
-                harness: "codex",
-                kind: "user_prompt",
-                role: "standalone",
-                contentText: "TAMPERED DIFFERENT PROMPT",
-                byteLength: 15,
-                completeness: "missing_gap",
-              },
-            },
-          ],
-          toolCalls: [],
-          milestones: [
-            {
-              factHash: "same-mil-hash",
-              milestone: {
-                milestoneId: "mil_c1",
-                sessionId: "ses_imm",
-                sequence: 1,
-                turnId: "trn_imm",
-                kind: "turn.accepted",
-                observedAt: t0,
-                summary: "TAMPERED milestone",
-              },
-            },
-          ],
-          usageLedger: [
-            {
-              factHash: "same-ldg-hash",
-              entry: {
-                ledgerId: "ldg_c1",
-                nodeId: "node-1",
-                sessionId: "ses_imm",
-                turnId: "trn_imm",
-                harness: "codex",
-                observedAt: t0,
-                tokens: {
-                  inputTokens: 999,
-                  outputTokens: 5,
-                  totalTokens: 1004,
+        // Tampering immutable facts while valid sibling session is in the same batch isolates conflicts per fact!
+        const forgedConflict = storage.ingestBatch(
+          buildTestBatch({
+            nodeId: "node-1",
+            sentAt: t1,
+            blobs: [],
+            attachments: [],
+            sessions: [
+              {
+                factHash: "h_ses_new_should_rollback",
+                session: {
+                  sessionId: "ses_should_rollback",
+                  nodeId: "node-1",
+                  lifecycle: "open",
+                  summaryStatus: "created",
+                  executionTarget: target,
+                  effortSelection: "harness_default",
+                  workspace,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: false,
+                  turnCount: 0,
+                  createdAt: t1,
+                  updatedAt: t1,
                 },
               },
-            },
-          ],
-          quotaSnapshots: [],
-        });
+            ],
+            turns: [],
+            transcriptEntries: [
+              {
+                factHash: "same-client-hash",
+                entry: {
+                  entryId: "ent_c1",
+                  sessionId: "ses_imm",
+                  sequence: 1,
+                  turnId: "trn_imm",
+                  observedAt: t0,
+                  source: "harness",
+                  harness: "codex",
+                  kind: "user_prompt",
+                  role: "standalone",
+                  contentText: "TAMPERED DIFFERENT PROMPT",
+                  byteLength: 15,
+                  completeness: "missing_gap",
+                },
+              },
+            ],
+            toolCalls: [],
+            milestones: [
+              {
+                factHash: "same-mil-hash",
+                milestone: {
+                  milestoneId: "mil_c1",
+                  sessionId: "ses_imm",
+                  sequence: 1,
+                  turnId: "trn_imm",
+                  kind: "turn.accepted",
+                  observedAt: t0,
+                  summary: "TAMPERED milestone",
+                },
+              },
+            ],
+            usageLedger: [
+              {
+                factHash: "same-ldg-hash",
+                entry: {
+                  ledgerId: "ldg_c1",
+                  nodeId: "node-1",
+                  sessionId: "ses_imm",
+                  turnId: "trn_imm",
+                  harness: "codex",
+                  observedAt: t0,
+                  tokens: {
+                    inputTokens: 999,
+                    outputTokens: 5,
+                    totalTokens: 1004,
+                  },
+                },
+              },
+            ],
+            quotaSnapshots: [],
+          }),
+        );
         assert.equal(forgedConflict.ok, true);
         if (forgedConflict.ok) {
-          assert.equal(forgedConflict.ack.acked.length, 0);
+          // Valid sibling session commits independently while the 3 conflicting facts are rejected.
+          assert.equal(forgedConflict.ack.acked.length, 1);
+          assert.equal(forgedConflict.ack.acked[0]?.factType, "session_state");
           assert.equal(forgedConflict.ack.unconfirmed.length, 0);
           assert.equal(forgedConflict.ack.conflicts.length, 3);
         }
@@ -516,58 +549,59 @@ void describe("HubStorage SQLite archive engine", () => {
           storage.getTranscriptRecord("ent_c1")?.contentText,
           "Original prompt",
         );
-        assert.equal(
-          storage.getSessionDetail("ses_should_rollback"),
-          undefined,
+        assert.ok(
+          storage.getSessionDetail("ses_should_rollback") !== undefined,
         );
-        assert.equal(storage.getNodeDetail("node-1")?.lastHeartbeatAt, t0);
+        assert.equal(storage.getNodeDetail("node-1")?.lastHeartbeatAt, t1);
 
         // 2. Settle turn and toolCall via delta, then replay full-row terminal snapshot with a new factHash.
-        const settleDelta = storage.ingestBatch({
-          nodeId: "node-1",
-          sentAt: t1,
-          blobs: [],
-          attachments: [],
-          sessions: [],
-          turns: [
-            {
-              factHash: "h_trn_completed_delta",
-              turn: {
-                turnId: "trn_imm",
-                sessionId: "ses_imm",
-                turnSeq: 1,
-                status: "completed",
-                requestedTarget: target,
-                effortSelection: "harness_default",
-                resultText: "World",
-                replyDeliveryStatus: "delivered",
-                hasTranscriptGap: false,
-                startedAt: t0,
-                endedAt: t1,
+        const settleDelta = storage.ingestBatch(
+          buildTestBatch({
+            nodeId: "node-1",
+            sentAt: t1,
+            blobs: [],
+            attachments: [],
+            sessions: [],
+            turns: [
+              {
+                factHash: "h_trn_completed_delta",
+                turn: {
+                  turnId: "trn_imm",
+                  sessionId: "ses_imm",
+                  turnSeq: 1,
+                  status: "completed",
+                  requestedTarget: target,
+                  effortSelection: "harness_default",
+                  resultText: "World",
+                  replyDeliveryStatus: "delivered",
+                  hasTranscriptGap: false,
+                  startedAt: t0,
+                  endedAt: t1,
+                },
               },
-            },
-          ],
-          transcriptEntries: [],
-          toolCalls: [
-            {
-              factHash: "h_tc_completed_delta",
-              toolCall: {
-                toolCallId: "tc_imm",
-                sessionId: "ses_imm",
-                turnId: "trn_imm",
-                toolName: "exec_command",
-                status: "completed",
-                startedAt: t0,
-                endedAt: t1,
-                durationMs: 100,
-                completeness: "complete",
+            ],
+            transcriptEntries: [],
+            toolCalls: [
+              {
+                factHash: "h_tc_completed_delta",
+                toolCall: {
+                  toolCallId: "tc_imm",
+                  sessionId: "ses_imm",
+                  turnId: "trn_imm",
+                  toolName: "exec_command",
+                  status: "completed",
+                  startedAt: t0,
+                  endedAt: t1,
+                  durationMs: 100,
+                  completeness: "complete",
+                },
               },
-            },
-          ],
-          milestones: [],
-          usageLedger: [],
-          quotaSnapshots: [],
-        });
+            ],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          }),
+        );
         assert.equal(settleDelta.ok, true);
         if (settleDelta.ok) {
           assert.equal(settleDelta.ack.conflicts.length, 0);
@@ -586,29 +620,31 @@ void describe("HubStorage SQLite archive engine", () => {
         assert.equal(projectedTurn.observedTarget?.nativeSessionId, "thr_1");
         assert.equal(projectedToolCall.inputEntryId, "ent_c1");
 
-        const fullSnapshotReplay = storage.ingestBatch({
-          nodeId: "node-1",
-          sentAt: t1,
-          blobs: [],
-          attachments: [],
-          sessions: [],
-          turns: [
-            {
-              factHash: "h_trn_completed_full_snapshot",
-              turn: projectedTurn,
-            },
-          ],
-          transcriptEntries: [],
-          toolCalls: [
-            {
-              factHash: "h_tc_completed_full_snapshot",
-              toolCall: projectedToolCall,
-            },
-          ],
-          milestones: [],
-          usageLedger: [],
-          quotaSnapshots: [],
-        });
+        const fullSnapshotReplay = storage.ingestBatch(
+          buildTestBatch({
+            nodeId: "node-1",
+            sentAt: t1,
+            blobs: [],
+            attachments: [],
+            sessions: [],
+            turns: [
+              {
+                factHash: "h_trn_completed_full_snapshot",
+                turn: projectedTurn,
+              },
+            ],
+            transcriptEntries: [],
+            toolCalls: [
+              {
+                factHash: "h_tc_completed_full_snapshot",
+                toolCall: projectedToolCall,
+              },
+            ],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          }),
+        );
         assert.equal(fullSnapshotReplay.ok, true);
         if (fullSnapshotReplay.ok) {
           assert.equal(fullSnapshotReplay.ack.conflicts.length, 0);
@@ -616,95 +652,106 @@ void describe("HubStorage SQLite archive engine", () => {
         }
 
         // 3. Duplicate (session_id, turn_seq) with different turnId conflicts and rolls back.
-        const dupSeqOutcome = storage.ingestBatch({
-          nodeId: "node-1",
-          sentAt: t1,
-          blobs: [],
-          attachments: [],
-          sessions: [],
-          turns: [
-            {
-              factHash: "h_trn_dup_seq",
-              turn: {
-                turnId: "trn_dup_seq",
-                sessionId: "ses_imm",
-                turnSeq: 1,
-                status: "running",
-                requestedTarget: target,
-                effortSelection: "harness_default",
-                replyDeliveryStatus: "pending",
-                hasTranscriptGap: false,
-                startedAt: t1,
+        const dupSeqOutcome = storage.ingestBatch(
+          buildTestBatch({
+            nodeId: "node-1",
+            sentAt: t1,
+            blobs: [],
+            attachments: [],
+            sessions: [],
+            turns: [
+              {
+                factHash: "h_trn_dup_seq",
+                turn: {
+                  turnId: "trn_dup_seq",
+                  sessionId: "ses_imm",
+                  turnSeq: 1,
+                  status: "running",
+                  requestedTarget: target,
+                  effortSelection: "harness_default",
+                  replyDeliveryStatus: "pending",
+                  hasTranscriptGap: false,
+                  startedAt: t1,
+                },
               },
-            },
-          ],
-          transcriptEntries: [],
-          toolCalls: [],
-          milestones: [],
-          usageLedger: [],
-          quotaSnapshots: [],
-        });
+            ],
+            transcriptEntries: [],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          }),
+        );
         assert.equal(dupSeqOutcome.ok, true);
         if (dupSeqOutcome.ok) {
           assert.equal(dupSeqOutcome.ack.conflicts.length, 1);
-          assert.equal(dupSeqOutcome.ack.conflicts[0]?.factId, "trn_dup_seq");
+          assert.equal(
+            dupSeqOutcome.ack.conflicts[0]?.factType,
+            "turn_observation",
+          );
+          assert.equal(
+            dupSeqOutcome.ack.conflicts[0]?.reason,
+            "OBJECT_INVARIANT_CONFLICT",
+          );
           assert.equal(dupSeqOutcome.ack.acked.length, 0);
         }
         assert.equal(storage.getTurnDetail("trn_dup_seq"), undefined);
 
         // 4. Cross-node ownership conflict with child record returns 409 conflict (not ok: false / 400).
-        const crossNodeOutcome = storage.ingestBatch({
-          nodeId: "node-other",
-          sentAt: t1,
-          blobs: [],
-          attachments: [],
-          sessions: [
-            {
-              factHash: "h_cross_ses",
-              session: {
-                sessionId: "ses_imm",
-                nodeId: "node-other",
-                lifecycle: "open",
-                summaryStatus: "running",
-                executionTarget: target,
-                effortSelection: "harness_default",
-                workspace,
-                archiveMode: "hub",
-                nativeContextRecoverable: false,
-                turnCount: 1,
-                createdAt: t0,
-                updatedAt: t1,
+        const crossNodeOutcome = storage.ingestBatch(
+          buildTestBatch({
+            nodeId: "node-other",
+            sentAt: t1,
+            blobs: [],
+            attachments: [],
+            sessions: [
+              {
+                factHash: "h_cross_ses",
+                session: {
+                  sessionId: "ses_imm",
+                  nodeId: "node-other",
+                  lifecycle: "open",
+                  summaryStatus: "running",
+                  executionTarget: target,
+                  effortSelection: "harness_default",
+                  workspace,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: false,
+                  turnCount: 1,
+                  createdAt: t0,
+                  updatedAt: t1,
+                },
               },
-            },
-          ],
-          turns: [
-            {
-              factHash: "h_cross_trn",
-              turn: {
-                turnId: "trn_cross_pollute",
-                sessionId: "ses_imm",
-                turnSeq: 2,
-                status: "running",
-                requestedTarget: target,
-                effortSelection: "harness_default",
-                replyDeliveryStatus: "pending",
-                hasTranscriptGap: false,
-                startedAt: t1,
+            ],
+            turns: [
+              {
+                factHash: "h_cross_trn",
+                turn: {
+                  turnId: "trn_cross_pollute",
+                  sessionId: "ses_imm",
+                  turnSeq: 2,
+                  status: "running",
+                  requestedTarget: target,
+                  effortSelection: "harness_default",
+                  replyDeliveryStatus: "pending",
+                  hasTranscriptGap: false,
+                  startedAt: t1,
+                },
               },
-            },
-          ],
-          transcriptEntries: [],
-          toolCalls: [],
-          milestones: [],
-          usageLedger: [],
-          quotaSnapshots: [],
-        });
+            ],
+            transcriptEntries: [],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          }),
+        );
         assert.equal(crossNodeOutcome.ok, true);
         if (crossNodeOutcome.ok) {
           assert.ok(crossNodeOutcome.ack.conflicts.length >= 1);
           assert.equal(crossNodeOutcome.ack.acked.length, 0);
         }
-        assert.equal(storage.getNodeDetail("node-other"), undefined);
+        assert.equal(storage.getNodeDetail("node-other")?.sessionsCount, 0);
         assert.equal(storage.getTurnDetail("trn_cross_pollute"), undefined);
       } finally {
         storage.close();
@@ -759,87 +806,89 @@ void describe("HubStorage SQLite archive engine", () => {
           };
         });
 
-        const ingest = storage.ingestBatch({
-          nodeId: "node-skip",
-          sentAt: tIn,
-          blobs: [
-            {
-              blobHash: outHash,
-              byteLength: outBuf.byteLength,
-              encoding: "base64",
-              contentBase64: outBuf.toString("base64"),
-            },
-            {
-              blobHash: inHash,
-              byteLength: inBuf.byteLength,
-              encoding: "base64",
-              contentBase64: inBuf.toString("base64"),
-            },
-          ],
-          attachments: [],
-          sessions: [
-            {
-              factHash: sha256Hex("ses_skip"),
-              session: {
-                sessionId: "ses_skip",
-                nodeId: "node-skip",
-                lifecycle: "open",
-                summaryStatus: "idle",
-                executionTarget: target,
-                effortSelection: "harness_default",
-                workspace,
-                archiveMode: "hub",
-                nativeContextRecoverable: true,
-                turnCount: 1,
-                latestTurnId: "trn_skip",
-                latestTurnStatus: "completed",
-                createdAt: tOut,
-                updatedAt: tIn,
+        const ingest = storage.ingestBatch(
+          buildTestBatch({
+            nodeId: "node-skip",
+            sentAt: tIn,
+            blobs: [
+              {
+                blobHash: outHash,
+                byteLength: outBuf.byteLength,
+                encoding: "base64",
+                contentBase64: outBuf.toString("base64"),
               },
-            },
-          ],
-          turns: [
-            {
-              factHash: sha256Hex("trn_skip"),
-              turn: {
-                turnId: "trn_skip",
-                sessionId: "ses_skip",
-                turnSeq: 1,
-                status: "completed",
-                requestedTarget: target,
-                effortSelection: "harness_default",
-                replyDeliveryStatus: "no_reply_body",
-                hasTranscriptGap: false,
-                startedAt: tOut,
-                endedAt: tIn,
-              },
-            },
-          ],
-          transcriptEntries: [
-            ...outEntries,
-            {
-              factHash: sha256Hex("ent_keep_in_window"),
-              entry: {
-                entryId: "ent_keep_in_window",
-                sessionId: "ses_skip",
-                sequence: 106,
-                turnId: "trn_skip",
-                observedAt: tIn,
-                source: "harness",
-                harness: "codex",
-                kind: "assistant_message",
-                role: "final",
-                contentBlobHash: inHash,
+              {
+                blobHash: inHash,
                 byteLength: inBuf.byteLength,
-                completeness: "complete",
+                encoding: "base64",
+                contentBase64: inBuf.toString("base64"),
               },
-            },
-          ],
-          toolCalls: [],
-          milestones: [],
-          usageLedger: [],
-          quotaSnapshots: [],
-        });
+            ],
+            attachments: [],
+            sessions: [
+              {
+                factHash: sha256Hex("ses_skip"),
+                session: {
+                  sessionId: "ses_skip",
+                  nodeId: "node-skip",
+                  lifecycle: "open",
+                  summaryStatus: "idle",
+                  executionTarget: target,
+                  effortSelection: "harness_default",
+                  workspace,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: true,
+                  turnCount: 1,
+                  latestTurnId: "trn_skip",
+                  latestTurnStatus: "completed",
+                  createdAt: tOut,
+                  updatedAt: tIn,
+                },
+              },
+            ],
+            turns: [
+              {
+                factHash: sha256Hex("trn_skip"),
+                turn: {
+                  turnId: "trn_skip",
+                  sessionId: "ses_skip",
+                  turnSeq: 1,
+                  status: "completed",
+                  requestedTarget: target,
+                  effortSelection: "harness_default",
+                  replyDeliveryStatus: "no_reply_body",
+                  hasTranscriptGap: false,
+                  startedAt: tOut,
+                  endedAt: tIn,
+                },
+              },
+            ],
+            transcriptEntries: [
+              ...outEntries,
+              {
+                factHash: sha256Hex("ent_keep_in_window"),
+                entry: {
+                  entryId: "ent_keep_in_window",
+                  sessionId: "ses_skip",
+                  sequence: 106,
+                  turnId: "trn_skip",
+                  observedAt: tIn,
+                  source: "harness",
+                  harness: "codex",
+                  kind: "assistant_message",
+                  role: "final",
+                  contentBlobHash: inHash,
+                  byteLength: inBuf.byteLength,
+                  completeness: "complete",
+                },
+              },
+            ],
+            toolCalls: [],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          }),
+        );
         assert.equal(ingest.ok, true);
         storage.close();
 
@@ -891,138 +940,144 @@ void describe("HubStorage SQLite archive engine", () => {
           worktreeRetained: false,
         };
 
-        const activeStep = storage.ingestBatch({
-          nodeId: "node-tc",
-          sentAt: t0,
-          blobs: [],
-          attachments: [],
-          sessions: [
-            {
-              factHash: "h_ses_tc",
-              session: {
-                sessionId: "ses_tc",
-                nodeId: "node-tc",
-                lifecycle: "open",
-                summaryStatus: "running",
-                executionTarget: target,
-                effortSelection: "harness_default",
-                workspace,
-                archiveMode: "hub",
-                nativeContextRecoverable: false,
-                turnCount: 1,
-                createdAt: t0,
-                updatedAt: t0,
+        const activeStep = storage.ingestBatch(
+          buildTestBatch({
+            nodeId: "node-tc",
+            sentAt: t0,
+            blobs: [],
+            attachments: [],
+            sessions: [
+              {
+                factHash: "h_ses_tc",
+                session: {
+                  sessionId: "ses_tc",
+                  nodeId: "node-tc",
+                  lifecycle: "open",
+                  summaryStatus: "running",
+                  executionTarget: target,
+                  effortSelection: "harness_default",
+                  workspace,
+                  archiveMode: "hub",
+                  nativeContextRecoverable: false,
+                  turnCount: 1,
+                  createdAt: t0,
+                  updatedAt: t0,
+                },
               },
-            },
-          ],
-          turns: [
-            {
-              factHash: "h_trn_tc",
-              turn: {
-                turnId: "trn_tc",
-                sessionId: "ses_tc",
-                turnSeq: 1,
-                status: "running",
-                requestedTarget: target,
-                effortSelection: "harness_default",
-                replyDeliveryStatus: "pending",
-                hasTranscriptGap: false,
-                startedAt: t0,
+            ],
+            turns: [
+              {
+                factHash: "h_trn_tc",
+                turn: {
+                  turnId: "trn_tc",
+                  sessionId: "ses_tc",
+                  turnSeq: 1,
+                  status: "running",
+                  requestedTarget: target,
+                  effortSelection: "harness_default",
+                  replyDeliveryStatus: "pending",
+                  hasTranscriptGap: false,
+                  startedAt: t0,
+                },
               },
-            },
-          ],
-          transcriptEntries: [],
-          toolCalls: [
-            {
-              factHash: "h_tc_1",
-              toolCall: {
-                toolCallId: "tc_refine",
-                sessionId: "ses_tc",
-                turnId: "trn_tc",
-                toolName: "tool",
-                status: "in_progress",
-                startedAt: t0,
-                inputEntryId: "ent_in_placeholder",
-                outputEntryId: "ent_out_progress",
-                completeness: "unknown",
+            ],
+            transcriptEntries: [],
+            toolCalls: [
+              {
+                factHash: "h_tc_1",
+                toolCall: {
+                  toolCallId: "tc_refine",
+                  sessionId: "ses_tc",
+                  turnId: "trn_tc",
+                  toolName: "tool",
+                  status: "in_progress",
+                  startedAt: t0,
+                  inputEntryId: "ent_in_placeholder",
+                  outputEntryId: "ent_out_progress",
+                  completeness: "unknown",
+                },
               },
-            },
-          ],
-          milestones: [],
-          usageLedger: [],
-          quotaSnapshots: [],
-        });
+            ],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          }),
+        );
         assert.equal(activeStep.ok, true);
         if (activeStep.ok) {
           assert.equal(activeStep.ack.conflicts.length, 0);
         }
 
-        const settleStep = storage.ingestBatch({
-          nodeId: "node-tc",
-          sentAt: t1,
-          blobs: [],
-          attachments: [],
-          sessions: [],
-          turns: [],
-          transcriptEntries: [],
-          toolCalls: [
-            {
-              factHash: "h_tc_2",
-              toolCall: {
-                toolCallId: "tc_refine",
-                sessionId: "ses_tc",
-                turnId: "trn_tc",
-                toolName: "read",
-                status: "completed",
-                startedAt: t0,
-                endedAt: t1,
-                durationMs: 120,
-                inputEntryId: "ent_in_real",
-                outputEntryId: "ent_out_final",
-                completeness: "complete",
+        const settleStep = storage.ingestBatch(
+          buildTestBatch({
+            nodeId: "node-tc",
+            sentAt: t1,
+            blobs: [],
+            attachments: [],
+            sessions: [],
+            turns: [],
+            transcriptEntries: [],
+            toolCalls: [
+              {
+                factHash: "h_tc_2",
+                toolCall: {
+                  toolCallId: "tc_refine",
+                  sessionId: "ses_tc",
+                  turnId: "trn_tc",
+                  toolName: "read",
+                  status: "completed",
+                  startedAt: t0,
+                  endedAt: t1,
+                  durationMs: 120,
+                  inputEntryId: "ent_in_real",
+                  outputEntryId: "ent_out_final",
+                  completeness: "complete",
+                },
               },
-            },
-          ],
-          milestones: [],
-          usageLedger: [],
-          quotaSnapshots: [],
-        });
+            ],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          }),
+        );
         assert.equal(settleStep.ok, true);
         if (settleStep.ok) {
           assert.equal(settleStep.ack.conflicts.length, 0);
         }
 
-        const parentBackfill = storage.ingestBatch({
-          nodeId: "node-tc",
-          sentAt: t1,
-          blobs: [],
-          attachments: [],
-          sessions: [],
-          turns: [],
-          transcriptEntries: [],
-          toolCalls: [
-            {
-              factHash: "h_tc_3",
-              toolCall: {
-                toolCallId: "tc_refine",
-                sessionId: "ses_tc",
-                turnId: "trn_tc",
-                parentToolCallId: "tc_parent",
-                toolName: "read",
-                status: "completed",
-                startedAt: t0,
-                endedAt: t1,
-                durationMs: 120,
-                inputEntryId: "ent_in_real",
-                outputEntryId: "ent_out_final",
-                completeness: "complete",
+        const parentBackfill = storage.ingestBatch(
+          buildTestBatch({
+            nodeId: "node-tc",
+            sentAt: t1,
+            blobs: [],
+            attachments: [],
+            sessions: [],
+            turns: [],
+            transcriptEntries: [],
+            toolCalls: [
+              {
+                factHash: "h_tc_3",
+                toolCall: {
+                  toolCallId: "tc_refine",
+                  sessionId: "ses_tc",
+                  turnId: "trn_tc",
+                  parentToolCallId: "tc_parent",
+                  toolName: "read",
+                  status: "completed",
+                  startedAt: t0,
+                  endedAt: t1,
+                  durationMs: 120,
+                  inputEntryId: "ent_in_real",
+                  outputEntryId: "ent_out_final",
+                  completeness: "complete",
+                },
               },
-            },
-          ],
-          milestones: [],
-          usageLedger: [],
-          quotaSnapshots: [],
-        });
+            ],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          }),
+        );
         assert.equal(parentBackfill.ok, true);
         if (parentBackfill.ok) {
           assert.equal(parentBackfill.ack.conflicts.length, 0);
@@ -1040,43 +1095,49 @@ void describe("HubStorage SQLite archive engine", () => {
         assert.equal(refined.parentToolCallId, "tc_parent");
 
         // Post-terminal mutation of toolName/outputEntryId must conflict cleanly.
-        const postTerminalTamper = storage.ingestBatch({
-          nodeId: "node-tc",
-          sentAt: t1,
-          blobs: [],
-          attachments: [],
-          sessions: [],
-          turns: [],
-          transcriptEntries: [],
-          toolCalls: [
-            {
-              factHash: "h_tc_tamper",
-              toolCall: {
-                toolCallId: "tc_refine",
-                sessionId: "ses_tc",
-                turnId: "trn_tc",
-                parentToolCallId: "tc_parent",
-                toolName: "bash",
-                status: "completed",
-                startedAt: t0,
-                endedAt: t1,
-                durationMs: 120,
-                inputEntryId: "ent_in_real",
-                outputEntryId: "ent_out_tampered",
-                completeness: "complete",
+        const postTerminalTamper = storage.ingestBatch(
+          buildTestBatch({
+            nodeId: "node-tc",
+            sentAt: t1,
+            blobs: [],
+            attachments: [],
+            sessions: [],
+            turns: [],
+            transcriptEntries: [],
+            toolCalls: [
+              {
+                factHash: "h_tc_tamper",
+                toolCall: {
+                  toolCallId: "tc_refine",
+                  sessionId: "ses_tc",
+                  turnId: "trn_tc",
+                  parentToolCallId: "tc_parent",
+                  toolName: "bash",
+                  status: "completed",
+                  startedAt: t0,
+                  endedAt: t1,
+                  durationMs: 120,
+                  inputEntryId: "ent_in_real",
+                  outputEntryId: "ent_out_tampered",
+                  completeness: "complete",
+                },
               },
-            },
-          ],
-          milestones: [],
-          usageLedger: [],
-          quotaSnapshots: [],
-        });
+            ],
+            milestones: [],
+            usageLedger: [],
+            quotaSnapshots: [],
+          }),
+        );
         assert.equal(postTerminalTamper.ok, true);
         if (postTerminalTamper.ok) {
           assert.equal(postTerminalTamper.ack.conflicts.length, 1);
           assert.equal(
-            postTerminalTamper.ack.conflicts[0]?.factId,
-            "tc_refine",
+            postTerminalTamper.ack.conflicts[0]?.factType,
+            "tool_call_observation",
+          );
+          assert.equal(
+            postTerminalTamper.ack.conflicts[0]?.reason,
+            "OBJECT_INVARIANT_CONFLICT",
           );
         }
       } finally {
@@ -1112,116 +1173,118 @@ void describe("HubStorage SQLite archive engine", () => {
 
       // Batch 1: turn 1 with promptText = payloadB creates hashB with encoding='utf8' in hub_blobs,
       // plus binary attachment with payloadA creates hashA with encoding='binary' in hub_blobs.
-      const batch1 = storage.ingestBatch({
-        nodeId: "node-col",
-        sentAt: t0,
-        blobs: [
-          {
-            blobHash: hashA,
-            byteLength: bufA.byteLength,
-            encoding: "base64",
-            contentBase64: bufA.toString("base64"),
-          },
-        ],
-        attachments: [
-          {
-            attachmentId: "att_hub_a",
-            sessionId: "ses_hub_col",
-            turnId: "trn_hub_col",
-            delivery: "inline_bytes",
-            originalName: "a.txt",
-            byteLength: bufA.byteLength,
-            sha256: hashA,
-            blobHash: hashA,
-          },
-        ],
-        sessions: [
-          {
-            factHash: sha256Hex("ses_hub_col"),
-            session: {
-              sessionId: "ses_hub_col",
-              nodeId: "node-col",
-              lifecycle: "open",
-              summaryStatus: "idle",
-              executionTarget: target,
-              effortSelection: "harness_default",
-              workspace,
-              archiveMode: "hub",
-              nativeContextRecoverable: true,
-              turnCount: 1,
-              latestTurnId: "trn_hub_col",
-              latestTurnStatus: "completed",
-              createdAt: t0,
-              updatedAt: t0,
-            },
-          },
-        ],
-        turns: [
-          {
-            factHash: sha256Hex("trn_hub_col"),
-            turn: {
-              turnId: "trn_hub_col",
-              sessionId: "ses_hub_col",
-              turnSeq: 1,
-              status: "completed",
-              requestedTarget: target,
-              effortSelection: "harness_default",
-              promptText: payloadB,
-              resultText: payloadA,
-              replyDeliveryStatus: "delivered",
-              hasTranscriptGap: false,
-              startedAt: t0,
-              endedAt: t1,
-            },
-          },
-        ],
-        transcriptEntries: [
-          {
-            factHash: sha256Hex("ent_hub_att_a"),
-            entry: {
-              entryId: "ent_hub_att_a",
-              sessionId: "ses_hub_col",
-              sequence: 1,
-              turnId: "trn_hub_col",
-              observedAt: t0,
-              source: "harness",
-              harness: "codex",
-              kind: "attachment",
-              role: "standalone",
+      const batch1 = storage.ingestBatch(
+        buildTestBatch({
+          nodeId: "node-col",
+          sentAt: t0,
+          blobs: [
+            {
+              blobHash: hashA,
               byteLength: bufA.byteLength,
-              completeness: "complete",
-              attachment: {
-                attachmentId: "att_hub_a",
-                delivery: "inline_bytes",
-                originalName: "a.txt",
-                byteLength: bufA.byteLength,
-                sha256: hashA,
+              encoding: "base64",
+              contentBase64: bufA.toString("base64"),
+            },
+          ],
+          attachments: [
+            {
+              attachmentId: "att_hub_a",
+              sessionId: "ses_hub_col",
+              turnId: "trn_hub_col",
+              delivery: "inline_bytes",
+              originalName: "a.txt",
+              byteLength: bufA.byteLength,
+              sha256: hashA,
+              blobHash: hashA,
+            },
+          ],
+          sessions: [
+            {
+              factHash: sha256Hex("ses_hub_col"),
+              session: {
+                sessionId: "ses_hub_col",
+                nodeId: "node-col",
+                lifecycle: "open",
+                summaryStatus: "idle",
+                executionTarget: target,
+                effortSelection: "harness_default",
+                workspace,
+                archiveMode: "hub",
+                nativeContextRecoverable: true,
+                turnCount: 1,
+                latestTurnId: "trn_hub_col",
+                latestTurnStatus: "completed",
+                createdAt: t0,
+                updatedAt: t0,
               },
             },
-          },
-          {
-            factHash: sha256Hex("ent_hub_text_a"),
-            entry: {
-              entryId: "ent_hub_text_a",
-              sessionId: "ses_hub_col",
-              sequence: 2,
-              turnId: "trn_hub_col",
-              observedAt: t0,
-              source: "harness",
-              harness: "codex",
-              kind: "assistant_message",
-              role: "final",
-              contentBlobHash: hashA,
-              byteLength: bufA.byteLength,
-              completeness: "complete",
+          ],
+          turns: [
+            {
+              factHash: sha256Hex("trn_hub_col"),
+              turn: {
+                turnId: "trn_hub_col",
+                sessionId: "ses_hub_col",
+                turnSeq: 1,
+                status: "completed",
+                requestedTarget: target,
+                effortSelection: "harness_default",
+                promptText: payloadB,
+                resultText: payloadA,
+                replyDeliveryStatus: "delivered",
+                hasTranscriptGap: false,
+                startedAt: t0,
+                endedAt: t1,
+              },
             },
-          },
-        ],
-        toolCalls: [],
-        milestones: [],
-        usageLedger: [],
-        quotaSnapshots: [],
-      });
+          ],
+          transcriptEntries: [
+            {
+              factHash: sha256Hex("ent_hub_att_a"),
+              entry: {
+                entryId: "ent_hub_att_a",
+                sessionId: "ses_hub_col",
+                sequence: 1,
+                turnId: "trn_hub_col",
+                observedAt: t0,
+                source: "harness",
+                harness: "codex",
+                kind: "attachment",
+                role: "standalone",
+                byteLength: bufA.byteLength,
+                completeness: "complete",
+                attachment: {
+                  attachmentId: "att_hub_a",
+                  delivery: "inline_bytes",
+                  originalName: "a.txt",
+                  byteLength: bufA.byteLength,
+                  sha256: hashA,
+                },
+              },
+            },
+            {
+              factHash: sha256Hex("ent_hub_text_a"),
+              entry: {
+                entryId: "ent_hub_text_a",
+                sessionId: "ses_hub_col",
+                sequence: 2,
+                turnId: "trn_hub_col",
+                observedAt: t0,
+                source: "harness",
+                harness: "codex",
+                kind: "assistant_message",
+                role: "final",
+                contentBlobHash: hashA,
+                byteLength: bufA.byteLength,
+                completeness: "complete",
+              },
+            },
+          ],
+          toolCalls: [],
+          milestones: [],
+          usageLedger: [],
+          quotaSnapshots: [],
+        }),
+      );
       assert.equal(batch1.ok, true);
       if (batch1.ok) {
         assert.equal(batch1.ack.unconfirmed.length, 0);
@@ -1231,171 +1294,173 @@ void describe("HubStorage SQLite archive engine", () => {
       // Batch 2: hashB already exists in hub_blobs with encoding='utf8' from turn.promptText!
       // Both modern (no contentBlobHash) and legacy (contentBlobHash: hashB, no contentText)
       // attachments must NOT fabricate contentText; attachments WITH explicit contentText must keep it.
-      const batch2 = storage.ingestBatch({
-        nodeId: "node-col",
-        sentAt: t1,
-        blobs: [
-          {
-            blobHash: hashB,
-            byteLength: bufB.byteLength,
-            encoding: "base64",
-            contentBase64: bufB.toString("base64"),
-          },
-          {
-            blobHash: captionHash,
-            byteLength: captionBuf.byteLength,
-            encoding: "base64",
-            contentBase64: captionBuf.toString("base64"),
-          },
-        ],
-        attachments: [
-          {
-            attachmentId: "att_hub_b_modern",
-            sessionId: "ses_hub_col",
-            turnId: "trn_hub_col",
-            delivery: "inline_bytes",
-            originalName: "b-modern.bin",
-            byteLength: bufB.byteLength,
-            sha256: hashB,
-            blobHash: hashB,
-          },
-          {
-            attachmentId: "att_hub_b_legacy",
-            sessionId: "ses_hub_col",
-            turnId: "trn_hub_col",
-            delivery: "inline_bytes",
-            originalName: "b-legacy.bin",
-            byteLength: bufB.byteLength,
-            sha256: hashB,
-            blobHash: hashB,
-          },
-          {
-            attachmentId: "att_hub_exp_dist",
-            sessionId: "ses_hub_col",
-            turnId: "trn_hub_col",
-            delivery: "inline_bytes",
-            originalName: "exp-dist.bin",
-            byteLength: bufB.byteLength,
-            sha256: hashB,
-            blobHash: hashB,
-          },
-          {
-            attachmentId: "att_hub_exp_same",
-            sessionId: "ses_hub_col",
-            turnId: "trn_hub_col",
-            delivery: "inline_bytes",
-            originalName: "exp-same.txt",
-            byteLength: bufA.byteLength,
-            sha256: hashA,
-            blobHash: hashA,
-          },
-        ],
-        sessions: [],
-        turns: [],
-        transcriptEntries: [
-          {
-            factHash: sha256Hex("ent_hub_att_b_modern"),
-            entry: {
-              entryId: "ent_hub_att_b_modern",
-              sessionId: "ses_hub_col",
-              sequence: 3,
-              turnId: "trn_hub_col",
-              observedAt: t1,
-              source: "harness",
-              harness: "codex",
-              kind: "attachment",
-              role: "standalone",
+      const batch2 = storage.ingestBatch(
+        buildTestBatch({
+          nodeId: "node-col",
+          sentAt: t1,
+          blobs: [
+            {
+              blobHash: hashB,
               byteLength: bufB.byteLength,
-              completeness: "complete",
-              attachment: {
-                attachmentId: "att_hub_b_modern",
-                delivery: "inline_bytes",
-                originalName: "b-modern.bin",
-                byteLength: bufB.byteLength,
-                sha256: hashB,
-              },
+              encoding: "base64",
+              contentBase64: bufB.toString("base64"),
             },
-          },
-          {
-            factHash: sha256Hex("ent_hub_att_b_legacy"),
-            entry: {
-              entryId: "ent_hub_att_b_legacy",
+            {
+              blobHash: captionHash,
+              byteLength: captionBuf.byteLength,
+              encoding: "base64",
+              contentBase64: captionBuf.toString("base64"),
+            },
+          ],
+          attachments: [
+            {
+              attachmentId: "att_hub_b_modern",
               sessionId: "ses_hub_col",
-              sequence: 4,
               turnId: "trn_hub_col",
-              observedAt: t1,
-              source: "harness",
-              harness: "codex",
-              kind: "attachment",
-              role: "standalone",
-              contentBlobHash: hashB,
+              delivery: "inline_bytes",
+              originalName: "b-modern.bin",
               byteLength: bufB.byteLength,
-              completeness: "complete",
-              attachment: {
-                attachmentId: "att_hub_b_legacy",
-                delivery: "inline_bytes",
-                originalName: "b-legacy.bin",
-                byteLength: bufB.byteLength,
-                sha256: hashB,
-              },
+              sha256: hashB,
+              blobHash: hashB,
             },
-          },
-          {
-            factHash: sha256Hex("ent_hub_att_exp_dist"),
-            entry: {
-              entryId: "ent_hub_att_exp_dist",
+            {
+              attachmentId: "att_hub_b_legacy",
               sessionId: "ses_hub_col",
-              sequence: 5,
               turnId: "trn_hub_col",
-              observedAt: t1,
-              source: "harness",
-              harness: "codex",
-              kind: "attachment",
-              role: "standalone",
-              contentBlobHash: captionHash,
-              contentText: captionDistinct,
+              delivery: "inline_bytes",
+              originalName: "b-legacy.bin",
               byteLength: bufB.byteLength,
-              completeness: "complete",
-              attachment: {
-                attachmentId: "att_hub_exp_dist",
-                delivery: "inline_bytes",
-                originalName: "exp-dist.bin",
-                byteLength: bufB.byteLength,
-                sha256: hashB,
-              },
+              sha256: hashB,
+              blobHash: hashB,
             },
-          },
-          {
-            factHash: sha256Hex("ent_hub_att_exp_same"),
-            entry: {
-              entryId: "ent_hub_att_exp_same",
+            {
+              attachmentId: "att_hub_exp_dist",
               sessionId: "ses_hub_col",
-              sequence: 6,
               turnId: "trn_hub_col",
-              observedAt: t1,
-              source: "harness",
-              harness: "codex",
-              kind: "attachment",
-              role: "standalone",
-              contentBlobHash: hashA,
-              contentText: payloadA,
+              delivery: "inline_bytes",
+              originalName: "exp-dist.bin",
+              byteLength: bufB.byteLength,
+              sha256: hashB,
+              blobHash: hashB,
+            },
+            {
+              attachmentId: "att_hub_exp_same",
+              sessionId: "ses_hub_col",
+              turnId: "trn_hub_col",
+              delivery: "inline_bytes",
+              originalName: "exp-same.txt",
               byteLength: bufA.byteLength,
-              completeness: "complete",
-              attachment: {
-                attachmentId: "att_hub_exp_same",
-                delivery: "inline_bytes",
-                originalName: "exp-same.txt",
-                byteLength: bufA.byteLength,
-                sha256: hashA,
+              sha256: hashA,
+              blobHash: hashA,
+            },
+          ],
+          sessions: [],
+          turns: [],
+          transcriptEntries: [
+            {
+              factHash: sha256Hex("ent_hub_att_b_modern"),
+              entry: {
+                entryId: "ent_hub_att_b_modern",
+                sessionId: "ses_hub_col",
+                sequence: 3,
+                turnId: "trn_hub_col",
+                observedAt: t1,
+                source: "harness",
+                harness: "codex",
+                kind: "attachment",
+                role: "standalone",
+                byteLength: bufB.byteLength,
+                completeness: "complete",
+                attachment: {
+                  attachmentId: "att_hub_b_modern",
+                  delivery: "inline_bytes",
+                  originalName: "b-modern.bin",
+                  byteLength: bufB.byteLength,
+                  sha256: hashB,
+                },
               },
             },
-          },
-        ],
-        toolCalls: [],
-        milestones: [],
-        usageLedger: [],
-        quotaSnapshots: [],
-      });
+            {
+              factHash: sha256Hex("ent_hub_att_b_legacy"),
+              entry: {
+                entryId: "ent_hub_att_b_legacy",
+                sessionId: "ses_hub_col",
+                sequence: 4,
+                turnId: "trn_hub_col",
+                observedAt: t1,
+                source: "harness",
+                harness: "codex",
+                kind: "attachment",
+                role: "standalone",
+                contentBlobHash: hashB,
+                byteLength: bufB.byteLength,
+                completeness: "complete",
+                attachment: {
+                  attachmentId: "att_hub_b_legacy",
+                  delivery: "inline_bytes",
+                  originalName: "b-legacy.bin",
+                  byteLength: bufB.byteLength,
+                  sha256: hashB,
+                },
+              },
+            },
+            {
+              factHash: sha256Hex("ent_hub_att_exp_dist"),
+              entry: {
+                entryId: "ent_hub_att_exp_dist",
+                sessionId: "ses_hub_col",
+                sequence: 5,
+                turnId: "trn_hub_col",
+                observedAt: t1,
+                source: "harness",
+                harness: "codex",
+                kind: "attachment",
+                role: "standalone",
+                contentBlobHash: captionHash,
+                contentText: captionDistinct,
+                byteLength: bufB.byteLength,
+                completeness: "complete",
+                attachment: {
+                  attachmentId: "att_hub_exp_dist",
+                  delivery: "inline_bytes",
+                  originalName: "exp-dist.bin",
+                  byteLength: bufB.byteLength,
+                  sha256: hashB,
+                },
+              },
+            },
+            {
+              factHash: sha256Hex("ent_hub_att_exp_same"),
+              entry: {
+                entryId: "ent_hub_att_exp_same",
+                sessionId: "ses_hub_col",
+                sequence: 6,
+                turnId: "trn_hub_col",
+                observedAt: t1,
+                source: "harness",
+                harness: "codex",
+                kind: "attachment",
+                role: "standalone",
+                contentBlobHash: hashA,
+                contentText: payloadA,
+                byteLength: bufA.byteLength,
+                completeness: "complete",
+                attachment: {
+                  attachmentId: "att_hub_exp_same",
+                  delivery: "inline_bytes",
+                  originalName: "exp-same.txt",
+                  byteLength: bufA.byteLength,
+                  sha256: hashA,
+                },
+              },
+            },
+          ],
+          toolCalls: [],
+          milestones: [],
+          usageLedger: [],
+          quotaSnapshots: [],
+        }),
+      );
       assert.equal(batch2.ok, true);
       if (batch2.ok) {
         assert.equal(batch2.ack.unconfirmed.length, 0);
@@ -1451,7 +1516,7 @@ void describe("HubStorage SQLite archive engine", () => {
     const storage = new HubStorage({ dbPath });
     try {
       const t0 = "2026-12-16T00:00:00.000Z";
-      const milestones: HubIngestBatchRequest["milestones"][number][] = [
+      const milestones: NonNullable<TestBatchInput["milestones"]>[number][] = [
         {
           factHash: sha256Hex("mil_s_created"),
           milestone: {
@@ -1491,102 +1556,104 @@ void describe("HubStorage SQLite archive engine", () => {
         },
       });
 
-      const ingested = storage.ingestBatch({
-        nodeId: "node-mil-1",
-        sentAt: t0,
-        blobs: [],
-        attachments: [],
-        sessions: [
-          {
-            factHash: sha256Hex("ses_mil_1"),
-            session: {
-              sessionId: "ses_mil_1",
-              nodeId: "node-mil-1",
-              lifecycle: "closed",
-              summaryStatus: "closed",
-              executionTarget: { harness: "mcode", model: "acme/model" },
-              effortSelection: "harness_default",
-              workspace: {
-                mode: "inherit",
-                requestedCwd: "/tmp/w",
-                effectiveCwd: "/tmp/w",
-                keepWorktree: false,
-                worktreeRetained: false,
+      const ingested = storage.ingestBatch(
+        buildTestBatch({
+          nodeId: "node-mil-1",
+          sentAt: t0,
+          blobs: [],
+          attachments: [],
+          sessions: [
+            {
+              factHash: sha256Hex("ses_mil_1"),
+              session: {
+                sessionId: "ses_mil_1",
+                nodeId: "node-mil-1",
+                lifecycle: "closed",
+                summaryStatus: "closed",
+                executionTarget: { harness: "mcode", model: "acme/model" },
+                effortSelection: "harness_default",
+                workspace: {
+                  mode: "inherit",
+                  requestedCwd: "/tmp/w",
+                  effectiveCwd: "/tmp/w",
+                  keepWorktree: false,
+                  worktreeRetained: false,
+                },
+                archiveMode: "hub",
+                archiveHubUrl: "http://127.0.0.1:4310",
+                nativeContextRecoverable: true,
+                turnCount: 2,
+                latestTurnId: "trn_mil_2",
+                latestTurnStatus: "completed",
+                createdAt: t0,
+                updatedAt: t0,
+                closedAt: t0,
               },
-              archiveMode: "hub",
-              archiveHubUrl: "http://127.0.0.1:4310",
-              nativeContextRecoverable: true,
-              turnCount: 2,
-              latestTurnId: "trn_mil_2",
-              latestTurnStatus: "completed",
-              createdAt: t0,
-              updatedAt: t0,
-              closedAt: t0,
             },
-          },
-          {
-            factHash: sha256Hex("ses_mil_empty"),
-            session: {
-              sessionId: "ses_mil_empty",
-              nodeId: "node-mil-1",
-              lifecycle: "open",
-              summaryStatus: "created",
-              executionTarget: { harness: "mcode", model: "acme/model" },
-              effortSelection: "harness_default",
-              workspace: {
-                mode: "inherit",
-                requestedCwd: "/tmp/w",
-                effectiveCwd: "/tmp/w",
-                keepWorktree: false,
-                worktreeRetained: false,
+            {
+              factHash: sha256Hex("ses_mil_empty"),
+              session: {
+                sessionId: "ses_mil_empty",
+                nodeId: "node-mil-1",
+                lifecycle: "open",
+                summaryStatus: "created",
+                executionTarget: { harness: "mcode", model: "acme/model" },
+                effortSelection: "harness_default",
+                workspace: {
+                  mode: "inherit",
+                  requestedCwd: "/tmp/w",
+                  effectiveCwd: "/tmp/w",
+                  keepWorktree: false,
+                  worktreeRetained: false,
+                },
+                archiveMode: "hub",
+                archiveHubUrl: "http://127.0.0.1:4310",
+                nativeContextRecoverable: true,
+                turnCount: 0,
+                createdAt: t0,
+                updatedAt: t0,
               },
-              archiveMode: "hub",
-              archiveHubUrl: "http://127.0.0.1:4310",
-              nativeContextRecoverable: true,
-              turnCount: 0,
-              createdAt: t0,
-              updatedAt: t0,
             },
-          },
-        ],
-        turns: [
-          {
-            factHash: sha256Hex("trn_mil_1"),
-            turn: {
-              turnId: "trn_mil_1",
-              sessionId: "ses_mil_1",
-              turnSeq: 1,
-              status: "completed",
-              requestedTarget: { harness: "mcode", model: "acme/model" },
-              effortSelection: "harness_default",
-              replyDeliveryStatus: "no_reply_body",
-              hasTranscriptGap: false,
-              startedAt: t0,
-              endedAt: t0,
+          ],
+          turns: [
+            {
+              factHash: sha256Hex("trn_mil_1"),
+              turn: {
+                turnId: "trn_mil_1",
+                sessionId: "ses_mil_1",
+                turnSeq: 1,
+                status: "completed",
+                requestedTarget: { harness: "mcode", model: "acme/model" },
+                effortSelection: "harness_default",
+                replyDeliveryStatus: "no_reply_body",
+                hasTranscriptGap: false,
+                startedAt: t0,
+                endedAt: t0,
+              },
             },
-          },
-          {
-            factHash: sha256Hex("trn_mil_2"),
-            turn: {
-              turnId: "trn_mil_2",
-              sessionId: "ses_mil_1",
-              turnSeq: 2,
-              status: "completed",
-              requestedTarget: { harness: "mcode", model: "acme/model" },
-              effortSelection: "harness_default",
-              replyDeliveryStatus: "no_reply_body",
-              hasTranscriptGap: false,
-              startedAt: t0,
-              endedAt: t0,
+            {
+              factHash: sha256Hex("trn_mil_2"),
+              turn: {
+                turnId: "trn_mil_2",
+                sessionId: "ses_mil_1",
+                turnSeq: 2,
+                status: "completed",
+                requestedTarget: { harness: "mcode", model: "acme/model" },
+                effortSelection: "harness_default",
+                replyDeliveryStatus: "no_reply_body",
+                hasTranscriptGap: false,
+                startedAt: t0,
+                endedAt: t0,
+              },
             },
-          },
-        ],
-        transcriptEntries: [],
-        toolCalls: [],
-        milestones,
-        usageLedger: [],
-        quotaSnapshots: [],
-      });
+          ],
+          transcriptEntries: [],
+          toolCalls: [],
+          milestones,
+          usageLedger: [],
+          quotaSnapshots: [],
+        }),
+      );
       assert.equal(ingested.ok, true);
 
       assert.equal(storage.getSessionMilestones("ses_missing", {}), undefined);

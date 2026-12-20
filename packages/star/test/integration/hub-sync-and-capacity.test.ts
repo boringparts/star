@@ -348,15 +348,27 @@ async function startFaultProxy(targetBaseUrl: string): Promise<{
         const parsed = JSON.parse(
           body.toString("utf8"),
         ) as HubIngestBatchRequest;
+        const transcriptFacts = parsed.facts.filter(
+          (f) => f.factType === "transcript_entry",
+        );
+        const attachmentFacts = parsed.facts.filter(
+          (f) => f.factType === "attachment",
+        );
         if (
-          parsed.transcriptEntries.length > 0 &&
-          (parsed.blobs.length > 0 || parsed.attachments.length > 0)
+          transcriptFacts.length > 0 &&
+          (parsed.blobs.length > 0 || attachmentFacts.length > 0)
         ) {
           const outOfOrderPayload: HubIngestBatchRequest = {
             ...parsed,
             blobs: [],
-            attachments: [],
-            transcriptEntries: [...parsed.transcriptEntries].toReversed(),
+            facts: [
+              ...parsed.facts.filter(
+                (f) =>
+                  f.factType !== "attachment" &&
+                  f.factType !== "transcript_entry",
+              ),
+              ...[...transcriptFacts].toReversed(),
+            ],
           };
           forwardedBody = Buffer.from(
             JSON.stringify(outOfOrderPayload),

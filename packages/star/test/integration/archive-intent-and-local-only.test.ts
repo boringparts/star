@@ -2678,40 +2678,20 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           }
           const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
             readonly blobs: readonly { readonly blobHash: string }[];
-            readonly attachments: readonly {
-              readonly attachmentId: string;
-              readonly sha256?: string;
-            }[];
-            readonly sessions: readonly {
-              readonly factHash: string;
-              readonly session: { readonly sessionId: string };
-            }[];
-            readonly turns: readonly {
-              readonly factHash: string;
-              readonly turn: { readonly turnId: string };
-            }[];
-            readonly transcriptEntries: readonly {
-              readonly factHash: string;
-              readonly entry: { readonly entryId: string };
-            }[];
-            readonly toolCalls: readonly {
-              readonly factHash: string;
-              readonly toolCall: { readonly toolCallId: string };
-            }[];
-            readonly milestones: readonly {
-              readonly factHash: string;
-              readonly milestone: { readonly milestoneId: string };
-            }[];
-            readonly usageLedger: readonly {
-              readonly factHash: string;
-              readonly entry: { readonly ledgerId: string };
-            }[];
-            readonly quotaSnapshots: readonly {
-              readonly snapshotId: string;
+            readonly facts: readonly {
+              readonly factId: string;
+              readonly factType: string;
+              readonly contentSha256: string;
+              readonly subject: { readonly sessionId?: string };
             }[];
           };
-          for (const s of body.sessions) {
-            ackedSessionIds.add(s.session.sessionId);
+          for (const f of body.facts) {
+            if (
+              f.factType === "session_state" &&
+              f.subject.sessionId !== undefined
+            ) {
+              ackedSessionIds.add(f.subject.sessionId);
+            }
           }
           res.writeHead(200, {
             "content-type": "application/json",
@@ -2719,53 +2699,16 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           });
           res.end(
             JSON.stringify({
-              acked: [
-                ...body.blobs.map((b) => ({
-                  factKind: "blob",
-                  factId: b.blobHash,
-                  factHash: b.blobHash,
-                })),
-                ...body.attachments.map((a) => ({
-                  factKind: "attachment",
-                  factId: a.attachmentId,
-                  factHash: a.sha256 ?? a.attachmentId,
-                })),
-                ...body.sessions.map((s) => ({
-                  factKind: "session",
-                  factId: s.session.sessionId,
-                  factHash: s.factHash,
-                })),
-                ...body.turns.map((trn) => ({
-                  factKind: "turn",
-                  factId: trn.turn.turnId,
-                  factHash: trn.factHash,
-                })),
-                ...body.transcriptEntries.map((e) => ({
-                  factKind: "transcript_entry",
-                  factId: e.entry.entryId,
-                  factHash: e.factHash,
-                })),
-                ...body.toolCalls.map((tc) => ({
-                  factKind: "tool_call",
-                  factId: tc.toolCall.toolCallId,
-                  factHash: tc.factHash,
-                })),
-                ...body.milestones.map((m) => ({
-                  factKind: "milestone",
-                  factId: m.milestone.milestoneId,
-                  factHash: m.factHash,
-                })),
-                ...body.usageLedger.map((u) => ({
-                  factKind: "usage_ledger",
-                  factId: u.entry.ledgerId,
-                  factHash: u.factHash,
-                })),
-                ...body.quotaSnapshots.map((q) => ({
-                  factKind: "quota_snapshot",
-                  factId: q.snapshotId,
-                  factHash: q.snapshotId,
-                })),
-              ],
+              ackedBlobs: body.blobs.map((b) => ({
+                blobHash: b.blobHash,
+                disposition: "stored",
+              })),
+              acked: body.facts.map((f) => ({
+                factId: f.factId,
+                factType: f.factType,
+                contentSha256: f.contentSha256,
+                disposition: "stored",
+              })),
               unconfirmed: [],
               conflicts: [],
             }),

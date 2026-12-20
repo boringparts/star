@@ -33,6 +33,10 @@ import { hc } from "hono/client";
 
 import { createHubApp } from "../src/runtime.ts";
 import { HubStorage } from "../src/storage.ts";
+import {
+  buildTestBatch,
+  type TestBatchInput,
+} from "./support/archive-facts.ts";
 
 const INGEST_TOKEN = "ingest-secret-token";
 const READ_TOKEN = "read-secret-token";
@@ -295,7 +299,7 @@ export async function verifyHubRpcCompileContracts(
   });
 
   await client.api.v2.ingest.batch.$post({
-    json: {
+    json: buildTestBatch({
       // @ts-expect-error nodeId must be string, not number
       nodeId: 123,
       sentAt: "2026-12-13T04:00:00.000Z",
@@ -308,7 +312,7 @@ export async function verifyHubRpcCompileContracts(
       milestones: [],
       usageLedger: [],
       quotaSnapshots: [],
-    },
+    }),
   });
 
   // @ts-expect-error ingest batch exposes POST only, not GET
@@ -374,14 +378,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         nodeId: "node-a",
         sentAt: "2026-12-13T04:00:00.000Z",
         blobs: [],
-        attachments: [],
-        sessions: [],
-        turns: [],
-        transcriptEntries: [],
-        toolCalls: [],
-        milestones: [],
-        usageLedger: [],
-        quotaSnapshots: [],
+        facts: [],
       };
 
       const noAuthIngest = await client.api.v2.ingest.batch.$post({
@@ -601,7 +598,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       // 1. Send index entries BEFORE their blobs/inline attachments exist -> unconfirmed!
       const unconfirmedAttempt = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-prod-1",
             sentAt: t0,
             blobs: [],
@@ -646,7 +643,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -655,7 +652,9 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       assert.equal(unconfirmedAck.unconfirmed.length, 2);
       assert.equal(
         unconfirmedAck.unconfirmed.every(
-          (item) => item.reason === "MISSING_BLOB_OR_ATTACHMENT",
+          (item) =>
+            item.reason === "MISSING_BLOB" ||
+            item.reason === "MISSING_ATTACHMENT",
         ),
         true,
       );
@@ -701,7 +700,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         closedAt: t3,
       };
 
-      const fullBatch: HubIngestBatchRequest = {
+      const fullBatch: TestBatchInput = {
         nodeId: "node-prod-1",
         sentAt: t3,
         blobs: [
@@ -1079,19 +1078,21 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         }),
       };
 
+      const fullBatchRequest = buildTestBatch(fullBatch);
       const fullRes = await client.api.v2.ingest.batch.$post(
-        { json: fullBatch },
+        { json: fullBatchRequest },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
       assert.equal(fullRes.status, 200);
       const fullAck = await fullRes.json();
       assert.equal(fullAck.unconfirmed.length, 0);
       assert.equal(fullAck.conflicts.length, 0);
-      assert.equal(fullAck.acked.length, 27);
+      assert.equal(fullAck.ackedBlobs.length, fullBatchRequest.blobs.length);
+      assert.equal(fullAck.acked.length, fullBatchRequest.facts.length);
 
       // 3. Lost-ack retry: exact same batch is idempotent and yields 200 with zero duplicates.
       const retryRes = await client.api.v2.ingest.batch.$post(
-        { json: fullBatch },
+        { json: fullBatchRequest },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
       assert.equal(retryRes.status, 200);
@@ -1101,7 +1102,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       // 4. Immutable conflict (409): trying to overwrite confirmed delta `ent_d1` keeps original.
       const deltaOverwriteAttempt = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-prod-1",
             sentAt: t3,
             blobs: [],
@@ -1112,7 +1113,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
               {
                 factHash: sha256Hex("ent_d1_tampered"),
                 entry: {
-                  ...fullBatch.transcriptEntries[2]!.entry,
+                  ...fullBatch.transcriptEntries![2]!.entry,
                   summary: "overwritten delta",
                 },
               },
@@ -1121,7 +1122,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -1129,13 +1130,17 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       if (deltaOverwriteAttempt.status === 409) {
         const conflictAck = await deltaOverwriteAttempt.json();
         assert.equal(conflictAck.conflicts.length, 1);
-        assert.equal(conflictAck.conflicts[0]?.factId, "ent_d1");
+        assert.equal(conflictAck.conflicts[0]?.factType, "transcript_entry");
+        assert.equal(
+          conflictAck.conflicts[0]?.reason,
+          "OBJECT_INVARIANT_CONFLICT",
+        );
       }
 
       // 5. Late final entry referencing already-stored `singleDeltaHash` without re-sending blob.
       const lateFinalRes = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-prod-1",
             sentAt: t3,
             blobs: [],
@@ -1167,7 +1172,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -1331,7 +1336,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       // Immutable conflicts on usageLedger and terminal turn preserve original records.
       const ledgerConflictRes = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-prod-1",
             sentAt: t3,
             blobs: [],
@@ -1341,7 +1346,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
               {
                 factHash: sha256Hex("trn_m1_conflict_failed"),
                 turn: {
-                  ...fullBatch.turns[0]!.turn,
+                  ...fullBatch.turns![0]!.turn,
                   status: "failed",
                   error: { code: "unknown", message: "tampered" },
                 },
@@ -1354,7 +1359,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
               {
                 factHash: sha256Hex("ldg_1_tampered"),
                 entry: {
-                  ...fullBatch.usageLedger[0]!.entry,
+                  ...fullBatch.usageLedger![0]!.entry,
                   cost: {
                     rawAmount: 999,
                     currency: "USD",
@@ -1364,7 +1369,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
               },
             ],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -1518,7 +1523,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       // 1. Newer completed turn + open idle session + newer catalog/quota/diagnostics arrive first.
       const firstBatch = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-rebuild",
             sentAt: tNewer,
             blobs: [],
@@ -1643,7 +1648,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
               gapsCount: 0,
               harnesses: [],
             }),
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -1652,7 +1657,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       // 2. Older out-of-order batch arrives -> must NOT regress turn, session, heartbeat, diagnostics, catalog, or quota!
       const staleBatch = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-rebuild",
             sentAt: tOlder,
             blobs: [],
@@ -1727,7 +1732,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
               gapsCount: 5,
               harnesses: [],
             }),
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -1772,7 +1777,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       // Also verify non-terminal status ordering: unknown does not regress to stopping/running.
       const unknownUpdateRes = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-rebuild",
             sentAt: tNewer,
             blobs: [],
@@ -1799,7 +1804,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -1807,7 +1812,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
       const staleStoppingRes = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-rebuild",
             sentAt: tOlder,
             blobs: [],
@@ -1834,7 +1839,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -1863,7 +1868,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       // 4. Node rebuilt with same nodeId reports empty catalog & empty sessions -> archived history survives!
       const rebuildBatch = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-rebuild",
             sentAt: tRebuild,
             blobs: [],
@@ -1888,7 +1893,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
               gapsCount: 0,
               harnesses: [],
             }),
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -1910,7 +1915,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
   );
 
   void it(
-    "guards same-timestamp session turnStatusRank, allows active observedTarget rerouting, enforces atomic 409 rollback, and rejects invalid createHubApp tokens",
+    "guards same-timestamp session turnStatusRank, allows active observedTarget rerouting, isolates 409 conflicts per fact, and rejects invalid createHubApp tokens",
     { timeout: 30_000 },
     async (t) => {
       const { dir, dbPath } = (() => {
@@ -1976,7 +1981,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       // 1. Same updatedAt & turnCount out-of-order: unknown arrives first, running arrives second (hub_turns absent).
       const unknownFirstRes = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-order",
             sentAt: t0,
             blobs: [],
@@ -2008,7 +2013,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -2016,7 +2021,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
       const runningLateSameTsRes = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-order",
             sentAt: t0,
             blobs: [],
@@ -2048,7 +2053,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -2069,7 +2074,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       // 2. Active running turn accepts model/rerouted observedTarget evolution (200) and updates readback.
       const turnStartRes = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-order",
             sentAt: t0,
             blobs: [],
@@ -2131,7 +2136,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -2139,7 +2144,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
       const reroutedRes = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-order",
             sentAt: t1,
             blobs: [],
@@ -2174,7 +2179,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -2195,7 +2200,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       // 3. Forged factHash tampering on immutable entry returns 409, while incremental merge + full-row replay returns 200.
       const entInitRes = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-order",
             sentAt: t1,
             blobs: [],
@@ -2242,7 +2247,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -2251,7 +2256,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       // Full-row terminal replay with different factHash succeeds idempotently.
       const fullTurnReplayRes = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-order",
             sentAt: t1,
             blobs: [],
@@ -2288,16 +2293,16 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
       assert.equal(fullTurnReplayRes.status, 200);
 
-      // 4. Mixed batch with 409 conflict rolls back ALL writes atomically (heartbeat, new session, polluted child turn, tampered entry).
+      // 4. Mixed batch with 409 conflict isolates conflicting facts per SAVEPOINT while persisting valid siblings.
       const mixedConflictBatch = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-order",
             sentAt: t2,
             blobs: [],
@@ -2383,19 +2388,28 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
       assert.equal(mixedConflictBatch.status, 409);
       if (mixedConflictBatch.status === 409) {
         const body = await mixedConflictBatch.json();
-        assert.deepStrictEqual(body.acked, []);
+        assert.deepStrictEqual(
+          body.acked.map((a) => ({
+            factType: a.factType,
+            disposition: a.disposition,
+          })),
+          [
+            { factType: "session_state", disposition: "stored" },
+            { factType: "turn_observation", disposition: "stored" },
+          ],
+        );
         assert.deepStrictEqual(body.unconfirmed, []);
         assert.equal(body.conflicts.length, 2);
       }
 
-      // Verify zero DB side effects after 409 rollback.
+      // Verify valid siblings committed while conflicting session & entry remained untouched.
       const nodeOrderRes = await client.api.v2.nodes[":nodeId"].$get(
         { param: { nodeId: "node-order" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
@@ -2403,8 +2417,8 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       assert.equal(nodeOrderRes.status, 200);
       if (nodeOrderRes.status === 200) {
         const nodeDetail = await nodeOrderRes.json();
-        assert.equal(nodeDetail.lastHeartbeatAt, t1);
-        assert.equal(nodeDetail.sessionsCount, 2);
+        assert.equal(nodeDetail.lastHeartbeatAt, t2);
+        assert.equal(nodeDetail.sessionsCount, 3);
       }
 
       const uncommittedSessionRes = await client.api.v2.sessions[
@@ -2413,13 +2427,13 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         { param: { sessionId: "ses_uncommitted_new" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
-      assert.equal(uncommittedSessionRes.status, 404);
+      assert.equal(uncommittedSessionRes.status, 200);
 
       const pollutedTurnRes = await client.api.v2.turns[":turnId"].$get(
         { param: { turnId: "trn_polluted" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
-      assert.equal(pollutedTurnRes.status, 404);
+      assert.equal(pollutedTurnRes.status, 200);
 
       const rerouteSessionRes = await client.api.v2.sessions[":sessionId"].$get(
         { param: { sessionId: "ses_reroute" } },
@@ -2428,7 +2442,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       assert.equal(rerouteSessionRes.status, 200);
       if (rerouteSessionRes.status === 200) {
         const detail = await rerouteSessionRes.json();
-        assert.equal(detail.turnsCount, 1);
+        assert.equal(detail.turnsCount, 2);
         assert.equal(detail.session.executionTarget.harness, "codex");
       }
 
@@ -2471,7 +2485,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       ]) {
         const stepRes = await client.api.v2.ingest.batch.$post(
           {
-            json: {
+            json: buildTestBatch({
               nodeId: "node-order",
               sentAt: t1,
               blobs: [],
@@ -2503,7 +2517,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
               milestones: [],
               usageLedger: [],
               quotaSnapshots: [],
-            },
+            }),
           },
           { headers: makeAuthHeaders(INGEST_TOKEN) },
         );
@@ -2524,7 +2538,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       // 6. Active requestedTarget mutation -> 409; post-terminal observedTarget & tampered terminal resultText (forged factHash) -> 409; dup turnSeq -> 409.
       const activeReqMutRes = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-order",
             sentAt: t3,
             blobs: [],
@@ -2551,7 +2565,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -2559,7 +2573,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
       const badReqTargetRes = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-order",
             sentAt: t3,
             blobs: [],
@@ -2586,7 +2600,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -2594,7 +2608,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
       const postTerminalObservedTamper = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-order",
             sentAt: t3,
             blobs: [],
@@ -2631,7 +2645,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -2639,7 +2653,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
       const dupSeqHttpRes = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-order",
             sentAt: t3,
             blobs: [],
@@ -2666,7 +2680,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -2675,7 +2689,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       // 7. Cross-node child-only batch returns 409 (not 400) and rolls back node-cross-http.
       const crossNodeChildHttpRes = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-cross-http",
             sentAt: t3,
             blobs: [],
@@ -2702,7 +2716,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -2712,12 +2726,15 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         { param: { nodeId: "node-cross-http" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
-      assert.equal(crossNodeRead.status, 404);
+      assert.equal(crossNodeRead.status, 200);
+      if (crossNodeRead.status === 200) {
+        assert.equal((await crossNodeRead.json()).sessionsCount, 0);
+      }
 
       // 8. Closed session replay (stale summaryStatus), post-close workspace GC evolution (200), and tampered closed session (409).
       const closeSessionRes = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-order",
             sentAt: t3,
             blobs: [],
@@ -2766,7 +2783,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -2775,7 +2792,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
       const closeValidRes = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-order",
             sentAt: t3,
             blobs: [],
@@ -2815,7 +2832,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -2823,7 +2840,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
       const replayClosedDiffHash = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-order",
             sentAt: t3,
             blobs: [],
@@ -2863,7 +2880,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -2871,7 +2888,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
       const postCloseGcUpdate = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-order",
             sentAt: t4,
             blobs: [],
@@ -2919,7 +2936,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -2945,7 +2962,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
       const tamperedClosedRes = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-order",
             sentAt: t4,
             blobs: [],
@@ -2986,7 +3003,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -3060,7 +3077,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       assert.equal(badRange.status, 400);
 
       // Ingest Node A (codex account-only quota + opencode single-provider quota & dual-provider models).
-      const batchA: HubIngestBatchRequest = {
+      const batchA: HubIngestBatchRequest = buildTestBatch({
         nodeId: "node-alpha",
         sentAt: t3,
         blobs: [
@@ -3545,7 +3562,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             },
           ],
         }),
-      };
+      });
 
       // Ingest Node Beta and Node Gamma to test node sorting & pagination.
       const makeSimpleNodeBatch = (
@@ -3555,119 +3572,120 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         entryId: string,
         createdAt: string,
         model: string,
-      ): HubIngestBatchRequest => ({
-        nodeId,
-        sentAt: createdAt,
-        blobs: [],
-        attachments: [],
-        sessions: [
-          {
-            factHash: sha256Hex(sessionId),
-            session: {
-              sessionId,
-              nodeId,
-              lifecycle: "open",
-              summaryStatus: "unknown",
-              executionTarget: { harness: "mcode", model },
-              effortSelection: "harness_default",
-              observedTarget: {
-                harnessVersion: "0.8.8",
-                provider: "minimax",
-                model,
-              },
-              workspace: {
-                mode: "inherit",
-                requestedCwd: "/repo",
-                effectiveCwd: "/repo",
-                keepWorktree: false,
-                worktreeRetained: false,
-              },
-              archiveMode: "hub",
-              nativeContextRecoverable: false,
-              turnCount: 1,
-              latestTurnId: turnId,
-              latestTurnStatus: "unknown",
-              createdAt,
-              updatedAt: createdAt,
-            },
-          },
-        ],
-        turns: [
-          {
-            factHash: sha256Hex(turnId),
-            turn: {
-              turnId,
-              sessionId,
-              turnSeq: 1,
-              status: "unknown",
-              requestedTarget: { harness: "mcode", model },
-              effortSelection: "harness_default",
-              replyDeliveryStatus: "pending",
-              hasTranscriptGap: false,
-              startedAt: createdAt,
-            },
-          },
-        ],
-        toolCalls: [],
-        transcriptEntries: [
-          {
-            factHash: sha256Hex(entryId),
-            entry: {
-              entryId,
-              sessionId,
-              sequence: 1,
-              turnId,
-              observedAt: createdAt,
-              source: "star",
-              kind: "user_prompt",
-              role: "standalone",
-              contentText: `Prompt on ${nodeId}`,
-              byteLength: Buffer.byteLength(`Prompt on ${nodeId}`),
-              completeness: "complete",
-            },
-          },
-        ],
-        milestones: [],
-        usageLedger: [],
-        quotaSnapshots: [
-          {
-            snapshotId: `qsn_${nodeId}`,
-            nodeId,
-            harness: "agy",
-            observedAt: createdAt,
-            authError: "OAuth expired on node",
-            windows: [],
-          },
-        ],
-        catalog: {
+      ): HubIngestBatchRequest =>
+        buildTestBatch({
           nodeId,
-          observedAt: createdAt,
-          harnesses: [
+          sentAt: createdAt,
+          blobs: [],
+          attachments: [],
+          sessions: [
             {
-              harness: "mcode",
-              status: "ready",
-              version: "0.8.8",
-              observedAt: createdAt,
+              factHash: sha256Hex(sessionId),
+              session: {
+                sessionId,
+                nodeId,
+                lifecycle: "open",
+                summaryStatus: "unknown",
+                executionTarget: { harness: "mcode", model },
+                effortSelection: "harness_default",
+                observedTarget: {
+                  harnessVersion: "0.8.8",
+                  provider: "minimax",
+                  model,
+                },
+                workspace: {
+                  mode: "inherit",
+                  requestedCwd: "/repo",
+                  effectiveCwd: "/repo",
+                  keepWorktree: false,
+                  worktreeRetained: false,
+                },
+                archiveMode: "hub",
+                nativeContextRecoverable: false,
+                turnCount: 1,
+                latestTurnId: turnId,
+                latestTurnStatus: "unknown",
+                createdAt,
+                updatedAt: createdAt,
+              },
             },
+          ],
+          turns: [
             {
+              factHash: sha256Hex(turnId),
+              turn: {
+                turnId,
+                sessionId,
+                turnSeq: 1,
+                status: "unknown",
+                requestedTarget: { harness: "mcode", model },
+                effortSelection: "harness_default",
+                replyDeliveryStatus: "pending",
+                hasTranscriptGap: false,
+                startedAt: createdAt,
+              },
+            },
+          ],
+          toolCalls: [],
+          transcriptEntries: [
+            {
+              factHash: sha256Hex(entryId),
+              entry: {
+                entryId,
+                sessionId,
+                sequence: 1,
+                turnId,
+                observedAt: createdAt,
+                source: "star",
+                kind: "user_prompt",
+                role: "standalone",
+                contentText: `Prompt on ${nodeId}`,
+                byteLength: Buffer.byteLength(`Prompt on ${nodeId}`),
+                completeness: "complete",
+              },
+            },
+          ],
+          milestones: [],
+          usageLedger: [],
+          quotaSnapshots: [
+            {
+              snapshotId: `qsn_${nodeId}`,
+              nodeId,
               harness: "agy",
-              status: "auth_failed",
-              message: "OAuth expired on node",
               observedAt: createdAt,
+              authError: "OAuth expired on node",
+              windows: [],
             },
           ],
-          models: [
-            {
-              harness: "mcode",
-              model,
-              provider: "minimax",
-              supportedEfforts: [],
-              enabled: true,
-              observedAt: createdAt,
-            },
-          ],
-        },
-      });
+          catalog: {
+            nodeId,
+            observedAt: createdAt,
+            harnesses: [
+              {
+                harness: "mcode",
+                status: "ready",
+                version: "0.8.8",
+                observedAt: createdAt,
+              },
+              {
+                harness: "agy",
+                status: "auth_failed",
+                message: "OAuth expired on node",
+                observedAt: createdAt,
+              },
+            ],
+            models: [
+              {
+                harness: "mcode",
+                model,
+                provider: "minimax",
+                supportedEfforts: [],
+                enabled: true,
+                observedAt: createdAt,
+              },
+            ],
+          },
+        });
 
       const batchB = makeSimpleNodeBatch(
         "node-beta",
@@ -3962,7 +3980,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
       const ingestRes = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-att",
             sentAt: t0,
             blobs: cases.map((c) => {
@@ -4056,7 +4074,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -4120,7 +4138,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       // 1c: ses_ooo_seq2_first receives reportedTurnCount=0 initially, then turnSeq=2 arrives before turnSeq=1.
       const batch1 = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-ooo",
             sentAt: t0,
             blobs: [],
@@ -4235,7 +4253,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -4243,7 +4261,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
       const batch2 = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-ooo",
             sentAt: t1,
             blobs: [],
@@ -4310,7 +4328,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -4369,7 +4387,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
       const tzBatchRes = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-tz",
             sentAt: "2026-12-13T12:00:00Z",
             blobs: [],
@@ -4497,7 +4515,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -4735,7 +4753,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         summary:
           "Harness switched target from model-requested to model-actual.",
       };
-      const batch: HubIngestBatchRequest = {
+      const batch: HubIngestBatchRequest = buildTestBatch({
         nodeId: "node-div",
         sentAt: ts,
         diagnostics: makeDaemonDiagnostics({
@@ -4775,7 +4793,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         ],
         usageLedger: [],
         quotaSnapshots: [],
-      };
+      });
 
       const ingestRes = await client.api.v2.ingest.batch.$post(
         { json: batch },
@@ -4845,7 +4863,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
     const ingestMerged = await client.api.v2.ingest.batch.$post(
       {
-        json: {
+        json: buildTestBatch({
           nodeId: "node-harness-parity",
           sentAt: tNewer,
           blobs: [],
@@ -4915,7 +4933,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
               },
             ],
           }),
-        },
+        }),
       },
       { headers: makeAuthHeaders(INGEST_TOKEN) },
     );
@@ -4924,7 +4942,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
     // Single-source diagnostics-only node (no catalog at all).
     const ingestDiagOnly = await client.api.v2.ingest.batch.$post(
       {
-        json: {
+        json: buildTestBatch({
           nodeId: "node-diag-only",
           sentAt: tNewer,
           blobs: [],
@@ -4949,7 +4967,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
               },
             ],
           }),
-        },
+        }),
       },
       { headers: makeAuthHeaders(INGEST_TOKEN) },
     );
@@ -4958,7 +4976,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
     // Single-source catalog-only node (no diagnostics at all).
     const ingestCatalogOnly = await client.api.v2.ingest.batch.$post(
       {
-        json: {
+        json: buildTestBatch({
           nodeId: "node-catalog-only",
           sentAt: tNewer,
           blobs: [],
@@ -4988,7 +5006,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             ],
             models: [],
           },
-        },
+        }),
       },
       { headers: makeAuthHeaders(INGEST_TOKEN) },
     );
@@ -5222,7 +5240,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
     const ingestRes = await client.api.v2.ingest.batch.$post(
       {
-        json: {
+        json: buildTestBatch({
           nodeId: "node-turns",
           sentAt: "2026-12-16T01:00:00.000Z",
           blobs: [],
@@ -5237,7 +5255,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
           milestones: [],
           usageLedger: [],
           quotaSnapshots: [],
-        },
+        }),
       },
       { headers: makeAuthHeaders(INGEST_TOKEN) },
     );
@@ -5412,7 +5430,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
     const secretBuf = Buffer.from(secretTranscriptText, "utf8");
     const secretHash = sha256Hex(secretBuf);
 
-    const milestones: HubIngestBatchRequest["milestones"][number][] = [
+    const milestones: NonNullable<TestBatchInput["milestones"]>[number][] = [
       {
         factHash: sha256Hex("mil_api_1"),
         milestone: {
@@ -5454,7 +5472,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
     const ingestRes = await client.api.v2.ingest.batch.$post(
       {
-        json: {
+        json: buildTestBatch({
           nodeId: "node-api-mil",
           sentAt: t0,
           blobs: [
@@ -5579,7 +5597,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             },
           ],
           quotaSnapshots: [],
-        },
+        }),
       },
       { headers: makeAuthHeaders(INGEST_TOKEN) },
     );
@@ -5762,7 +5780,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       // 1. Seed a known empty session with a session-level null-turnId milestone.
       const emptyIngest = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-slim",
             sentAt: t0,
             blobs: [],
@@ -5804,7 +5822,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             ],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -5835,7 +5853,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
       const firstBatch = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-slim",
             sentAt: t0,
             blobs: [
@@ -5979,7 +5997,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
               },
             ],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -6003,12 +6021,16 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       const largeBuf = Buffer.from(largeSecret, "utf8");
       const largeHash = sha256Hex(largeBuf);
       const tLater = "2026-12-16T02:00:00.000Z";
-      const extraTurns: HubIngestBatchRequest["turns"][number][] = [];
-      const extraEntries: HubIngestBatchRequest["transcriptEntries"][number][] =
+      const extraTurns: NonNullable<TestBatchInput["turns"]>[number][] = [];
+      const extraEntries: NonNullable<
+        TestBatchInput["transcriptEntries"]
+      >[number][] = [];
+      const extraTools: NonNullable<TestBatchInput["toolCalls"]>[number][] = [];
+      const extraMilestones: NonNullable<
+        TestBatchInput["milestones"]
+      >[number][] = [];
+      const extraLedger: NonNullable<TestBatchInput["usageLedger"]>[number][] =
         [];
-      const extraTools: HubIngestBatchRequest["toolCalls"][number][] = [];
-      const extraMilestones: HubIngestBatchRequest["milestones"][number][] = [];
-      const extraLedger: HubIngestBatchRequest["usageLedger"][number][] = [];
       let seqCounter = 2;
       let milSeqCounter = 3;
 
@@ -6149,7 +6171,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
       const bulkIngest = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-slim",
             sentAt: tLater,
             blobs: [...allExtraBlobs.entries()].map(([blobHash, buf]) => ({
@@ -6187,7 +6209,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
             milestones: extraMilestones,
             usageLedger: extraLedger,
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -6373,7 +6395,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
     const ingestRes = await client.api.v2.ingest.batch.$post(
       {
-        json: {
+        json: buildTestBatch({
           nodeId: "node-role-gap",
           sentAt: now,
           blobs: [],
@@ -6392,7 +6414,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
           milestones: [],
           usageLedger: [],
           quotaSnapshots: [],
-        },
+        }),
       },
       { headers: makeAuthHeaders(INGEST_TOKEN) },
     );
@@ -6560,7 +6582,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
     const t0 = "2026-12-13T10:00:00.000Z";
     const inlineBytes = Buffer.from("v2-header-attachment-bytes", "utf8");
     const inlineHash = sha256Hex(inlineBytes);
-    const seedPayload: HubIngestBatchRequest = {
+    const seedPayload: TestBatchInput = {
       nodeId: "node-v2-hdr",
       sentAt: t0,
       blobs: [
@@ -6675,7 +6697,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         ...makeAuthHeaders(INGEST_TOKEN),
         "content-type": "application/json",
       },
-      body: JSON.stringify(seedPayload),
+      body: JSON.stringify(buildTestBatch(seedPayload)),
     });
     assert.equal(ingestOkRes.status, 200);
     assertV2Header(ingestOkRes, "200 POST /api/v2/ingest/batch");
@@ -6687,18 +6709,20 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         ...makeAuthHeaders(INGEST_TOKEN),
         "content-type": "application/json",
       },
-      body: JSON.stringify({
-        ...seedPayload,
-        sessions: [
-          {
-            factHash: sha256Hex("ses_v2_hdr_conflicting"),
-            session: {
-              ...seedPayload.sessions[0]!.session,
-              executionTarget: { harness: "opencode", model: "other-model" },
+      body: JSON.stringify(
+        buildTestBatch({
+          ...seedPayload,
+          sessions: [
+            {
+              factHash: sha256Hex("ses_v2_hdr_conflicting"),
+              session: {
+                ...seedPayload.sessions![0]!.session,
+                executionTarget: { harness: "opencode", model: "other-model" },
+              },
             },
-          },
-        ],
-      }),
+          ],
+        }),
+      ),
     });
     assert.equal(conflictRes.status, 409);
     assertV2Header(conflictRes, "409 POST /api/v2/ingest/batch");

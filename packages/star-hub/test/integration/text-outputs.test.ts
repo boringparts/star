@@ -9,7 +9,11 @@ import { hc } from "hono/client";
 
 import { cliCommandIdentity } from "../../src/cli-command-identity.ts";
 import { runCli, type CliRuntime } from "../../src/main.ts";
-import { sha256Hex, startBuiltHubServer } from "../support/hub-test-harness.ts";
+import {
+  buildTestBatch,
+  sha256Hex,
+  startBuiltHubServer,
+} from "../support/hub-test-harness.ts";
 
 const identity = cliCommandIdentity(
   createRequire(import.meta.url)("../../package.json"),
@@ -49,7 +53,7 @@ void describe("star-hub CLI --output text behavior and structured parity", () =>
       const t0 = "2026-12-16T08:00:00.000Z";
       const ingestRes = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-err-text",
             sentAt: t0,
             blobs: [],
@@ -118,7 +122,7 @@ void describe("star-hub CLI --output text behavior and structured parity", () =>
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: { authorization: `Bearer ${hub.ingestToken}` } },
       );
@@ -232,7 +236,7 @@ void describe("star-hub CLI --output text behavior and structured parity", () =>
       for (const [idx, nodeId] of ["node-pg-a", "node-pg-b"].entries()) {
         const res = await client.api.v2.ingest.batch.$post(
           {
-            json: {
+            json: buildTestBatch({
               nodeId,
               sentAt: idx === 0 ? t0 : t1,
               blobs: [],
@@ -400,7 +404,7 @@ void describe("star-hub CLI --output text behavior and structured parity", () =>
                     }))
                   : [],
               quotaSnapshots: [],
-            },
+            }),
           },
           { headers: { authorization: `Bearer ${hub.ingestToken}` } },
         );
@@ -491,7 +495,7 @@ void describe("star-hub CLI --output text behavior and structured parity", () =>
 
       const ingestRes = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-compact-1",
             sentAt: tHeartbeat,
             blobs: [],
@@ -576,7 +580,7 @@ void describe("star-hub CLI --output text behavior and structured parity", () =>
                 ],
               },
             ],
-          },
+          }),
         },
         { headers: { authorization: `Bearer ${hub.ingestToken}` } },
       );

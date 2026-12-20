@@ -496,6 +496,7 @@ void describe("star-hub RPC contract and connection helpers", () => {
         worktreeRetained: false,
       },
       archiveMode: "hub" as const,
+      allowNestedDispatch: false,
       nativeContextRecoverable: true,
       turnCount: 1,
       createdAt: t0,

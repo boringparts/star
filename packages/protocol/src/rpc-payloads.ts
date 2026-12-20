@@ -1,6 +1,12 @@
 import { z } from "zod";
 
 import {
+  archiveFactSchema,
+  archiveFactTypeSchema,
+  factIdSchema,
+  sha256HexSchema,
+} from "./archive-fact.ts";
+import {
   catalogModelSchema,
   harnessHealthSchema,
   rawCatalogSchema,
@@ -53,14 +59,11 @@ import {
   executionTargetSchema,
   harnessSchema,
   modelSchema,
-  observedTargetSchema,
   providerSchema,
 } from "./target.ts";
 import {
-  toolCallSchema,
   transcriptAttachmentRefSchema,
   transcriptEntryIndexSchema,
-  transcriptRecordSchema,
   transcriptToolCallSchema,
 } from "./transcript.ts";
 import {
@@ -539,110 +542,79 @@ export const quotaResponseSchema = z.object({
 });
 export type QuotaResponse = z.output<typeof quotaResponseSchema>;
 
-export const hubIngestFactKindSchema = z.enum([
-  "blob",
-  "attachment",
-  "session",
-  "turn",
-  "transcript_entry",
-  "tool_call",
-  "milestone",
-  "usage_ledger",
-  "quota_snapshot",
-  "catalog",
-  "diagnostics",
-]);
-export type HubIngestFactKind = z.output<typeof hubIngestFactKindSchema>;
-
 export const hubIngestBlobSchema = z.strictObject({
-  blobHash: z.string().min(1),
+  blobHash: sha256HexSchema,
   byteLength: z.number().int().nonnegative(),
   encoding: z.literal("base64"),
   contentBase64: z.string(),
 });
 export type HubIngestBlob = z.output<typeof hubIngestBlobSchema>;
 
-export const hubIngestAttachmentSchema = z.strictObject({
-  ...transcriptAttachmentRefSchema.shape,
-  sessionId: sessionIdSchema,
-  turnId: turnIdSchema.optional(),
-  blobHash: z.string().min(1).optional(),
+export const hubNodeTelemetrySchema = z.strictObject({
+  sentAt: isoTimestampSchema,
+  catalog: rawCatalogSchema.optional(),
+  diagnostics: daemonDiagnosticsSchema.optional(),
 });
-export type HubIngestAttachment = z.output<typeof hubIngestAttachmentSchema>;
+export type HubNodeTelemetry = z.output<typeof hubNodeTelemetrySchema>;
 
 export const hubIngestBatchRequestSchema = z.strictObject({
   nodeId: nodeIdSchema,
   sentAt: isoTimestampSchema,
   blobs: z.array(hubIngestBlobSchema),
-  attachments: z.array(hubIngestAttachmentSchema),
-  sessions: z.array(
-    z.strictObject({
-      factHash: z.string().min(1),
-      session: agentSessionSchema,
-    }),
-  ),
-  turns: z.array(
-    z.strictObject({
-      factHash: z.string().min(1),
-      turn: turnSchema,
-      observedTarget: observedTargetSchema.optional(),
-    }),
-  ),
-  transcriptEntries: z.array(
-    z.strictObject({
-      factHash: z.string().min(1),
-      entry: transcriptRecordSchema,
-    }),
-  ),
-  toolCalls: z.array(
-    z.strictObject({
-      factHash: z.string().min(1),
-      toolCall: toolCallSchema,
-    }),
-  ),
-  milestones: z.array(
-    z.strictObject({
-      factHash: z.string().min(1),
-      milestone: milestoneEventSchema,
-    }),
-  ),
-  usageLedger: z.array(
-    z.strictObject({
-      factHash: z.string().min(1),
-      entry: usageLedgerEntrySchema,
-    }),
-  ),
-  quotaSnapshots: z.array(quotaSnapshotSchema),
-  catalog: rawCatalogSchema.optional(),
-  diagnostics: daemonDiagnosticsSchema.optional(),
+  facts: z.array(archiveFactSchema),
+  telemetry: hubNodeTelemetrySchema.optional(),
 });
 export type HubIngestBatchRequest = z.output<
   typeof hubIngestBatchRequestSchema
 >;
 
-export const hubIngestBatchAckSchema = z.object({
-  acked: z.array(
-    z.object({
-      factKind: hubIngestFactKindSchema,
-      factId: z.string().min(1),
-      factHash: z.string().min(1),
-    }),
-  ),
-  unconfirmed: z.array(
-    z.object({
-      factKind: hubIngestFactKindSchema,
-      factId: z.string().min(1),
-      reason: z.enum(["MISSING_BLOB_OR_ATTACHMENT", "UNCONFIRMED"]),
-    }),
-  ),
-  conflicts: z.array(
-    z.object({
-      factKind: hubIngestFactKindSchema,
-      factId: z.string().min(1),
-      existingFactHash: z.string().min(1),
-      incomingFactHash: z.string().min(1),
-    }),
-  ),
+export const hubAckedBlobItemSchema = z.strictObject({
+  blobHash: sha256HexSchema,
+  disposition: z.enum(["stored", "duplicate_same_content"]),
+});
+export type HubAckedBlobItem = z.output<typeof hubAckedBlobItemSchema>;
+
+export const hubAckedFactItemSchema = z.strictObject({
+  factId: factIdSchema,
+  factType: archiveFactTypeSchema,
+  contentSha256: sha256HexSchema,
+  disposition: z.enum(["stored", "duplicate_same_content"]),
+});
+export type HubAckedFactItem = z.output<typeof hubAckedFactItemSchema>;
+
+export const hubUnconfirmedFactItemSchema = z.strictObject({
+  factId: factIdSchema,
+  factType: archiveFactTypeSchema,
+  reason: z.enum(["MISSING_BLOB", "MISSING_ATTACHMENT"]),
+  missingId: z.string().min(1),
+});
+export type HubUnconfirmedFactItem = z.output<
+  typeof hubUnconfirmedFactItemSchema
+>;
+
+export const hubConflictedFactItemSchema = z.strictObject({
+  factId: factIdSchema,
+  factType: archiveFactTypeSchema,
+  reason: z.enum([
+    "FACT_ID_CONTENT_CONFLICT",
+    "FACT_CHECKSUM_MISMATCH",
+    "NODE_OWNERSHIP_CONFLICT",
+    "OBJECT_INVARIANT_CONFLICT",
+  ]),
+  existingFactId: factIdSchema.optional(),
+  existingContentSha256: sha256HexSchema.optional(),
+  incomingContentSha256: sha256HexSchema,
+  message: z.string().min(1),
+});
+export type HubConflictedFactItem = z.output<
+  typeof hubConflictedFactItemSchema
+>;
+
+export const hubIngestBatchAckSchema = z.strictObject({
+  ackedBlobs: z.array(hubAckedBlobItemSchema),
+  acked: z.array(hubAckedFactItemSchema),
+  unconfirmed: z.array(hubUnconfirmedFactItemSchema),
+  conflicts: z.array(hubConflictedFactItemSchema),
 });
 export type HubIngestBatchAck = z.output<typeof hubIngestBatchAckSchema>;
 

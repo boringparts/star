@@ -2908,19 +2908,24 @@ process.stdin.on("end", () => {
               revertCompleteData.turnId,
               failLastTurn.turnId,
             ]) {
-              const turnRows = batchSnapshot.request.turns.filter(
-                (t) => t.turn.turnId === targetTurnId,
-              );
+              const turnRows = batchSnapshot.request.facts.filter(
+                (t) =>
+                  t.factType === "turn_observation" &&
+                  t.subject.turnId === targetTurnId,
+              ) as Extract<
+                (typeof batchSnapshot.request.facts)[number],
+                { factType: "turn_observation" }
+              >[];
               const firstDivergedIdx = turnRows.findIndex(
-                (t) => t.turn.targetDivergence !== undefined,
+                (t) => t.payload.targetDivergence !== undefined,
               );
               assert.ok(turnRows.length >= 2);
               assert.ok(firstDivergedIdx >= 0);
-              assert.notEqual(turnRows.at(-1)?.turn.status, "running");
+              assert.notEqual(turnRows.at(-1)?.payload.status, "running");
               assert.ok(
                 turnRows
                   .slice(firstDivergedIdx)
-                  .every((t) => t.turn.targetDivergence !== undefined),
+                  .every((t) => t.payload.targetDivergence !== undefined),
                 `expected all post-divergence outbox turn snapshots for ${targetTurnId} to preserve targetDivergence`,
               );
             }

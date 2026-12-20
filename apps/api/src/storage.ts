@@ -20,7 +20,7 @@ import {
   assembleExportRecord,
   buildToolCallDetail,
   canonicalJsonEqual,
-  canonicalSha256,
+  computeArchiveFactContentSha256,
   daemonDiagnosticsSchema,
   DEFAULT_MILESTONES_TAIL,
   DEFAULT_PAGE_LIMIT,
@@ -58,16 +58,19 @@ import {
   workspaceSchema,
   type AgentSession,
   type AgentSessionLifecycle,
+  type ArchiveFact,
+  type ArchiveFactType,
   type DaemonDiagnostics,
-  type ExecutionTarget,
+  type HubAckedBlobItem,
+  type HubAckedFactItem,
   type HubCatalogModelItem,
+  type HubConflictedFactItem,
   type HubDiagnostics,
   type HubExportJsonlQuery,
   type HubExportRecord,
   type HubIngestAttachment,
   type HubIngestBatchAck,
   type HubIngestBatchRequest,
-  type HubIngestFactKind,
   type HubMilestonesListResponse,
   type HubMilestonesQuery,
   type HubModelsQuery,
@@ -84,13 +87,13 @@ import {
   type HubSessionsResponse,
   type HubTurnDetailResponse,
   type HubTurnSessionContext,
+  type HubUnconfirmedFactItem,
   type LedgerPageResponse,
   type MilestoneEvent,
   type ObservedTarget,
   type PaginationQuery,
   type QuotaSnapshot,
   type RawCatalog,
-  type TargetDivergence,
   type ToolCall,
   type ToolCallDetailResponse,
   type ToolsPageResponse,
@@ -137,11 +140,6 @@ type SqlRow = Record<string, unknown>;
 
 const GZIP_MIN_BYTES = 64;
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/iu;
-const FORBIDDEN_EXTRA_KEYS = new Set<string>([
-  "__proto__",
-  "constructor",
-  "prototype",
-]);
 
 const extraRecordSchema = z.record(z.string(), z.unknown());
 const stringArraySchema = z.array(z.string());
@@ -270,17 +268,6 @@ function paginateSorted<T, CursorKey extends Record<string, unknown>>(options: {
     totalCount,
     ...(nextCursor !== undefined ? { nextCursor } : {}),
   };
-}
-
-class BatchValidationAbortError extends Error {}
-
-class BatchConflictAbortError extends Error {
-  readonly conflicts: HubIngestBatchAck["conflicts"];
-
-  constructor(conflicts: HubIngestBatchAck["conflicts"]) {
-    super("Ingest batch rejected due to immutable or ownership conflicts.");
-    this.conflicts = conflicts;
-  }
 }
 
 function nowIso(): string {
@@ -414,14 +401,6 @@ function parseJsonUnknown(raw: string | undefined): unknown {
   return JSON.parse(raw);
 }
 
-function normalizeExecutionTarget(target: ExecutionTarget): ExecutionTarget {
-  return {
-    harness: target.harness,
-    model: target.model,
-    ...(target.effort !== undefined ? { effort: target.effort } : {}),
-  };
-}
-
 function normalizeObservedTarget(
   target: ObservedTarget | undefined,
 ): ObservedTarget | undefined {
@@ -481,103 +460,6 @@ function observedTargetIsSubset(
   return true;
 }
 
-function normalizeSessionForHash(
-  session: AgentSession,
-): Record<string, unknown> {
-  const observedTarget = normalizeObservedTarget(session.observedTarget);
-  return {
-    sessionId: session.sessionId,
-    nodeId: session.nodeId,
-    lifecycle: session.lifecycle,
-    executionTarget: normalizeExecutionTarget(session.executionTarget),
-    effortSelection: session.effortSelection,
-    ...(observedTarget !== undefined ? { observedTarget } : {}),
-    workspace: session.workspace,
-    archiveMode: session.archiveMode,
-    ...(session.archiveHubUrl !== undefined
-      ? { archiveHubUrl: session.archiveHubUrl }
-      : {}),
-    nativeContextRecoverable: session.nativeContextRecoverable,
-    turnCount: session.turnCount,
-    ...(session.latestTurnId !== undefined
-      ? { latestTurnId: session.latestTurnId }
-      : {}),
-    ...(session.latestTurnStatus !== undefined
-      ? { latestTurnStatus: session.latestTurnStatus }
-      : {}),
-    createdAt: session.createdAt,
-    updatedAt: session.updatedAt,
-    ...(session.closedAt !== undefined ? { closedAt: session.closedAt } : {}),
-  };
-}
-
-function normalizeTargetDivergence(
-  divergence: TargetDivergence | undefined,
-): TargetDivergence | undefined {
-  if (divergence === undefined) {
-    return undefined;
-  }
-  const normalizedObserved = normalizeObservedTarget(divergence.observed) ?? {};
-  return {
-    requested: normalizeExecutionTarget(divergence.requested),
-    observed: normalizedObserved,
-    ...(divergence.reason !== undefined ? { reason: divergence.reason } : {}),
-  };
-}
-
-function normalizeTurnForHash(
-  turn: Turn,
-  observedTarget: ObservedTarget | undefined,
-): Record<string, unknown> {
-  const normalizedObserved = normalizeObservedTarget(observedTarget);
-  const normalizedDivergence = normalizeTargetDivergence(turn.targetDivergence);
-  return {
-    turnId: turn.turnId,
-    sessionId: turn.sessionId,
-    turnSeq: turn.turnSeq,
-    status: turn.status,
-    replyDeliveryStatus: turn.replyDeliveryStatus,
-    ...(turn.replyDeliveryDetail !== undefined
-      ? { replyDeliveryDetail: turn.replyDeliveryDetail }
-      : {}),
-    requestedTarget: normalizeExecutionTarget(turn.requestedTarget),
-    effortSelection: turn.effortSelection,
-    ...(normalizedObserved !== undefined
-      ? { observedTarget: normalizedObserved }
-      : {}),
-    ...(normalizedDivergence !== undefined
-      ? { targetDivergence: normalizedDivergence }
-      : {}),
-    ...(turn.promptText !== undefined ? { promptText: turn.promptText } : {}),
-    ...(turn.resultText !== undefined ? { resultText: turn.resultText } : {}),
-    ...(turn.error !== undefined ? { error: turn.error } : {}),
-    hasTranscriptGap: turn.hasTranscriptGap,
-    ...(turn.observationGaps !== undefined
-      ? { observationGaps: turn.observationGaps }
-      : {}),
-    startedAt: turn.startedAt,
-    ...(turn.endedAt !== undefined ? { endedAt: turn.endedAt } : {}),
-  };
-}
-
-function normalizeTranscriptRecordForHash(
-  entry: TranscriptRecord,
-): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(entry)) {
-    if (FORBIDDEN_EXTRA_KEYS.has(key) || value === undefined) {
-      continue;
-    }
-    Object.defineProperty(out, key, {
-      value,
-      enumerable: true,
-      configurable: true,
-      writable: true,
-    });
-  }
-  return out;
-}
-
 const mergeObservedTarget = mergeObservedTargetsForExport;
 
 const TURN_STATUS_RANK: Readonly<Record<TurnStatus, number>> = {
@@ -600,34 +482,101 @@ function extractUnknownExtraFields(
   return sanitizeExtraRecordFields(record, KNOWN_TRANSCRIPT_RECORD_KEYS);
 }
 
-function validateBatchNodeOwnership(
+function validateBatchRequest(
   request: HubIngestBatchRequest,
 ): string | undefined {
   if (
-    request.catalog !== undefined &&
-    request.catalog.nodeId !== request.nodeId
+    request.telemetry?.catalog !== undefined &&
+    request.telemetry.catalog.nodeId !== request.nodeId
   ) {
-    return `Catalog nodeId '${request.catalog.nodeId}' does not match batch nodeId '${request.nodeId}'.`;
+    return `Catalog nodeId '${request.telemetry.catalog.nodeId}' does not match batch nodeId '${request.nodeId}'.`;
   }
   if (
-    request.diagnostics !== undefined &&
-    request.diagnostics.nodeId !== request.nodeId
+    request.telemetry?.diagnostics !== undefined &&
+    request.telemetry.diagnostics.nodeId !== request.nodeId
   ) {
-    return `Diagnostics nodeId '${request.diagnostics.nodeId}' does not match batch nodeId '${request.nodeId}'.`;
+    return `Diagnostics nodeId '${request.telemetry.diagnostics.nodeId}' does not match batch nodeId '${request.nodeId}'.`;
   }
-  for (const item of request.sessions) {
-    if (item.session.nodeId !== request.nodeId) {
-      return `Session '${item.session.sessionId}' nodeId '${item.session.nodeId}' does not match batch nodeId '${request.nodeId}'.`;
+  for (const fact of request.facts) {
+    if (fact.nodeId !== request.nodeId) {
+      return `Fact '${fact.factId}' nodeId '${fact.nodeId}' does not match batch nodeId '${request.nodeId}'.`;
     }
-  }
-  for (const item of request.usageLedger) {
-    if (item.entry.nodeId !== request.nodeId) {
-      return `Usage ledger '${item.entry.ledgerId}' nodeId '${item.entry.nodeId}' does not match batch nodeId '${request.nodeId}'.`;
-    }
-  }
-  for (const snap of request.quotaSnapshots) {
-    if (snap.nodeId !== request.nodeId) {
-      return `Quota snapshot '${snap.snapshotId}' nodeId '${snap.nodeId}' does not match batch nodeId '${request.nodeId}'.`;
+    switch (fact.factType) {
+      case "session_state":
+        if (fact.payload.nodeId !== request.nodeId) {
+          return `Session '${fact.payload.sessionId}' nodeId '${fact.payload.nodeId}' does not match batch nodeId '${request.nodeId}'.`;
+        }
+        if (fact.subject.sessionId !== fact.payload.sessionId) {
+          return `Fact '${fact.factId}' subject.sessionId '${fact.subject.sessionId}' does not match payload.sessionId '${fact.payload.sessionId}'.`;
+        }
+        break;
+      case "turn_observation":
+        if (
+          fact.subject.sessionId !== fact.payload.sessionId ||
+          fact.subject.turnId !== fact.payload.turnId
+        ) {
+          return `Fact '${fact.factId}' subject does not match turn payload identifiers.`;
+        }
+        break;
+      case "milestone":
+        if (
+          fact.subject.sessionId !== fact.payload.sessionId ||
+          fact.subject.milestoneId !== fact.payload.milestoneId ||
+          fact.subject.turnId !== fact.payload.turnId
+        ) {
+          return `Fact '${fact.factId}' subject does not match milestone payload identifiers.`;
+        }
+        break;
+      case "transcript_entry":
+        if (
+          fact.subject.sessionId !== fact.payload.sessionId ||
+          fact.subject.entryId !== fact.payload.entryId ||
+          fact.subject.turnId !== fact.payload.turnId
+        ) {
+          return `Fact '${fact.factId}' subject does not match transcript_entry payload identifiers.`;
+        }
+        break;
+      case "tool_call_observation":
+        if (
+          fact.subject.sessionId !== fact.payload.sessionId ||
+          fact.subject.turnId !== fact.payload.turnId ||
+          fact.subject.toolCallId !== fact.payload.toolCallId
+        ) {
+          return `Fact '${fact.factId}' subject does not match tool_call_observation payload identifiers.`;
+        }
+        break;
+      case "attachment":
+        if (
+          fact.subject.sessionId !== fact.payload.sessionId ||
+          fact.subject.attachmentId !== fact.payload.attachmentId ||
+          fact.subject.turnId !== fact.payload.turnId
+        ) {
+          return `Fact '${fact.factId}' subject does not match attachment payload identifiers.`;
+        }
+        break;
+      case "usage_ledger":
+        if (fact.payload.nodeId !== request.nodeId) {
+          return `Usage ledger '${fact.payload.ledgerId}' nodeId '${fact.payload.nodeId}' does not match batch nodeId '${request.nodeId}'.`;
+        }
+        if (
+          fact.subject.sessionId !== fact.payload.sessionId ||
+          fact.subject.turnId !== fact.payload.turnId ||
+          fact.subject.ledgerId !== fact.payload.ledgerId
+        ) {
+          return `Fact '${fact.factId}' subject does not match usage_ledger payload identifiers.`;
+        }
+        break;
+      case "quota_snapshot":
+        if (fact.payload.nodeId !== request.nodeId) {
+          return `Quota snapshot '${fact.payload.snapshotId}' nodeId '${fact.payload.nodeId}' does not match batch nodeId '${request.nodeId}'.`;
+        }
+        if (
+          fact.subject.snapshotId !== fact.payload.snapshotId ||
+          fact.subject.harness !== fact.payload.harness
+        ) {
+          return `Fact '${fact.factId}' subject does not match quota_snapshot payload identifiers.`;
+        }
+        break;
     }
   }
   return undefined;
@@ -781,14 +730,11 @@ export function inspectHubStorageGeneration(
   dbPath: string,
 ): HubStorageGenerationInspection {
   let dbStat;
-  let dbExists = true;
   try {
     dbStat = lstatSync(dbPath);
   } catch (error) {
     const code = getFsErrnoCode(error);
-    if (code === "ENOENT" || code === "ENOTDIR") {
-      dbExists = false;
-    } else {
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
       throw new HubStorageError(
         "HUB_STORAGE_INVALID_PATH",
         `Failed inspecting Hub database path '${dbPath}': ${error instanceof Error ? error.message : String(error)}`,
@@ -800,7 +746,7 @@ export function inspectHubStorageGeneration(
   const walPath = `${dbPath}-wal`;
   const shmPath = `${dbPath}-shm`;
 
-  if (!dbExists) {
+  if (dbStat === undefined) {
     if (pathExistsNoFollow(walPath) || pathExistsNoFollow(shmPath)) {
       throw new HubStorageError(
         "HUB_STORAGE_INCOMPLETE_WAL",
@@ -810,14 +756,14 @@ export function inspectHubStorageGeneration(
     return { status: "fresh" };
   }
 
-  if (dbStat!.isSymbolicLink() || !dbStat!.isFile()) {
+  if (dbStat.isSymbolicLink() || !dbStat.isFile()) {
     throw new HubStorageError(
       "HUB_STORAGE_INVALID_PATH",
       `Refusing to open Hub database '${dbPath}': target must be a regular file (symbolic links and directories are not allowed).`,
     );
   }
 
-  if (dbStat!.size === 0) {
+  if (dbStat.size === 0) {
     if (pathExistsNoFollow(walPath) || pathExistsNoFollow(shmPath)) {
       throw new HubStorageError(
         "HUB_STORAGE_INCOMPLETE_WAL",
@@ -1147,10 +1093,56 @@ export class HubStorage {
       CREATE INDEX IF NOT EXISTS idx_hub_usage_session
         ON hub_usage_ledger (session_id, observed_at_ms ASC, ledger_id ASC);
 
+      CREATE TABLE IF NOT EXISTS hub_facts (
+        fact_id TEXT PRIMARY KEY,
+        fact_type TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        observed_at TEXT NOT NULL,
+        observed_at_ms INTEGER NOT NULL,
+        content_sha256 TEXT NOT NULL,
+        subject_json TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        received_at TEXT NOT NULL
+      ) STRICT;
+
+      CREATE INDEX IF NOT EXISTS idx_hub_facts_type_observed
+        ON hub_facts (fact_type, observed_at_ms ASC, fact_id ASC);
+
+      CREATE INDEX IF NOT EXISTS idx_hub_facts_node_observed
+        ON hub_facts (node_id, observed_at_ms ASC, fact_id ASC);
+
+      CREATE TABLE IF NOT EXISTS hub_turn_observations (
+        fact_id TEXT PRIMARY KEY REFERENCES hub_facts(fact_id),
+        node_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        turn_seq INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        observed_at TEXT NOT NULL,
+        observed_at_ms INTEGER NOT NULL,
+        content_sha256 TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        received_at TEXT NOT NULL
+      ) STRICT;
+
+      CREATE INDEX IF NOT EXISTS idx_hub_turn_observations_turn_order
+        ON hub_turn_observations (turn_id, observed_at_ms ASC, fact_id ASC);
+
+      CREATE INDEX IF NOT EXISTS idx_hub_turn_observations_session_order
+        ON hub_turn_observations (session_id, observed_at_ms ASC, fact_id ASC);
+
       CREATE INDEX IF NOT EXISTS idx_hub_usage_turn
         ON hub_usage_ledger (turn_id, observed_at_ms ASC, ledger_id ASC);
     `);
 
+    this.#ensureColumn("hub_attachments", "source_fact_id", "TEXT");
+    this.#ensureColumn("hub_quota_snapshots", "source_fact_id", "TEXT");
+    this.#ensureColumn("hub_sessions", "source_fact_id", "TEXT");
+    this.#ensureColumn("hub_turns", "source_fact_id", "TEXT");
+    this.#ensureColumn("hub_tool_calls", "source_fact_id", "TEXT");
+    this.#ensureColumn("hub_transcript_entries", "source_fact_id", "TEXT");
+    this.#ensureColumn("hub_milestones", "source_fact_id", "TEXT");
+    this.#ensureColumn("hub_usage_ledger", "source_fact_id", "TEXT");
     this.#ensureColumn("hub_sessions", "reclaimed_at", "TEXT");
     this.#ensureColumn("hub_sessions", "reclaimed_commit_hash", "TEXT");
     this.#ensureColumn("hub_sessions", "preserved_git_ref", "TEXT");
@@ -1328,44 +1320,213 @@ export class HubStorage {
     return Buffer.from(found.bytes).toString("utf8");
   }
 
+  #makeConflict(options: {
+    readonly factId: string;
+    readonly factType: ArchiveFactType;
+    readonly reason: HubConflictedFactItem["reason"];
+    readonly existingFactId?: string | undefined;
+    readonly existingContentSha256?: string | undefined;
+    readonly incomingContentSha256: string;
+    readonly message: string;
+  }): HubConflictedFactItem {
+    return {
+      factId: options.factId,
+      factType: options.factType,
+      reason: options.reason,
+      ...(options.existingFactId !== undefined
+        ? { existingFactId: options.existingFactId }
+        : {}),
+      ...(options.existingContentSha256 !== undefined
+        ? { existingContentSha256: options.existingContentSha256 }
+        : {}),
+      incomingContentSha256: options.incomingContentSha256,
+      message: options.message,
+    };
+  }
+
   #checkSessionNodeOwnershipConflictInTx(options: {
     readonly sessionId: string;
     readonly nodeId: string;
-    readonly factKind: HubIngestFactKind;
     readonly factId: string;
-    readonly incomingFactHash: string;
-    readonly conflicts: HubIngestBatchAck["conflicts"][number][];
-  }): boolean {
+    readonly factType: ArchiveFactType;
+    readonly incomingContentSha256: string;
+  }): HubConflictedFactItem | undefined {
     const existing = this.#db
       .prepare(
-        "SELECT node_id, fact_hash FROM hub_sessions WHERE session_id = ?",
+        "SELECT node_id, source_fact_id, fact_hash FROM hub_sessions WHERE session_id = ?",
       )
       .get(options.sessionId);
     if (existing !== undefined) {
       const row = asPlainRow(existing);
       const owner = reqStr(row, "node_id");
       if (owner !== options.nodeId) {
-        options.conflicts.push({
-          factKind: options.factKind,
+        return this.#makeConflict({
           factId: options.factId,
-          existingFactHash: reqStr(row, "fact_hash"),
-          incomingFactHash: options.incomingFactHash,
+          factType: options.factType,
+          reason: "NODE_OWNERSHIP_CONFLICT",
+          existingFactId: optStr(row, "source_fact_id"),
+          existingContentSha256: reqStr(row, "fact_hash"),
+          incomingContentSha256: options.incomingContentSha256,
+          message: `Session '${options.sessionId}' is owned by node '${owner}', not '${options.nodeId}'.`,
         });
-        return true;
+      }
+      return undefined;
+    }
+    const existingObs = this.#db
+      .prepare(
+        "SELECT node_id, fact_id, content_sha256 FROM hub_turn_observations WHERE session_id = ? LIMIT 1",
+      )
+      .get(options.sessionId);
+    if (existingObs !== undefined) {
+      const row = asPlainRow(existingObs);
+      const owner = reqStr(row, "node_id");
+      if (owner !== options.nodeId) {
+        return this.#makeConflict({
+          factId: options.factId,
+          factType: options.factType,
+          reason: "NODE_OWNERSHIP_CONFLICT",
+          existingFactId: reqStr(row, "fact_id"),
+          existingContentSha256: reqStr(row, "content_sha256"),
+          incomingContentSha256: options.incomingContentSha256,
+          message: `Session '${options.sessionId}' is owned by node '${owner}', not '${options.nodeId}'.`,
+        });
       }
     }
-    return false;
+    return undefined;
+  }
+
+  #getFactSessionId(fact: ArchiveFact): string | undefined {
+    switch (fact.factType) {
+      case "session_state":
+      case "turn_observation":
+      case "milestone":
+      case "transcript_entry":
+      case "tool_call_observation":
+      case "attachment":
+      case "usage_ledger":
+        return fact.subject.sessionId;
+      case "quota_snapshot":
+        return undefined;
+    }
+  }
+
+  #checkFactDependenciesInTx(
+    fact: ArchiveFact,
+  ): HubUnconfirmedFactItem | undefined {
+    if (fact.factType === "attachment") {
+      const att = fact.payload;
+      if (att.delivery === "inline_bytes") {
+        const effectiveBlobHash = att.blobHash ?? att.sha256;
+        if (
+          effectiveBlobHash === undefined ||
+          this.#blobExists(effectiveBlobHash) === undefined
+        ) {
+          return {
+            factId: fact.factId,
+            factType: fact.factType,
+            reason: "MISSING_BLOB",
+            missingId: effectiveBlobHash ?? att.attachmentId,
+          };
+        }
+        return undefined;
+      }
+      if (att.externalUri === undefined) {
+        return {
+          factId: fact.factId,
+          factType: fact.factType,
+          reason: "MISSING_ATTACHMENT",
+          missingId: att.attachmentId,
+        };
+      }
+      return undefined;
+    }
+
+    if (fact.factType === "transcript_entry") {
+      const entry = fact.payload;
+      if (entry.contentBlobHash !== undefined) {
+        if (this.#blobExists(entry.contentBlobHash) === undefined) {
+          return {
+            factId: fact.factId,
+            factType: fact.factType,
+            reason: "MISSING_BLOB",
+            missingId: entry.contentBlobHash,
+          };
+        }
+      } else if (
+        entry.contentText === undefined &&
+        entry.byteLength > 0 &&
+        entry.kind !== "gap" &&
+        entry.attachment === undefined
+      ) {
+        return {
+          factId: fact.factId,
+          factType: fact.factType,
+          reason: "MISSING_BLOB",
+          missingId: entry.entryId,
+        };
+      }
+
+      if (entry.attachment !== undefined) {
+        if (entry.attachment.delivery === "inline_bytes") {
+          const attRaw = this.#db
+            .prepare(
+              "SELECT blob_hash FROM hub_attachments WHERE attachment_id = ?",
+            )
+            .get(entry.attachment.attachmentId);
+          if (attRaw === undefined) {
+            return {
+              factId: fact.factId,
+              factType: fact.factType,
+              reason: "MISSING_ATTACHMENT",
+              missingId: entry.attachment.attachmentId,
+            };
+          }
+          const attBlobHash = optStr(asPlainRow(attRaw), "blob_hash");
+          if (
+            attBlobHash === undefined ||
+            this.#blobExists(attBlobHash) === undefined
+          ) {
+            return {
+              factId: fact.factId,
+              factType: fact.factType,
+              reason: "MISSING_BLOB",
+              missingId: attBlobHash ?? entry.attachment.attachmentId,
+            };
+          }
+        } else {
+          const attRaw = this.#db
+            .prepare(
+              "SELECT attachment_id FROM hub_attachments WHERE attachment_id = ?",
+            )
+            .get(entry.attachment.attachmentId);
+          if (
+            attRaw === undefined &&
+            entry.attachment.externalUri === undefined
+          ) {
+            return {
+              factId: fact.factId,
+              factType: fact.factType,
+              reason: "MISSING_ATTACHMENT",
+              missingId: entry.attachment.attachmentId,
+            };
+          }
+        }
+      }
+    }
+
+    return undefined;
   }
 
   /**
-   * Persists a node ingest batch in one `BEGIN IMMEDIATE` transaction in the
-   * strict order: blobs -> attachments -> node snapshots -> sessions -> turns
-   * -> toolCalls -> transcriptEntries -> milestones -> usageLedger.
+   * Persists a v2 `ArchiveFact` ingest batch inside a single `BEGIN IMMEDIATE`
+   * transaction. Blobs and node telemetry apply first; each fact is verified
+   * independently and wrapped in `SAVEPOINT sp_fact` so single-fact conflicts
+   * never roll back valid sibling facts in the same batch.
    */
   ingestBatch(request: HubIngestBatchRequest): HubIngestResult {
-    const ownershipError = validateBatchNodeOwnership(request);
-    if (ownershipError !== undefined) {
-      return { ok: false, message: ownershipError };
+    const validationError = validateBatchRequest(request);
+    if (validationError !== undefined) {
+      return { ok: false, message: validationError };
     }
 
     const decodedBlobs: {
@@ -1383,311 +1544,310 @@ export class HubStorage {
           message: `Blob '${blob.blobHash}' has invalid base64 or byteLength mismatch.`,
         };
       }
+      const actualSha256 = sha256Bytes(decoded);
+      if (actualSha256 !== blob.blobHash) {
+        return {
+          ok: false,
+          message: `Blob '${blob.blobHash}' content SHA-256 '${actualSha256}' does not match declared blobHash.`,
+        };
+      }
       decodedBlobs.push({
         blobHash: blob.blobHash,
         byteLength: blob.byteLength,
         bytes: decoded,
-        actualSha256: sha256Bytes(decoded),
+        actualSha256,
       });
     }
 
-    try {
-      const ack = this.#inImmediateTransaction<HubIngestBatchAck>(() => {
-        const receivedAt = nowIso();
-        const acked: HubIngestBatchAck["acked"][number][] = [];
-        const unconfirmed: HubIngestBatchAck["unconfirmed"][number][] = [];
-        const conflicts: HubIngestBatchAck["conflicts"][number][] = [];
-        const conflictedBlobHashes = new Set<string>();
-        const conflictedAttachmentIds = new Set<string>();
+    const ack = this.#inImmediateTransaction<HubIngestBatchAck>(() => {
+      const receivedAt = nowIso();
+      const ackedBlobs: HubAckedBlobItem[] = [];
+      const acked: HubAckedFactItem[] = [];
+      const unconfirmed: HubUnconfirmedFactItem[] = [];
+      const conflicts: HubConflictedFactItem[] = [];
 
-        // 1. Blobs (must be durable before attachments or transcript entries).
-        for (const blob of decodedBlobs) {
-          const existing = this.#blobExists(blob.blobHash);
-          if (existing !== undefined) {
-            if (existing.rawSha256 === blob.actualSha256) {
-              acked.push({
-                factKind: "blob",
-                factId: blob.blobHash,
-                factHash: blob.actualSha256,
-              });
-            } else {
-              conflictedBlobHashes.add(blob.blobHash);
-              conflicts.push({
-                factKind: "blob",
-                factId: blob.blobHash,
-                existingFactHash: existing.rawSha256,
-                incomingFactHash: blob.actualSha256,
-              });
-            }
-            continue;
-          }
-          if (
-            SHA256_HEX_PATTERN.test(blob.blobHash) &&
-            blob.actualSha256 !== blob.blobHash.toLowerCase()
-          ) {
-            throw new BatchValidationAbortError(
-              `Blob '${blob.blobHash}' content SHA-256 '${blob.actualSha256}' does not match declared blobHash.`,
+      // 1. Blobs must be durable before dependent attachment or transcript facts.
+      for (const blob of decodedBlobs) {
+        const existing = this.#blobExists(blob.blobHash);
+        if (existing !== undefined) {
+          if (existing.rawSha256 !== blob.actualSha256) {
+            throw new Error(
+              `Stored blob integrity mismatch for '${blob.blobHash}'.`,
             );
           }
-          this.#storeBlobBytes(blob.blobHash, blob.bytes, "binary", receivedAt);
-          acked.push({
-            factKind: "blob",
-            factId: blob.blobHash,
-            factHash: blob.actualSha256,
+          ackedBlobs.push({
+            blobHash: blob.blobHash,
+            disposition: "duplicate_same_content",
           });
+          continue;
         }
-
-        // 2. Attachments.
-        for (const att of request.attachments) {
-          const attHash = canonicalSha256(att);
-          if (
-            this.#checkSessionNodeOwnershipConflictInTx({
-              sessionId: att.sessionId,
-              nodeId: request.nodeId,
-              factKind: "attachment",
-              factId: att.attachmentId,
-              incomingFactHash: attHash,
-              conflicts,
-            })
-          ) {
-            conflictedAttachmentIds.add(att.attachmentId);
-            continue;
-          }
-          this.#ingestAttachmentInTx({
-            att,
-            receivedAt,
-            conflictedBlobHashes,
-            conflictedAttachmentIds,
-            acked,
-            unconfirmed,
-            conflicts,
-          });
-        }
-
-        // 3. Node snapshots (heartbeat, diagnostics, catalog, quotaSnapshots).
-        this.#ingestNodeSnapshotsInTx(request, acked, conflicts);
-
-        // 4. Sessions.
-        for (const item of request.sessions) {
-          this.#ingestSessionInTx(item.session, acked, conflicts);
-        }
-
-        // 5. Turns.
-        for (const item of request.turns) {
-          const incomingObserved = mergeObservedTarget(
-            item.turn.observedTarget,
-            item.observedTarget,
-          );
-          const turnHash = canonicalSha256(
-            normalizeTurnForHash(item.turn, incomingObserved),
-          );
-          if (
-            this.#checkSessionNodeOwnershipConflictInTx({
-              sessionId: item.turn.sessionId,
-              nodeId: request.nodeId,
-              factKind: "turn",
-              factId: item.turn.turnId,
-              incomingFactHash: turnHash,
-              conflicts,
-            })
-          ) {
-            continue;
-          }
-          this.#ingestTurnInTx({
-            turn: item.turn,
-            ...(item.observedTarget !== undefined
-              ? { itemObservedTarget: item.observedTarget }
-              : {}),
-            receivedAt,
-            acked,
-            conflicts,
-          });
-        }
-
-        // 6. Tool calls.
-        for (const item of request.toolCalls) {
-          const tcHash = canonicalSha256(item.toolCall);
-          if (
-            this.#checkSessionNodeOwnershipConflictInTx({
-              sessionId: item.toolCall.sessionId,
-              nodeId: request.nodeId,
-              factKind: "tool_call",
-              factId: item.toolCall.toolCallId,
-              incomingFactHash: tcHash,
-              conflicts,
-            })
-          ) {
-            continue;
-          }
-          this.#ingestToolCallInTx(item.toolCall, acked, conflicts);
-        }
-
-        // 7. Transcript entries (refuse confirmation if content blob or inline attachment is missing).
-        for (const item of request.transcriptEntries) {
-          const entryHash = canonicalSha256(
-            normalizeTranscriptRecordForHash(item.entry),
-          );
-          if (
-            this.#checkSessionNodeOwnershipConflictInTx({
-              sessionId: item.entry.sessionId,
-              nodeId: request.nodeId,
-              factKind: "transcript_entry",
-              factId: item.entry.entryId,
-              incomingFactHash: entryHash,
-              conflicts,
-            })
-          ) {
-            continue;
-          }
-          this.#ingestTranscriptEntryInTx({
-            entry: item.entry,
-            receivedAt,
-            conflictedBlobHashes,
-            conflictedAttachmentIds,
-            acked,
-            unconfirmed,
-            conflicts,
-          });
-        }
-
-        // 8. Milestones.
-        for (const item of request.milestones) {
-          const milestoneHash = canonicalSha256(item.milestone);
-          if (
-            this.#checkSessionNodeOwnershipConflictInTx({
-              sessionId: item.milestone.sessionId,
-              nodeId: request.nodeId,
-              factKind: "milestone",
-              factId: item.milestone.milestoneId,
-              incomingFactHash: milestoneHash,
-              conflicts,
-            })
-          ) {
-            continue;
-          }
-          this.#ingestMilestoneInTx(item.milestone, acked, conflicts);
-        }
-
-        // 9. Usage ledger entries.
-        for (const item of request.usageLedger) {
-          const ledgerHash = canonicalSha256(item.entry);
-          if (
-            this.#checkSessionNodeOwnershipConflictInTx({
-              sessionId: item.entry.sessionId,
-              nodeId: request.nodeId,
-              factKind: "usage_ledger",
-              factId: item.entry.ledgerId,
-              incomingFactHash: ledgerHash,
-              conflicts,
-            })
-          ) {
-            continue;
-          }
-          this.#ingestUsageLedgerInTx(item.entry, acked, conflicts);
-        }
-
-        if (conflicts.length > 0) {
-          throw new BatchConflictAbortError(conflicts);
-        }
-
-        return { acked, unconfirmed, conflicts };
-      });
-      return { ok: true, ack };
-    } catch (error) {
-      if (error instanceof BatchConflictAbortError) {
-        return {
-          ok: true,
-          ack: {
-            acked: [],
-            unconfirmed: [],
-            conflicts: error.conflicts,
-          },
-        };
+        this.#storeBlobBytes(blob.blobHash, blob.bytes, "binary", receivedAt);
+        ackedBlobs.push({
+          blobHash: blob.blobHash,
+          disposition: "stored",
+        });
       }
-      if (error instanceof BatchValidationAbortError) {
-        return { ok: false, message: error.message };
+
+      // 2. Node heartbeat and monotonic latest telemetry (catalog / diagnostics).
+      this.#ingestNodeTelemetryInTx(request);
+
+      // 3. Process non-transcript_entry facts before transcript_entry so attachments
+      // arriving in the same batch satisfy transcript_entry dependencies regardless of order.
+      const orderedFacts = [
+        ...request.facts.filter((fact) => fact.factType !== "transcript_entry"),
+        ...request.facts.filter((fact) => fact.factType === "transcript_entry"),
+      ];
+
+      const lookupFactStmt = this.#db.prepare(
+        "SELECT fact_id, fact_type, content_sha256 FROM hub_facts WHERE fact_id = ?",
+      );
+      const insertFactStmt = this.#db.prepare(
+        `INSERT INTO hub_facts (
+          fact_id, fact_type, node_id, observed_at, observed_at_ms,
+          content_sha256, subject_json, payload_json, received_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+
+      for (const fact of orderedFacts) {
+        const actualSha256 = computeArchiveFactContentSha256(fact);
+        if (actualSha256 !== fact.contentSha256) {
+          conflicts.push(
+            this.#makeConflict({
+              factId: fact.factId,
+              factType: fact.factType,
+              reason: "FACT_CHECKSUM_MISMATCH",
+              incomingContentSha256: actualSha256,
+              message: `Fact '${fact.factId}' declared contentSha256 '${fact.contentSha256}' does not match computed '${actualSha256}'.`,
+            }),
+          );
+          continue;
+        }
+
+        const existingRaw = lookupFactStmt.get(fact.factId);
+        if (existingRaw !== undefined) {
+          const existingRow = asPlainRow(existingRaw);
+          const existingType = reqStr(existingRow, "fact_type");
+          const existingSha256 = reqStr(existingRow, "content_sha256");
+          if (
+            existingType === fact.factType &&
+            existingSha256 === actualSha256
+          ) {
+            acked.push({
+              factId: fact.factId,
+              factType: fact.factType,
+              contentSha256: actualSha256,
+              disposition: "duplicate_same_content",
+            });
+          } else {
+            conflicts.push(
+              this.#makeConflict({
+                factId: fact.factId,
+                factType: fact.factType,
+                reason: "FACT_ID_CONTENT_CONFLICT",
+                existingFactId: fact.factId,
+                existingContentSha256: existingSha256,
+                incomingContentSha256: actualSha256,
+                message: `Fact '${fact.factId}' already exists with different type or content digest.`,
+              }),
+            );
+          }
+          continue;
+        }
+
+        const sessionId = this.#getFactSessionId(fact);
+        if (sessionId !== undefined) {
+          const ownershipConflict = this.#checkSessionNodeOwnershipConflictInTx(
+            {
+              sessionId,
+              nodeId: request.nodeId,
+              factId: fact.factId,
+              factType: fact.factType,
+              incomingContentSha256: actualSha256,
+            },
+          );
+          if (ownershipConflict !== undefined) {
+            conflicts.push(ownershipConflict);
+            continue;
+          }
+        }
+
+        const missingDependency = this.#checkFactDependenciesInTx(fact);
+        if (missingDependency !== undefined) {
+          unconfirmed.push(missingDependency);
+          continue;
+        }
+
+        this.#db.exec("SAVEPOINT sp_fact");
+        let conflict: HubConflictedFactItem | undefined;
+        try {
+          insertFactStmt.run(
+            fact.factId,
+            fact.factType,
+            fact.nodeId,
+            fact.observedAt,
+            toEpochMs(fact.observedAt),
+            actualSha256,
+            JSON.stringify(fact.subject),
+            JSON.stringify(fact.payload),
+            receivedAt,
+          );
+          conflict = this.#applyFactProjectionInTx({
+            fact,
+            contentSha256: actualSha256,
+            receivedAt,
+          });
+          if (conflict !== undefined) {
+            this.#db.exec("ROLLBACK TO sp_fact");
+            this.#db.exec("RELEASE sp_fact");
+            conflicts.push(conflict);
+          } else {
+            this.#db.exec("RELEASE sp_fact");
+            acked.push({
+              factId: fact.factId,
+              factType: fact.factType,
+              contentSha256: actualSha256,
+              disposition: "stored",
+            });
+          }
+        } catch (error) {
+          if (this.#db.isTransaction) {
+            this.#db.exec("ROLLBACK TO sp_fact");
+            this.#db.exec("RELEASE sp_fact");
+          }
+          throw error;
+        }
       }
-      throw error;
+
+      return { ackedBlobs, acked, unconfirmed, conflicts };
+    });
+
+    return { ok: true, ack };
+  }
+
+  #applyFactProjectionInTx(options: {
+    readonly fact: ArchiveFact;
+    readonly contentSha256: string;
+    readonly receivedAt: string;
+  }): HubConflictedFactItem | undefined {
+    const { fact, contentSha256, receivedAt } = options;
+    switch (fact.factType) {
+      case "attachment":
+        return this.#applyAttachmentFactInTx({
+          factId: fact.factId,
+          contentSha256,
+          att: fact.payload,
+          receivedAt,
+        });
+      case "quota_snapshot":
+        return this.#applyQuotaSnapshotFactInTx({
+          factId: fact.factId,
+          contentSha256,
+          snap: fact.payload,
+        });
+      case "session_state":
+        return this.#applySessionStateFactInTx({
+          factId: fact.factId,
+          contentSha256,
+          session: fact.payload,
+        });
+      case "turn_observation":
+        return this.#applyTurnObservationFactInTx({
+          factId: fact.factId,
+          nodeId: fact.nodeId,
+          observedAt: fact.observedAt,
+          contentSha256,
+          turn: fact.payload,
+          receivedAt,
+        });
+      case "tool_call_observation":
+        return this.#applyToolCallFactInTx({
+          factId: fact.factId,
+          contentSha256,
+          toolCall: fact.payload,
+        });
+      case "transcript_entry":
+        return this.#applyTranscriptEntryFactInTx({
+          factId: fact.factId,
+          contentSha256,
+          entry: fact.payload,
+          receivedAt,
+        });
+      case "milestone":
+        return this.#applyMilestoneFactInTx({
+          factId: fact.factId,
+          contentSha256,
+          milestone: fact.payload,
+        });
+      case "usage_ledger":
+        return this.#applyUsageLedgerFactInTx({
+          factId: fact.factId,
+          contentSha256,
+          entry: fact.payload,
+        });
     }
   }
 
-  #ingestAttachmentInTx(options: {
+  #applyAttachmentFactInTx(options: {
+    readonly factId: string;
+    readonly contentSha256: string;
     readonly att: HubIngestAttachment;
     readonly receivedAt: string;
-    readonly conflictedBlobHashes: ReadonlySet<string>;
-    readonly conflictedAttachmentIds: Set<string>;
-    readonly acked: HubIngestBatchAck["acked"][number][];
-    readonly unconfirmed: HubIngestBatchAck["unconfirmed"][number][];
-    readonly conflicts: HubIngestBatchAck["conflicts"][number][];
-  }): void {
-    const { att } = options;
-    const factHash = canonicalSha256(att);
+  }): HubConflictedFactItem | undefined {
+    const { att, factId, contentSha256 } = options;
     const existingRaw = this.#db
-      .prepare("SELECT fact_hash FROM hub_attachments WHERE attachment_id = ?")
+      .prepare(
+        "SELECT source_fact_id, fact_hash FROM hub_attachments WHERE attachment_id = ?",
+      )
       .get(att.attachmentId);
-
     if (existingRaw !== undefined) {
-      const existingFactHash = reqStr(asPlainRow(existingRaw), "fact_hash");
-      if (existingFactHash === factHash) {
-        options.acked.push({
-          factKind: "attachment",
-          factId: att.attachmentId,
-          factHash,
-        });
-      } else {
-        options.conflictedAttachmentIds.add(att.attachmentId);
-        options.conflicts.push({
-          factKind: "attachment",
-          factId: att.attachmentId,
-          existingFactHash,
-          incomingFactHash: factHash,
-        });
-      }
-      return;
+      const row = asPlainRow(existingRaw);
+      return this.#makeConflict({
+        factId,
+        factType: "attachment",
+        reason: "OBJECT_INVARIANT_CONFLICT",
+        existingFactId: optStr(row, "source_fact_id"),
+        existingContentSha256: reqStr(row, "fact_hash"),
+        incomingContentSha256: contentSha256,
+        message: `Attachment '${att.attachmentId}' already exists under a different factId.`,
+      });
     }
 
     if (att.delivery === "inline_bytes") {
       const effectiveBlobHash = att.blobHash ?? att.sha256;
-      if (
-        effectiveBlobHash === undefined ||
-        options.conflictedBlobHashes.has(effectiveBlobHash)
-      ) {
-        options.unconfirmed.push({
-          factKind: "attachment",
-          factId: att.attachmentId,
-          reason: "MISSING_BLOB_OR_ATTACHMENT",
-        });
-        return;
-      }
-      const blobMeta = this.#blobExists(effectiveBlobHash);
-      if (blobMeta === undefined) {
-        options.unconfirmed.push({
-          factKind: "attachment",
-          factId: att.attachmentId,
-          reason: "MISSING_BLOB_OR_ATTACHMENT",
-        });
-        return;
+      const blobMeta =
+        effectiveBlobHash !== undefined
+          ? this.#blobExists(effectiveBlobHash)
+          : undefined;
+      if (effectiveBlobHash === undefined || blobMeta === undefined) {
+        throw new Error(
+          `Expected blob for inline attachment '${att.attachmentId}' to be present.`,
+        );
       }
       if (
         att.sha256 !== undefined &&
         SHA256_HEX_PATTERN.test(att.sha256) &&
         att.sha256.toLowerCase() !== blobMeta.rawSha256
       ) {
-        throw new BatchValidationAbortError(
-          `Attachment '${att.attachmentId}' sha256 does not match stored blob.`,
-        );
+        return this.#makeConflict({
+          factId,
+          factType: "attachment",
+          reason: "OBJECT_INVARIANT_CONFLICT",
+          incomingContentSha256: contentSha256,
+          message: `Attachment '${att.attachmentId}' sha256 does not match stored blob.`,
+        });
       }
       this.#db
         .prepare(
           `INSERT INTO hub_attachments (
-            attachment_id, fact_hash, session_id, turn_id, delivery,
+            attachment_id, source_fact_id, fact_hash, session_id, turn_id, delivery,
             media_type, original_name, byte_length, sha256,
             relative_export_path, blob_hash, external_uri, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           att.attachmentId,
-          factHash,
+          factId,
+          contentSha256,
           att.sessionId,
           att.turnId ?? null,
           att.delivery,
@@ -1700,34 +1860,21 @@ export class HubStorage {
           att.externalUri ?? null,
           options.receivedAt,
         );
-      options.acked.push({
-        factKind: "attachment",
-        factId: att.attachmentId,
-        factHash,
-      });
-      return;
-    }
-
-    if (att.externalUri === undefined) {
-      options.unconfirmed.push({
-        factKind: "attachment",
-        factId: att.attachmentId,
-        reason: "MISSING_BLOB_OR_ATTACHMENT",
-      });
-      return;
+      return undefined;
     }
 
     this.#db
       .prepare(
         `INSERT INTO hub_attachments (
-          attachment_id, fact_hash, session_id, turn_id, delivery,
+          attachment_id, source_fact_id, fact_hash, session_id, turn_id, delivery,
           media_type, original_name, byte_length, sha256,
           relative_export_path, blob_hash, external_uri, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
       )
       .run(
         att.attachmentId,
-        factHash,
+        factId,
+        contentSha256,
         att.sessionId,
         att.turnId ?? null,
         att.delivery,
@@ -1736,21 +1883,13 @@ export class HubStorage {
         att.byteLength ?? null,
         att.sha256 ?? null,
         att.relativeExportPath ?? null,
-        att.externalUri,
+        att.externalUri ?? null,
         options.receivedAt,
       );
-    options.acked.push({
-      factKind: "attachment",
-      factId: att.attachmentId,
-      factHash,
-    });
+    return undefined;
   }
 
-  #ingestNodeSnapshotsInTx(
-    request: HubIngestBatchRequest,
-    acked: HubIngestBatchAck["acked"][number][],
-    conflicts: HubIngestBatchAck["conflicts"][number][],
-  ): void {
+  #ingestNodeTelemetryInTx(request: HubIngestBatchRequest): void {
     const existingRaw = this.#db
       .prepare("SELECT * FROM hub_nodes WHERE node_id = ?")
       .get(request.nodeId);
@@ -1758,6 +1897,12 @@ export class HubStorage {
       existingRaw !== undefined ? asPlainRow(existingRaw) : undefined;
 
     let nextHeartbeatAt = request.sentAt;
+    if (
+      request.telemetry !== undefined &&
+      compareIsoTimestamps(request.telemetry.sentAt, nextHeartbeatAt) > 0
+    ) {
+      nextHeartbeatAt = request.telemetry.sentAt;
+    }
     if (existing !== undefined) {
       const existingHb = reqStr(existing, "last_heartbeat_at");
       if (compareIsoTimestamps(existingHb, nextHeartbeatAt) > 0) {
@@ -1772,31 +1917,26 @@ export class HubStorage {
     let nextDiagJson =
       existing !== undefined ? optStr(existing, "diagnostics_json") : undefined;
 
-    if (request.diagnostics !== undefined) {
-      const diagHash = canonicalSha256(request.diagnostics);
+    const incomingDiagnostics = request.telemetry?.diagnostics;
+    if (incomingDiagnostics !== undefined) {
       if (
         nextDiagObservedAt === undefined ||
         compareIsoTimestamps(
-          request.diagnostics.observedAt,
+          incomingDiagnostics.observedAt,
           nextDiagObservedAt,
         ) >= 0
       ) {
-        nextDiagObservedAt = request.diagnostics.observedAt;
-        nextDiagJson = JSON.stringify(request.diagnostics);
+        nextDiagObservedAt = incomingDiagnostics.observedAt;
+        nextDiagJson = JSON.stringify(incomingDiagnostics);
         if (
           compareIsoTimestamps(
-            request.diagnostics.observedAt,
+            incomingDiagnostics.observedAt,
             nextHeartbeatAt,
           ) > 0
         ) {
-          nextHeartbeatAt = request.diagnostics.observedAt;
+          nextHeartbeatAt = incomingDiagnostics.observedAt;
         }
       }
-      acked.push({
-        factKind: "diagnostics",
-        factId: request.nodeId,
-        factHash: diagHash,
-      });
     }
 
     let nextCatalogObservedAt =
@@ -1806,23 +1946,18 @@ export class HubStorage {
     let nextCatalogJson =
       existing !== undefined ? optStr(existing, "catalog_json") : undefined;
 
-    if (request.catalog !== undefined) {
-      const catalogHash = canonicalSha256(request.catalog);
+    const incomingCatalog = request.telemetry?.catalog;
+    if (incomingCatalog !== undefined) {
       if (
         nextCatalogObservedAt === undefined ||
         compareIsoTimestamps(
-          request.catalog.observedAt,
+          incomingCatalog.observedAt,
           nextCatalogObservedAt,
         ) >= 0
       ) {
-        nextCatalogObservedAt = request.catalog.observedAt;
-        nextCatalogJson = JSON.stringify(request.catalog);
+        nextCatalogObservedAt = incomingCatalog.observedAt;
+        nextCatalogJson = JSON.stringify(incomingCatalog);
       }
-      acked.push({
-        factKind: "catalog",
-        factId: request.nodeId,
-        factHash: catalogHash,
-      });
     }
 
     if (existing === undefined) {
@@ -1861,69 +1996,61 @@ export class HubStorage {
           request.nodeId,
         );
     }
-
-    for (const snap of request.quotaSnapshots) {
-      const factHash = canonicalSha256(snap);
-      const existingSnapRaw = this.#db
-        .prepare(
-          "SELECT fact_hash FROM hub_quota_snapshots WHERE snapshot_id = ?",
-        )
-        .get(snap.snapshotId);
-      if (existingSnapRaw !== undefined) {
-        const existingFactHash = reqStr(
-          asPlainRow(existingSnapRaw),
-          "fact_hash",
-        );
-        if (existingFactHash === factHash) {
-          acked.push({
-            factKind: "quota_snapshot",
-            factId: snap.snapshotId,
-            factHash,
-          });
-        } else {
-          conflicts.push({
-            factKind: "quota_snapshot",
-            factId: snap.snapshotId,
-            existingFactHash,
-            incomingFactHash: factHash,
-          });
-        }
-        continue;
-      }
-
-      this.#db
-        .prepare(
-          `INSERT INTO hub_quota_snapshots (
-            snapshot_id, fact_hash, node_id, harness, observed_at,
-            observed_at_ms, auth_error, rate_limit_error, windows_json
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          snap.snapshotId,
-          factHash,
-          snap.nodeId,
-          snap.harness,
-          snap.observedAt,
-          Date.parse(snap.observedAt),
-          snap.authError ?? null,
-          snap.rateLimitError ?? null,
-          JSON.stringify(snap.windows),
-        );
-      acked.push({
-        factKind: "quota_snapshot",
-        factId: snap.snapshotId,
-        factHash,
-      });
-    }
   }
 
-  #ingestSessionInTx(
-    session: AgentSession,
-    acked: HubIngestBatchAck["acked"][number][],
-    conflicts: HubIngestBatchAck["conflicts"][number][],
-  ): void {
+  #applyQuotaSnapshotFactInTx(options: {
+    readonly factId: string;
+    readonly contentSha256: string;
+    readonly snap: QuotaSnapshot;
+  }): HubConflictedFactItem | undefined {
+    const { factId, contentSha256, snap } = options;
+    const existingSnapRaw = this.#db
+      .prepare(
+        "SELECT source_fact_id, fact_hash FROM hub_quota_snapshots WHERE snapshot_id = ?",
+      )
+      .get(snap.snapshotId);
+    if (existingSnapRaw !== undefined) {
+      const row = asPlainRow(existingSnapRaw);
+      return this.#makeConflict({
+        factId,
+        factType: "quota_snapshot",
+        reason: "OBJECT_INVARIANT_CONFLICT",
+        existingFactId: optStr(row, "source_fact_id"),
+        existingContentSha256: reqStr(row, "fact_hash"),
+        incomingContentSha256: contentSha256,
+        message: `Quota snapshot '${snap.snapshotId}' already exists under a different factId.`,
+      });
+    }
+
+    this.#db
+      .prepare(
+        `INSERT INTO hub_quota_snapshots (
+          snapshot_id, source_fact_id, fact_hash, node_id, harness, observed_at,
+          observed_at_ms, auth_error, rate_limit_error, windows_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        snap.snapshotId,
+        factId,
+        contentSha256,
+        snap.nodeId,
+        snap.harness,
+        snap.observedAt,
+        Date.parse(snap.observedAt),
+        snap.authError ?? null,
+        snap.rateLimitError ?? null,
+        JSON.stringify(snap.windows),
+      );
+    return undefined;
+  }
+
+  #applySessionStateFactInTx(options: {
+    readonly factId: string;
+    readonly contentSha256: string;
+    readonly session: AgentSession;
+  }): HubConflictedFactItem | undefined {
+    const { factId, contentSha256, session } = options;
     const incomingObserved = normalizeObservedTarget(session.observedTarget);
-    const incomingFactHash = canonicalSha256(normalizeSessionForHash(session));
     const existingRaw = this.#db
       .prepare("SELECT * FROM hub_sessions WHERE session_id = ?")
       .get(session.sessionId);
@@ -1932,7 +2059,7 @@ export class HubStorage {
       this.#db
         .prepare(
           `INSERT INTO hub_sessions (
-            session_id, fact_hash, node_id, lifecycle, harness, model, effort,
+            session_id, source_fact_id, fact_hash, node_id, lifecycle, harness, model, effort,
             effort_selection, observed_harness_version, observed_provider,
             observed_model, observed_effort, observed_native_session_id,
             workspace_json, reclaimed_at, reclaimed_commit_hash, preserved_git_ref,
@@ -1940,11 +2067,12 @@ export class HubStorage {
             native_context_recoverable, reported_turn_count,
             reported_latest_turn_id, reported_latest_turn_status,
             created_at, updated_at, closed_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           session.sessionId,
-          incomingFactHash,
+          factId,
+          contentSha256,
           session.nodeId,
           session.lifecycle,
           session.executionTarget.harness,
@@ -1970,15 +2098,11 @@ export class HubStorage {
           session.updatedAt,
           session.closedAt ?? null,
         );
-      acked.push({
-        factKind: "session",
-        factId: session.sessionId,
-        factHash: incomingFactHash,
-      });
-      return;
+      return undefined;
     }
 
     const row = asPlainRow(existingRaw);
+    const existingFactId = optStr(row, "source_fact_id");
     const existingFactHash = reqStr(row, "fact_hash");
     const existingSession = this.#projectSessionRowWithoutTurns(row);
 
@@ -2011,13 +2135,15 @@ export class HubStorage {
         existingSession.lifecycle !== session.lifecycle);
 
     if (immutableMismatch) {
-      conflicts.push({
-        factKind: "session",
-        factId: session.sessionId,
-        existingFactHash,
-        incomingFactHash,
+      return this.#makeConflict({
+        factId,
+        factType: "session_state",
+        reason: "OBJECT_INVARIANT_CONFLICT",
+        existingFactId,
+        existingContentSha256: existingFactHash,
+        incomingContentSha256: contentSha256,
+        message: `Session '${session.sessionId}' conflicts with immutable session fields.`,
       });
-      return;
     }
 
     const updatedCmp = compareIsoTimestamps(
@@ -2027,13 +2153,8 @@ export class HubStorage {
 
     if (existingSession.lifecycle !== "open") {
       if (session.lifecycle === "open") {
-        // Late pre-close open snapshot must never re-open a closed/aborted session.
-        acked.push({
-          factKind: "session",
-          factId: session.sessionId,
-          factHash: existingFactHash,
-        });
-        return;
+        // Late pre-close open observation stays in hub_facts without re-opening hub_sessions.
+        return undefined;
       }
 
       const closedFixedFieldsConflict =
@@ -2052,61 +2173,40 @@ export class HubStorage {
         );
 
       if (closedFixedFieldsConflict) {
-        conflicts.push({
-          factKind: "session",
-          factId: session.sessionId,
-          existingFactHash,
-          incomingFactHash,
+        return this.#makeConflict({
+          factId,
+          factType: "session_state",
+          reason: "OBJECT_INVARIANT_CONFLICT",
+          existingFactId,
+          existingContentSha256: existingFactHash,
+          incomingContentSha256: contentSha256,
+          message: `Closed session '${session.sessionId}' conflicts with fixed terminal fields.`,
         });
-        return;
       }
 
       if (updatedCmp < 0) {
-        acked.push({
-          factKind: "session",
-          factId: session.sessionId,
-          factHash: existingFactHash,
-        });
-        return;
+        return undefined;
       }
 
       if (updatedCmp === 0) {
         if (!canonicalJsonEqual(existingSession.workspace, session.workspace)) {
-          conflicts.push({
-            factKind: "session",
-            factId: session.sessionId,
-            existingFactHash,
-            incomingFactHash,
+          return this.#makeConflict({
+            factId,
+            factType: "session_state",
+            reason: "OBJECT_INVARIANT_CONFLICT",
+            existingFactId,
+            existingContentSha256: existingFactHash,
+            incomingContentSha256: contentSha256,
+            message: `Closed session '${session.sessionId}' workspace conflicts at identical updatedAt.`,
           });
-          return;
         }
-        acked.push({
-          factKind: "session",
-          factId: session.sessionId,
-          factHash: existingFactHash,
-        });
-        return;
+        return undefined;
       }
 
-      // Post-close workspace/gc evolution (updatedAt strictly newer, fixed closed fields match).
-      const mergedObserved = mergeObservedTarget(
-        existingSession.observedTarget,
-        incomingObserved,
-      );
-      const mergedClosedSession: AgentSession = {
-        ...existingSession,
-        ...(mergedObserved !== undefined
-          ? { observedTarget: mergedObserved }
-          : {}),
-        workspace: session.workspace,
-        updatedAt: session.updatedAt,
-      };
-      const mergedClosedHash = canonicalSha256(
-        normalizeSessionForHash(mergedClosedSession),
-      );
       this.#db
         .prepare(
           `UPDATE hub_sessions SET
+            source_fact_id = ?,
             fact_hash = ?,
             workspace_json = ?,
             reclaimed_at = ?,
@@ -2116,7 +2216,8 @@ export class HubStorage {
            WHERE session_id = ?`,
         )
         .run(
-          mergedClosedHash,
+          factId,
+          contentSha256,
           JSON.stringify(session.workspace),
           session.workspace.reclamation?.reclaimedAt ?? null,
           session.workspace.reclamation?.commitHash ?? null,
@@ -2124,21 +2225,11 @@ export class HubStorage {
           session.updatedAt,
           session.sessionId,
         );
-      acked.push({
-        factKind: "session",
-        factId: session.sessionId,
-        factHash: mergedClosedHash,
-      });
-      return;
+      return undefined;
     }
 
     if (updatedCmp < 0) {
-      acked.push({
-        factKind: "session",
-        factId: session.sessionId,
-        factHash: existingFactHash,
-      });
-      return;
+      return undefined;
     }
 
     const existingRank =
@@ -2152,12 +2243,7 @@ export class HubStorage {
 
     if (updatedCmp === 0) {
       if (session.turnCount < existingSession.turnCount) {
-        acked.push({
-          factKind: "session",
-          factId: session.sessionId,
-          factHash: existingFactHash,
-        });
-        return;
+        return undefined;
       }
       if (session.turnCount === existingSession.turnCount) {
         if (
@@ -2165,32 +2251,24 @@ export class HubStorage {
           session.latestTurnId !== undefined &&
           existingSession.latestTurnId !== session.latestTurnId
         ) {
-          conflicts.push({
-            factKind: "session",
-            factId: session.sessionId,
-            existingFactHash,
-            incomingFactHash,
+          return this.#makeConflict({
+            factId,
+            factType: "session_state",
+            reason: "OBJECT_INVARIANT_CONFLICT",
+            existingFactId,
+            existingContentSha256: existingFactHash,
+            incomingContentSha256: contentSha256,
+            message: `Session '${session.sessionId}' latestTurnId conflicts at identical updatedAt.`,
           });
-          return;
         }
         if (
           existingSession.latestTurnId !== undefined &&
           session.latestTurnId === undefined
         ) {
-          acked.push({
-            factKind: "session",
-            factId: session.sessionId,
-            factHash: existingFactHash,
-          });
-          return;
+          return undefined;
         }
         if (incomingRank < existingRank) {
-          acked.push({
-            factKind: "session",
-            factId: session.sessionId,
-            factHash: existingFactHash,
-          });
-          return;
+          return undefined;
         }
         if (
           incomingRank === existingRank &&
@@ -2200,13 +2278,15 @@ export class HubStorage {
           isTerminalTurnStatus(session.latestTurnStatus) &&
           existingSession.latestTurnStatus !== session.latestTurnStatus
         ) {
-          conflicts.push({
-            factKind: "session",
-            factId: session.sessionId,
-            existingFactHash,
-            incomingFactHash,
+          return this.#makeConflict({
+            factId,
+            factType: "session_state",
+            reason: "OBJECT_INVARIANT_CONFLICT",
+            existingFactId,
+            existingContentSha256: existingFactHash,
+            incomingContentSha256: contentSha256,
+            message: `Session '${session.sessionId}' latestTurnStatus conflicts at identical updatedAt.`,
           });
-          return;
         }
       }
     } else if (session.turnCount === existingSession.turnCount) {
@@ -2220,13 +2300,15 @@ export class HubStorage {
         isTerminalTurnStatus(session.latestTurnStatus) &&
         existingSession.latestTurnStatus !== session.latestTurnStatus
       ) {
-        conflicts.push({
-          factKind: "session",
-          factId: session.sessionId,
-          existingFactHash,
-          incomingFactHash,
+        return this.#makeConflict({
+          factId,
+          factType: "session_state",
+          reason: "OBJECT_INVARIANT_CONFLICT",
+          existingFactId,
+          existingContentSha256: existingFactHash,
+          incomingContentSha256: contentSha256,
+          message: `Session '${session.sessionId}' terminal latestTurnStatus conflicts for turn '${session.latestTurnId}'.`,
         });
-        return;
       }
     }
 
@@ -2242,13 +2324,15 @@ export class HubStorage {
       sameTurnTerminal &&
       !observedTargetIsSubset(existingSession.observedTarget, incomingObserved)
     ) {
-      conflicts.push({
-        factKind: "session",
-        factId: session.sessionId,
-        existingFactHash,
-        incomingFactHash,
+      return this.#makeConflict({
+        factId,
+        factType: "session_state",
+        reason: "OBJECT_INVARIANT_CONFLICT",
+        existingFactId,
+        existingContentSha256: existingFactHash,
+        incomingContentSha256: contentSha256,
+        message: `Session '${session.sessionId}' observedTarget conflicts for terminal turn '${existingSession.latestTurnId ?? ""}'.`,
       });
-      return;
     }
 
     const shouldKeepExistingTurnFields =
@@ -2276,57 +2360,10 @@ export class HubStorage {
       incomingObserved,
     );
 
-    const mergedSession: AgentSession = {
-      sessionId: session.sessionId,
-      nodeId: session.nodeId,
-      lifecycle: session.lifecycle,
-      summaryStatus: deriveAgentSessionSummary(
-        session.lifecycle,
-        nextLatestTurnStatus,
-      ),
-      executionTarget: existingSession.executionTarget,
-      effortSelection: existingSession.effortSelection,
-      ...(mergedObserved !== undefined
-        ? { observedTarget: mergedObserved }
-        : {}),
-      workspace: session.workspace,
-      archiveMode: existingSession.archiveMode,
-      ...(existingSession.archiveHubUrl !== undefined
-        ? { archiveHubUrl: existingSession.archiveHubUrl }
-        : {}),
-      allowNestedDispatch: existingSession.allowNestedDispatch,
-      nativeContextRecoverable: nextRecoverable,
-      turnCount: nextTurnCount,
-      ...(nextLatestTurnId !== undefined
-        ? { latestTurnId: nextLatestTurnId }
-        : {}),
-      ...(nextLatestTurnStatus !== undefined
-        ? { latestTurnStatus: nextLatestTurnStatus }
-        : {}),
-      createdAt: existingSession.createdAt,
-      updatedAt: session.updatedAt,
-      ...(nextClosedAt !== undefined ? { closedAt: nextClosedAt } : {}),
-    };
-    const mergedFactHash = canonicalSha256(
-      normalizeSessionForHash(mergedSession),
-    );
-
-    if (
-      updatedCmp === 0 &&
-      canonicalSha256(normalizeSessionForHash(existingSession)) ===
-        mergedFactHash
-    ) {
-      acked.push({
-        factKind: "session",
-        factId: session.sessionId,
-        factHash: existingFactHash,
-      });
-      return;
-    }
-
     this.#db
       .prepare(
         `UPDATE hub_sessions SET
+          source_fact_id = ?,
           fact_hash = ?,
           lifecycle = ?,
           observed_harness_version = ?,
@@ -2347,48 +2384,62 @@ export class HubStorage {
          WHERE session_id = ?`,
       )
       .run(
-        mergedFactHash,
-        mergedSession.lifecycle,
+        factId,
+        contentSha256,
+        session.lifecycle,
         mergedObserved?.harnessVersion ?? null,
         mergedObserved?.provider ?? null,
         mergedObserved?.model ?? null,
         mergedObserved?.effort ?? null,
         mergedObserved?.nativeSessionId ?? null,
-        JSON.stringify(mergedSession.workspace),
-        mergedSession.workspace.reclamation?.reclaimedAt ?? null,
-        mergedSession.workspace.reclamation?.commitHash ?? null,
-        mergedSession.workspace.reclamation?.preservedGitRef ?? null,
+        JSON.stringify(session.workspace),
+        session.workspace.reclamation?.reclaimedAt ?? null,
+        session.workspace.reclamation?.commitHash ?? null,
+        session.workspace.reclamation?.preservedGitRef ?? null,
         nextRecoverable ? 1 : 0,
         nextTurnCount,
         nextLatestTurnId ?? null,
         nextLatestTurnStatus ?? null,
-        mergedSession.updatedAt,
+        session.updatedAt,
         nextClosedAt ?? null,
         session.sessionId,
       );
-
-    acked.push({
-      factKind: "session",
-      factId: session.sessionId,
-      factHash: mergedFactHash,
-    });
+    return undefined;
   }
 
-  #ingestTurnInTx(options: {
+  #applyTurnObservationFactInTx(options: {
+    readonly factId: string;
+    readonly nodeId: string;
+    readonly observedAt: string;
+    readonly contentSha256: string;
     readonly turn: Turn;
-    readonly itemObservedTarget?: ObservedTarget;
     readonly receivedAt: string;
-    readonly acked: HubIngestBatchAck["acked"][number][];
-    readonly conflicts: HubIngestBatchAck["conflicts"][number][];
-  }): void {
-    const { turn } = options;
-    const incomingObserved = mergeObservedTarget(
-      turn.observedTarget,
-      options.itemObservedTarget,
-    );
-    const incomingFactHash = canonicalSha256(
-      normalizeTurnForHash(turn, incomingObserved),
-    );
+  }): HubConflictedFactItem | undefined {
+    const { factId, nodeId, observedAt, contentSha256, turn, receivedAt } =
+      options;
+    const incomingObserved = normalizeObservedTarget(turn.observedTarget);
+
+    this.#db
+      .prepare(
+        `INSERT INTO hub_turn_observations (
+          fact_id, node_id, session_id, turn_id, turn_seq, status,
+          observed_at, observed_at_ms, content_sha256, payload_json, received_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        factId,
+        nodeId,
+        turn.sessionId,
+        turn.turnId,
+        turn.turnSeq,
+        turn.status,
+        observedAt,
+        toEpochMs(observedAt),
+        contentSha256,
+        JSON.stringify(turn),
+        receivedAt,
+      );
+
     const existingRaw = this.#db
       .prepare("SELECT * FROM hub_turns WHERE turn_id = ?")
       .get(turn.turnId);
@@ -2396,38 +2447,35 @@ export class HubStorage {
     if (existingRaw === undefined) {
       const existingSeqRaw = this.#db
         .prepare(
-          "SELECT fact_hash FROM hub_turns WHERE session_id = ? AND turn_seq = ?",
+          "SELECT source_fact_id, fact_hash FROM hub_turns WHERE session_id = ? AND turn_seq = ?",
         )
         .get(turn.sessionId, turn.turnSeq);
       if (existingSeqRaw !== undefined) {
-        options.conflicts.push({
-          factKind: "turn",
-          factId: turn.turnId,
-          existingFactHash: reqStr(asPlainRow(existingSeqRaw), "fact_hash"),
-          incomingFactHash,
+        const seqRow = asPlainRow(existingSeqRaw);
+        return this.#makeConflict({
+          factId,
+          factType: "turn_observation",
+          reason: "OBJECT_INVARIANT_CONFLICT",
+          existingFactId: optStr(seqRow, "source_fact_id"),
+          existingContentSha256: reqStr(seqRow, "fact_hash"),
+          incomingContentSha256: contentSha256,
+          message: `Session '${turn.sessionId}' turnSeq ${String(turn.turnSeq)} already belongs to a different turnId.`,
         });
-        return;
       }
 
       const promptBlobHash =
         turn.promptText !== undefined
-          ? this.#ensureInternalTextBlobInTx(
-              turn.promptText,
-              options.receivedAt,
-            )
+          ? this.#ensureInternalTextBlobInTx(turn.promptText, receivedAt)
           : undefined;
       const resultBlobHash =
         turn.resultText !== undefined
-          ? this.#ensureInternalTextBlobInTx(
-              turn.resultText,
-              options.receivedAt,
-            )
+          ? this.#ensureInternalTextBlobInTx(turn.resultText, receivedAt)
           : undefined;
 
       this.#db
         .prepare(
           `INSERT INTO hub_turns (
-            turn_id, fact_hash, session_id, turn_seq, status,
+            turn_id, source_fact_id, fact_hash, session_id, turn_seq, status,
             reply_delivery_status, reply_delivery_detail,
             requested_target_json, effort_selection,
             observed_harness_version, observed_provider, observed_model,
@@ -2435,11 +2483,12 @@ export class HubStorage {
             target_divergence_json,
             prompt_blob_hash, result_blob_hash, error_json,
             has_transcript_gap, observation_gaps_json, started_at, ended_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           turn.turnId,
-          incomingFactHash,
+          factId,
+          contentSha256,
           turn.sessionId,
           turn.turnSeq,
           turn.status,
@@ -2465,15 +2514,11 @@ export class HubStorage {
           turn.startedAt,
           turn.endedAt ?? null,
         );
-      options.acked.push({
-        factKind: "turn",
-        factId: turn.turnId,
-        factHash: incomingFactHash,
-      });
-      return;
+      return undefined;
     }
 
     const row = asPlainRow(existingRaw);
+    const existingFactId = optStr(row, "source_fact_id");
     const existingFactHash = reqStr(row, "fact_hash");
     const existingTurn = this.#projectTurn(row);
 
@@ -2491,13 +2536,15 @@ export class HubStorage {
         existingTurn.promptText !== turn.promptText);
 
     if (immutableMismatch) {
-      options.conflicts.push({
-        factKind: "turn",
-        factId: turn.turnId,
-        existingFactHash,
-        incomingFactHash,
+      return this.#makeConflict({
+        factId,
+        factType: "turn_observation",
+        reason: "OBJECT_INVARIANT_CONFLICT",
+        existingFactId,
+        existingContentSha256: existingFactHash,
+        incomingContentSha256: contentSha256,
+        message: `Turn '${turn.turnId}' conflicts with immutable turn fields.`,
       });
-      return;
     }
 
     const existingTerminal = isTerminalTurnStatus(existingTurn.status);
@@ -2505,16 +2552,26 @@ export class HubStorage {
 
     if (existingTerminal) {
       if (!incomingTerminal) {
-        // Late non-terminal update must never regress a settled terminal turn.
-        options.acked.push({
-          factKind: "turn",
-          factId: turn.turnId,
-          factHash: existingFactHash,
-        });
-        return;
+        // Late non-terminal observation stays in hub_facts and hub_turn_observations
+        // without regressing hub_turns; backfill missing immutable promptBlobHash only.
+        if (
+          optStr(row, "prompt_blob_hash") === undefined &&
+          turn.promptText !== undefined
+        ) {
+          const promptBlobHash = this.#ensureInternalTextBlobInTx(
+            turn.promptText,
+            receivedAt,
+          );
+          this.#db
+            .prepare(
+              "UPDATE hub_turns SET prompt_blob_hash = COALESCE(prompt_blob_hash, ?) WHERE turn_id = ?",
+            )
+            .run(promptBlobHash, turn.turnId);
+        }
+        return undefined;
       }
 
-      const terminalEquivalent =
+      const terminalCompatible =
         existingTurn.status === turn.status &&
         existingTurn.replyDeliveryStatus === turn.replyDeliveryStatus &&
         (existingTurn.replyDeliveryDetail ?? undefined) ===
@@ -2527,43 +2584,78 @@ export class HubStorage {
           existingTurn.targetDivergence,
           turn.targetDivergence,
         ) &&
-        existingTurn.hasTranscriptGap === turn.hasTranscriptGap &&
-        canonicalJsonEqual(
-          existingTurn.observationGaps,
-          turn.observationGaps,
-        ) &&
         (turn.promptText === undefined ||
           existingTurn.promptText === turn.promptText) &&
         observedTargetIsSubset(existingTurn.observedTarget, incomingObserved);
 
-      if (terminalEquivalent) {
-        options.acked.push({
-          factKind: "turn",
-          factId: turn.turnId,
-          factHash: existingFactHash,
+      if (!terminalCompatible) {
+        return this.#makeConflict({
+          factId,
+          factType: "turn_observation",
+          reason: "OBJECT_INVARIANT_CONFLICT",
+          existingFactId,
+          existingContentSha256: existingFactHash,
+          incomingContentSha256: contentSha256,
+          message: `Turn '${turn.turnId}' terminal observation conflicts with settled turn state.`,
         });
-        return;
       }
 
-      options.conflicts.push({
-        factKind: "turn",
-        factId: turn.turnId,
-        existingFactHash,
-        incomingFactHash,
-      });
-      return;
+      const promptBlobHash =
+        optStr(row, "prompt_blob_hash") === undefined &&
+        turn.promptText !== undefined
+          ? this.#ensureInternalTextBlobInTx(turn.promptText, receivedAt)
+          : undefined;
+      const mergedGaps = mergeObservationGaps(
+        existingTurn.observationGaps,
+        turn.observationGaps,
+      );
+      const gapsChanged = !canonicalJsonEqual(
+        existingTurn.observationGaps,
+        mergedGaps,
+      );
+      if (
+        promptBlobHash !== undefined ||
+        (turn.hasTranscriptGap && !existingTurn.hasTranscriptGap) ||
+        gapsChanged
+      ) {
+        this.#db
+          .prepare(
+            `UPDATE hub_turns SET
+              prompt_blob_hash = COALESCE(prompt_blob_hash, ?),
+              has_transcript_gap = CASE WHEN ? = 1 THEN 1 ELSE has_transcript_gap END,
+              observation_gaps_json = ?
+             WHERE turn_id = ?`,
+          )
+          .run(
+            promptBlobHash ?? null,
+            turn.hasTranscriptGap ? 1 : 0,
+            mergedGaps !== undefined && mergedGaps.length > 0
+              ? JSON.stringify(mergedGaps)
+              : null,
+            turn.turnId,
+          );
+      }
+      return undefined;
     }
 
     const existingRank = turnStatusRank(existingTurn.status);
     const incomingRank = turnStatusRank(turn.status);
     if (incomingRank < existingRank) {
-      // Late lower-rank state (e.g. running arriving after stopping/unknown) must not regress.
-      options.acked.push({
-        factKind: "turn",
-        factId: turn.turnId,
-        factHash: existingFactHash,
-      });
-      return;
+      if (
+        optStr(row, "prompt_blob_hash") === undefined &&
+        turn.promptText !== undefined
+      ) {
+        const promptBlobHash = this.#ensureInternalTextBlobInTx(
+          turn.promptText,
+          receivedAt,
+        );
+        this.#db
+          .prepare(
+            "UPDATE hub_turns SET prompt_blob_hash = COALESCE(prompt_blob_hash, ?) WHERE turn_id = ?",
+          )
+          .run(promptBlobHash, turn.turnId);
+      }
+      return undefined;
     }
 
     const mergedObserved = mergeObservedTarget(
@@ -2573,18 +2665,15 @@ export class HubStorage {
     const promptBlobHash =
       optStr(row, "prompt_blob_hash") ??
       (turn.promptText !== undefined
-        ? this.#ensureInternalTextBlobInTx(turn.promptText, options.receivedAt)
+        ? this.#ensureInternalTextBlobInTx(turn.promptText, receivedAt)
         : undefined);
     const resultBlobHash =
       optStr(row, "result_blob_hash") ??
       (turn.resultText !== undefined
-        ? this.#ensureInternalTextBlobInTx(turn.resultText, options.receivedAt)
+        ? this.#ensureInternalTextBlobInTx(turn.resultText, receivedAt)
         : undefined);
-    const nextPromptText = existingTurn.promptText ?? turn.promptText;
-    const nextResultText = existingTurn.resultText ?? turn.resultText;
     const nextTargetDivergence =
       turn.targetDivergence ?? existingTurn.targetDivergence;
-    const nextError = existingTurn.error ?? turn.error;
     const nextHasGap = existingTurn.hasTranscriptGap || turn.hasTranscriptGap;
     const nextObservationGaps = mergeObservationGaps(
       existingTurn.observationGaps,
@@ -2596,55 +2685,11 @@ export class HubStorage {
     const nextReplyDeliveryDetail = isTerminalTurnStatus(turn.status)
       ? (turn.replyDeliveryDetail ?? existingTurn.replyDeliveryDetail)
       : existingTurn.replyDeliveryDetail;
-    const nextEndedAt = existingTurn.endedAt ?? turn.endedAt;
-
-    const mergedTurn: Turn = {
-      turnId: existingTurn.turnId,
-      sessionId: existingTurn.sessionId,
-      turnSeq: existingTurn.turnSeq,
-      status: turn.status,
-      replyDeliveryStatus: nextReplyDeliveryStatus,
-      ...(nextReplyDeliveryDetail !== undefined
-        ? { replyDeliveryDetail: nextReplyDeliveryDetail }
-        : {}),
-      requestedTarget: existingTurn.requestedTarget,
-      effortSelection: existingTurn.effortSelection,
-      ...(mergedObserved !== undefined
-        ? { observedTarget: mergedObserved }
-        : {}),
-      ...(nextTargetDivergence !== undefined
-        ? { targetDivergence: nextTargetDivergence }
-        : {}),
-      ...(nextPromptText !== undefined ? { promptText: nextPromptText } : {}),
-      ...(nextResultText !== undefined ? { resultText: nextResultText } : {}),
-      ...(nextError !== undefined ? { error: nextError } : {}),
-      hasTranscriptGap: nextHasGap,
-      ...(nextObservationGaps !== undefined
-        ? { observationGaps: nextObservationGaps }
-        : {}),
-      startedAt: existingTurn.startedAt,
-      ...(nextEndedAt !== undefined ? { endedAt: nextEndedAt } : {}),
-    };
-    const mergedFactHash = canonicalSha256(
-      normalizeTurnForHash(mergedTurn, mergedObserved),
-    );
-
-    if (
-      canonicalSha256(
-        normalizeTurnForHash(existingTurn, existingTurn.observedTarget),
-      ) === mergedFactHash
-    ) {
-      options.acked.push({
-        factKind: "turn",
-        factId: turn.turnId,
-        factHash: existingFactHash,
-      });
-      return;
-    }
 
     this.#db
       .prepare(
         `UPDATE hub_turns SET
+          source_fact_id = ?,
           fact_hash = ?,
           status = ?,
           reply_delivery_status = ?,
@@ -2664,7 +2709,8 @@ export class HubStorage {
          WHERE turn_id = ?`,
       )
       .run(
-        mergedFactHash,
+        factId,
+        contentSha256,
         turn.status,
         nextReplyDeliveryStatus,
         nextReplyDeliveryDetail ?? null,
@@ -2686,20 +2732,15 @@ export class HubStorage {
         turn.endedAt ?? null,
         turn.turnId,
       );
-
-    options.acked.push({
-      factKind: "turn",
-      factId: turn.turnId,
-      factHash: mergedFactHash,
-    });
+    return undefined;
   }
 
-  #ingestToolCallInTx(
-    toolCall: ToolCall,
-    acked: HubIngestBatchAck["acked"][number][],
-    conflicts: HubIngestBatchAck["conflicts"][number][],
-  ): void {
-    const incomingFactHash = canonicalSha256(toolCall);
+  #applyToolCallFactInTx(options: {
+    readonly factId: string;
+    readonly contentSha256: string;
+    readonly toolCall: ToolCall;
+  }): HubConflictedFactItem | undefined {
+    const { factId, contentSha256, toolCall } = options;
     const existingRaw = this.#db
       .prepare(
         "SELECT * FROM hub_tool_calls WHERE session_id = ? AND tool_call_id = ?",
@@ -2710,15 +2751,16 @@ export class HubStorage {
       this.#db
         .prepare(
           `INSERT INTO hub_tool_calls (
-            session_id, tool_call_id, fact_hash, turn_id, parent_tool_call_id,
+            session_id, tool_call_id, source_fact_id, fact_hash, turn_id, parent_tool_call_id,
             tool_name, status, started_at, started_at_ms, ended_at, duration_ms,
             input_entry_id, output_entry_id, completeness
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           toolCall.sessionId,
           toolCall.toolCallId,
-          incomingFactHash,
+          factId,
+          contentSha256,
           toolCall.turnId,
           toolCall.parentToolCallId ?? null,
           toolCall.toolName,
@@ -2731,15 +2773,11 @@ export class HubStorage {
           toolCall.outputEntryId ?? null,
           toolCall.completeness,
         );
-      acked.push({
-        factKind: "tool_call",
-        factId: toolCall.toolCallId,
-        factHash: incomingFactHash,
-      });
-      return;
+      return undefined;
     }
 
     const row = asPlainRow(existingRaw);
+    const existingFactId = optStr(row, "source_fact_id");
     const existingFactHash = reqStr(row, "fact_hash");
     const existing = this.#projectToolCall(row);
 
@@ -2751,23 +2789,20 @@ export class HubStorage {
         existing.parentToolCallId !== toolCall.parentToolCallId);
 
     if (immutableMismatch) {
-      conflicts.push({
-        factKind: "tool_call",
-        factId: toolCall.toolCallId,
-        existingFactHash,
-        incomingFactHash,
+      return this.#makeConflict({
+        factId,
+        factType: "tool_call_observation",
+        reason: "OBJECT_INVARIANT_CONFLICT",
+        existingFactId,
+        existingContentSha256: existingFactHash,
+        incomingContentSha256: contentSha256,
+        message: `Tool call '${toolCall.toolCallId}' conflicts with immutable fields in session '${toolCall.sessionId}'.`,
       });
-      return;
     }
 
     if (isTerminalToolCallStatus(existing.status)) {
       if (!isTerminalToolCallStatus(toolCall.status)) {
-        acked.push({
-          factKind: "tool_call",
-          factId: toolCall.toolCallId,
-          factHash: existingFactHash,
-        });
-        return;
+        return undefined;
       }
 
       const terminalCompatible =
@@ -2788,116 +2823,52 @@ export class HubStorage {
           existing.outputEntryId === toolCall.outputEntryId);
 
       if (!terminalCompatible) {
-        conflicts.push({
-          factKind: "tool_call",
-          factId: toolCall.toolCallId,
-          existingFactHash,
-          incomingFactHash,
+        return this.#makeConflict({
+          factId,
+          factType: "tool_call_observation",
+          reason: "OBJECT_INVARIANT_CONFLICT",
+          existingFactId,
+          existingContentSha256: existingFactHash,
+          incomingContentSha256: contentSha256,
+          message: `Tool call '${toolCall.toolCallId}' terminal state conflicts in session '${toolCall.sessionId}'.`,
         });
-        return;
       }
 
       const filledParent =
         existing.parentToolCallId ?? toolCall.parentToolCallId;
       const filledInput = existing.inputEntryId ?? toolCall.inputEntryId;
       const filledOutput = existing.outputEntryId ?? toolCall.outputEntryId;
-      const mergedTerminal: ToolCall = {
-        ...existing,
-        ...(filledParent !== undefined
-          ? { parentToolCallId: filledParent }
-          : {}),
-        ...(filledInput !== undefined ? { inputEntryId: filledInput } : {}),
-        ...(filledOutput !== undefined ? { outputEntryId: filledOutput } : {}),
-      };
-      const mergedTerminalHash = canonicalSha256(mergedTerminal);
-      if (mergedTerminalHash === canonicalSha256(existing)) {
-        acked.push({
-          factKind: "tool_call",
-          factId: toolCall.toolCallId,
-          factHash: existingFactHash,
-        });
-        return;
-      }
-
       this.#db
         .prepare(
           `UPDATE hub_tool_calls SET
-            fact_hash = ?,
             parent_tool_call_id = COALESCE(parent_tool_call_id, ?),
             input_entry_id = COALESCE(input_entry_id, ?),
             output_entry_id = COALESCE(output_entry_id, ?)
            WHERE session_id = ? AND tool_call_id = ?`,
         )
         .run(
-          mergedTerminalHash,
           filledParent ?? null,
           filledInput ?? null,
           filledOutput ?? null,
           toolCall.sessionId,
           toolCall.toolCallId,
         );
-      acked.push({
-        factKind: "tool_call",
-        factId: toolCall.toolCallId,
-        factHash: mergedTerminalHash,
-      });
-      return;
+      return undefined;
     }
 
     if (
       toolCallStatusRank(toolCall.status) < toolCallStatusRank(existing.status)
     ) {
-      acked.push({
-        factKind: "tool_call",
-        factId: toolCall.toolCallId,
-        factHash: existingFactHash,
-      });
-      return;
+      return undefined;
     }
 
-    const nextParentToolCallId =
-      existing.parentToolCallId ?? toolCall.parentToolCallId;
-    const nextToolName = toolCall.toolName;
-    const nextEndedAt = existing.endedAt ?? toolCall.endedAt;
-    const nextDurationMs = existing.durationMs ?? toolCall.durationMs;
-    // Allow active tool calls to refine placeholder/progress entry links before settling.
     const nextInputEntryId = toolCall.inputEntryId ?? existing.inputEntryId;
     const nextOutputEntryId = toolCall.outputEntryId ?? existing.outputEntryId;
-
-    const mergedToolCall: ToolCall = {
-      toolCallId: existing.toolCallId,
-      sessionId: existing.sessionId,
-      turnId: existing.turnId,
-      ...(nextParentToolCallId !== undefined
-        ? { parentToolCallId: nextParentToolCallId }
-        : {}),
-      toolName: nextToolName,
-      status: toolCall.status,
-      startedAt: existing.startedAt,
-      ...(nextEndedAt !== undefined ? { endedAt: nextEndedAt } : {}),
-      ...(nextDurationMs !== undefined ? { durationMs: nextDurationMs } : {}),
-      ...(nextInputEntryId !== undefined
-        ? { inputEntryId: nextInputEntryId }
-        : {}),
-      ...(nextOutputEntryId !== undefined
-        ? { outputEntryId: nextOutputEntryId }
-        : {}),
-      completeness: toolCall.completeness,
-    };
-    const mergedFactHash = canonicalSha256(mergedToolCall);
-
-    if (canonicalSha256(existing) === mergedFactHash) {
-      acked.push({
-        factKind: "tool_call",
-        factId: toolCall.toolCallId,
-        factHash: existingFactHash,
-      });
-      return;
-    }
 
     this.#db
       .prepare(
         `UPDATE hub_tool_calls SET
+          source_fact_id = ?,
           fact_hash = ?,
           parent_tool_call_id = COALESCE(parent_tool_call_id, ?),
           tool_name = ?,
@@ -2910,9 +2881,10 @@ export class HubStorage {
          WHERE session_id = ? AND tool_call_id = ?`,
       )
       .run(
-        mergedFactHash,
+        factId,
+        contentSha256,
         toolCall.parentToolCallId ?? null,
-        nextToolName,
+        toolCall.toolName,
         toolCall.status,
         toolCall.endedAt ?? null,
         toolCall.durationMs ?? null,
@@ -2922,90 +2894,62 @@ export class HubStorage {
         toolCall.sessionId,
         toolCall.toolCallId,
       );
-
-    acked.push({
-      factKind: "tool_call",
-      factId: toolCall.toolCallId,
-      factHash: mergedFactHash,
-    });
+    return undefined;
   }
 
-  #ingestTranscriptEntryInTx(options: {
+  #applyTranscriptEntryFactInTx(options: {
+    readonly factId: string;
+    readonly contentSha256: string;
     readonly entry: TranscriptRecord;
     readonly receivedAt: string;
-    readonly conflictedBlobHashes: ReadonlySet<string>;
-    readonly conflictedAttachmentIds: ReadonlySet<string>;
-    readonly acked: HubIngestBatchAck["acked"][number][];
-    readonly unconfirmed: HubIngestBatchAck["unconfirmed"][number][];
-    readonly conflicts: HubIngestBatchAck["conflicts"][number][];
-  }): void {
-    const { entry } = options;
-    const factHash = canonicalSha256(normalizeTranscriptRecordForHash(entry));
+  }): HubConflictedFactItem | undefined {
+    const { factId, contentSha256, entry, receivedAt } = options;
 
     const existingRaw = this.#db
       .prepare(
-        "SELECT fact_hash FROM hub_transcript_entries WHERE entry_id = ?",
+        "SELECT source_fact_id, fact_hash FROM hub_transcript_entries WHERE entry_id = ?",
       )
       .get(entry.entryId);
-
     if (existingRaw !== undefined) {
-      const existingFactHash = reqStr(asPlainRow(existingRaw), "fact_hash");
-      if (existingFactHash === factHash) {
-        options.acked.push({
-          factKind: "transcript_entry",
-          factId: entry.entryId,
-          factHash,
-        });
-      } else {
-        options.conflicts.push({
-          factKind: "transcript_entry",
-          factId: entry.entryId,
-          existingFactHash,
-          incomingFactHash: factHash,
-        });
-      }
-      return;
+      const row = asPlainRow(existingRaw);
+      return this.#makeConflict({
+        factId,
+        factType: "transcript_entry",
+        reason: "OBJECT_INVARIANT_CONFLICT",
+        existingFactId: optStr(row, "source_fact_id"),
+        existingContentSha256: reqStr(row, "fact_hash"),
+        incomingContentSha256: contentSha256,
+        message: `Transcript entry '${entry.entryId}' already exists under a different factId.`,
+      });
     }
 
     const existingSeqRaw = this.#db
       .prepare(
-        "SELECT entry_id, fact_hash FROM hub_transcript_entries WHERE session_id = ? AND sequence = ?",
+        "SELECT source_fact_id, fact_hash FROM hub_transcript_entries WHERE session_id = ? AND sequence = ?",
       )
       .get(entry.sessionId, entry.sequence);
     if (existingSeqRaw !== undefined) {
       const seqRow = asPlainRow(existingSeqRaw);
-      options.conflicts.push({
-        factKind: "transcript_entry",
-        factId: entry.entryId,
-        existingFactHash: reqStr(seqRow, "fact_hash"),
-        incomingFactHash: factHash,
+      return this.#makeConflict({
+        factId,
+        factType: "transcript_entry",
+        reason: "OBJECT_INVARIANT_CONFLICT",
+        existingFactId: optStr(seqRow, "source_fact_id"),
+        existingContentSha256: reqStr(seqRow, "fact_hash"),
+        incomingContentSha256: contentSha256,
+        message: `Session '${entry.sessionId}' transcript sequence ${String(entry.sequence)} already exists.`,
       });
-      return;
     }
 
     let effectiveBlobHash: string | undefined;
     let hasContentText = false;
     if (entry.contentBlobHash !== undefined) {
-      if (
-        options.conflictedBlobHashes.has(entry.contentBlobHash) ||
-        this.#blobExists(entry.contentBlobHash) === undefined
-      ) {
-        options.unconfirmed.push({
-          factKind: "transcript_entry",
-          factId: entry.entryId,
-          reason: "MISSING_BLOB_OR_ATTACHMENT",
-        });
-        return;
-      }
       if (entry.contentText !== undefined) {
         const textBytes = Buffer.from(entry.contentText, "utf8");
         effectiveBlobHash =
           sha256Bytes(textBytes) === entry.contentBlobHash.toLowerCase()
             ? entry.contentBlobHash
-            : this.#ensureInternalTextBlobInTx(
-                entry.contentText,
-                options.receivedAt,
-              );
+            : this.#ensureInternalTextBlobInTx(entry.contentText, receivedAt);
         hasContentText = true;
       } else {
         effectiveBlobHash = entry.contentBlobHash;
@@ -3016,34 +2960,13 @@ export class HubStorage {
     } else if (entry.contentText !== undefined) {
       effectiveBlobHash = this.#ensureInternalTextBlobInTx(
         entry.contentText,
-        options.receivedAt,
+        receivedAt,
       );
       hasContentText = true;
-    } else if (
-      entry.byteLength > 0 &&
-      entry.kind !== "gap" &&
-      entry.attachment === undefined
-    ) {
-      options.unconfirmed.push({
-        factKind: "transcript_entry",
-        factId: entry.entryId,
-        reason: "MISSING_BLOB_OR_ATTACHMENT",
-      });
-      return;
     }
 
     if (entry.attachment !== undefined) {
       if (entry.attachment.delivery === "inline_bytes") {
-        if (
-          options.conflictedAttachmentIds.has(entry.attachment.attachmentId)
-        ) {
-          options.unconfirmed.push({
-            factKind: "transcript_entry",
-            factId: entry.entryId,
-            reason: "MISSING_BLOB_OR_ATTACHMENT",
-          });
-          return;
-        }
         const attRaw = this.#db
           .prepare(
             "SELECT blob_hash FROM hub_attachments WHERE attachment_id = ?",
@@ -3054,18 +2977,6 @@ export class HubStorage {
             ? optStr(asPlainRow(attRaw), "blob_hash")
             : undefined;
         if (
-          attRaw === undefined ||
-          attBlobHash === undefined ||
-          this.#blobExists(attBlobHash) === undefined
-        ) {
-          options.unconfirmed.push({
-            factKind: "transcript_entry",
-            factId: entry.entryId,
-            reason: "MISSING_BLOB_OR_ATTACHMENT",
-          });
-          return;
-        }
-        if (
           entry.kind === "attachment" &&
           entry.contentText === undefined &&
           entry.contentBlobHash !== undefined &&
@@ -3075,32 +2986,14 @@ export class HubStorage {
         ) {
           hasContentText = true;
         }
-      } else {
-        const attRaw = this.#db
-          .prepare(
-            "SELECT attachment_id FROM hub_attachments WHERE attachment_id = ?",
-          )
-          .get(entry.attachment.attachmentId);
-        if (
-          attRaw === undefined &&
-          entry.attachment.externalUri === undefined
-        ) {
-          options.unconfirmed.push({
-            factKind: "transcript_entry",
-            factId: entry.entryId,
-            reason: "MISSING_BLOB_OR_ATTACHMENT",
-          });
-          return;
-        }
-        if (
-          entry.kind === "attachment" &&
-          entry.contentText === undefined &&
-          entry.contentBlobHash !== undefined &&
-          entry.contentBlobHash.toLowerCase() !==
-            entry.attachment.sha256?.toLowerCase()
-        ) {
-          hasContentText = true;
-        }
+      } else if (
+        entry.kind === "attachment" &&
+        entry.contentText === undefined &&
+        entry.contentBlobHash !== undefined &&
+        entry.contentBlobHash.toLowerCase() !==
+          entry.attachment.sha256?.toLowerCase()
+      ) {
+        hasContentText = true;
       }
     }
 
@@ -3109,17 +3002,18 @@ export class HubStorage {
     this.#db
       .prepare(
         `INSERT INTO hub_transcript_entries (
-          entry_id, fact_hash, session_id, sequence, turn_id, observed_at,
+          entry_id, source_fact_id, fact_hash, session_id, sequence, turn_id, observed_at,
           source, harness, harness_version, kind, native_type, native_item_id,
           tool_call_id, parent_tool_call_id, role, content_blob_hash,
           effective_blob_hash, replaces_entry_ids_json, byte_length,
           completeness, omitted_bytes, summary, attachment_id, attachment_json,
           native_payload_json, extra_json, has_content_text
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         entry.entryId,
-        factHash,
+        factId,
+        contentSha256,
         entry.sessionId,
         entry.sequence,
         entry.turnId ?? null,
@@ -3152,69 +3046,63 @@ export class HubStorage {
         extraFields !== undefined ? JSON.stringify(extraFields) : null,
         hasContentText ? 1 : 0,
       );
-
-    options.acked.push({
-      factKind: "transcript_entry",
-      factId: entry.entryId,
-      factHash,
-    });
+    return undefined;
   }
 
-  #ingestMilestoneInTx(
-    milestone: MilestoneEvent,
-    acked: HubIngestBatchAck["acked"][number][],
-    conflicts: HubIngestBatchAck["conflicts"][number][],
-  ): void {
-    const factHash = canonicalSha256(milestone);
+  #applyMilestoneFactInTx(options: {
+    readonly factId: string;
+    readonly contentSha256: string;
+    readonly milestone: MilestoneEvent;
+  }): HubConflictedFactItem | undefined {
+    const { factId, contentSha256, milestone } = options;
     const existingRaw = this.#db
-      .prepare("SELECT fact_hash FROM hub_milestones WHERE milestone_id = ?")
+      .prepare(
+        "SELECT source_fact_id, fact_hash FROM hub_milestones WHERE milestone_id = ?",
+      )
       .get(milestone.milestoneId);
-
     if (existingRaw !== undefined) {
-      const existingFactHash = reqStr(asPlainRow(existingRaw), "fact_hash");
-      if (existingFactHash === factHash) {
-        acked.push({
-          factKind: "milestone",
-          factId: milestone.milestoneId,
-          factHash,
-        });
-      } else {
-        conflicts.push({
-          factKind: "milestone",
-          factId: milestone.milestoneId,
-          existingFactHash,
-          incomingFactHash: factHash,
-        });
-      }
-      return;
+      const row = asPlainRow(existingRaw);
+      return this.#makeConflict({
+        factId,
+        factType: "milestone",
+        reason: "OBJECT_INVARIANT_CONFLICT",
+        existingFactId: optStr(row, "source_fact_id"),
+        existingContentSha256: reqStr(row, "fact_hash"),
+        incomingContentSha256: contentSha256,
+        message: `Milestone '${milestone.milestoneId}' already exists under a different factId.`,
+      });
     }
 
     const existingSeqRaw = this.#db
       .prepare(
-        "SELECT fact_hash FROM hub_milestones WHERE session_id = ? AND sequence = ?",
+        "SELECT source_fact_id, fact_hash FROM hub_milestones WHERE session_id = ? AND sequence = ?",
       )
       .get(milestone.sessionId, milestone.sequence);
     if (existingSeqRaw !== undefined) {
-      conflicts.push({
-        factKind: "milestone",
-        factId: milestone.milestoneId,
-        existingFactHash: reqStr(asPlainRow(existingSeqRaw), "fact_hash"),
-        incomingFactHash: factHash,
+      const row = asPlainRow(existingSeqRaw);
+      return this.#makeConflict({
+        factId,
+        factType: "milestone",
+        reason: "OBJECT_INVARIANT_CONFLICT",
+        existingFactId: optStr(row, "source_fact_id"),
+        existingContentSha256: reqStr(row, "fact_hash"),
+        incomingContentSha256: contentSha256,
+        message: `Session '${milestone.sessionId}' milestone sequence ${String(milestone.sequence)} already exists.`,
       });
-      return;
     }
 
     this.#db
       .prepare(
         `INSERT INTO hub_milestones (
-          milestone_id, fact_hash, session_id, sequence, turn_id, kind,
+          milestone_id, source_fact_id, fact_hash, session_id, sequence, turn_id, kind,
           observed_at, summary, byte_length, duration_ms, completeness,
           turn_status, tool_call_id, tool_name, error_code
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         milestone.milestoneId,
-        factHash,
+        factId,
+        contentSha256,
         milestone.sessionId,
         milestone.sequence,
         milestone.turnId ?? null,
@@ -3229,55 +3117,46 @@ export class HubStorage {
         milestone.toolName ?? null,
         milestone.errorCode ?? null,
       );
-
-    acked.push({
-      factKind: "milestone",
-      factId: milestone.milestoneId,
-      factHash,
-    });
+    return undefined;
   }
 
-  #ingestUsageLedgerInTx(
-    entry: UsageLedgerEntry,
-    acked: HubIngestBatchAck["acked"][number][],
-    conflicts: HubIngestBatchAck["conflicts"][number][],
-  ): void {
-    const factHash = canonicalSha256(entry);
+  #applyUsageLedgerFactInTx(options: {
+    readonly factId: string;
+    readonly contentSha256: string;
+    readonly entry: UsageLedgerEntry;
+  }): HubConflictedFactItem | undefined {
+    const { factId, contentSha256, entry } = options;
     const existingRaw = this.#db
-      .prepare("SELECT fact_hash FROM hub_usage_ledger WHERE ledger_id = ?")
+      .prepare(
+        "SELECT source_fact_id, fact_hash FROM hub_usage_ledger WHERE ledger_id = ?",
+      )
       .get(entry.ledgerId);
-
     if (existingRaw !== undefined) {
-      const existingFactHash = reqStr(asPlainRow(existingRaw), "fact_hash");
-      if (existingFactHash === factHash) {
-        acked.push({
-          factKind: "usage_ledger",
-          factId: entry.ledgerId,
-          factHash,
-        });
-      } else {
-        conflicts.push({
-          factKind: "usage_ledger",
-          factId: entry.ledgerId,
-          existingFactHash,
-          incomingFactHash: factHash,
-        });
-      }
-      return;
+      const row = asPlainRow(existingRaw);
+      return this.#makeConflict({
+        factId,
+        factType: "usage_ledger",
+        reason: "OBJECT_INVARIANT_CONFLICT",
+        existingFactId: optStr(row, "source_fact_id"),
+        existingContentSha256: reqStr(row, "fact_hash"),
+        incomingContentSha256: contentSha256,
+        message: `Usage ledger entry '${entry.ledgerId}' already exists under a different factId.`,
+      });
     }
 
     this.#db
       .prepare(
         `INSERT INTO hub_usage_ledger (
-          ledger_id, fact_hash, node_id, session_id, turn_id, harness,
+          ledger_id, source_fact_id, fact_hash, node_id, session_id, turn_id, harness,
           harness_version, provider, model, native_step_id, observed_at,
           observed_at_ms, tokens_json, usage_incomplete, cost_json,
           quota_snapshot_id, native_usage_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         entry.ledgerId,
-        factHash,
+        factId,
+        contentSha256,
         entry.nodeId,
         entry.sessionId,
         entry.turnId,
@@ -3300,12 +3179,7 @@ export class HubStorage {
           ? JSON.stringify(entry.nativeUsage)
           : null,
       );
-
-    acked.push({
-      factKind: "usage_ledger",
-      factId: entry.ledgerId,
-      factHash,
-    });
+    return undefined;
   }
 
   getDiagnostics(): HubDiagnostics {

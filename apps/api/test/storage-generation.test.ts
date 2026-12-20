@@ -22,6 +22,7 @@ import {
   HubStorageError,
   inspectHubStorageGeneration,
 } from "../src/storage.ts";
+import { buildTestBatch } from "./support/archive-facts.ts";
 
 function sha256(data: string | Uint8Array): string {
   return createHash("sha256").update(data).digest("hex");
@@ -185,43 +186,39 @@ void describe("Hub storage generation isolation", () => {
         createdAt: now,
         updatedAt: now,
       };
-      const outcome = storage1.ingestBatch({
-        nodeId: "node-v2",
-        sentAt: now,
-        blobs: [
-          {
-            blobHash: attHash,
-            byteLength: attBytes.byteLength,
-            encoding: "base64",
-            contentBase64: attBytes.toString("base64"),
-          },
-        ],
-        attachments: [
-          {
-            attachmentId: "att_v2_1",
-            sessionId: "ses_v2_1",
-            turnId: "trn_v2_1",
-            delivery: "inline_bytes",
-            mediaType: "text/plain",
-            originalName: "note.txt",
-            byteLength: attBytes.byteLength,
-            sha256: attHash,
-            blobHash: attHash,
-          },
-        ],
-        sessions: [
-          {
-            factHash: sha256(JSON.stringify(sessionPayload)),
-            session: sessionPayload,
-          },
-        ],
-        turns: [],
-        toolCalls: [],
-        transcriptEntries: [],
-        milestones: [],
-        usageLedger: [],
-        quotaSnapshots: [],
-      });
+      const outcome = storage1.ingestBatch(
+        buildTestBatch({
+          nodeId: "node-v2",
+          sentAt: now,
+          blobs: [
+            {
+              blobHash: attHash,
+              byteLength: attBytes.byteLength,
+              encoding: "base64",
+              contentBase64: attBytes.toString("base64"),
+            },
+          ],
+          attachments: [
+            {
+              attachmentId: "att_v2_1",
+              sessionId: "ses_v2_1",
+              turnId: "trn_v2_1",
+              delivery: "inline_bytes",
+              mediaType: "text/plain",
+              originalName: "note.txt",
+              byteLength: attBytes.byteLength,
+              sha256: attHash,
+              blobHash: attHash,
+            },
+          ],
+          sessions: [
+            {
+              factHash: sha256(JSON.stringify(sessionPayload)),
+              session: sessionPayload,
+            },
+          ],
+        }),
+      );
       assert.equal(outcome.ok, true);
       if (outcome.ok) {
         assert.equal(outcome.ack.conflicts.length, 0);

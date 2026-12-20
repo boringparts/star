@@ -9,8 +9,211 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import type { HubApi } from "@star/api/rpc";
-import type { HubIngestBatchRequest, RawCatalog } from "@star/protocol";
+import {
+  archiveFactSchema,
+  canonicalSha256,
+  canonicalizeValue,
+  computeArchiveFactContentSha256,
+  type AgentSession,
+  type ArchiveFact,
+  type ArchiveFactType,
+  type DaemonDiagnostics,
+  type HubIngestAttachment,
+  type HubIngestBatchRequest,
+  type HubIngestBlob,
+  type MilestoneEvent,
+  type QuotaSnapshot,
+  type RawCatalog,
+  type ToolCall,
+  type TranscriptRecord,
+  type Turn,
+  type UsageLedgerEntry,
+} from "@star/protocol";
 import { hc } from "hono/client";
+
+function makeE2eFact(options: {
+  readonly factType: ArchiveFactType;
+  readonly nodeId: string;
+  readonly observedAt: string;
+  readonly subject: Record<string, unknown>;
+  readonly payload: Record<string, unknown>;
+}): ArchiveFact {
+  const subject = canonicalizeValue(options.subject) as Record<string, unknown>;
+  const payload = canonicalizeValue(options.payload) as Record<string, unknown>;
+  const factId = `fct_${canonicalSha256({
+    factType: options.factType,
+    nodeId: options.nodeId,
+    observedAt: options.observedAt,
+    subject,
+    payload,
+  }).slice(0, 24)}`;
+  return archiveFactSchema.parse({
+    factId,
+    factType: options.factType,
+    nodeId: options.nodeId,
+    observedAt: options.observedAt,
+    contentSha256: computeArchiveFactContentSha256({
+      factId,
+      factType: options.factType,
+      nodeId: options.nodeId,
+      observedAt: options.observedAt,
+      subject,
+      payload,
+    }),
+    subject,
+    payload,
+  });
+}
+
+function buildE2eBatch(input: {
+  readonly nodeId: string;
+  readonly sentAt: string;
+  readonly blobs: readonly HubIngestBlob[];
+  readonly attachments: readonly HubIngestAttachment[];
+  readonly sessions: readonly {
+    readonly factHash: string;
+    readonly session: AgentSession;
+  }[];
+  readonly turns: readonly {
+    readonly factHash: string;
+    readonly turn: Turn;
+  }[];
+  readonly transcriptEntries: readonly {
+    readonly factHash: string;
+    readonly entry: TranscriptRecord;
+  }[];
+  readonly toolCalls: readonly {
+    readonly factHash: string;
+    readonly toolCall: ToolCall;
+  }[];
+  readonly milestones: readonly {
+    readonly factHash: string;
+    readonly milestone: MilestoneEvent;
+  }[];
+  readonly usageLedger: readonly {
+    readonly factHash: string;
+    readonly entry: UsageLedgerEntry;
+  }[];
+  readonly quotaSnapshots: readonly QuotaSnapshot[];
+  readonly catalog?: RawCatalog;
+  readonly diagnostics?: DaemonDiagnostics;
+}): HubIngestBatchRequest {
+  const facts: ArchiveFact[] = [
+    ...input.attachments.map((att) =>
+      makeE2eFact({
+        factType: "attachment",
+        nodeId: input.nodeId,
+        observedAt: input.sentAt,
+        subject: {
+          sessionId: att.sessionId,
+          ...(att.turnId !== undefined ? { turnId: att.turnId } : {}),
+          attachmentId: att.attachmentId,
+        },
+        payload: att,
+      }),
+    ),
+    ...input.sessions.map((item) =>
+      makeE2eFact({
+        factType: "session_state",
+        nodeId: input.nodeId,
+        observedAt: item.session.updatedAt,
+        subject: { sessionId: item.session.sessionId },
+        payload: item.session,
+      }),
+    ),
+    ...input.turns.map((item) =>
+      makeE2eFact({
+        factType: "turn_observation",
+        nodeId: input.nodeId,
+        observedAt: item.turn.endedAt ?? item.turn.startedAt,
+        subject: { sessionId: item.turn.sessionId, turnId: item.turn.turnId },
+        payload: item.turn,
+      }),
+    ),
+    ...input.toolCalls.map((item) =>
+      makeE2eFact({
+        factType: "tool_call_observation",
+        nodeId: input.nodeId,
+        observedAt: item.toolCall.endedAt ?? item.toolCall.startedAt,
+        subject: {
+          sessionId: item.toolCall.sessionId,
+          turnId: item.toolCall.turnId,
+          toolCallId: item.toolCall.toolCallId,
+        },
+        payload: item.toolCall,
+      }),
+    ),
+    ...input.transcriptEntries.map((item) =>
+      makeE2eFact({
+        factType: "transcript_entry",
+        nodeId: input.nodeId,
+        observedAt: item.entry.observedAt,
+        subject: {
+          sessionId: item.entry.sessionId,
+          ...(item.entry.turnId !== undefined
+            ? { turnId: item.entry.turnId }
+            : {}),
+          entryId: item.entry.entryId,
+        },
+        payload: item.entry,
+      }),
+    ),
+    ...input.milestones.map((item) =>
+      makeE2eFact({
+        factType: "milestone",
+        nodeId: input.nodeId,
+        observedAt: item.milestone.observedAt,
+        subject: {
+          sessionId: item.milestone.sessionId,
+          ...(item.milestone.turnId !== undefined
+            ? { turnId: item.milestone.turnId }
+            : {}),
+          milestoneId: item.milestone.milestoneId,
+        },
+        payload: item.milestone,
+      }),
+    ),
+    ...input.usageLedger.map((item) =>
+      makeE2eFact({
+        factType: "usage_ledger",
+        nodeId: input.nodeId,
+        observedAt: item.entry.observedAt,
+        subject: {
+          sessionId: item.entry.sessionId,
+          turnId: item.entry.turnId,
+          ledgerId: item.entry.ledgerId,
+        },
+        payload: item.entry,
+      }),
+    ),
+    ...input.quotaSnapshots.map((snap) =>
+      makeE2eFact({
+        factType: "quota_snapshot",
+        nodeId: input.nodeId,
+        observedAt: snap.observedAt,
+        subject: { snapshotId: snap.snapshotId, harness: snap.harness },
+        payload: snap,
+      }),
+    ),
+  ];
+  return {
+    nodeId: input.nodeId,
+    sentAt: input.sentAt,
+    blobs: [...input.blobs],
+    facts,
+    ...(input.catalog !== undefined || input.diagnostics !== undefined
+      ? {
+          telemetry: {
+            sentAt: input.sentAt,
+            ...(input.catalog !== undefined ? { catalog: input.catalog } : {}),
+            ...(input.diagnostics !== undefined
+              ? { diagnostics: input.diagnostics }
+              : {}),
+          },
+        }
+      : {}),
+  };
+}
 
 const INGEST_TOKEN = "e2e-ingest-token";
 const READ_TOKEN = "e2e-read-token";
@@ -175,7 +378,7 @@ export async function verifyCrossPackageHubRpcTypes(
   });
 
   await client.api.v2.ingest.batch.$post({
-    json: {
+    json: buildE2eBatch({
       nodeId: "node-e2e",
       // @ts-expect-error sentAt must be ISO string, not number
       sentAt: 12345,
@@ -188,7 +391,7 @@ export async function verifyCrossPackageHubRpcTypes(
       milestones: [],
       usageLedger: [],
       quotaSnapshots: [],
-    },
+    }),
   });
 
   // @ts-expect-error /healthz only supports $get, not $post
@@ -290,7 +493,7 @@ void describe("E2E built @star/api/server restart persistence & @star/api/rpc", 
         ],
       };
 
-      const batch: HubIngestBatchRequest = {
+      const batch: HubIngestBatchRequest = buildE2eBatch({
         nodeId: "node-e2e-1",
         sentAt: t2,
         blobs: [
@@ -365,6 +568,7 @@ void describe("E2E built @star/api/server restart persistence & @star/api/rpc", 
               },
               archiveMode: "hub",
               archiveHubUrl: hub1.baseUrl,
+              allowNestedDispatch: false,
               nativeContextRecoverable: true,
               turnCount: 2,
               latestTurnId: "trn_e2e_2",
@@ -610,7 +814,7 @@ void describe("E2E built @star/api/server restart persistence & @star/api/rpc", 
           harnesses: catalog.harnesses,
           transcriptGapsCount: 0,
         },
-      };
+      });
 
       const ingestRes = await client1.api.v2.ingest.batch.$post(
         { json: batch },

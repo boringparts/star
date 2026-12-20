@@ -1,53 +1,49 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, statfsSync, statSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 
 import {
   KNOWN_TRANSCRIPT_RECORD_KEYS,
-  agentSessionSchema,
+  archiveFactSchema,
   assembleExportRecord,
   buildSafeAttachmentExportPath,
   buildToolCallDetail,
   canonicalSha256,
   canonicalizeValue,
+  computeArchiveFactContentSha256,
   DEFAULT_PAGE_LIMIT,
   deriveAgentSessionSummary,
   deriveReplyDeliveryStatus,
-  hubIngestAttachmentSchema,
   isTerminalToolCallStatus,
   isTerminalTurnStatus,
   MAX_MILESTONE_AFTER_SEQ,
   MAX_MILESTONES_TAIL,
   MAX_PAGE_LIMIT,
   mergeObservationGaps,
-  milestoneEventSchema,
   milestoneKindSchema,
   observationGapSchema,
-  observedTargetSchema,
   planTranscriptFinalFold,
-  quotaSnapshotSchema,
   quotaWindowSchema,
   replyDeliveryStatusSchema,
   sanitizeExtraRecordFields,
   sessionIdSchema,
+  sha256Utf8Hex,
   targetDivergenceSchema,
   tokenUsageSchema,
-  toolCallSchema,
   toolCallStatusRank,
   toolCallStatusSchema,
   transcriptCompletenessSchema,
   transcriptEntryKindSchema,
   transcriptEntryRoleSchema,
-  transcriptRecordSchema,
   turnErrorSchema,
-  turnSchema,
   turnStatusSchema,
   usageCostSchema,
-  usageLedgerEntrySchema,
   type AgentSession,
   type AgentSessionLifecycle,
   type AgentSessionSummaryStatus,
+  type ArchiveFact,
+  type ArchiveFactType,
   type ArchiveMode,
   type DaemonDiagnostics,
   type DispatchOrigin,
@@ -58,7 +54,7 @@ import {
   type HubIngestBatchAck,
   type HubIngestBatchRequest,
   type HubIngestBlob,
-  type HubIngestFactKind,
+  type HubNodeTelemetry,
   type HubOutboxAuthState,
   type HubOutboxSyncStatus,
   type HubWorkSummary,
@@ -371,13 +367,17 @@ export type AppendTranscriptEntryInput = {
   };
 };
 
+export type OutboxRowKind = "blob" | ArchiveFactType;
+
 export type OutboxQueuedEntry = {
   readonly outboxSeq: number;
   readonly targetHubUrl: string;
   readonly sessionId?: string;
-  readonly factKind: HubIngestFactKind;
+  readonly factKind: OutboxRowKind;
   readonly factId: string;
   readonly factHash: string;
+  readonly objectId?: string;
+  readonly objectHash?: string;
   readonly payloadJson: string;
   readonly createdAt: string;
 };
@@ -538,11 +538,57 @@ function sha256Buffer(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-function makeOutboxFactKey(
-  factKind: HubIngestFactKind,
-  factId: string,
-): string {
+function makeOutboxFactKey(factKind: OutboxRowKind, factId: string): string {
   return `${factKind}:${factId}`;
+}
+
+function makeFactId(): string {
+  return `fct_${randomBytes(12).toString("hex")}`;
+}
+
+function makeQuotaSnapshotFactId(nodeId: string, snapshotId: string): string {
+  return `fct_${sha256Utf8Hex(`quota_snapshot:${nodeId}:${snapshotId}`).slice(0, 24)}`;
+}
+
+function makeArchiveFact(options: {
+  readonly factId: string;
+  readonly factType: ArchiveFactType;
+  readonly nodeId: string;
+  readonly observedAt: string;
+  readonly subject: Record<string, unknown>;
+  readonly payload: Record<string, unknown>;
+}): ArchiveFact {
+  const canonicalSubject = canonicalizeValue(options.subject) as Record<
+    string,
+    unknown
+  >;
+  const canonicalPayload = canonicalizeValue(options.payload) as Record<
+    string,
+    unknown
+  >;
+  const placeholderSha256 =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+  const normalized = archiveFactSchema.parse({
+    factId: options.factId,
+    factType: options.factType,
+    nodeId: options.nodeId,
+    observedAt: options.observedAt,
+    contentSha256: placeholderSha256,
+    subject: canonicalSubject,
+    payload: canonicalPayload,
+  });
+  const contentSha256 = computeArchiveFactContentSha256({
+    factId: normalized.factId,
+    factType: normalized.factType,
+    nodeId: normalized.nodeId,
+    observedAt: normalized.observedAt,
+    subject: normalized.subject,
+    payload: normalized.payload,
+  });
+  return {
+    ...normalized,
+    contentSha256,
+  };
 }
 
 /** Returns true when a Node/SQLite error indicates filesystem or SQLite page exhaustion. */
@@ -729,10 +775,6 @@ const stringArraySchema = z.array(z.string());
 const outboxBlobRefSchema = z.strictObject({
   blobHash: z.string().min(1),
   byteLength: z.number().int().nonnegative(),
-});
-const outboxTurnPayloadSchema = z.strictObject({
-  turn: z.unknown(),
-  observedTarget: z.unknown().optional(),
 });
 
 function parseWorkspaceMode(raw: string): WorkspaceMode {
@@ -1244,6 +1286,8 @@ export class StarStorage {
         fact_kind TEXT NOT NULL,
         fact_id TEXT NOT NULL,
         fact_hash TEXT NOT NULL,
+        object_id TEXT,
+        object_hash TEXT,
         payload_json TEXT NOT NULL,
         created_at TEXT NOT NULL,
         conflict_error TEXT,
@@ -1277,6 +1321,11 @@ export class StarStorage {
     );
     this.#ensureColumn("outbox", "session_id", "TEXT");
     this.#ensureColumn("outbox", "conflict_error", "TEXT");
+    this.#ensureColumn("outbox", "object_id", "TEXT");
+    this.#ensureColumn("outbox", "object_hash", "TEXT");
+    this.#db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_outbox_hub_kind_object ON outbox (target_hub_url, fact_kind, object_id)",
+    );
     this.#ensureColumn("turns", "target_divergence_json", "TEXT");
     this.#ensureColumn(
       "turns",
@@ -1513,42 +1562,110 @@ export class StarStorage {
     return url !== undefined && url.length > 0 ? url : undefined;
   }
 
-  #enqueueOutboxFactInTx(options: {
+  #enqueueBlobRowInTx(options: {
     readonly targetHubUrl: string;
     readonly sessionId?: string;
-    readonly factKind: HubIngestFactKind;
-    readonly factId: string;
-    readonly payload: unknown;
-    readonly factHash?: string;
+    readonly blobHash: string;
+    readonly byteLength: number;
     readonly createdAt: string;
     readonly skipAckedBlobCheck?: boolean;
   }): void {
-    if (options.factKind === "blob" && options.skipAckedBlobCheck !== true) {
+    if (options.skipAckedBlobCheck !== true) {
       const alreadyAcked = this.#db
         .prepare(
           "SELECT 1 FROM hub_acked_blobs WHERE target_hub_url = ? AND blob_hash = ?",
         )
-        .get(options.targetHubUrl, options.factId);
+        .get(options.targetHubUrl, options.blobHash);
       if (alreadyAcked !== undefined) {
         return;
       }
     }
-    const factHash = options.factHash ?? canonicalSha256(options.payload);
-    const payloadJson = JSON.stringify(canonicalizeValue(options.payload));
+    const payloadJson = JSON.stringify(
+      canonicalizeValue({
+        blobHash: options.blobHash,
+        byteLength: options.byteLength,
+      }),
+    );
     const res = this.#db
       .prepare(
         `INSERT OR IGNORE INTO outbox (
-          target_hub_url, session_id, fact_kind, fact_id, fact_hash, payload_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          target_hub_url, session_id, fact_kind, fact_id, fact_hash,
+          object_id, object_hash, payload_json, created_at
+        ) VALUES (?, ?, 'blob', ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         options.targetHubUrl,
         options.sessionId ?? null,
-        options.factKind,
-        options.factId,
-        factHash,
+        options.blobHash,
+        options.blobHash,
+        options.blobHash,
+        options.blobHash,
         payloadJson,
         options.createdAt,
+      );
+    if (res.changes > 0) {
+      this.#enqueuedInCurrentTx = true;
+    }
+  }
+
+  #enqueueArchiveFactInTx(options: {
+    readonly targetHubUrl: string;
+    readonly sessionId?: string;
+    readonly factType: ArchiveFactType;
+    readonly factId?: string;
+    readonly objectId: string;
+    readonly objectHash?: string;
+    readonly observedAt: string;
+    readonly subject: Record<string, unknown>;
+    readonly payload: Record<string, unknown>;
+  }): void {
+    const objectHash = options.objectHash ?? canonicalSha256(options.payload);
+    const duplicateQueued = this.#db
+      .prepare(
+        `SELECT 1 FROM outbox
+         WHERE target_hub_url = ?
+           AND COALESCE(session_id, '') = COALESCE(?, '')
+           AND fact_kind = ?
+           AND object_id = ?
+           AND object_hash = ?
+         LIMIT 1`,
+      )
+      .get(
+        options.targetHubUrl,
+        options.sessionId ?? null,
+        options.factType,
+        options.objectId,
+        objectHash,
+      );
+    if (duplicateQueued !== undefined) {
+      return;
+    }
+
+    const fact = makeArchiveFact({
+      factId: options.factId ?? makeFactId(),
+      factType: options.factType,
+      nodeId: this.#nodeId,
+      observedAt: options.observedAt,
+      subject: options.subject,
+      payload: options.payload,
+    });
+    const res = this.#db
+      .prepare(
+        `INSERT OR IGNORE INTO outbox (
+          target_hub_url, session_id, fact_kind, fact_id, fact_hash,
+          object_id, object_hash, payload_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        options.targetHubUrl,
+        options.sessionId ?? null,
+        fact.factType,
+        fact.factId,
+        fact.contentSha256,
+        options.objectId,
+        objectHash,
+        JSON.stringify(canonicalizeValue(fact)),
+        options.observedAt,
       );
     if (res.changes > 0) {
       this.#enqueuedInCurrentTx = true;
@@ -1569,13 +1686,11 @@ export class StarStorage {
       return;
     }
     const byteLength = reqNum(asPlainRow(blobRaw), "byte_length");
-    this.#enqueueOutboxFactInTx({
+    this.#enqueueBlobRowInTx({
       targetHubUrl,
       ...(sessionId !== undefined ? { sessionId } : {}),
-      factKind: "blob",
-      factId: blobHash,
-      factHash: blobHash,
-      payload: { blobHash, byteLength },
+      blobHash,
+      byteLength,
       createdAt,
       skipAckedBlobCheck,
     });
@@ -1593,13 +1708,14 @@ export class StarStorage {
       return;
     }
     const session = this.#projectSession(asPlainRow(rowRaw));
-    this.#enqueueOutboxFactInTx({
+    this.#enqueueArchiveFactInTx({
       targetHubUrl,
       sessionId,
-      factKind: "session",
-      factId: session.sessionId,
+      factType: "session_state",
+      objectId: session.sessionId,
+      observedAt: createdAt,
+      subject: { sessionId: session.sessionId },
       payload: session,
-      createdAt,
     });
   }
 
@@ -1615,19 +1731,14 @@ export class StarStorage {
     if (targetHubUrl === undefined) {
       return;
     }
-    this.#enqueueOutboxFactInTx({
+    this.#enqueueArchiveFactInTx({
       targetHubUrl,
       sessionId: turn.sessionId,
-      factKind: "turn",
-      factId: turn.turnId,
-      factHash: canonicalSha256(turn),
-      payload: {
-        turn,
-        ...(turn.observedTarget !== undefined
-          ? { observedTarget: turn.observedTarget }
-          : {}),
-      },
-      createdAt,
+      factType: "turn_observation",
+      objectId: turn.turnId,
+      observedAt: createdAt,
+      subject: { sessionId: turn.sessionId, turnId: turn.turnId },
+      payload: turn,
     });
   }
 
@@ -1653,13 +1764,18 @@ export class StarStorage {
       ...(turnId !== undefined ? { turnId } : {}),
       ...(blobHash !== undefined ? { blobHash } : {}),
     };
-    this.#enqueueOutboxFactInTx({
+    this.#enqueueArchiveFactInTx({
       targetHubUrl,
       sessionId,
-      factKind: "attachment",
-      factId: attachmentId,
-      payload,
-      createdAt,
+      factType: "attachment",
+      objectId: attachmentId,
+      observedAt: createdAt,
+      subject: {
+        sessionId,
+        ...(turnId !== undefined ? { turnId } : {}),
+        attachmentId,
+      },
+      payload: payload,
     });
   }
 
@@ -2420,13 +2536,18 @@ export class StarStorage {
     };
     const targetHubUrl = this.#getSessionHubUrlInTx(options.sessionId);
     if (targetHubUrl !== undefined) {
-      this.#enqueueOutboxFactInTx({
+      this.#enqueueArchiveFactInTx({
         targetHubUrl,
         sessionId: options.sessionId,
-        factKind: "milestone",
-        factId: milestone.milestoneId,
+        factType: "milestone",
+        objectId: milestone.milestoneId,
+        observedAt: options.observedAt,
+        subject: {
+          sessionId: options.sessionId,
+          ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
+          milestoneId: milestone.milestoneId,
+        },
         payload: milestone,
-        createdAt: options.observedAt,
       });
     }
     return milestone;
@@ -2595,13 +2716,18 @@ export class StarStorage {
           ? { nativePayload: options.nativePayload }
           : {}),
       };
-      this.#enqueueOutboxFactInTx({
+      this.#enqueueArchiveFactInTx({
         targetHubUrl,
         sessionId: options.sessionId,
-        factKind: "transcript_entry",
-        factId: entryId,
+        factType: "transcript_entry",
+        objectId: entryId,
+        observedAt: options.observedAt,
+        subject: {
+          sessionId: options.sessionId,
+          ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
+          entryId,
+        },
         payload: outboxRecord,
-        createdAt: options.observedAt,
       });
     }
 
@@ -4395,14 +4521,19 @@ export class StarStorage {
       if (existingHash !== projectedHash) {
         const targetHubUrl = this.#getSessionHubUrlInTx(input.sessionId);
         if (targetHubUrl !== undefined) {
-          this.#enqueueOutboxFactInTx({
+          this.#enqueueArchiveFactInTx({
             targetHubUrl,
             sessionId: input.sessionId,
-            factKind: "tool_call",
-            factId: projected.toolCallId,
-            factHash: projectedHash,
+            factType: "tool_call_observation",
+            objectId: projected.toolCallId,
+            objectHash: projectedHash,
+            observedAt: projected.endedAt ?? startedAt,
+            subject: {
+              sessionId: input.sessionId,
+              turnId: projected.turnId,
+              toolCallId: projected.toolCallId,
+            },
             payload: projected,
-            createdAt: projected.endedAt ?? startedAt,
           });
         }
       }
@@ -4455,13 +4586,18 @@ export class StarStorage {
       };
       const targetHubUrl = this.#getSessionHubUrlInTx(entry.sessionId);
       if (targetHubUrl !== undefined) {
-        this.#enqueueOutboxFactInTx({
+        this.#enqueueArchiveFactInTx({
           targetHubUrl,
           sessionId: entry.sessionId,
-          factKind: "usage_ledger",
-          factId: saved.ledgerId,
+          factType: "usage_ledger",
+          objectId: saved.ledgerId,
+          observedAt: entry.observedAt,
+          subject: {
+            sessionId: entry.sessionId,
+            turnId: entry.turnId,
+            ledgerId: saved.ledgerId,
+          },
           payload: saved,
-          createdAt: entry.observedAt,
         });
       }
       return saved;
@@ -4510,12 +4646,17 @@ export class StarStorage {
         canonicalTargetHubUrl !== undefined &&
         originScope !== "local_only_turn"
       ) {
-        this.#enqueueOutboxFactInTx({
+        this.#enqueueArchiveFactInTx({
           targetHubUrl: canonicalTargetHubUrl,
-          factKind: "quota_snapshot",
-          factId: saved.snapshotId,
+          factType: "quota_snapshot",
+          factId: makeQuotaSnapshotFactId(this.#nodeId, saved.snapshotId),
+          objectId: saved.snapshotId,
+          observedAt: snapshot.observedAt,
+          subject: {
+            snapshotId: saved.snapshotId,
+            harness: saved.harness,
+          },
           payload: saved,
-          createdAt: snapshot.observedAt,
         });
       }
       return saved;
@@ -8483,10 +8624,8 @@ export class StarStorage {
     readonly targetHubUrl: string;
     readonly maxItems?: number;
     readonly maxBlobBytes?: number;
-    readonly catalog?: DaemonDiagnostics["harnesses"] extends readonly (infer _)[]
-      ? HubIngestBatchRequest["catalog"]
-      : never;
-    readonly diagnostics?: HubIngestBatchRequest["diagnostics"];
+    readonly catalog?: HubNodeTelemetry["catalog"];
+    readonly diagnostics?: HubNodeTelemetry["diagnostics"];
     readonly extraQuotaSnapshots?: readonly QuotaSnapshot[];
   }): OutboxBatchPayload | undefined {
     const targetHubUrl = canonicalizeRequiredHubUrl(options.targetHubUrl);
@@ -8511,36 +8650,40 @@ export class StarStorage {
     const parseOutboxRow = (raw: unknown): OutboxQueuedEntry => {
       const plain = asPlainRow(raw);
       const sessionId = optStr(plain, "session_id");
+      const objectId = optStr(plain, "object_id");
+      const objectHash = optStr(plain, "object_hash");
       return {
         outboxSeq: reqNum(plain, "outbox_seq"),
         targetHubUrl: reqStr(plain, "target_hub_url"),
         ...(sessionId !== undefined ? { sessionId } : {}),
-        factKind: reqStr(plain, "fact_kind") as HubIngestFactKind,
+        factKind: reqStr(plain, "fact_kind") as OutboxRowKind,
         factId: reqStr(plain, "fact_id"),
         factHash: reqStr(plain, "fact_hash"),
+        ...(objectId !== undefined ? { objectId } : {}),
+        ...(objectHash !== undefined ? { objectHash } : {}),
         payloadJson: reqStr(plain, "payload_json"),
         createdAt: reqStr(plain, "created_at"),
       };
     };
 
     const selectPageStmt = this.#db.prepare(
-      `SELECT outbox_seq, target_hub_url, session_id, fact_kind, fact_id, fact_hash, payload_json, created_at
+      `SELECT outbox_seq, target_hub_url, session_id, fact_kind, fact_id, fact_hash, object_id, object_hash, payload_json, created_at
        FROM outbox
        WHERE target_hub_url = ? AND conflict_error IS NULL AND outbox_seq > ?
        ORDER BY outbox_seq ASC
        LIMIT ?`,
     );
     const findPendingBlobStmt = this.#db.prepare(
-      `SELECT outbox_seq, target_hub_url, session_id, fact_kind, fact_id, fact_hash, payload_json, created_at
+      `SELECT outbox_seq, target_hub_url, session_id, fact_kind, fact_id, fact_hash, object_id, object_hash, payload_json, created_at
        FROM outbox
        WHERE target_hub_url = ? AND fact_kind = 'blob' AND fact_id = ? AND conflict_error IS NULL
        ORDER BY outbox_seq ASC
        LIMIT 1`,
     );
     const findPendingAttachmentStmt = this.#db.prepare(
-      `SELECT outbox_seq, target_hub_url, session_id, fact_kind, fact_id, fact_hash, payload_json, created_at
+      `SELECT outbox_seq, target_hub_url, session_id, fact_kind, fact_id, fact_hash, object_id, object_hash, payload_json, created_at
        FROM outbox
-       WHERE target_hub_url = ? AND fact_kind = 'attachment' AND fact_id = ? AND conflict_error IS NULL
+       WHERE target_hub_url = ? AND fact_kind = 'attachment' AND object_id = ? AND conflict_error IS NULL
        ORDER BY outbox_seq ASC
        LIMIT 1`,
     );
@@ -8552,16 +8695,8 @@ export class StarStorage {
     );
 
     const blobs: HubIngestBlob[] = [];
-    const attachments: HubIngestAttachment[] = [];
-    const sessions: HubIngestBatchRequest["sessions"][number][] = [];
-    const turns: HubIngestBatchRequest["turns"][number][] = [];
-    const transcriptEntries: HubIngestBatchRequest["transcriptEntries"][number][] =
-      [];
-    const toolCalls: HubIngestBatchRequest["toolCalls"][number][] = [];
-    const milestones: HubIngestBatchRequest["milestones"][number][] = [];
-    const usageLedger: HubIngestBatchRequest["usageLedger"][number][] = [];
-    const quotaSnapshots: QuotaSnapshot[] = [];
-    const seenQuotaIds = new Set<string>();
+    const facts: ArchiveFact[] = [];
+    const seenFactIds = new Set<string>();
 
     const sentRows: OutboxQueuedEntry[] = [];
     const sentSeqsByFactKey = new Map<string, number[]>();
@@ -8601,7 +8736,6 @@ export class StarStorage {
       }
       const bytes = this.#readBlobBytes(ref.blobHash);
       if (bytes === undefined) {
-        // Unreadable/missing local blob bytes must not wedge the head of the queue.
         markOutboxConflictStmt.run(
           `Local blob bytes missing for '${ref.blobHash}'.`,
           blobRow.outboxSeq,
@@ -8628,8 +8762,6 @@ export class StarStorage {
       return "included";
     };
 
-    // Pull pending dependency rows directly by fact key so an unconfirmed requeue
-    // with a higher AUTOINCREMENT outbox_seq can ship before its dependent entry.
     const ensureBlobIncluded = (blobHash: string): boolean => {
       if (includedBlobs.has(blobHash)) {
         return true;
@@ -8650,9 +8782,13 @@ export class StarStorage {
       if (includedOutboxSeqs.has(attRow.outboxSeq)) {
         return "included";
       }
-      const attachment = hubIngestAttachmentSchema.parse(
-        JSON.parse(attRow.payloadJson),
-      );
+      const fact = archiveFactSchema.parse(JSON.parse(attRow.payloadJson));
+      if (fact.factType !== "attachment") {
+        throw new Error(
+          `Expected attachment fact in outbox row ${String(attRow.outboxSeq)}.`,
+        );
+      }
+      const attachment = fact.payload;
       if (includedAttachments.has(attachment.attachmentId)) {
         includedOutboxSeqs.add(attRow.outboxSeq);
         return "included";
@@ -8667,7 +8803,10 @@ export class StarStorage {
       if (sentRows.length >= maxItems) {
         return "stop_batch";
       }
-      attachments.push(attachment);
+      if (!seenFactIds.has(fact.factId)) {
+        seenFactIds.add(fact.factId);
+        facts.push(fact);
+      }
       includedAttachments.add(attachment.attachmentId);
       recordSent(attRow);
       return "included";
@@ -8725,47 +8864,18 @@ export class StarStorage {
           continue;
         }
 
-        if (row.factKind === "session") {
-          sessions.push({
-            factHash: row.factHash,
-            session: agentSessionSchema.parse(JSON.parse(row.payloadJson)),
-          });
-          recordSent(row);
-          continue;
-        }
-
-        if (row.factKind === "turn") {
-          const parsed = outboxTurnPayloadSchema.parse(
-            JSON.parse(row.payloadJson),
-          );
-          const turn = turnSchema.parse(parsed.turn);
-          const observedTarget =
-            parsed.observedTarget !== undefined
-              ? observedTargetSchema.parse(parsed.observedTarget)
-              : undefined;
-          turns.push({
-            factHash: row.factHash,
-            turn,
-            ...(observedTarget !== undefined ? { observedTarget } : {}),
-          });
-          recordSent(row);
-          continue;
-        }
-
-        if (row.factKind === "transcript_entry") {
-          const entry = transcriptRecordSchema.parse(
-            JSON.parse(row.payloadJson),
-          );
+        const fact = archiveFactSchema.parse(JSON.parse(row.payloadJson));
+        if (fact.factType === "transcript_entry") {
           if (
-            entry.contentBlobHash !== undefined &&
-            !ensureBlobIncluded(entry.contentBlobHash)
+            fact.payload.contentBlobHash !== undefined &&
+            !ensureBlobIncluded(fact.payload.contentBlobHash)
           ) {
             stopBatch = true;
             break;
           }
           if (
-            entry.attachment !== undefined &&
-            !ensureAttachmentIncluded(entry.attachment.attachmentId)
+            fact.payload.attachment !== undefined &&
+            !ensureAttachmentIncluded(fact.payload.attachment.attachmentId)
           ) {
             stopBatch = true;
             break;
@@ -8774,49 +8884,12 @@ export class StarStorage {
             stopBatch = true;
             break;
           }
-          transcriptEntries.push({
-            factHash: row.factHash,
-            entry,
-          });
-          recordSent(row);
-          continue;
         }
-
-        if (row.factKind === "tool_call") {
-          toolCalls.push({
-            factHash: row.factHash,
-            toolCall: toolCallSchema.parse(JSON.parse(row.payloadJson)),
-          });
-          recordSent(row);
-          continue;
+        if (!seenFactIds.has(fact.factId)) {
+          seenFactIds.add(fact.factId);
+          facts.push(fact);
         }
-
-        if (row.factKind === "milestone") {
-          milestones.push({
-            factHash: row.factHash,
-            milestone: milestoneEventSchema.parse(JSON.parse(row.payloadJson)),
-          });
-          recordSent(row);
-          continue;
-        }
-
-        if (row.factKind === "usage_ledger") {
-          usageLedger.push({
-            factHash: row.factHash,
-            entry: usageLedgerEntrySchema.parse(JSON.parse(row.payloadJson)),
-          });
-          recordSent(row);
-          continue;
-        }
-
-        if (row.factKind === "quota_snapshot") {
-          const snap = quotaSnapshotSchema.parse(JSON.parse(row.payloadJson));
-          if (!seenQuotaIds.has(snap.snapshotId)) {
-            seenQuotaIds.add(snap.snapshotId);
-            quotaSnapshots.push(snap);
-          }
-          recordSent(row);
-        }
+        recordSent(row);
       }
 
       if (page.length < pageSize) {
@@ -8826,38 +8899,55 @@ export class StarStorage {
 
     if (options.extraQuotaSnapshots !== undefined) {
       for (const snap of options.extraQuotaSnapshots) {
-        if (!seenQuotaIds.has(snap.snapshotId)) {
-          seenQuotaIds.add(snap.snapshotId);
-          quotaSnapshots.push(snap);
+        const factId = makeQuotaSnapshotFactId(this.#nodeId, snap.snapshotId);
+        if (!seenFactIds.has(factId)) {
+          seenFactIds.add(factId);
+          facts.push(
+            makeArchiveFact({
+              factId,
+              factType: "quota_snapshot",
+              nodeId: this.#nodeId,
+              observedAt: snap.observedAt,
+              subject: {
+                snapshotId: snap.snapshotId,
+                harness: snap.harness,
+              },
+              payload: snap,
+            }),
+          );
         }
       }
     }
 
+    const sentAt = nowIso();
+    const telemetry: HubNodeTelemetry | undefined =
+      options.catalog !== undefined || options.diagnostics !== undefined
+        ? {
+            sentAt,
+            ...(options.catalog !== undefined
+              ? { catalog: options.catalog }
+              : {}),
+            ...(options.diagnostics !== undefined
+              ? { diagnostics: options.diagnostics }
+              : {}),
+          }
+        : undefined;
+
     if (
       sentRows.length === 0 &&
-      options.catalog === undefined &&
-      options.diagnostics === undefined &&
-      quotaSnapshots.length === 0
+      blobs.length === 0 &&
+      facts.length === 0 &&
+      telemetry === undefined
     ) {
       return undefined;
     }
 
     const request: HubIngestBatchRequest = {
       nodeId: this.#nodeId,
-      sentAt: nowIso(),
+      sentAt,
       blobs,
-      attachments,
-      sessions,
-      turns,
-      transcriptEntries,
-      toolCalls,
-      milestones,
-      usageLedger,
-      quotaSnapshots,
-      ...(options.catalog !== undefined ? { catalog: options.catalog } : {}),
-      ...(options.diagnostics !== undefined
-        ? { diagnostics: options.diagnostics }
-        : {}),
+      facts,
+      ...(telemetry !== undefined ? { telemetry } : {}),
     };
 
     return {
@@ -8874,26 +8964,91 @@ export class StarStorage {
     readonly ack: HubIngestBatchAck;
     readonly syncedAt: string;
     readonly hadTelemetry?: boolean;
+    readonly conflictErrorMessage?: string;
   }): {
     readonly deletedCount: number;
     readonly unconfirmedCount: number;
     readonly requeuedCount: number;
+    readonly conflictsMarkedCount: number;
   } {
     const targetHubUrl = canonicalizeRequiredHubUrl(options.targetHubUrl);
     const result = this.#inImmediateTransaction(() => {
-      const ackedKeys = new Set(
-        options.ack.acked.map((item) =>
-          makeOutboxFactKey(item.factKind, item.factId),
+      const ackedBlobHashes = new Set(
+        options.ack.ackedBlobs.map((item) => item.blobHash),
+      );
+      const ackedFactTriples = new Set(
+        options.ack.acked.map(
+          (item) => `${item.factType}\0${item.factId}\0${item.contentSha256}`,
         ),
       );
-      const blockedKeys = new Set([
-        ...options.ack.unconfirmed.map((item) =>
-          makeOutboxFactKey(item.factKind, item.factId),
+      const blockedFactKeys = new Set([
+        ...options.ack.unconfirmed.map(
+          (item) => `${item.factType}\0${item.factId}`,
         ),
-        ...options.ack.conflicts.map((item) =>
-          makeOutboxFactKey(item.factKind, item.factId),
+        ...options.ack.conflicts.map(
+          (item) => `${item.factType}\0${item.factId}`,
         ),
       ]);
+
+      // Do not treat blobs or attachments as permanently confirmed when the same
+      // receipt still marks a dependent fact unconfirmed for missing them;
+      // otherwise delete + immediate requeue causes zero-net-progress churn.
+      const unconfirmedRequiredBlobHashes = new Set<string>();
+      const unconfirmedRequiredAttachmentIds = new Set<string>();
+      if (options.ack.unconfirmed.length > 0) {
+        const findUnconfirmedRow = this.#db.prepare(
+          "SELECT payload_json FROM outbox WHERE target_hub_url = ? AND fact_kind = ? AND fact_id = ? LIMIT 1",
+        );
+        const findAttachmentBlobHash = this.#db.prepare(
+          "SELECT blob_hash FROM transcript_attachments WHERE attachment_id = ?",
+        );
+        for (const item of options.ack.unconfirmed) {
+          if (item.reason === "MISSING_BLOB") {
+            unconfirmedRequiredBlobHashes.add(item.missingId);
+          } else if (item.reason === "MISSING_ATTACHMENT") {
+            unconfirmedRequiredAttachmentIds.add(item.missingId);
+          }
+          const raw = findUnconfirmedRow.get(
+            targetHubUrl,
+            item.factType,
+            item.factId,
+          );
+          if (raw === undefined) {
+            continue;
+          }
+          const fact = archiveFactSchema.parse(
+            JSON.parse(reqStr(asPlainRow(raw), "payload_json")),
+          );
+          if (
+            fact.factType === "attachment" &&
+            fact.payload.delivery === "inline_bytes" &&
+            fact.payload.blobHash !== undefined
+          ) {
+            unconfirmedRequiredBlobHashes.add(fact.payload.blobHash);
+          } else if (fact.factType === "transcript_entry") {
+            if (fact.payload.contentBlobHash !== undefined) {
+              unconfirmedRequiredBlobHashes.add(fact.payload.contentBlobHash);
+            }
+            if (fact.payload.attachment !== undefined) {
+              unconfirmedRequiredAttachmentIds.add(
+                fact.payload.attachment.attachmentId,
+              );
+              if (fact.payload.attachment.delivery === "inline_bytes") {
+                const attRow = findAttachmentBlobHash.get(
+                  fact.payload.attachment.attachmentId,
+                );
+                const attBlobHash =
+                  attRow !== undefined
+                    ? optStr(asPlainRow(attRow), "blob_hash")
+                    : undefined;
+                if (attBlobHash !== undefined) {
+                  unconfirmedRequiredBlobHashes.add(attBlobHash);
+                }
+              }
+            }
+          }
+        }
+      }
 
       const deleteStmt = this.#db.prepare(
         "DELETE FROM outbox WHERE outbox_seq = ?",
@@ -8904,13 +9059,39 @@ export class StarStorage {
       const confirmEntryStmt = this.#db.prepare(
         "UPDATE transcript_entries SET hub_confirmed = 1 WHERE entry_id = ?",
       );
+      const updateConflictStmt = this.#db.prepare(
+        "UPDATE outbox SET conflict_error = ? WHERE outbox_seq = ? AND conflict_error IS NULL",
+      );
 
       let deletedCount = 0;
       let deletedArchiveFactCount = 0;
       let deletedQuotaCount = 0;
       for (const row of options.sentRows) {
-        const key = makeOutboxFactKey(row.factKind, row.factId);
-        if (!ackedKeys.has(key) || blockedKeys.has(key)) {
+        if (row.factKind === "blob") {
+          if (
+            !ackedBlobHashes.has(row.factId) ||
+            unconfirmedRequiredBlobHashes.has(row.factId)
+          ) {
+            continue;
+          }
+          const res = deleteStmt.run(row.outboxSeq);
+          if (res.changes > 0) {
+            deletedCount += 1;
+            deletedArchiveFactCount += 1;
+          }
+          recordBlobStmt.run(targetHubUrl, row.factId, options.syncedAt);
+          continue;
+        }
+
+        const key = `${row.factKind}\0${row.factId}`;
+        const triple = `${key}\0${row.factHash}`;
+        if (
+          !ackedFactTriples.has(triple) ||
+          blockedFactKeys.has(key) ||
+          (row.factKind === "attachment" &&
+            row.objectId !== undefined &&
+            unconfirmedRequiredAttachmentIds.has(row.objectId))
+        ) {
           continue;
         }
         const res = deleteStmt.run(row.outboxSeq);
@@ -8922,10 +9103,42 @@ export class StarStorage {
             deletedArchiveFactCount += 1;
           }
         }
-        if (row.factKind === "blob") {
-          recordBlobStmt.run(targetHubUrl, row.factId, options.syncedAt);
-        } else if (row.factKind === "transcript_entry") {
-          confirmEntryStmt.run(row.factId);
+        if (row.factKind === "transcript_entry") {
+          const entryId =
+            row.objectId ??
+            archiveFactSchema.parse(JSON.parse(row.payloadJson)).subject[
+              "entryId" as keyof object
+            ];
+          if (typeof entryId === "string") {
+            confirmEntryStmt.run(entryId);
+          }
+        }
+      }
+
+      let conflictsMarkedCount = 0;
+      for (const conflict of options.ack.conflicts) {
+        const exactMatches = options.sentRows.filter(
+          (row) =>
+            row.factKind === conflict.factType &&
+            row.factId === conflict.factId &&
+            row.factHash === conflict.incomingContentSha256,
+        );
+        const matches =
+          exactMatches.length > 0
+            ? exactMatches
+            : options.sentRows.filter(
+                (row) =>
+                  row.factKind === conflict.factType &&
+                  row.factId === conflict.factId,
+              );
+        for (const row of matches) {
+          const objectSuffix =
+            row.objectId !== undefined ? ` [object=${row.objectId}]` : "";
+          const msg = `Hub 409 conflict (${conflict.reason}) on ${conflict.factType} '${conflict.factId}'${objectSuffix}${conflict.existingContentSha256 !== undefined ? ` (existing=${conflict.existingContentSha256}, incoming=${conflict.incomingContentSha256})` : ` (incoming=${conflict.incomingContentSha256})`}: ${conflict.message}`;
+          const res = updateConflictStmt.run(msg, row.outboxSeq);
+          if (res.changes > 0) {
+            conflictsMarkedCount += 1;
+          }
         }
       }
 
@@ -8939,19 +9152,26 @@ export class StarStorage {
       }
 
       const nextError =
-        options.ack.unconfirmed.length > 0
-          ? `Unconfirmed facts waiting for blobs/attachments (${options.ack.unconfirmed.map((u) => `${u.factKind}:${u.factId}`).join(", ")})`
-          : null;
+        options.ack.conflicts.length > 0
+          ? (options.conflictErrorMessage ??
+            `Hub rejected facts with conflicts (${options.ack.conflicts.map((c) => `${c.factType}:${c.factId}:${c.reason}`).join(", ")})`)
+          : options.ack.unconfirmed.length > 0
+            ? `Unconfirmed facts waiting for blobs/attachments (${options.ack.unconfirmed.map((u) => `${u.factType}:${u.factId}`).join(", ")})`
+            : options.sentRows.length > 0 && deletedCount === 0
+              ? "Hub receipt did not confirm pending outbox items (missing or mismatched factId, factType, or contentSha256)."
+              : null;
 
-      // Only advance last_fact_ack_at when session/turn archive facts were
-      // confirmed (never on node-level telemetry or quota_snapshot acks).
+      // Only advance last_fact_ack_at when session/turn archive facts or blobs
+      // were confirmed (never on node-level telemetry or quota_snapshot acks).
       const factAckAt = deletedArchiveFactCount > 0 ? options.syncedAt : null;
       const heartbeatAt =
         options.hadTelemetry === true || deletedQuotaCount > 0
           ? options.syncedAt
           : null;
       const syncAt =
-        deletedCount > 0 || options.hadTelemetry === true
+        deletedCount > 0 ||
+        conflictsMarkedCount > 0 ||
+        options.hadTelemetry === true
           ? options.syncedAt
           : null;
 
@@ -8988,6 +9208,7 @@ export class StarStorage {
         deletedCount,
         unconfirmedCount: options.ack.unconfirmed.length,
         requeuedCount,
+        conflictsMarkedCount,
       };
     });
 
@@ -9006,32 +9227,41 @@ export class StarStorage {
     const findOutboxRow = this.#db.prepare(
       "SELECT session_id, payload_json FROM outbox WHERE target_hub_url = ? AND fact_kind = ? AND fact_id = ? LIMIT 1",
     );
+    const findOutboxByObject = this.#db.prepare(
+      "SELECT 1 FROM outbox WHERE target_hub_url = ? AND fact_kind = ? AND object_id = ? LIMIT 1",
+    );
     const hasConflict = this.#db.prepare(
       "SELECT conflict_error FROM outbox WHERE target_hub_url = ? AND fact_kind = ? AND fact_id = ? AND conflict_error IS NOT NULL LIMIT 1",
     );
+    const hasObjectConflict = this.#db.prepare(
+      "SELECT conflict_error FROM outbox WHERE target_hub_url = ? AND fact_kind = ? AND object_id = ? AND conflict_error IS NOT NULL LIMIT 1",
+    );
     const markDepConflict = this.#db.prepare(
-      "UPDATE outbox SET conflict_error = ? WHERE target_hub_url = ? AND fact_kind = ? AND fact_id = ?",
+      "UPDATE outbox SET conflict_error = ? WHERE outbox_seq = ? OR (target_hub_url = ? AND fact_kind = ? AND fact_id = ?)",
     );
     const deleteAckedBlob = this.#db.prepare(
       "DELETE FROM hub_acked_blobs WHERE target_hub_url = ? AND blob_hash = ?",
     );
 
     for (const item of unconfirmed) {
-      const raw = findOutboxRow.get(targetHubUrl, item.factKind, item.factId);
+      const raw = findOutboxRow.get(targetHubUrl, item.factType, item.factId);
       if (raw === undefined) {
         continue;
       }
       const plain = asPlainRow(raw);
       const sessionId = optStr(plain, "session_id");
-      const payloadJson = reqStr(plain, "payload_json");
+      const fact = archiveFactSchema.parse(
+        JSON.parse(reqStr(plain, "payload_json")),
+      );
 
       const requeueBlobHash = (blobHash: string): boolean => {
         const conflictRow = hasConflict.get(targetHubUrl, "blob", blobHash);
         if (conflictRow !== undefined) {
           markDepConflict.run(
             `Dependency blob '${blobHash}' could not be delivered.`,
+            -1,
             targetHubUrl,
-            item.factKind,
+            item.factType,
             item.factId,
           );
           return false;
@@ -9040,8 +9270,9 @@ export class StarStorage {
         if (this.#readBlobBytes(blobHash) === undefined) {
           markDepConflict.run(
             `Dependency blob '${blobHash}' bytes are missing locally.`,
+            -1,
             targetHubUrl,
-            item.factKind,
+            item.factType,
             item.factId,
           );
           return false;
@@ -9064,16 +9295,20 @@ export class StarStorage {
         return true;
       };
 
-      if (item.factKind === "attachment") {
-        const att = hubIngestAttachmentSchema.parse(JSON.parse(payloadJson));
-        if (att.delivery === "inline_bytes" && att.blobHash !== undefined) {
-          requeueBlobHash(att.blobHash);
+      if (fact.factType === "attachment") {
+        if (
+          fact.payload.delivery === "inline_bytes" &&
+          fact.payload.blobHash !== undefined
+        ) {
+          requeueBlobHash(fact.payload.blobHash);
+        } else if (item.reason === "MISSING_BLOB") {
+          requeueBlobHash(item.missingId);
         }
         continue;
       }
 
-      if (item.factKind === "transcript_entry") {
-        const entry = transcriptRecordSchema.parse(JSON.parse(payloadJson));
+      if (fact.factType === "transcript_entry") {
+        const entry = fact.payload;
         if (
           entry.contentBlobHash !== undefined &&
           !requeueBlobHash(entry.contentBlobHash)
@@ -9081,7 +9316,7 @@ export class StarStorage {
           continue;
         }
         if (entry.attachment !== undefined) {
-          const attConflict = hasConflict.get(
+          const attConflict = hasObjectConflict.get(
             targetHubUrl,
             "attachment",
             entry.attachment.attachmentId,
@@ -9089,8 +9324,9 @@ export class StarStorage {
           if (attConflict !== undefined) {
             markDepConflict.run(
               `Dependency attachment '${entry.attachment.attachmentId}' could not be delivered.`,
+              -1,
               targetHubUrl,
-              item.factKind,
+              item.factType,
               item.factId,
             );
             continue;
@@ -9100,7 +9336,7 @@ export class StarStorage {
               "SELECT blob_hash FROM transcript_attachments WHERE attachment_id = ?",
             )
             .get(entry.attachment.attachmentId);
-          const attInOutbox = findOutboxRow.get(
+          const attInOutbox = findOutboxByObject.get(
             targetHubUrl,
             "attachment",
             entry.attachment.attachmentId,
@@ -9109,8 +9345,9 @@ export class StarStorage {
             if (attRow === undefined) {
               markDepConflict.run(
                 `Dependency attachment '${entry.attachment.attachmentId}' is missing locally.`,
+                -1,
                 targetHubUrl,
-                item.factKind,
+                item.factType,
                 item.factId,
               );
               continue;
@@ -9135,65 +9372,6 @@ export class StarStorage {
       }
     }
     return requeuedCount;
-  }
-
-  recordHubBatchConflicts(options: {
-    readonly targetHubUrl: string;
-    readonly sentRows: readonly OutboxQueuedEntry[];
-    readonly conflicts: HubIngestBatchAck["conflicts"];
-    readonly errorMessage: string;
-    readonly syncedAt: string;
-  }): number {
-    const targetHubUrl = canonicalizeRequiredHubUrl(options.targetHubUrl);
-    return this.#inImmediateTransaction(() => {
-      const updateConflict = this.#db.prepare(
-        "UPDATE outbox SET conflict_error = ? WHERE outbox_seq = ?",
-      );
-      let marked = 0;
-      for (const conflict of options.conflicts) {
-        const msg = `Hub 409 conflict on ${conflict.factKind} '${conflict.factId}' (existing=${conflict.existingFactHash}, incoming=${conflict.incomingFactHash})`;
-        const exactMatches = options.sentRows.filter(
-          (row) =>
-            row.factKind === conflict.factKind &&
-            row.factId === conflict.factId &&
-            row.factHash === conflict.incomingFactHash,
-        );
-        const matches =
-          exactMatches.length > 0
-            ? exactMatches
-            : options.sentRows.filter(
-                (row) =>
-                  row.factKind === conflict.factKind &&
-                  row.factId === conflict.factId,
-              );
-        for (const row of matches) {
-          const res = updateConflict.run(msg, row.outboxSeq);
-          if (res.changes > 0) {
-            marked += 1;
-          }
-        }
-      }
-
-      this.#db
-        .prepare(
-          `INSERT INTO hub_sync_state (
-             target_hub_url,
-             acked_count,
-             last_sync_at,
-             last_sync_error,
-             last_fact_ack_at,
-             last_heartbeat_at,
-             auth_state
-           )
-           VALUES (?, 0, ?, ?, NULL, NULL, 'ok')
-           ON CONFLICT(target_hub_url) DO UPDATE SET
-             last_sync_at = excluded.last_sync_at,
-             last_sync_error = excluded.last_sync_error,
-             auth_state = 'ok'`,
-        )
-        .run(targetHubUrl, options.syncedAt, options.errorMessage);
-      return marked;
-    });
   }
 
   recordHubSyncError(
@@ -9348,21 +9526,21 @@ export class StarStorage {
       turnId !== undefined
         ? `WHERE o.session_id = ?
              AND (
-               (o.fact_kind = 'turn' AND o.fact_id = ?)
+               (o.fact_kind = 'turn_observation' AND o.object_id = ?)
                OR (o.fact_kind = 'transcript_entry' AND EXISTS (
-                 SELECT 1 FROM transcript_entries te WHERE te.entry_id = o.fact_id AND te.turn_id = ?
+                 SELECT 1 FROM transcript_entries te WHERE te.entry_id = o.object_id AND te.turn_id = ?
                ))
-               OR (o.fact_kind = 'tool_call' AND EXISTS (
-                 SELECT 1 FROM tool_calls tc WHERE tc.session_id = o.session_id AND tc.tool_call_id = o.fact_id AND tc.turn_id = ?
+               OR (o.fact_kind = 'tool_call_observation' AND EXISTS (
+                 SELECT 1 FROM tool_calls tc WHERE tc.session_id = o.session_id AND tc.tool_call_id = o.object_id AND tc.turn_id = ?
                ))
                OR (o.fact_kind = 'milestone' AND EXISTS (
-                 SELECT 1 FROM milestones m WHERE m.milestone_id = o.fact_id AND m.turn_id = ?
+                 SELECT 1 FROM milestones m WHERE m.milestone_id = o.object_id AND m.turn_id = ?
                ))
                OR (o.fact_kind = 'usage_ledger' AND EXISTS (
-                 SELECT 1 FROM usage_ledger ul WHERE ul.ledger_id = o.fact_id AND ul.turn_id = ?
+                 SELECT 1 FROM usage_ledger ul WHERE ul.ledger_id = o.object_id AND ul.turn_id = ?
                ))
                OR (o.fact_kind = 'attachment' AND EXISTS (
-                 SELECT 1 FROM transcript_attachments ta WHERE ta.attachment_id = o.fact_id AND ta.turn_id = ?
+                 SELECT 1 FROM transcript_attachments ta WHERE ta.attachment_id = o.object_id AND ta.turn_id = ?
                ))
                OR (o.fact_kind = 'blob' AND (
                  EXISTS (SELECT 1 FROM turns t WHERE t.turn_id = ? AND (t.prompt_blob_hash = o.fact_id OR t.result_blob_hash = o.fact_id))

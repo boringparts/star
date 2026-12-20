@@ -8,7 +8,10 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { buildSafeAttachmentExportPath } from "@star/protocol";
+import {
+  buildSafeAttachmentExportPath,
+  type ArchiveFact,
+} from "@star/protocol";
 
 import { DaemonCoordinator } from "../../src/daemon/coordinator.ts";
 import { StarStorage } from "../../src/storage/sqlite.ts";
@@ -618,7 +621,7 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
       try {
         const invokeSessionRows = rawDb
           .prepare(
-            "SELECT COUNT(*) AS cnt FROM outbox WHERE session_id = ? AND fact_kind = 'session'",
+            "SELECT COUNT(*) AS cnt FROM outbox WHERE session_id = ? AND fact_kind = 'session_state'",
           )
           .get("ses_inv_single") as { readonly cnt: number };
         assert.equal(
@@ -675,7 +678,7 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
       try {
         const sendTurnRows = rawDb2
           .prepare(
-            "SELECT COUNT(*) AS cnt FROM outbox WHERE fact_kind = 'turn' AND fact_id = ?",
+            "SELECT COUNT(*) AS cnt FROM outbox WHERE fact_kind = 'turn_observation' AND object_id = ?",
           )
           .get(send2.turn.turnId) as { readonly cnt: number };
         assert.equal(
@@ -895,13 +898,22 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
               targetHubUrl: hubUrl,
             });
             assert.ok(batchSnapshot !== undefined);
-            const flushedTurnEntry = batchSnapshot.request.turns
-              .filter((t) => t.turn.turnId === accepted.turn.turnId)
+            const flushedTurnEntry = batchSnapshot.request.facts
+              .filter(
+                (
+                  t,
+                ): t is Extract<
+                  (typeof batchSnapshot.request.facts)[number],
+                  { factType: "turn_observation" }
+                > =>
+                  t.factType === "turn_observation" &&
+                  t.subject.turnId === accepted.turn.turnId,
+              )
               .at(-1);
             assert.ok(flushedTurnEntry !== undefined);
-            assert.strictEqual(flushedTurnEntry.turn.status, "completed");
+            assert.strictEqual(flushedTurnEntry.payload.status, "completed");
             assert.deepStrictEqual(
-              flushedTurnEntry.turn.targetDivergence,
+              flushedTurnEntry.payload.targetDivergence,
               divergence,
             );
 
@@ -1211,20 +1223,28 @@ void describe("Capacity protection and mid-turn transcript gap degradation", () 
               turnNormal.turn.turnId,
               turnDeferred.turn.turnId,
             ]) {
-              const turnSnapshots: typeof batchSnapshot.request.turns =
-                batchSnapshot.request.turns.filter(
-                  (t) => t.turn.turnId === tid,
-                );
+              const turnSnapshots: Extract<
+                ArchiveFact,
+                { factType: "turn_observation" }
+              >[] = batchSnapshot.request.facts.filter(
+                (
+                  t,
+                ): t is Extract<
+                  ArchiveFact,
+                  { factType: "turn_observation" }
+                > =>
+                  t.factType === "turn_observation" && t.subject.turnId === tid,
+              );
               const firstDivergedIdx = turnSnapshots.findIndex(
-                (item) => item.turn.targetDivergence !== undefined,
+                (item) => item.payload.targetDivergence !== undefined,
               );
               assert.ok(turnSnapshots.length >= 2);
               assert.ok(firstDivergedIdx >= 0);
-              assert.equal(turnSnapshots.at(-1)?.turn.status, "failed");
+              assert.equal(turnSnapshots.at(-1)?.payload.status, "failed");
               assert.ok(
                 turnSnapshots
                   .slice(firstDivergedIdx)
-                  .every((item) => item.turn.targetDivergence !== undefined),
+                  .every((item) => item.payload.targetDivergence !== undefined),
               );
             }
 

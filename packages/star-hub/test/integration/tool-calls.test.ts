@@ -21,6 +21,7 @@ import { hc } from "hono/client";
 import { cliCommandIdentity } from "../../src/cli-command-identity.ts";
 import { runCli, type CliRuntime } from "../../src/main.ts";
 import {
+  buildTestBatch,
   startBuiltHubServer,
   TEST_INGEST_TOKEN,
   TEST_READ_TOKEN,
@@ -78,6 +79,7 @@ function makeSession(sessionId: string, now: string): AgentSession {
     },
     archiveMode: "hub",
     archiveHubUrl: "http://127.0.0.1:4310",
+    allowNestedDispatch: false,
     nativeContextRecoverable: true,
     turnCount: 2,
     createdAt: now,
@@ -273,7 +275,7 @@ void describe("star-hub tools and tool commands", () => {
           },
         ];
 
-        const batch: HubIngestBatchRequest = {
+        const batch: HubIngestBatchRequest = buildTestBatch({
           nodeId: "node-hub-tools",
           sentAt: now,
           blobs: [],
@@ -298,7 +300,7 @@ void describe("star-hub tools and tool commands", () => {
           milestones: [],
           usageLedger: [],
           quotaSnapshots: [],
-        };
+        });
 
         const rpc = hc<HubApi>(hub.baseUrl);
         const ingestRes = await rpc.api.v2.ingest.batch.$post(
