@@ -89,6 +89,7 @@ import {
   type Workspace,
   type WorkspaceMode,
   type WorktreeReclamationEvidence,
+  type WorktreeReclamationFactPayload,
   type WorktreeRetentionReason,
 } from "@star/protocol";
 import { z } from "zod";
@@ -323,6 +324,7 @@ export type FinalizeCloseSessionInput = {
   readonly retentionDetail?: string | null;
   readonly reclamation?: WorktreeReclamationEvidence;
   readonly settleUnknownTurn?: boolean;
+  readonly emitWorktreeReclamation?: boolean;
 };
 
 export type FinalizeCloseSessionResult =
@@ -1672,6 +1674,62 @@ export class StarStorage {
     }
   }
 
+  #enqueueWorktreeReclamationFactInTx(
+    mw: ManagedWorktreeRecord,
+    observedAt: string,
+  ): boolean {
+    const targetHubUrl = this.#getSessionHubUrlInTx(mw.creatorSessionId);
+    if (
+      targetHubUrl === undefined ||
+      mw.archiveMode !== "hub" ||
+      mw.archiveHubUrl !== targetHubUrl
+    ) {
+      return false;
+    }
+    let payload: WorktreeReclamationFactPayload;
+    if (mw.state === "reclaimed") {
+      if (mw.reclamation === undefined) {
+        return false;
+      }
+      payload = {
+        worktreePath: mw.worktreePath,
+        ...(mw.repoRoot.length > 0 ? { repoRoot: mw.repoRoot } : {}),
+        ...(mw.baseCommit.length > 0 ? { baseCommit: mw.baseCommit } : {}),
+        outcome: "reclaimed",
+        reclamation: mw.reclamation,
+      };
+    } else if (
+      mw.state === "retained" &&
+      mw.retentionReason !== undefined &&
+      mw.retentionReason !== "shared_in_use"
+    ) {
+      payload = {
+        worktreePath: mw.worktreePath,
+        ...(mw.repoRoot.length > 0 ? { repoRoot: mw.repoRoot } : {}),
+        ...(mw.baseCommit.length > 0 ? { baseCommit: mw.baseCommit } : {}),
+        outcome: "retained",
+        retentionReason: mw.retentionReason,
+        retentionDetail:
+          mw.retentionDetail !== undefined && mw.retentionDetail.length > 0
+            ? mw.retentionDetail
+            : `Retained worktree at '${mw.worktreePath}' (${mw.retentionReason}).`,
+      };
+    } else {
+      return false;
+    }
+
+    this.#enqueueArchiveFactInTx({
+      targetHubUrl,
+      sessionId: mw.creatorSessionId,
+      factType: "worktree_reclamation",
+      objectId: mw.creatorSessionId,
+      observedAt,
+      subject: { sessionId: mw.creatorSessionId },
+      payload: payload,
+    });
+    return true;
+  }
+
   #enqueueBlobInTx(
     targetHubUrl: string,
     blobHash: string,
@@ -2389,6 +2447,18 @@ export class StarStorage {
       workspaceMode === "worktree" && managedWorktree !== undefined
         ? managedWorktree.state !== "reclaimed"
         : reqBool(row, "worktree_retained");
+    const worktreeRetainedReason =
+      workspaceMode === "worktree" &&
+      worktreeRetained &&
+      managedWorktree?.retentionReason !== undefined
+        ? managedWorktree.retentionReason
+        : undefined;
+    const worktreeRetainedDetail =
+      workspaceMode === "worktree" &&
+      worktreeRetained &&
+      managedWorktree?.retentionDetail !== undefined
+        ? managedWorktree.retentionDetail
+        : undefined;
     const reclamation =
       workspaceMode === "worktree" && managedWorktree !== undefined
         ? managedWorktree.reclamation
@@ -2428,6 +2498,12 @@ export class StarStorage {
         ...(baseCommit !== undefined ? { baseCommit } : {}),
         keepWorktree,
         worktreeRetained,
+        ...(worktreeRetainedReason !== undefined
+          ? { worktreeRetainedReason }
+          : {}),
+        ...(worktreeRetainedDetail !== undefined
+          ? { worktreeRetainedDetail }
+          : {}),
         ...(managedWorktree !== undefined
           ? {
               creatorSessionId: managedWorktree.creatorSessionId,
@@ -5970,7 +6046,23 @@ export class StarStorage {
             .prepare("SELECT * FROM sessions WHERE session_id = ?")
             .get(input.sessionId),
         );
-        this.#enqueueSessionByIdInTx(input.sessionId, observedAt);
+        let emittedReclamation = false;
+        if (
+          input.emitWorktreeReclamation === true &&
+          syncedCreator?.managedWorktree !== undefined &&
+          syncedCreator.changed &&
+          this.listActiveWorktreeUserSessionIds(
+            syncedCreator.managedWorktree.worktreeId,
+          ).length === 0
+        ) {
+          emittedReclamation = this.#enqueueWorktreeReclamationFactInTx(
+            syncedCreator.managedWorktree,
+            observedAt,
+          );
+        }
+        if (!emittedReclamation) {
+          this.#enqueueSessionByIdInTx(input.sessionId, observedAt);
+        }
         return {
           kind: "closed",
           session: this.#projectSession(refreshed),
@@ -6121,6 +6213,18 @@ export class StarStorage {
           .get(input.sessionId),
       );
       this.#enqueueSessionByIdInTx(input.sessionId, observedAt);
+      if (
+        input.emitWorktreeReclamation !== false &&
+        syncedCreator?.managedWorktree !== undefined &&
+        this.listActiveWorktreeUserSessionIds(
+          syncedCreator.managedWorktree.worktreeId,
+        ).length === 0
+      ) {
+        this.#enqueueWorktreeReclamationFactInTx(
+          syncedCreator.managedWorktree,
+          observedAt,
+        );
+      }
       return {
         kind: "closed",
         session: this.#projectSession(updatedRaw),
@@ -6253,6 +6357,7 @@ export class StarStorage {
       readonly retentionReason?: WorktreeRetentionReason | null;
       readonly retentionDetail?: string | null;
       readonly reclamation?: WorktreeReclamationEvidence;
+      readonly emitWorktreeReclamation?: boolean;
     },
   ): AgentSession | undefined {
     return this.#inImmediateTransaction(() => {
@@ -6331,6 +6436,7 @@ export class StarStorage {
             : prevPreservedGitRef;
 
       if (
+        !(syncedCreator?.changed === true) &&
         nextKeepWorktree === prevKeepWorktree &&
         nextWorktreeRetained === prevWorktreeRetained &&
         nextReclaimedAt === prevReclaimedAt &&
@@ -6366,8 +6472,57 @@ export class StarStorage {
           .prepare("SELECT * FROM sessions WHERE session_id = ?")
           .get(sessionId),
       );
-      this.#enqueueSessionByIdInTx(sessionId, updatedAt);
+      const lifecycle = reqStr(updated, "lifecycle");
+      let emittedReclamation = false;
+      if (
+        patch.emitWorktreeReclamation === true &&
+        syncedCreator?.managedWorktree !== undefined &&
+        syncedCreator.changed &&
+        this.listActiveWorktreeUserSessionIds(
+          syncedCreator.managedWorktree.worktreeId,
+        ).length === 0
+      ) {
+        emittedReclamation = this.#enqueueWorktreeReclamationFactInTx(
+          syncedCreator.managedWorktree,
+          updatedAt,
+        );
+      }
+      if (!emittedReclamation || lifecycle === "open") {
+        this.#enqueueSessionByIdInTx(sessionId, updatedAt);
+      }
       return this.#projectSession(updated);
+    });
+  }
+
+  /**
+   * Records a truthful retained worktree disposition on the creator session
+   * when forced close cannot confirm termination, without closing the session
+   * or releasing its worktree lease.
+   */
+  recordWorktreeRetentionAttempt(options: {
+    readonly sessionId: string;
+    readonly retentionReason: WorktreeRetentionReason;
+    readonly retentionDetail: string;
+  }): void {
+    this.#inImmediateTransaction(() => {
+      const mw = this.#getManagedWorktreeRowByCreatorInTx(options.sessionId);
+      if (mw === undefined || mw.state === "reclaimed") {
+        return;
+      }
+      const observedAt = nowIso();
+      const synced = this.#syncCreatorManagedWorktreeInTx({
+        creatorSessionId: options.sessionId,
+        worktreeRetained: true,
+        retentionReason: options.retentionReason,
+        retentionDetail: options.retentionDetail,
+        observedAt,
+      });
+      if (synced?.managedWorktree !== undefined && synced.changed) {
+        this.#enqueueWorktreeReclamationFactInTx(
+          synced.managedWorktree,
+          observedAt,
+        );
+      }
     });
   }
 

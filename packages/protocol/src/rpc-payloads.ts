@@ -4,7 +4,9 @@ import {
   archiveFactSchema,
   archiveFactTypeSchema,
   factIdSchema,
+  sessionStateFactSchema,
   sha256HexSchema,
+  worktreeReclamationFactSchema,
 } from "./archive-fact.ts";
 import {
   catalogModelSchema,
@@ -665,6 +667,28 @@ export const hubSessionDetailResponseSchema = hubRecordCountsSchema.extend({
 });
 export type HubSessionDetailResponse = z.output<
   typeof hubSessionDetailResponseSchema
+>;
+
+/**
+ * Append-only archive event returned by `GET /api/v2/sessions/:sessionId/history`,
+ * preserving each `session_state` observation and independent `worktree_reclamation`
+ * fact in ascending `(observedAt, factId)` order.
+ */
+export const hubSessionHistoryItemSchema = z.discriminatedUnion("factType", [
+  sessionStateFactSchema,
+  worktreeReclamationFactSchema,
+]);
+export type HubSessionHistoryItem = z.output<
+  typeof hubSessionHistoryItemSchema
+>;
+
+export const hubSessionHistoryPageResponseSchema = z.strictObject({
+  sessionId: sessionIdSchema,
+  items: z.array(hubSessionHistoryItemSchema),
+  nextCursor: z.string().min(1).optional(),
+});
+export type HubSessionHistoryPageResponse = z.output<
+  typeof hubSessionHistoryPageResponseSchema
 >;
 
 /**

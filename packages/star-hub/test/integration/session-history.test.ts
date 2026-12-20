@@ -1,0 +1,265 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { describe, it } from "node:test";
+
+import {
+  archiveFactSchema,
+  computeArchiveFactContentSha256,
+  hubSessionDetailResponseSchema,
+  hubSessionHistoryPageResponseSchema,
+  type AgentSession,
+  type ArchiveFact,
+} from "@star/protocol";
+
+import { cliCommandIdentity } from "../../src/cli-command-identity.ts";
+import { runCli, type CliRuntime } from "../../src/main.ts";
+import {
+  TEST_INGEST_TOKEN,
+  TEST_READ_TOKEN,
+  startBuiltHubServer,
+} from "../support/hub-test-harness.ts";
+
+const identity = cliCommandIdentity(
+  createRequire(import.meta.url)("../../package.json"),
+);
+
+function testRuntime(options: {
+  readonly args: readonly string[];
+  readonly env: Readonly<Record<string, string | undefined>>;
+}) {
+  let stdout = "";
+  let stderr = "";
+  const runtime: CliRuntime = {
+    argv: ["node", identity.commandName, ...options.args],
+    cwd: process.cwd(),
+    env: options.env,
+    identity,
+    write: ({ destination, chunk }) => {
+      if (destination === "stdout") stdout += chunk;
+      else stderr += chunk;
+    },
+  };
+  return { runtime, stdout: () => stdout, stderr: () => stderr };
+}
+
+function makeFact(options: {
+  readonly factId: string;
+  readonly factType: "session_state" | "worktree_reclamation";
+  readonly nodeId: string;
+  readonly observedAt: string;
+  readonly subject: Record<string, unknown>;
+  readonly payload: Record<string, unknown>;
+}): ArchiveFact {
+  const placeholder = "0".repeat(64);
+  const normalized = archiveFactSchema.parse({
+    ...options,
+    contentSha256: placeholder,
+  });
+  return {
+    ...normalized,
+    contentSha256: computeArchiveFactContentSha256({
+      factId: normalized.factId,
+      factType: normalized.factType,
+      nodeId: normalized.nodeId,
+      observedAt: normalized.observedAt,
+      subject: normalized.subject,
+      payload: normalized.payload,
+    }),
+  };
+}
+
+function parseData<T>(stdout: string): T {
+  const env = JSON.parse(stdout) as {
+    readonly schemaVersion: string;
+    readonly kind: string;
+    readonly data: T;
+  };
+  assert.equal(env.schemaVersion, "3");
+  assert.equal(env.kind, "data");
+  return env.data;
+}
+
+void describe("star-hub session-history and upgraded session summary", () => {
+  void it("queries separate close and reclamation facts with pagination, text output, --help/--schema, and non-regressive session view", async (t) => {
+    const hub = await startBuiltHubServer();
+    t.after(async () => {
+      await hub.stop();
+    });
+
+    const sid = "ses_cli_hist_1";
+    const closeSession: AgentSession = {
+      sessionId: sid,
+      nodeId: "node-cli-17",
+      lifecycle: "closed",
+      summaryStatus: "closed",
+      executionTarget: { harness: "mcode", model: "acme/shared-model" },
+      effortSelection: "harness_default",
+      workspace: {
+        mode: "worktree",
+        requestedCwd: "/tmp/repo",
+        effectiveCwd: `/tmp/wt/${sid}`,
+        repoRoot: "/tmp/repo",
+        worktreePath: `/tmp/wt/${sid}`,
+        baseCommit: "1111111111111111111111111111111111111111",
+        keepWorktree: false,
+        worktreeRetained: true,
+        worktreeRetainedReason: "shared_in_use",
+        worktreeRetainedDetail: "Retained while shared reviewer is active.",
+      },
+      archiveMode: "hub",
+      archiveHubUrl: hub.baseUrl,
+      allowNestedDispatch: false,
+      nativeContextRecoverable: false,
+      turnCount: 0,
+      createdAt: "2026-12-01T09:00:00.000Z",
+      updatedAt: "2026-12-01T09:05:00.000Z",
+      closedAt: "2026-12-01T09:05:00.000Z",
+    };
+
+    const closeFact = makeFact({
+      factId: "fct_000000000000000000001701",
+      factType: "session_state",
+      nodeId: "node-cli-17",
+      observedAt: "2026-12-01T09:05:00.000Z",
+      subject: { sessionId: sid },
+      payload: closeSession,
+    });
+    const reclaimFact = makeFact({
+      factId: "fct_000000000000000000001702",
+      factType: "worktree_reclamation",
+      nodeId: "node-cli-17",
+      observedAt: "2026-12-01T09:10:00.000Z",
+      subject: { sessionId: sid },
+      payload: {
+        worktreePath: `/tmp/wt/${sid}`,
+        repoRoot: "/tmp/repo",
+        baseCommit: "1111111111111111111111111111111111111111",
+        outcome: "reclaimed",
+        reclamation: {
+          reclaimedAt: "2026-12-01T09:09:59.000Z",
+          commitHash: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          preservedGitRef: `refs/star/sessions/${sid}`,
+        },
+      },
+    });
+
+    // Deliver out of order: reclamation arrives before close!
+    const ingestRes = await fetch(`${hub.baseUrl}/api/v2/ingest/batch`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${TEST_INGEST_TOKEN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        nodeId: "node-cli-17",
+        sentAt: "2026-12-01T09:10:01.000Z",
+        blobs: [],
+        facts: [reclaimFact, closeFact],
+      }),
+    });
+    assert.equal(ingestRes.status, 200);
+
+    const env = {
+      STAR_HUB_READ_URL: hub.baseUrl,
+      STAR_HUB_READ_TOKEN: TEST_READ_TOKEN,
+    };
+
+    // --help and --schema
+    const helpRun = testRuntime({ args: ["session-history", "--help"], env });
+    assert.equal(await runCli(helpRun.runtime), 0);
+    assert.match(helpRun.stdout(), /worktree_reclamation/u);
+
+    const schemaRun = testRuntime({
+      args: ["session-history", "--schema=input"],
+      env,
+    });
+    assert.equal(await runCli(schemaRun.runtime), 0);
+    assert.match(schemaRun.stdout(), /sessionId/u);
+
+    // Structured pagination with limit=1
+    const p1Run = testRuntime({
+      args: ["session-history", sid, "--limit", "1"],
+      env,
+    });
+    assert.equal(await runCli(p1Run.runtime), 0, p1Run.stderr());
+    const p1 = hubSessionHistoryPageResponseSchema.parse(
+      parseData(p1Run.stdout()),
+    );
+    assert.equal(p1.items.length, 1);
+    assert.equal(p1.items[0]?.factId, closeFact.factId);
+    assert.equal(p1.items[0]?.factType, "session_state");
+    assert.ok(p1.nextCursor !== undefined);
+
+    // Text mode exposes copy-pasteable NextCursor:
+    const p1TextRun = testRuntime({
+      args: ["session-history", sid, "--limit", "1", "--output", "text"],
+      env,
+    });
+    assert.equal(await runCli(p1TextRun.runtime), 0, p1TextRun.stderr());
+    assert.match(p1TextRun.stdout(), /\[session_state\]/u);
+    assert.match(p1TextRun.stdout(), /reason=shared_in_use/u);
+    const cursorMatch = /^NextCursor: (.+)$/mu.exec(p1TextRun.stdout());
+    assert.ok(cursorMatch?.[1] !== undefined);
+
+    const p2Run = testRuntime({
+      args: ["session-history", sid, "--cursor", cursorMatch[1]],
+      env,
+    });
+    assert.equal(await runCli(p2Run.runtime), 0, p2Run.stderr());
+    const p2 = hubSessionHistoryPageResponseSchema.parse(
+      parseData(p2Run.stdout()),
+    );
+    assert.equal(p2.items.length, 1);
+    assert.equal(p2.items[0]?.factId, reclaimFact.factId);
+    assert.equal(p2.items[0]?.factType, "worktree_reclamation");
+    assert.equal(p2.nextCursor, undefined);
+
+    // Text mode for reclamation line
+    const p2TextRun = testRuntime({
+      args: [
+        "session-history",
+        sid,
+        "--cursor",
+        cursorMatch[1],
+        "--output",
+        "text",
+      ],
+      env,
+    });
+    assert.equal(await runCli(p2TextRun.runtime), 0, p2TextRun.stderr());
+    assert.match(p2TextRun.stdout(), /\[worktree_reclamation\]/u);
+    assert.match(p2TextRun.stdout(), /outcome=reclaimed/u);
+    assert.match(
+      p2TextRun.stdout(),
+      /eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/u,
+    );
+
+    // Upgraded session detail must stay reclaimed despite late close arrival.
+    const sesRun = testRuntime({ args: ["session", sid], env });
+    assert.equal(await runCli(sesRun.runtime), 0, sesRun.stderr());
+    const sesDetail = hubSessionDetailResponseSchema.parse(
+      parseData(sesRun.stdout()),
+    );
+    assert.equal(sesDetail.session.workspace.worktreeRetained, false);
+    assert.equal(
+      sesDetail.session.workspace.reclamation?.commitHash,
+      "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    );
+
+    const sesTextRun = testRuntime({
+      args: ["session", sid, "--output", "text"],
+      env,
+    });
+    assert.equal(await runCli(sesTextRun.runtime), 0, sesTextRun.stderr());
+    assert.match(sesTextRun.stdout(), /ReclamationHistory/u);
+    assert.match(sesTextRun.stdout(), /star-hub session-history/u);
+
+    // Missing session -> exit 1 NOT_FOUND
+    const missingRun = testRuntime({
+      args: ["session-history", "ses_absent"],
+      env,
+    });
+    assert.equal(await runCli(missingRun.runtime), 1);
+    assert.match(missingRun.stderr(), /NOT_FOUND/u);
+  });
+});
