@@ -9,8 +9,8 @@ import {
   TICKET_GRAPH_SCHEMA_VERSION,
   ticketCompletedStatusesSchema,
   ticketGraphConfigSchema,
-  type InitTicketGraphResult,
   type TicketGraphConfig,
+  type TicketGraphId,
 } from "@star/protocol";
 
 import { StarTicketsError } from "./errors.ts";
@@ -170,11 +170,18 @@ export function loadTicketGraphConfig(
   };
 }
 
+export type InitializedTicketGraphConfig = {
+  readonly configPath: string;
+  readonly ticketGraphId: TicketGraphId;
+  readonly ticketsDir: string;
+  readonly completedStatuses: string[];
+};
+
 export function initTicketGraph(
   cwd: string,
   input: InitTicketGraphInput,
   validateExistingTicketsDir?: (ticketsDirPath: string) => void,
-): InitTicketGraphResult {
+): InitializedTicketGraphConfig {
   const configPath = resolveTicketGraphConfigPath(cwd, input.configPath);
   const rawTicketsDir = input.ticketsDir ?? DEFAULT_TICKETS_DIR;
   const normalizedTicketsDir = normalizeTicketRelativeDir(rawTicketsDir);
@@ -242,6 +249,23 @@ export function initTicketGraph(
 
   try {
     mkdirSync(ticketsDirPath, { recursive: true });
+  } catch (error) {
+    throw new StarTicketsError({
+      category: "storage_error",
+      code: "TICKET_STORAGE_ERROR",
+      message: `Failed to initialize ticket graph directory '${ticketsDirPath}'.`,
+      details: {
+        configPath,
+        ticketGraphId: config.ticketGraphId,
+        ticketsDir: config.ticketsDir,
+        completedStatuses: config.completedStatuses,
+        fileWritten: false,
+      },
+      cause: error,
+    });
+  }
+
+  try {
     writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, {
       encoding: "utf8",
       flag: "wx",
@@ -260,7 +284,13 @@ export function initTicketGraph(
       category: "storage_error",
       code: "TICKET_STORAGE_ERROR",
       message: `Failed to initialize ticket graph at '${configPath}'.`,
-      details: { configPath },
+      details: {
+        configPath,
+        ticketGraphId: config.ticketGraphId,
+        ticketsDir: config.ticketsDir,
+        completedStatuses: config.completedStatuses,
+        fileWritten: false,
+      },
       cause: error,
     });
   }

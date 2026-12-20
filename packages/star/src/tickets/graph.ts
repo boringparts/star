@@ -10,16 +10,19 @@ import path from "node:path";
 import {
   normalizeTicketRelativeFilePath,
   ticketBlockedBySchema,
+  ticketGraphIdSchema,
   ticketIdSchema,
   ticketListFilterSchema,
   ticketStatusSchema,
   type CheckTicketGraphResult,
   type CreateTicketResult,
   type InitTicketGraphResult,
+  type ListTicketHistoryResult,
   type ListTicketsResult,
   type ShowTicketResult,
   type TicketGraphIssue,
   type TicketGraphIssueCode,
+  type TicketHistoryGap,
   type TicketRecord,
   type TicketSummary,
   type UpdateTicketDepsResult,
@@ -34,6 +37,14 @@ import {
 } from "./config.ts";
 import { StarTicketsError } from "./errors.ts";
 import {
+  listTicketHistory,
+  loadKnownTicketIds,
+  recordTicketObservation,
+  toTicketHistoryGap,
+  type RecordTicketObservationInput,
+  type TicketHistoryContext,
+} from "./history-store.ts";
+import {
   parseTicketMarkdown,
   replaceTicketBlockedByInMarkdown,
   replaceTicketStatusInMarkdown,
@@ -43,6 +54,7 @@ import type {
   CheckTicketGraphInput,
   CreateTicketInput,
   InitTicketGraphInput,
+  ListTicketHistoryInput,
   ListTicketsInput,
   ShowTicketInput,
   UpdateTicketDepsInput,
@@ -505,16 +517,119 @@ export function checkGraph(
   };
 }
 
+function tryRecordObservation(
+  historyContext: TicketHistoryContext | undefined,
+  input: RecordTicketObservationInput,
+): {
+  readonly historyRecorded: boolean;
+  readonly historyGap?: TicketHistoryGap;
+} {
+  if (historyContext === undefined) {
+    return { historyRecorded: false };
+  }
+  try {
+    recordTicketObservation(historyContext, input);
+    return { historyRecorded: true };
+  } catch (error) {
+    return {
+      historyRecorded: false,
+      historyGap: toTicketHistoryGap(error),
+    };
+  }
+}
+
 export function initGraph(
   cwd: string,
   input: InitTicketGraphInput,
+  historyContext?: TicketHistoryContext,
 ): InitTicketGraphResult {
-  return initTicketGraphConfig(cwd, input, assertNoLegacyTicketFiles);
+  let initialized: Omit<
+    InitTicketGraphResult,
+    "historyRecorded" | "historyGap"
+  >;
+  try {
+    initialized = initTicketGraphConfig(cwd, input, assertNoLegacyTicketFiles);
+  } catch (error) {
+    if (
+      error instanceof StarTicketsError &&
+      error.code === "TICKET_STORAGE_ERROR" &&
+      typeof error.details?.ticketGraphId === "string" &&
+      typeof error.details.configPath === "string" &&
+      typeof error.details.ticketsDir === "string" &&
+      Array.isArray(error.details.completedStatuses)
+    ) {
+      const completedStatuses = error.details.completedStatuses.filter(
+        (value): value is string => typeof value === "string",
+      );
+      const recorded = tryRecordObservation(historyContext, {
+        ticketGraphId: error.details.ticketGraphId,
+        ticketsDir: error.details.ticketsDir,
+        completedStatuses,
+        upsertGraph: false,
+        operation: "init",
+        copyRoot: path.dirname(error.details.configPath),
+        configPath: error.details.configPath,
+        completeness: "partial",
+        resultStatus: "failed",
+        details: {
+          ticketsDir: error.details.ticketsDir,
+          completedStatuses,
+          error: {
+            code: error.code,
+            message: error.message,
+          },
+        },
+        items: [],
+      });
+      throw new StarTicketsError({
+        category: error.category,
+        code: error.code,
+        message:
+          recorded.historyGap !== undefined
+            ? `${error.message} History gap [${recorded.historyGap.code}]: ${recorded.historyGap.message}`
+            : error.message,
+        details: {
+          ...error.details,
+          fileWritten: false,
+          historyRecorded: recorded.historyRecorded,
+          ...(recorded.historyGap !== undefined
+            ? { historyGap: recorded.historyGap }
+            : {}),
+        },
+        cause: error.cause ?? error,
+      });
+    }
+    throw error;
+  }
+  const recorded = tryRecordObservation(historyContext, {
+    ticketGraphId: initialized.ticketGraphId,
+    ticketsDir: initialized.ticketsDir,
+    completedStatuses: initialized.completedStatuses,
+    upsertGraph: true,
+    operation: "init",
+    copyRoot: path.dirname(initialized.configPath),
+    configPath: initialized.configPath,
+    completeness: "partial",
+    resultStatus: "succeeded",
+    details: {
+      ticketsDir: initialized.ticketsDir,
+      completedStatuses: initialized.completedStatuses,
+    },
+    items: [],
+  });
+  return {
+    ...initialized,
+    historyRecorded: recorded.historyRecorded,
+    ...(recorded.historyGap !== undefined
+      ? { historyGap: recorded.historyGap }
+      : {}),
+  };
 }
 
 export function createTicket(
   cwd: string,
   input: CreateTicketInput,
+  historyContext?: TicketHistoryContext,
 ): CreateTicketResult {
   const configPath = resolveTicketGraphConfigPath(cwd, input.configPath);
   const loaded = loadTicketGraphConfig(configPath);
@@ -572,7 +687,20 @@ export function createTicket(
       });
     }
   } else {
-    ticketId = allocateNextTicketId(existingIds);
+    const occupiedIds = new Set(existingIds);
+    if (historyContext !== undefined) {
+      try {
+        for (const knownId of loadKnownTicketIds(
+          historyContext.stateDirRealpath,
+          loaded.config.ticketGraphId,
+        )) {
+          occupiedIds.add(knownId);
+        }
+      } catch {
+        // Proceed with on-disk IDs; the post-write observation will surface the history gap.
+      }
+    }
+    ticketId = allocateNextTicketId(occupiedIds);
   }
 
   const filePath = resolveTargetTicketFilePath(
@@ -597,25 +725,88 @@ export function createTicket(
     body,
   });
 
+  let createFailure:
+    | {
+        readonly category: "state_conflict" | "storage_error";
+        readonly code: "TICKET_FILE_EXISTS" | "TICKET_STORAGE_ERROR";
+        readonly message: string;
+        readonly cause: unknown;
+      }
+    | undefined;
   try {
     mkdirSync(path.dirname(filePath), { recursive: true });
-    writeFileSync(filePath, content, { encoding: "utf8", flag: "wx" });
   } catch (error) {
-    if (isNodeErrorWithCode(error, "EEXIST")) {
-      throw new StarTicketsError({
-        category: "state_conflict",
-        code: "TICKET_FILE_EXISTS",
-        message: `Ticket file already exists at '${filePath}'.`,
-        details: { filePath, ticketId },
-        cause: error,
-      });
-    }
-    throw new StarTicketsError({
+    createFailure = {
       category: "storage_error",
       code: "TICKET_STORAGE_ERROR",
-      message: `Failed to write ticket file at '${filePath}'.`,
-      details: { filePath, ticketId },
+      message: `Failed to create parent directory for ticket file '${filePath}'.`,
       cause: error,
+    };
+  }
+  if (createFailure === undefined) {
+    try {
+      writeFileSync(filePath, content, { encoding: "utf8", flag: "wx" });
+    } catch (error) {
+      const isExists = isNodeErrorWithCode(error, "EEXIST");
+      createFailure = {
+        category: isExists ? "state_conflict" : "storage_error",
+        code: isExists ? "TICKET_FILE_EXISTS" : "TICKET_STORAGE_ERROR",
+        message: isExists
+          ? `Ticket file already exists at '${filePath}'.`
+          : `Failed to write ticket file at '${filePath}'.`,
+        cause: error,
+      };
+    }
+  }
+  if (createFailure !== undefined) {
+    const recorded = tryRecordObservation(historyContext, {
+      ticketGraphId: loaded.config.ticketGraphId,
+      ticketsDir: loaded.config.ticketsDir,
+      completedStatuses: loaded.config.completedStatuses,
+      upsertGraph: true,
+      operation: "create",
+      copyRoot: loaded.configDir,
+      configPath: loaded.configPath,
+      completeness: "partial",
+      resultStatus: "failed",
+      details: {
+        completedStatuses: loaded.config.completedStatuses,
+      },
+      items: [
+        {
+          seq: 0,
+          ticketId,
+          filePath,
+          fileState: "failed",
+          historyState: "recorded",
+          statusAfter: statusParsed.data,
+          blockedByAfter: blockedByParsed.data,
+          error: {
+            code: createFailure.code,
+            message: createFailure.message,
+          },
+        },
+      ],
+    });
+    throw new StarTicketsError({
+      category: createFailure.category,
+      code: createFailure.code,
+      message:
+        recorded.historyGap !== undefined
+          ? `${createFailure.message} History gap [${recorded.historyGap.code}]: ${recorded.historyGap.message}`
+          : createFailure.message,
+      details: {
+        ticketGraphId: loaded.config.ticketGraphId,
+        configPath: loaded.configPath,
+        filePath,
+        ticketId,
+        fileWritten: false,
+        historyRecorded: recorded.historyRecorded,
+        ...(recorded.historyGap !== undefined
+          ? { historyGap: recorded.historyGap }
+          : {}),
+      },
+      cause: createFailure.cause,
     });
   }
 
@@ -640,12 +831,107 @@ export function createTicket(
     body,
   };
 
+  const recorded = tryRecordObservation(historyContext, {
+    ticketGraphId: loaded.config.ticketGraphId,
+    ticketsDir: loaded.config.ticketsDir,
+    completedStatuses: loaded.config.completedStatuses,
+    upsertGraph: true,
+    operation: "create",
+    copyRoot: loaded.configDir,
+    configPath: loaded.configPath,
+    completeness: "partial",
+    resultStatus: "succeeded",
+    details: {
+      completedStatuses: loaded.config.completedStatuses,
+    },
+    items: [
+      {
+        seq: 0,
+        ticketId: ticket.id,
+        filePath: ticket.filePath,
+        fileState: "written",
+        historyState: "recorded",
+        statusAfter: ticket.status,
+        blockedByAfter: ticket.blockedBy,
+        content,
+        metadata: {
+          ...(ticket.title !== undefined ? { title: ticket.title } : {}),
+          status: ticket.status,
+          completed: ticket.completed,
+          blockedBy: ticket.blockedBy,
+        },
+      },
+    ],
+  });
+
   return {
     ticketGraphId: loaded.config.ticketGraphId,
     configPath: loaded.configPath,
     ticket,
     fileWritten: true,
+    historyRecorded: recorded.historyRecorded,
+    ...(recorded.historyGap !== undefined
+      ? { historyGap: recorded.historyGap }
+      : {}),
   };
+}
+
+export function listHistory(
+  cwd: string,
+  input: ListTicketHistoryInput | undefined,
+  historyContext: TicketHistoryContext,
+): ListTicketHistoryResult {
+  if (input?.configPath !== undefined && input.graphId !== undefined) {
+    throw new StarTicketsError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: "Specify either configPath or graphId, not both.",
+      details: { field: "graphId" },
+    });
+  }
+
+  let ticketGraphId: string;
+  if (input?.graphId !== undefined) {
+    const parsedGraphId = ticketGraphIdSchema.safeParse(input.graphId);
+    if (!parsedGraphId.success) {
+      throw new StarTicketsError({
+        category: "invalid_argument",
+        code: "INVALID_ARGUMENT",
+        message:
+          parsedGraphId.error.issues[0]?.message ?? "Invalid ticket graph ID.",
+        details: { field: "graphId" },
+      });
+    }
+    ticketGraphId = parsedGraphId.data;
+  } else {
+    const configPath = resolveTicketGraphConfigPath(cwd, input?.configPath);
+    ticketGraphId = loadTicketGraphConfig(configPath).config.ticketGraphId;
+  }
+
+  let ticketId: string | undefined;
+  if (input?.ticketId !== undefined) {
+    const parsedTicketId = ticketIdSchema.safeParse(input.ticketId);
+    if (!parsedTicketId.success) {
+      throw new StarTicketsError({
+        category: "invalid_argument",
+        code: "INVALID_ARGUMENT",
+        message:
+          parsedTicketId.error.issues[0]?.message ?? "Invalid ticket ID.",
+        details: { field: "ticketId", ticketId: input.ticketId },
+      });
+    }
+    ticketId = parsedTicketId.data;
+  }
+
+  return listTicketHistory(historyContext.stateDirRealpath, {
+    ticketGraphId,
+    ...(ticketId !== undefined ? { ticketId } : {}),
+    ...(input?.includeContent !== undefined
+      ? { includeContent: input.includeContent }
+      : {}),
+    ...(input?.limit !== undefined ? { limit: input.limit } : {}),
+    ...(input?.cursor !== undefined ? { cursor: input.cursor } : {}),
+  });
 }
 
 export function showTicket(
@@ -887,6 +1173,7 @@ function readTicketFileRaw(filePath: string, ticketId: string): string {
 export function updateTicketStatus(
   cwd: string,
   input: UpdateTicketStatusInput,
+  historyContext?: TicketHistoryContext,
 ): UpdateTicketStatusResult {
   const statusParsed = ticketStatusSchema.safeParse(input.status);
   if (!statusParsed.success) {
@@ -942,6 +1229,7 @@ export function updateTicketStatus(
   // Validate and prepare every target before writing any file on disk.
   const prepared: Array<{
     readonly record: TicketRecord;
+    readonly rawContent: string;
     readonly updatedContent?: string;
   }> = [];
   for (const ticketId of targetIds) {
@@ -950,33 +1238,186 @@ export function updateTicketStatus(
       loaded.config.ticketGraphId,
       ticketId,
     );
+    const rawContent = readTicketFileRaw(record.filePath, record.id);
     if (record.status === nextStatus) {
-      prepared.push({ record });
+      prepared.push({ record, rawContent });
       continue;
     }
-    const raw = readTicketFileRaw(record.filePath, record.id);
     const updatedContent = replaceTicketStatusInMarkdown(
-      raw,
+      rawContent,
       record.filePath,
       nextStatus,
     );
-    prepared.push({ record, updatedContent });
+    prepared.push({ record, rawContent, updatedContent });
   }
 
-  const items: UpdateTicketStatusItemResult[] = [];
-  for (const entry of prepared) {
-    const { record, updatedContent } = entry;
-    const fileWritten = updatedContent !== undefined;
-    if (fileWritten) {
-      writeTicketFile(record.filePath, updatedContent, record.id);
+  const results: Array<{
+    readonly ticketId: string;
+    readonly filePath: string;
+    readonly beforeStatus: string;
+    readonly afterStatus: string;
+    readonly completed: boolean;
+    readonly fileWritten: boolean;
+    readonly fileState: "written" | "unchanged" | "failed" | "not_attempted";
+    readonly blockedBy: readonly string[];
+    readonly title?: string;
+    readonly content?: string;
+    readonly error?: { readonly code: string; readonly message: string };
+  }> = [];
+  let writeFailure: StarTicketsError | undefined;
+  for (let i = 0; i < prepared.length; i += 1) {
+    const entry = prepared[i]!;
+    const { record, rawContent, updatedContent } = entry;
+    if (writeFailure !== undefined) {
+      results.push({
+        ticketId: record.id,
+        filePath: record.filePath,
+        beforeStatus: record.status,
+        afterStatus: nextStatus,
+        completed: record.completed,
+        fileWritten: false,
+        fileState: "not_attempted",
+        blockedBy: record.blockedBy,
+        ...(record.title !== undefined ? { title: record.title } : {}),
+      });
+      continue;
     }
-    items.push({
+    const fileWritten = updatedContent !== undefined;
+    const finalContent = updatedContent ?? rawContent;
+    if (fileWritten) {
+      try {
+        writeTicketFile(record.filePath, updatedContent, record.id);
+      } catch (error) {
+        const storageErr =
+          error instanceof StarTicketsError
+            ? error
+            : new StarTicketsError({
+                category: "storage_error",
+                code: "TICKET_STORAGE_ERROR",
+                message: `Failed to write ticket file '${record.filePath}'.`,
+                details: { filePath: record.filePath, ticketId: record.id },
+                cause: error,
+              });
+        writeFailure = storageErr;
+        results.push({
+          ticketId: record.id,
+          filePath: record.filePath,
+          beforeStatus: record.status,
+          afterStatus: nextStatus,
+          completed: record.completed,
+          fileWritten: false,
+          fileState: "failed",
+          blockedBy: record.blockedBy,
+          ...(record.title !== undefined ? { title: record.title } : {}),
+          error: {
+            code: storageErr.code,
+            message: storageErr.message,
+          },
+        });
+        continue;
+      }
+    }
+    results.push({
       ticketId: record.id,
       filePath: record.filePath,
       beforeStatus: record.status,
       afterStatus: nextStatus,
       completed: completedSet.has(nextStatus),
       fileWritten,
+      fileState: fileWritten ? "written" : "unchanged",
+      blockedBy: record.blockedBy,
+      ...(record.title !== undefined ? { title: record.title } : {}),
+      content: finalContent,
+    });
+  }
+
+  const anyWritten = results.some((item) => item.fileState === "written");
+  const recorded = tryRecordObservation(historyContext, {
+    ticketGraphId: loaded.config.ticketGraphId,
+    ticketsDir: loaded.config.ticketsDir,
+    completedStatuses: loaded.config.completedStatuses,
+    upsertGraph: true,
+    operation: "status",
+    copyRoot: loaded.configDir,
+    configPath: loaded.configPath,
+    completeness: "partial",
+    resultStatus:
+      writeFailure === undefined
+        ? "succeeded"
+        : anyWritten
+          ? "partial"
+          : "failed",
+    details: {
+      targetStatus: nextStatus,
+      completedStatuses: loaded.config.completedStatuses,
+    },
+    items: results.map((item, seq) => ({
+      seq,
+      ticketId: item.ticketId,
+      filePath: item.filePath,
+      fileState: item.fileState,
+      historyState: "recorded",
+      statusBefore: item.beforeStatus,
+      ...(item.fileState !== "not_attempted"
+        ? { statusAfter: item.afterStatus }
+        : {}),
+      blockedByBefore: item.blockedBy,
+      blockedByAfter: item.blockedBy,
+      ...(item.content !== undefined ? { content: item.content } : {}),
+      metadata: {
+        ...(item.title !== undefined ? { title: item.title } : {}),
+        status:
+          item.fileState === "written" || item.fileState === "unchanged"
+            ? item.afterStatus
+            : item.beforeStatus,
+        completed: item.completed,
+        blockedBy: [...item.blockedBy],
+      },
+      ...(item.error !== undefined ? { error: item.error } : {}),
+    })),
+  });
+
+  const items: UpdateTicketStatusItemResult[] = results.map((item) => {
+    const historyState = recorded.historyRecorded
+      ? "recorded"
+      : item.fileState === "not_attempted"
+        ? "not_attempted"
+        : "failed";
+    return {
+      ticketId: item.ticketId,
+      filePath: item.filePath,
+      beforeStatus: item.beforeStatus,
+      afterStatus: item.afterStatus,
+      completed: item.completed,
+      fileWritten: item.fileWritten,
+      fileState: item.fileState,
+      historyState,
+      ...(recorded.historyGap !== undefined && historyState === "failed"
+        ? { historyGap: recorded.historyGap }
+        : {}),
+    };
+  });
+
+  if (writeFailure !== undefined) {
+    throw new StarTicketsError({
+      category: writeFailure.category,
+      code: writeFailure.code,
+      message:
+        recorded.historyGap !== undefined
+          ? `${writeFailure.message} History gap [${recorded.historyGap.code}]: ${recorded.historyGap.message}`
+          : writeFailure.message,
+      details: {
+        ...writeFailure.details,
+        ticketGraphId: loaded.config.ticketGraphId,
+        configPath: loaded.configPath,
+        fileWritten: false,
+        historyRecorded: recorded.historyRecorded,
+        ...(recorded.historyGap !== undefined
+          ? { historyGap: recorded.historyGap }
+          : {}),
+        items,
+      },
+      cause: writeFailure.cause ?? writeFailure,
     });
   }
 
@@ -984,6 +1425,10 @@ export function updateTicketStatus(
     ticketGraphId: loaded.config.ticketGraphId,
     configPath: loaded.configPath,
     status: nextStatus,
+    historyRecorded: recorded.historyRecorded,
+    ...(recorded.historyGap !== undefined
+      ? { historyGap: recorded.historyGap }
+      : {}),
     items,
   };
 }
@@ -991,6 +1436,7 @@ export function updateTicketStatus(
 export function updateTicketDeps(
   cwd: string,
   input: UpdateTicketDepsInput,
+  historyContext?: TicketHistoryContext,
 ): UpdateTicketDepsResult {
   const idParsed = ticketIdSchema.safeParse(input.ticketId);
   if (!idParsed.success) {
@@ -1098,15 +1544,117 @@ export function updateTicketDeps(
   }
 
   const unchanged = arraysEqual(target.blockedBy, nextBlockedBy);
+  const rawContent = readTicketFileRaw(target.filePath, targetId);
+  const finalContent = unchanged
+    ? rawContent
+    : replaceTicketBlockedByInMarkdown(
+        rawContent,
+        target.filePath,
+        nextBlockedBy,
+      );
   if (!unchanged) {
-    const raw = readTicketFileRaw(target.filePath, targetId);
-    const updated = replaceTicketBlockedByInMarkdown(
-      raw,
-      target.filePath,
-      nextBlockedBy,
-    );
-    writeTicketFile(target.filePath, updated, targetId);
+    try {
+      writeTicketFile(target.filePath, finalContent, targetId);
+    } catch (error) {
+      const storageErr =
+        error instanceof StarTicketsError
+          ? error
+          : new StarTicketsError({
+              category: "storage_error",
+              code: "TICKET_STORAGE_ERROR",
+              message: `Failed to write ticket file '${target.filePath}'.`,
+              details: { filePath: target.filePath, ticketId: targetId },
+              cause: error,
+            });
+      const recorded = tryRecordObservation(historyContext, {
+        ticketGraphId: loaded.config.ticketGraphId,
+        ticketsDir: loaded.config.ticketsDir,
+        completedStatuses: loaded.config.completedStatuses,
+        upsertGraph: true,
+        operation: "deps",
+        copyRoot: loaded.configDir,
+        configPath: loaded.configPath,
+        completeness: "partial",
+        resultStatus: "failed",
+        details: {
+          completedStatuses: loaded.config.completedStatuses,
+        },
+        items: [
+          {
+            seq: 0,
+            ticketId: targetId,
+            filePath: target.filePath,
+            fileState: "failed",
+            historyState: "recorded",
+            statusBefore: target.status,
+            statusAfter: target.status,
+            blockedByBefore: target.blockedBy,
+            blockedByAfter: nextBlockedBy,
+            error: {
+              code: storageErr.code,
+              message: storageErr.message,
+            },
+          },
+        ],
+      });
+      throw new StarTicketsError({
+        category: storageErr.category,
+        code: storageErr.code,
+        message:
+          recorded.historyGap !== undefined
+            ? `${storageErr.message} History gap [${recorded.historyGap.code}]: ${recorded.historyGap.message}`
+            : storageErr.message,
+        details: {
+          ...storageErr.details,
+          ticketGraphId: loaded.config.ticketGraphId,
+          configPath: loaded.configPath,
+          ticketId: targetId,
+          filePath: target.filePath,
+          fileWritten: false,
+          historyRecorded: recorded.historyRecorded,
+          ...(recorded.historyGap !== undefined
+            ? { historyGap: recorded.historyGap }
+            : {}),
+        },
+        cause: storageErr.cause ?? storageErr,
+      });
+    }
   }
+
+  const recorded = tryRecordObservation(historyContext, {
+    ticketGraphId: loaded.config.ticketGraphId,
+    ticketsDir: loaded.config.ticketsDir,
+    completedStatuses: loaded.config.completedStatuses,
+    upsertGraph: true,
+    operation: "deps",
+    copyRoot: loaded.configDir,
+    configPath: loaded.configPath,
+    completeness: "partial",
+    resultStatus: "succeeded",
+    details: {
+      completedStatuses: loaded.config.completedStatuses,
+    },
+    items: [
+      {
+        seq: 0,
+        ticketId: targetId,
+        filePath: target.filePath,
+        fileState: unchanged ? "unchanged" : "written",
+        historyState: "recorded",
+        statusBefore: target.status,
+        statusAfter: target.status,
+        blockedByBefore: target.blockedBy,
+        blockedByAfter: nextBlockedBy,
+        content: finalContent,
+        metadata: {
+          ...(target.title !== undefined ? { title: target.title } : {}),
+          status: target.status,
+          completed: target.completed,
+          blockedBy: [...nextBlockedBy],
+        },
+      },
+    ],
+  });
 
   return {
     ticketGraphId: loaded.config.ticketGraphId,
@@ -1116,5 +1664,9 @@ export function updateTicketDeps(
     beforeBlockedBy: [...target.blockedBy],
     afterBlockedBy: [...nextBlockedBy],
     fileWritten: !unchanged,
+    historyRecorded: recorded.historyRecorded,
+    ...(recorded.historyGap !== undefined
+      ? { historyGap: recorded.historyGap }
+      : {}),
   };
 }
