@@ -747,6 +747,35 @@ void describe("@star/protocol domain contracts", () => {
       commitHash: "def456",
       preservedGitRef: "refs/star/sessions/ses_c1",
     });
+    assert.equal(parsedWs.creatorSessionId, undefined);
+    assert.equal(parsedWs.activeUserSessionIds, undefined);
+
+    const parsedSharedWs = workspaceSchema.parse({
+      mode: "inherit",
+      requestedCwd: "/tmp/wt/ses_c1/packages/sub",
+      effectiveCwd: "/tmp/wt/ses_c1/packages/sub",
+      keepWorktree: false,
+      worktreeRetained: false,
+      creatorSessionId: "ses_c1",
+      activeUserSessionIds: ["ses_c1", "ses_c2"],
+    });
+    assert.equal(parsedSharedWs.creatorSessionId, "ses_c1");
+    assert.deepStrictEqual(parsedSharedWs.activeUserSessionIds, [
+      "ses_c1",
+      "ses_c2",
+    ]);
+    assert.equal(Object.isFrozen(parsedSharedWs.activeUserSessionIds), true);
+    assert.equal(
+      workspaceSchema.safeParse({
+        mode: "inherit",
+        requestedCwd: "/tmp/repo",
+        effectiveCwd: "/tmp/repo",
+        keepWorktree: false,
+        worktreeRetained: false,
+        creatorSessionId: "../bad",
+      }).success,
+      false,
+    );
 
     assert.equal(
       worktreeReclamationEvidenceSchema.safeParse({

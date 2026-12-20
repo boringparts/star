@@ -3007,22 +3007,62 @@ export class DaemonCoordinator {
     if (inheritedRoot !== undefined) {
       const precheck = await this.#withWorktreePathLock(
         inheritedRoot,
-        async () => {
+        async (): Promise<
+          | { readonly ok: true }
+          | {
+              readonly ok: false;
+              readonly reason:
+                | "missing"
+                | "reclaimed_missing"
+                | "reclaimed_present";
+              readonly creatorSessionId?: string;
+            }
+        > => {
+          const existingManaged =
+            this.#storage.getManagedWorktreeByPath(inheritedRoot);
           if (resolveExistingDirectory(options.effectiveCwd) === undefined) {
-            return false;
+            return existingManaged?.state === "reclaimed"
+              ? {
+                  ok: false,
+                  reason: "reclaimed_missing",
+                  creatorSessionId: existingManaged.creatorSessionId,
+                }
+              : { ok: false, reason: "missing" };
+          }
+          if (existingManaged?.state === "reclaimed") {
+            return {
+              ok: false,
+              reason: "reclaimed_present",
+              creatorSessionId: existingManaged.creatorSessionId,
+            };
           }
           releaseRef = this.#acquireInFlightWorktreeRef(inheritedRoot);
-          return true;
+          return { ok: true };
         },
       );
-      if (!precheck) {
+      if (!precheck.ok) {
+        if (precheck.reason === "reclaimed_present") {
+          return {
+            ok: false,
+            error: {
+              status: 409,
+              body: {
+                code: "WORKTREE_RECLAIMED",
+                message: `Managed worktree '${inheritedRoot}' for session '${precheck.creatorSessionId ?? "unknown"}' has already been reclaimed.`,
+              },
+            },
+          };
+        }
         return {
           ok: false,
           error: {
             status: 422,
             body: {
               code: "INVALID_CWD",
-              message: `Working directory does not exist or is not a directory: ${options.requestedCwd}`,
+              message:
+                precheck.reason === "reclaimed_missing"
+                  ? `Managed worktree '${inheritedRoot}' for session '${precheck.creatorSessionId ?? "unknown"}' has already been reclaimed; working directory does not exist: ${options.requestedCwd}`
+                  : `Working directory does not exist or is not a directory: ${options.requestedCwd}`,
             },
           },
         };
@@ -3226,6 +3266,12 @@ export class DaemonCoordinator {
         currentOwner.sessionId,
         {
           worktreeRetained: reclaim.worktreeRetained,
+          retentionReason: reclaim.worktreeRetained
+            ? (reclaim.retentionReason ?? null)
+            : null,
+          retentionDetail: reclaim.worktreeRetained
+            ? (reclaim.retentionDetail ?? null)
+            : null,
           ...(reclaim.reclamation !== undefined
             ? { reclamation: reclaim.reclamation }
             : {}),
@@ -3551,6 +3597,35 @@ export class DaemonCoordinator {
     return { ok: true };
   }
 
+  #missingCwdError(
+    workspace: WorkspaceMode,
+    cwd: string,
+  ): CoordinatorHttpError {
+    if (workspace === "inherit") {
+      const inheritedRoot = findManagedWorktreeRoot(cwd, this.#worktreesDir);
+      const existingManaged =
+        inheritedRoot !== undefined
+          ? this.#storage.getManagedWorktreeByPath(inheritedRoot)
+          : undefined;
+      if (existingManaged?.state === "reclaimed") {
+        return {
+          status: 422,
+          body: {
+            code: "INVALID_CWD",
+            message: `Managed worktree '${inheritedRoot}' for session '${existingManaged.creatorSessionId}' has already been reclaimed; working directory does not exist: ${cwd}`,
+          },
+        };
+      }
+    }
+    return {
+      status: 422,
+      body: {
+        code: "INVALID_CWD",
+        message: `Working directory does not exist or is not a directory: ${cwd}`,
+      },
+    };
+  }
+
   #shuttingDownError() {
     return {
       status: 503 as const,
@@ -3617,13 +3692,7 @@ export class DaemonCoordinator {
         if (effectiveCwd === undefined) {
           return {
             ok: false,
-            error: {
-              status: 422,
-              body: {
-                code: "INVALID_CWD",
-                message: `Working directory does not exist or is not a directory: ${input.cwd}`,
-              },
-            },
+            error: this.#missingCwdError(input.workspace, input.cwd),
           };
         }
 
@@ -4183,13 +4252,7 @@ export class DaemonCoordinator {
         if (effectiveCwd === undefined) {
           return {
             ok: false,
-            error: {
-              status: 422,
-              body: {
-                code: "INVALID_CWD",
-                message: `Working directory does not exist or is not a directory: ${input.cwd}`,
-              },
-            },
+            error: this.#missingCwdError(input.workspace, input.cwd),
           };
         }
 
@@ -7241,6 +7304,12 @@ export class DaemonCoordinator {
               lifecycle: targetLifecycle,
               keepWorktree,
               worktreeRetained: reclaim.worktreeRetained,
+              retentionReason: reclaim.worktreeRetained
+                ? (reclaim.retentionReason ?? null)
+                : null,
+              retentionDetail: reclaim.worktreeRetained
+                ? (reclaim.retentionDetail ?? null)
+                : null,
               ...(reclaim.reclamation !== undefined
                 ? { reclamation: reclaim.reclamation }
                 : {}),
@@ -7490,6 +7559,12 @@ export class DaemonCoordinator {
             });
             this.#storage.updateSessionWorkspace(session.sessionId, {
               worktreeRetained: reclaim.worktreeRetained,
+              retentionReason: reclaim.worktreeRetained
+                ? (reclaim.retentionReason ?? null)
+                : null,
+              retentionDetail: reclaim.worktreeRetained
+                ? (reclaim.retentionDetail ?? null)
+                : null,
               ...(reclaim.reclamation !== undefined
                 ? { reclamation: reclaim.reclamation }
                 : {}),
@@ -7550,6 +7625,8 @@ export class DaemonCoordinator {
             this.#creatingSessionIds.has(sessionId) ||
             this.#closingSessionIds.has(sessionId) ||
             this.#storage.getSession(sessionId) !== undefined ||
+            this.#storage.getManagedWorktreeByPath(candidatePath) !==
+              undefined ||
             this.#getInFlightWorktreeRefCount(candidatePath) > 0 ||
             this.#storage.listActiveWorktreeUsers({
               worktreePath: candidatePath,
