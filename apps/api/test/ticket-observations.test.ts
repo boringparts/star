@@ -112,8 +112,7 @@ void describe("Hub ticket_graph_observation ingest and read API", () => {
             ticketsDir: "issues",
             completedStatuses: ["resolved"],
           },
-          completeness: "complete_manifest",
-          manifestTicketIds: [],
+          completeness: "partial_write",
           items: [],
         },
       });

@@ -1488,7 +1488,7 @@ void describe("GET /api/v2/export/tickets?includeWriteTurns=true", () => {
             subject: { ticketGraphId: graphEmpty },
             payload: {
               observationId: "obs_empty_init",
-              operation: "init",
+              operation: "sync",
               replica: { copyRoot: "/wt", configPath: "star-tickets.json" },
               graphConfig: {
                 ticketGraphId: graphEmpty,

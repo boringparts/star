@@ -226,8 +226,8 @@ async function waitFor<T>(
   );
 }
 
-void describe("ticket 21: full graph sync, fork-id, multi-replica isolation, and offline ticket-window export", () => {
-  void it("covers local-only edits -> sync, offline queue replay vs distinct re-sync, complete_manifest vs partial_write vs incomplete_gap (including real EACCES), multi-replica heads, fork-id, and offline star-hub export", async () => {
+void describe("ticket 21: full graph sync, tickets-dir-only re-init, multi-replica isolation, and offline ticket-window export", () => {
+  void it("covers local-only edits -> sync, offline queue replay vs distinct re-sync, complete_manifest vs partial_write vs incomplete_gap (including real EACCES), multi-replica heads, independent re-init, and offline star-hub export", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "star-t21-"));
     const stateDir = path.join(root, "state-v2");
     const wtA = path.join(root, "wt-a");
@@ -377,13 +377,9 @@ void describe("ticket 21: full graph sync, fork-id, multi-replica isolation, and
       assert.ok(localHistoryBefore.items.length >= 2);
       assert.equal(existsSync(path.join(stateDir, "star.sqlite")), false);
 
-      // Copy wtA -> wtB and wtFork sharing the same ticketGraphId before enabling reporting.
-      const copyGraphTo = (dest: string) => {
+      // Copy wtA -> wtB (with config, sharing ticketGraphId); copy ONLY issues/ -> wtFork for independent re-init.
+      const copyTicketsOnlyTo = (dest: string) => {
         mkdirSync(path.join(dest, "issues"), { recursive: true });
-        writeFileSync(
-          path.join(dest, "star-tickets.json"),
-          readFileSync(path.join(wtA, "star-tickets.json")),
-        );
         for (const name of ["01.md", "07.md", "08.md"]) {
           writeFileSync(
             path.join(dest, "issues", name),
@@ -391,8 +387,19 @@ void describe("ticket 21: full graph sync, fork-id, multi-replica isolation, and
           );
         }
       };
-      copyGraphTo(wtB);
-      copyGraphTo(wtFork);
+      copyTicketsOnlyTo(wtB);
+      writeFileSync(
+        path.join(wtB, "star-tickets.json"),
+        readFileSync(path.join(wtA, "star-tickets.json")),
+      );
+      copyTicketsOnlyTo(wtFork);
+      const wtForkOrig01Raw = readFileSync(
+        path.join(wtFork, "issues", "01.md"),
+        "utf8",
+      );
+      const wtEmpty = path.join(root, "wt-empty");
+      mkdirSync(wtEmpty, { recursive: true });
+      const sdkEmpty = createTicketsClient({ cwd: wtEmpty, env: baseEnv });
 
       // Enable Hub reporting (must NOT backfill 甲, 乙, or prior timestamps/origins).
       await starClient.configureNode({
@@ -612,12 +619,33 @@ void describe("ticket 21: full graph sync, fork-id, multi-replica isolation, and
         assert.ok(eaccesFactId !== undefined);
       }
 
-      // --- AC4: fork-id creates new ticketGraphId preserving previousTicketGraphId ---
-      const forked = await sdkFork.forkGraphId();
-      assert.notEqual(forked.ticketGraphId, graphId);
-      assert.equal(forked.previousTicketGraphId, graphId);
-      const forkedSync = await sdkFork.syncGraph();
-      assert.ok(forked.factId !== undefined && forkedSync.factId !== undefined);
+      // --- AC4: init on copied tickets-dir-only creates an independent graph without uploading bodies or asserting empty manifest ---
+      const reusedInit = await sdkFork.initGraph({
+        ticketsDir: "issues",
+        completedStatuses: ["done"],
+      });
+      assert.notEqual(reusedInit.ticketGraphId, graphId);
+      assert.deepStrictEqual(reusedInit.completedStatuses, ["done"]);
+      assert.equal(
+        readFileSync(path.join(wtFork, "issues", "01.md"), "utf8"),
+        wtForkOrig01Raw,
+      );
+      const reusedInitFactId = reusedInit.archiveStatus?.factId;
+      assert.ok(reusedInitFactId !== undefined);
+      const reusedSync = await sdkFork.syncGraph();
+      assert.ok(reusedSync.factId !== undefined);
+
+      // Empty directory init records partial_write; only empty sync confirms empty complete_manifest.
+      const emptyInit = await sdkEmpty.initGraph({
+        ticketsDir: "issues",
+        completedStatuses: ["done"],
+      });
+      const emptyInitFactId = emptyInit.archiveStatus?.factId;
+      assert.ok(emptyInitFactId !== undefined);
+      const emptySync = await sdkEmpty.syncGraph();
+      assert.equal(emptySync.complete, true);
+      assert.deepStrictEqual(emptySync.manifestTicketIds, []);
+      assert.ok(emptySync.factId !== undefined);
 
       // Ingest an adjacent execution fact in the exact same time window to verify AC5 non-leakage.
       const promptBytes = Buffer.from("Adjacent session prompt", "utf8");
@@ -705,8 +733,10 @@ void describe("ticket 21: full graph sync, fork-id, multi-replica isolation, and
         partial07FactId,
         syncWithout08.factId,
         syncCorrupt.factId,
-        forked.factId,
-        forkedSync.factId,
+        reusedInitFactId,
+        reusedSync.factId,
+        emptyInitFactId,
+        emptySync.factId,
         ...(eaccesFactId !== undefined ? [eaccesFactId] : []),
       ];
       await waitFor(
@@ -857,7 +887,34 @@ void describe("ticket 21: full graph sync, fork-id, multi-replica isolation, and
         );
       }
 
-      // Verify AC4: wtA marks 08 absent_in_latest_manifest=true while wtB stays false; fork graph is independently queryable.
+      // Verify non-empty init does NOT upload preexisting bodies or claim empty complete_manifest,
+      // and empty directory sync DOES confirm empty complete_manifest.
+      const reusedInitDetail = await getObsDetail(reusedInitFactId);
+      assert.equal(reusedInitDetail.operation, "init");
+      assert.equal(reusedInitDetail.completeness, "partial_write");
+      assert.equal(reusedInitDetail.manifestTicketIds, undefined);
+      assert.deepStrictEqual(reusedInitDetail.items, []);
+      assert.equal(
+        JSON.stringify(reusedInitDetail).includes("INITIAL_07"),
+        false,
+      );
+      assert.equal(
+        JSON.stringify(reusedInitDetail).includes("VERSION_GAMMA_丙"),
+        false,
+      );
+      assert.equal("previousTicketGraphId" in reusedInitDetail, false);
+
+      const emptyInitDetail = await getObsDetail(emptyInitFactId);
+      assert.equal(emptyInitDetail.operation, "init");
+      assert.equal(emptyInitDetail.completeness, "partial_write");
+      assert.equal(emptyInitDetail.manifestTicketIds, undefined);
+      const emptySyncDetail = await getObsDetail(emptySync.factId);
+      assert.equal(emptySyncDetail.operation, "sync");
+      assert.equal(emptySyncDetail.completeness, "complete_manifest");
+      assert.deepStrictEqual(emptySyncDetail.manifestTicketIds, []);
+      assert.deepStrictEqual(emptySyncDetail.items, []);
+
+      // Verify AC4: wtA marks 08 absent_in_latest_manifest=true while wtB stays false; reused & empty graphs are independently queryable.
       const graphsRes = await hubRead.api.v2["ticket-graphs"].$get({
         query: {},
       });
@@ -868,7 +925,7 @@ void describe("ticket 21: full graph sync, fork-id, multi-replica isolation, and
       );
       assert.deepStrictEqual(
         graphsOut.items.map((g) => g.ticketGraphId).toSorted(),
-        [graphId, forked.ticketGraphId].toSorted(),
+        [graphId, reusedInit.ticketGraphId, emptyInit.ticketGraphId].toSorted(),
       );
 
       const headsRes = await hubRead.api.v2["ticket-graphs"][
@@ -943,6 +1000,65 @@ void describe("ticket 21: full graph sync, fork-id, multi-replica isolation, and
           r.factId === offlineObs2,
       );
       assert.equal(offlineWrite2Obs?.observedAt, offlineTime2);
+
+      // Verify offline export for the independently initialized graph stays isolated
+      // and records partial_write init without manifestTicketIds or old-graph link.
+      const reusedExportOut = path.join(root, "exp-reused");
+      const reusedExpHttp = await hubRead.api.v2.export.tickets.$get({
+        query: {
+          nodeId: "node-t21",
+          ticketGraphId: reusedInit.ticketGraphId,
+        },
+      });
+      assertHubProtocolV2(reusedExpHttp);
+      assert.equal(reusedExpHttp.status, 200);
+      assert.ok(reusedExpHttp.body !== null);
+      const reusedExpSummary = archiveExportOutputSchema.parse(
+        await deliverTicketArchiveExport({
+          stream: reusedExpHttp.body,
+          outputDir: reusedExportOut,
+          cwd: root,
+        }),
+      );
+      assert.equal(reusedExpSummary.complete, true);
+      const reusedExportedRecords: TicketExportRecord[] = readFileSync(
+        path.join(reusedExportOut, "archive.jsonl"),
+        "utf8",
+      )
+        .trim()
+        .split("\n")
+        .map((line) => ticketExportRecordSchema.parse(JSON.parse(line)));
+      const reusedExportedInit = reusedExportedRecords.find(
+        (
+          r,
+        ): r is Extract<
+          TicketExportRecord,
+          { recordType: "ticket_graph_observation" }
+        > =>
+          r.recordType === "ticket_graph_observation" &&
+          r.factId === reusedInitFactId,
+      );
+      assert.equal(reusedExportedInit?.operation, "init");
+      assert.equal(reusedExportedInit?.completeness, "partial_write");
+      assert.equal(reusedExportedInit?.manifestTicketIds, undefined);
+      assert.deepStrictEqual(
+        reusedExportedInit?.graphConfig?.completedStatuses,
+        ["done"],
+      );
+      assert.equal(
+        reusedExportedRecords.every(
+          (r) => r.ticketGraphId === reusedInit.ticketGraphId,
+        ),
+        true,
+      );
+      assert.equal(
+        reusedExportedRecords.some(
+          (r) =>
+            r.recordType === "ticket_graph_observation" &&
+            r.factId === sync1.factId,
+        ),
+        false,
+      );
 
       // Verify AC6: --strict blocks gap observation, empty export writes 0 bytes, and reserved names refuse overwrite.
       const strictGapDir = path.join(root, "exp-strict-gap");

@@ -247,13 +247,10 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
       async (ctx) => {
         const cleanEnv = stripManagedAndHubEnv(ctx.env);
         const projectDir = path.join(ctx.rootDir, "tickets-project");
-        const forkedDir = path.join(ctx.rootDir, "forked-project");
         const outDir = path.join(ctx.rootDir, "out");
         mkdirSync(projectDir, { recursive: true });
-        mkdirSync(forkedDir, { recursive: true });
         mkdirSync(outDir, { recursive: true });
         const configPath = path.join(projectDir, "star-tickets.json");
-        const forkedConfigPath = path.join(forkedDir, "star-tickets.json");
 
         const hub = await startBuiltHubServer({
           dbPath: path.join(ctx.rootDir, "hub-v2.sqlite"),
@@ -280,11 +277,6 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
           });
           const graph = await tickets.initGraph({
             configPath,
-            ticketsDir: "issues",
-            completedStatuses: ["resolved"],
-          });
-          const forkedGraph = await tickets.initGraph({
-            configPath: forkedConfigPath,
             ticketsDir: "issues",
             completedStatuses: ["resolved"],
           });
@@ -322,7 +314,6 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
             status07Noop: path.join(outDir, "status-07-noop.json"),
             status08: path.join(outDir, "status-08.json"),
             sync: path.join(outDir, "sync.json"),
-            forkId: path.join(outDir, "fork-id.json"),
           };
 
           ctx.writeFakeConfig({
@@ -447,17 +438,6 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
                     ],
                     outputFile: outs.sync,
                   },
-                  {
-                    bin: process.execPath,
-                    args: [
-                      ...CLI_PREFIX,
-                      "tickets",
-                      "fork-id",
-                      "--config",
-                      forkedConfigPath,
-                    ],
-                    outputFile: outs.forkId,
-                  },
                 ],
               },
               {
@@ -559,11 +539,10 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
               const obs = hubTicketHistoryPageResponseSchema.parse(
                 await res.json(),
               );
-              const hasFork = obs.items.some((o) => o.operation === "fork_id");
               const hasSync = obs.items.some((o) => o.operation === "sync");
               const hasNoopStatus =
                 obs.items.filter((o) => o.operation === "status").length >= 2;
-              return hasFork && hasSync && hasNoopStatus ? obs : undefined;
+              return hasSync && hasNoopStatus ? obs : undefined;
             },
             15_000,
             "all observations synced",
@@ -663,7 +642,7 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
             turnId: writerTurnId,
           });
 
-          // Observation detail for sync, fork_id, init, and no-op status must omit ticketChangeOrigin.
+          // Observation detail for sync, init, and no-op status must omit ticketChangeOrigin.
           const allObsRes = await hubRead.api.v2["ticket-history"].$get({
             query: { limit: "100" },
           });
@@ -673,11 +652,7 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
             await allObsRes.json(),
           );
           for (const obs of allObs.items) {
-            if (
-              obs.operation === "sync" ||
-              obs.operation === "fork_id" ||
-              obs.operation === "init"
-            ) {
+            if (obs.operation === "sync" || obs.operation === "init") {
               assert.equal(
                 obs.ticketChangeOrigin,
                 undefined,
@@ -708,7 +683,6 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
             sessionId: writerSessionId,
             turnId: writerTurnId,
           });
-          assert.equal(forkedGraph.ticketGraphId.startsWith("tg_"), true);
 
           // Ticket 04 (mentioned in prompt, pasted, read, emitted in tool output) has zero origin links.
           const hist04Res = await hubRead.api.v2["ticket-history"].$get({

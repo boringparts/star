@@ -4325,8 +4325,7 @@ void describe("@star/protocol domain contracts", () => {
         ticketsDir: "issues",
         completedStatuses: ["resolved"],
       },
-      completeness: "complete_manifest" as const,
-      manifestTicketIds: [],
+      completeness: "partial_write" as const,
       items: [],
     };
     const initFactInput = {
@@ -4343,11 +4342,45 @@ void describe("@star/protocol domain contracts", () => {
     });
     assert.equal(initFact.factType, "ticket_graph_observation");
 
-    // complete_manifest requires manifestTicketIds; partial_write forbids it.
+    // complete_manifest is allowed only for sync and requires manifestTicketIds;
+    // partial_write forbids manifestTicketIds; fork_id and previousTicketGraphId are removed.
     assert.equal(
       protocolExports.ticketGraphObservationFactPayloadSchema.safeParse({
         ...basePayload,
+        completeness: "complete_manifest",
+        manifestTicketIds: [],
+      }).success,
+      false,
+    );
+    assert.equal(
+      protocolExports.ticketGraphObservationFactPayloadSchema.safeParse({
+        ...basePayload,
+        operation: "sync",
+        completeness: "complete_manifest",
+        manifestTicketIds: [],
+      }).success,
+      true,
+    );
+    assert.equal(
+      protocolExports.ticketGraphObservationFactPayloadSchema.safeParse({
+        ...basePayload,
+        operation: "sync",
+        completeness: "complete_manifest",
         manifestTicketIds: undefined,
+      }).success,
+      false,
+    );
+    assert.equal(
+      protocolExports.ticketGraphObservationFactPayloadSchema.safeParse({
+        ...basePayload,
+        operation: "fork_id",
+      }).success,
+      false,
+    );
+    assert.equal(
+      protocolExports.ticketGraphObservationFactPayloadSchema.safeParse({
+        ...basePayload,
+        previousTicketGraphId: "tg_999999999999999999999999",
       }).success,
       false,
     );
@@ -4357,6 +4390,38 @@ void describe("@star/protocol domain contracts", () => {
         operation: "create",
         completeness: "partial_write",
         manifestTicketIds: ["01"],
+      }).success,
+      false,
+    );
+    assert.equal(
+      protocolExports.ticketGraphObservationFactPayloadSchema.safeParse({
+        ...basePayload,
+        operation: "status",
+        completeness: "complete_manifest",
+        manifestTicketIds: ["01"],
+      }).success,
+      false,
+    );
+    assert.equal(
+      protocolExports.ticketObservationOperationSchema.safeParse("fork_id")
+        .success,
+      false,
+    );
+    assert.equal(
+      protocolExports.hubTicketObservationDetailResponseSchema.safeParse({
+        factId: initFact.factId,
+        observationId: basePayload.observationId,
+        nodeId: "node_alpha",
+        ticketGraphId: "tg_0123456789abcdef01234567",
+        operation: "init",
+        replica: basePayload.replica,
+        graphConfig: basePayload.graphConfig,
+        previousTicketGraphId: "tg_999999999999999999999999",
+        observedAt: initFactInput.observedAt,
+        receivedAt: "2026-12-20T00:00:01.000Z",
+        contentSha256: initFact.contentSha256,
+        completeness: "partial_write",
+        items: [],
       }).success,
       false,
     );

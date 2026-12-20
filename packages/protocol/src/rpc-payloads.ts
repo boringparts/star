@@ -1291,7 +1291,6 @@ export const hubTicketObservationDetailResponseSchema = z.strictObject({
   operation: ticketObservationOperationSchema,
   replica: ticketObservationReplicaSchema,
   graphConfig: ticketObservationGraphConfigSchema.optional(),
-  previousTicketGraphId: ticketGraphIdSchema.optional(),
   observedAt: isoTimestampSchema,
   receivedAt: isoTimestampSchema,
   contentSha256: sha256HexSchema,
