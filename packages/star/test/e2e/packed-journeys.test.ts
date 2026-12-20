@@ -432,6 +432,11 @@ import {
   createTicketsClient,
   isStarTicketsError,
   StarTicketsError,
+  type BatchCreateTicketEntryInput,
+  type BatchCreateTicketFileState,
+  type BatchCreateTicketItemResult,
+  type BatchCreateTicketsInput,
+  type BatchCreateTicketsResult,
   type CheckTicketGraphResult,
   type CreateTicketResult,
   type InitTicketGraphResult,
@@ -439,11 +444,13 @@ import {
   type ListTicketsResult,
   type ShowTicketResult,
   type StarTicketsClient,
+  type TicketBatchIssue,
   type TicketGraphIssue,
   type TicketHistoryGap,
   type TicketHistoryObservation,
   type TicketListFilter,
   type UpdateTicketDepsResult,
+  type UpdateTicketStatusFileState,
   type UpdateTicketStatusResult,
 } from "@boringparts/star/tickets";
 
@@ -699,6 +706,27 @@ async function exerciseTypes(): Promise<void> {
     body: "# Ticket\\n",
   });
   void createdTicket.ticket.filePath;
+  const batchEntry: BatchCreateTicketEntryInput = {
+    ref: "backfill",
+    status: "open",
+    blockedBy: ["01"],
+    body: "# Backfill\\n",
+  };
+  const batchInput: BatchCreateTicketsInput = { tickets: [batchEntry] };
+  const batchResult: BatchCreateTicketsResult =
+    await ticketsClient.batchCreateTickets(batchInput);
+  const firstBatchItem: BatchCreateTicketItemResult | undefined =
+    batchResult.items[0];
+  const batchFileState: BatchCreateTicketFileState | undefined =
+    firstBatchItem?.fileState;
+  void batchFileState;
+  void batchResult.refToTicketId;
+  const batchIssueExample: TicketBatchIssue = {
+    code: "DEPENDENCY_CYCLE",
+    message: "cycle",
+    cyclePath: ["01", "02", "01"],
+  };
+  void batchIssueExample;
   const shownTicket: ShowTicketResult = await ticketsClient.showTicket({
     ticketId: "01",
   });
@@ -715,6 +743,10 @@ async function exerciseTypes(): Promise<void> {
       ticketIds: ["01"],
       status: "resolved",
     });
+  const statusFileState: UpdateTicketStatusFileState | undefined =
+    statusUpdated.items[0]?.fileState;
+  void statusFileState;
+  void statusUpdated.items[0]?.error;
   void statusUpdated.items[0]?.completed;
   const depsUpdated: UpdateTicketDepsResult =
     await ticketsClient.updateTicketDeps({

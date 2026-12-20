@@ -551,6 +551,7 @@ function sanitizeObservationDetails(
     targetStatus?: string;
     previousTicketGraphId?: string;
     ticketIds?: string[];
+    refToTicketId?: Record<string, string>;
     error?: TicketHistoryError;
   } = {};
   if (details.ticketsDir !== undefined) {
@@ -567,6 +568,17 @@ function sanitizeObservationDetails(
   }
   if (details.ticketIds !== undefined) {
     clean.ticketIds = [...details.ticketIds];
+  }
+  if (details.refToTicketId !== undefined) {
+    const cleanMap: Record<string, string> = {};
+    for (const [ref, ticketId] of Object.entries(details.refToTicketId)) {
+      if (typeof ref === "string" && typeof ticketId === "string") {
+        cleanMap[ref] = ticketId;
+      }
+    }
+    if (Object.keys(cleanMap).length > 0) {
+      clean.refToTicketId = cleanMap;
+    }
   }
   const cleanErr = sanitizeHistoryError(details.error);
   if (cleanErr !== undefined) {
