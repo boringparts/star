@@ -22,6 +22,8 @@ import type { HubApi } from "@star/api/rpc";
 import {
   buildSafeAttachmentExportPath,
   canonicalSha256,
+  HUB_ARCHIVE_PROTOCOL_HEADER,
+  HUB_ARCHIVE_PROTOCOL_VERSION,
   hubExportRecordSchema,
   hubSessionDetailResponseSchema,
   hubTurnDetailResponseSchema,
@@ -450,7 +452,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       );
 
       const hubAClient = hc<HubApi>(hubA.baseUrl);
-      const readOnIngestRes = await hubAClient.api.v1.ingest.batch.$post(
+      const readOnIngestRes = await hubAClient.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-alpha",
@@ -484,7 +486,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       const nodesJson = parseStructuredData<HubNodesResponse>(
         nodesJsonRes.stdout(),
       );
-      const nodesDirect = await hubAClient.api.v1.nodes.$get(undefined, {
+      const nodesDirect = await hubAClient.api.v2.nodes.$get(undefined, {
         headers: { authorization: `Bearer ${hubA.readToken}` },
       });
       assert.equal(nodesDirect.status, 200);
@@ -975,9 +977,12 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
 
       const server = http.createServer((req, res) => {
         const reqPath = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
-        if (reqPath === "/api/v1/export/jsonl") {
+        if (reqPath === "/api/v2/export/jsonl") {
           if (mode === "mid_line") {
-            res.writeHead(200, { "content-type": "application/x-ndjson" });
+            res.writeHead(200, {
+              "content-type": "application/x-ndjson",
+              [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+            });
             res.write(`${JSON.stringify(validRecord1)}\n`);
             res.end('{"entryId":"ent_partial"');
             return;
@@ -986,22 +991,27 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
             res.writeHead(200, {
               "content-type": "application/x-ndjson",
               "transfer-encoding": "chunked",
+              [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
             });
             res.write(`${JSON.stringify(validRecord1)}\n`, () => {
               res.socket?.destroy();
             });
             return;
           }
-          res.writeHead(200, { "content-type": "application/x-ndjson" });
+          res.writeHead(200, {
+            "content-type": "application/x-ndjson",
+            [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+          });
           res.end(`${JSON.stringify(validRecord1)}\n`);
           return;
         }
-        if (reqPath === "/api/v1/attachments/att_trunc_1") {
+        if (reqPath === "/api/v2/attachments/att_trunc_1") {
           if (mode === "att_drop") {
             res.writeHead(200, {
               "content-type": "application/octet-stream",
               "content-length": String(attPayload.byteLength),
               "x-content-sha256": attSha,
+              [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
             });
             res.write(attPayload.subarray(0, 10), () => {
               res.socket?.destroy();
@@ -1015,6 +1025,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
             "content-type": "application/octet-stream",
             "content-length": String(tampered.byteLength),
             "x-content-sha256": attSha,
+            [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
           });
           res.end(tampered);
           return;
@@ -1136,16 +1147,20 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       let badRecords: HubExportRecord[] = [];
       const server = http.createServer((req, res) => {
         const reqPath = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
-        if (reqPath === "/api/v1/export/jsonl") {
-          res.writeHead(200, { "content-type": "application/x-ndjson" });
+        if (reqPath === "/api/v2/export/jsonl") {
+          res.writeHead(200, {
+            "content-type": "application/x-ndjson",
+            [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+          });
           res.end(`${badRecords.map((r) => JSON.stringify(r)).join("\n")}\n`);
           return;
         }
-        if (reqPath.startsWith("/api/v1/attachments/")) {
+        if (reqPath.startsWith("/api/v2/attachments/")) {
           res.writeHead(200, {
             "content-type": "application/octet-stream",
             "content-length": String(attBytes.byteLength),
             "x-content-sha256": attSha,
+            [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
           });
           res.end(attBytes);
           return;
@@ -1246,7 +1261,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         worktreeRetained: false,
       };
       const tgt = { harness: "codex", model: "gpt-5-codex" };
-      const ingestRes = await hubClient.api.v1.ingest.batch.$post(
+      const ingestRes = await hubClient.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-e2e-att",
@@ -1508,20 +1523,24 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       let mockExportHits = 0;
       const mockServer = http.createServer((req, res) => {
         const reqPath = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
-        if (reqPath === "/api/v1/export/jsonl") {
+        if (reqPath === "/api/v2/export/jsonl") {
           mockExportHits += 1;
-          res.writeHead(200, { "content-type": "application/x-ndjson" });
+          res.writeHead(200, {
+            "content-type": "application/x-ndjson",
+            [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+          });
           res.end(
             mockMode === "empty" ? "" : `${JSON.stringify(validRecord)}\n`,
           );
           return;
         }
-        if (reqPath === "/api/v1/attachments/att_stage_1") {
+        if (reqPath === "/api/v2/attachments/att_stage_1") {
           if (mockMode === "drop_att") {
             res.writeHead(200, {
               "content-type": "application/octet-stream",
               "content-length": String(attBytes.byteLength),
               "x-content-sha256": attSha,
+              [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
             });
             res.write(attBytes.subarray(0, 5), () => {
               res.socket?.destroy();
@@ -1532,6 +1551,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
             "content-type": "application/octet-stream",
             "content-length": String(attBytes.byteLength),
             "x-content-sha256": attSha,
+            [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
           });
           res.end(attBytes);
           return;
@@ -1945,21 +1965,28 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
 
       const server = http.createServer((req, res) => {
         const reqPath = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
-        if (reqPath === "/api/v1/attachments/att_local_err") {
+        if (reqPath === "/api/v2/attachments/att_local_err") {
           res.writeHead(200, {
             "content-type": "application/octet-stream",
             "content-length": String(attBytes.byteLength),
             "x-content-sha256": attSha,
+            [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
           });
           res.end(attBytes);
           return;
         }
         if (queryMode === "html") {
-          res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+          res.writeHead(200, {
+            "content-type": "text/html; charset=utf-8",
+            [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+          });
           res.end("<html><body>upstream proxy page</body></html>");
           return;
         }
-        res.writeHead(200, { "content-type": "application/json" });
+        res.writeHead(200, {
+          "content-type": "application/json",
+          [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+        });
         res.end("{}");
       });
 
@@ -2149,8 +2176,12 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
 
     const server = http.createServer((req, res) => {
       const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
-      if (reqUrl.pathname === "/api/v1/export/jsonl") {
+      if (reqUrl.pathname === "/api/v2/export/jsonl") {
         res.statusCode = 200;
+        res.setHeader(
+          HUB_ARCHIVE_PROTOCOL_HEADER,
+          HUB_ARCHIVE_PROTOCOL_VERSION,
+        );
         res.setHeader("content-type", "application/x-ndjson; charset=utf-8");
         const baseRecord = {
           entryId: "ent_test_1",
@@ -2205,9 +2236,13 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         );
         return;
       }
-      if (reqUrl.pathname === "/api/v1/attachments/att_no_path") {
+      if (reqUrl.pathname === "/api/v2/attachments/att_no_path") {
         attachmentFetched = true;
         res.statusCode = 200;
+        res.setHeader(
+          HUB_ARCHIVE_PROTOCOL_HEADER,
+          HUB_ARCHIVE_PROTOCOL_VERSION,
+        );
         res.setHeader("content-length", "3");
         res.end("abc");
         return;
@@ -2338,7 +2373,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         worktreeRetained: false,
       };
 
-      const b1 = await client.api.v1.ingest.batch.$post(
+      const b1 = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-diag-cli",
@@ -2458,7 +2493,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       assert.equal(b1.status, 200);
 
       // Out-of-order lost snapshot for ses_cli_tz_2 (turn 2 lost before turn 2 row arrives).
-      const b2 = await client.api.v1.ingest.batch.$post(
+      const b2 = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-diag-cli",
@@ -2522,7 +2557,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         lostData.items.map((s) => s.sessionId),
         ["ses_cli_tz_2"],
       );
-      const lostDirect = await client.api.v1.sessions.$get(
+      const lostDirect = await client.api.v2.sessions.$get(
         { query: { nodeId: "node-diag-cli", summaryStatus: "lost" } },
         { headers: { authorization: `Bearer ${hub.readToken}` } },
       );
@@ -2581,7 +2616,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       const tNewerUtc = "2026-12-13T10:05:00Z";
       const tNewerOffset = "2026-12-13T18:05:00+08:00";
 
-      const ingestRes = await client.api.v1.ingest.batch.$post(
+      const ingestRes = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-parity",
@@ -2663,7 +2698,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       assert.equal(ingestRes.status, 200);
 
       // Single-source catalog-only node to verify API + CLI parity when diagnostics is absent.
-      const ingestCatalogOnlyRes = await client.api.v1.ingest.batch.$post(
+      const ingestCatalogOnlyRes = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-catalog-only",
@@ -2705,7 +2740,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         STAR_HUB_READ_URL: hub.baseUrl,
         STAR_HUB_READ_TOKEN: hub.readToken,
       };
-      const apiNodesRes = await client.api.v1.nodes.$get(undefined, {
+      const apiNodesRes = await client.api.v2.nodes.$get(undefined, {
         headers: { authorization: `Bearer ${hub.readToken}` },
       });
       assert.equal(apiNodesRes.status, 200);
@@ -2720,7 +2755,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       assert.deepStrictEqual(nodesJson, apiNodes);
 
       for (const nodeId of ["node-parity", "node-catalog-only"]) {
-        const apiNodeRes = await client.api.v1.nodes[":nodeId"].$get(
+        const apiNodeRes = await client.api.v2.nodes[":nodeId"].$get(
           { param: { nodeId } },
           { headers: { authorization: `Bearer ${hub.readToken}` } },
         );
@@ -2826,7 +2861,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       const summaryBuf = Buffer.from("sum", "utf8");
       const fullBuf = Buffer.from("verified thought", "utf8");
 
-      const ingestRes = await client.api.v1.ingest.batch.$post(
+      const ingestRes = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-thoughts",
@@ -3102,21 +3137,32 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         | "bad_gateway_502" = "html_empty_200";
       const badProxy = http.createServer((_req, res) => {
         if (mockMode === "html_empty_200") {
-          res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+          res.writeHead(200, {
+            "content-type": "text/html; charset=utf-8",
+            [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+          });
           res.end("");
           return;
         }
         if (mockMode === "json_200") {
-          res.writeHead(200, { "content-type": "application/json" });
+          res.writeHead(200, {
+            "content-type": "application/json",
+            [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+          });
           res.end('{"error":"soft-200"}');
           return;
         }
         if (mockMode === "missing_content_type_200") {
-          res.writeHead(200);
+          res.writeHead(200, {
+            [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+          });
           res.end("");
           return;
         }
-        res.writeHead(502, { "content-type": "text/html; charset=utf-8" });
+        res.writeHead(502, {
+          "content-type": "text/html; charset=utf-8",
+          [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+        });
         res.end("<html><body>502 Bad Gateway</body></html>");
       });
       await new Promise<void>((resolve, reject) => {
@@ -3356,11 +3402,12 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         const reqPath = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
         if (
           serverBehavior === "stream_200_pause" &&
-          reqPath === "/api/v1/export/jsonl"
+          reqPath === "/api/v2/export/jsonl"
         ) {
           res.writeHead(200, {
             "content-type": "application/x-ndjson",
             "transfer-encoding": "chunked",
+            [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
           });
           res.write(
             `${JSON.stringify(validExportRecord)}\n`,
@@ -3370,31 +3417,36 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         }
         if (
           serverBehavior === "stream_200_pause" &&
-          reqPath === "/api/v1/attachments/att_abort_400"
+          reqPath === "/api/v2/attachments/att_abort_400"
         ) {
           res.writeHead(200, {
             "content-type": "application/octet-stream",
             "content-length": "12",
+            [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
           });
           res.write("hello", schedulePendingAbort);
           return;
         }
         if (
           serverBehavior === "export_att_non_200" &&
-          reqPath === "/api/v1/export/jsonl"
+          reqPath === "/api/v2/export/jsonl"
         ) {
-          res.writeHead(200, { "content-type": "application/x-ndjson" });
+          res.writeHead(200, {
+            "content-type": "application/x-ndjson",
+            [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+          });
           res.end(`${JSON.stringify(validExportRecord)}\n`);
           return;
         }
         if (
-          reqPath === "/api/v1/export/jsonl" ||
-          reqPath === "/api/v1/attachments/att_abort_400" ||
-          reqPath === "/api/v1/nodes"
+          reqPath === "/api/v2/export/jsonl" ||
+          reqPath === "/api/v2/attachments/att_abort_400" ||
+          reqPath === "/api/v2/nodes"
         ) {
           res.writeHead(400, {
             "content-type": "application/json",
             "transfer-encoding": "chunked",
+            [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
           });
           // Hold the error body open mid-JSON so await response.json() is blocked when abort triggers.
           res.write(
@@ -3654,7 +3706,10 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
     async (t) => {
       const secretReadToken = "hub_read_sensitive_token_xyz_123";
       const echoingServer = http.createServer((_req, res) => {
-        res.writeHead(401, { "content-type": "application/json" });
+        res.writeHead(401, {
+          "content-type": "application/json",
+          [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+        });
         res.end(
           JSON.stringify({
             code: "UNAUTHORIZED",
@@ -3786,7 +3841,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       });
 
       const hubApi = hc<HubApi>(hub.baseUrl);
-      const ingestRes = await hubApi.api.v1.ingest.batch.$post(
+      const ingestRes = await hubApi.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-hub-logs",
@@ -4126,7 +4181,10 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         const url = new URL(req.url ?? "/", "http://127.0.0.1");
         requestedPaths.push(`${url.pathname}${url.search}`);
         if (mockMode === "wrong_404_code") {
-          res.writeHead(404, { "content-type": "application/json" });
+          res.writeHead(404, {
+            "content-type": "application/json",
+            [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+          });
           res.end(
             JSON.stringify({
               code: "OTHER_NOT_FOUND",
@@ -4137,7 +4195,10 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         }
         const afterSeqParam = url.searchParams.get("afterSeq");
         if (afterSeqParam === "0") {
-          res.writeHead(200, { "content-type": "application/json" });
+          res.writeHead(200, {
+            "content-type": "application/json",
+            [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+          });
           res.end(
             JSON.stringify({
               sessionId: "ses_partial",
@@ -4165,7 +4226,10 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
           );
           return;
         }
-        res.writeHead(401, { "content-type": "application/json" });
+        res.writeHead(401, {
+          "content-type": "application/json",
+          [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+        });
         res.end(
           JSON.stringify({
             code: "UNAUTHORIZED",
@@ -4191,7 +4255,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         });
         assert.equal(await runCli(noFallbackSes.runtime), 1);
         assert.deepStrictEqual(requestedPaths, [
-          "/api/v1/sessions/ses_wrong_code/milestones",
+          "/api/v2/sessions/ses_wrong_code/milestones",
         ]);
 
         requestedPaths.length = 0;
@@ -4201,7 +4265,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         });
         assert.equal(await runCli(noFallbackTrn.runtime), 1);
         assert.deepStrictEqual(requestedPaths, [
-          "/api/v1/turns/trn_wrong_code/milestones",
+          "/api/v2/turns/trn_wrong_code/milestones",
         ]);
 
         // Mid-batch failure preserves batch 1 records on stdout, omits streamSuccess, redacts token, exits 1.
@@ -4246,7 +4310,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       const replyHash = sha256Hex(replyBytes);
 
       const client = hc<HubApi>(server.baseUrl);
-      const ingestRes = await client.api.v1.ingest.batch.$post(
+      const ingestRes = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-reclaimed-hub",
@@ -4529,7 +4593,10 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
                   },
                 }
               : {}),
-          replyDeliveryStatus: (isInterrupted || isFailed ? "unknown" : "no_reply_body") as const,
+          replyDeliveryStatus:
+            isInterrupted || isFailed
+              ? ("unknown" as const)
+              : ("delivered" as const),
           hasTranscriptGap: isInterrupted || isFailed,
           startedAt: new Date(Date.UTC(2026, 11, 16, 0, 1, seq)).toISOString(),
           endedAt: new Date(
@@ -4559,7 +4626,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         return { factHash: hash(turn), turn };
       });
 
-      const ingest = await api.api.v1.ingest.batch.$post(
+      const ingest = await api.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-offline-turns",
@@ -4869,7 +4936,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         observedAt: t0,
         summary: "Session created",
       };
-      const emptyIngest = await api.api.v1.ingest.batch.$post(
+      const emptyIngest = await api.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-offline-1",
@@ -5022,7 +5089,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         tokens: { totalTokens: 88 },
       };
 
-      const seedT1 = await api.api.v1.ingest.batch.$post(
+      const seedT1 = await api.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-offline-1",
@@ -5133,7 +5200,9 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
                 },
               }
             : {}),
-          replyDeliveryStatus: (isFinal ? "unknown" : "no_reply_body") as const,
+          replyDeliveryStatus: isFinal
+            ? ("unknown" as const)
+            : ("delivered" as const),
           hasTranscriptGap: isFinal,
           startedAt: t1,
           endedAt: t1,
@@ -5225,7 +5294,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
         updatedAt: t1,
         closedAt: t1,
       };
-      const appendRes = await api.api.v1.ingest.batch.$post(
+      const appendRes = await api.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-offline-1",
@@ -5422,4 +5491,205 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       );
     },
   );
+
+  void it("rejects missing or legacy X-Star-Archive-Protocol headers with PROTOCOL_INCOMPATIBLE across JSON queries, milestones, export, and attachments without writing files, while mapping valid v2 404 to NOT_FOUND", async (t) => {
+    const workDir = mkdtempSync(path.join(tmpdir(), "star-hub-proto-v2-"));
+    let mode:
+      | "missing_200"
+      | "v1_200"
+      | "missing_404"
+      | "v1_404"
+      | "v2_404"
+      | "v2_nodes_ok" = "missing_200";
+    const requestedPaths: string[] = [];
+
+    const server = http.createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      requestedPaths.push(url.pathname);
+      if (mode === "v2_nodes_ok") {
+        res.writeHead(200, {
+          "content-type": "application/json",
+          [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+          "x-star-hub-version": "9.9.9",
+        });
+        res.end(JSON.stringify({ items: [], totalCount: 0 }));
+        return;
+      }
+      if (mode === "v2_404") {
+        res.writeHead(404, {
+          "content-type": "application/json",
+          [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+          "x-star-hub-version": "9.9.9",
+        });
+        res.end(
+          JSON.stringify({
+            code: "NODE_NOT_FOUND",
+            message: "Node 'node_absent' not found.",
+          }),
+        );
+        return;
+      }
+
+      const headers: Record<string, string> = {};
+      if (mode === "v1_200" || mode === "v1_404") {
+        headers[HUB_ARCHIVE_PROTOCOL_HEADER] = "1";
+      }
+      const status = mode === "missing_404" || mode === "v1_404" ? 404 : 200;
+      if (url.pathname === "/api/v2/export/jsonl") {
+        res.writeHead(status, {
+          ...headers,
+          "content-type": "application/x-ndjson",
+        });
+        res.end('{"shouldNot":"beWritten"}\n');
+        return;
+      }
+      if (url.pathname.startsWith("/api/v2/attachments/")) {
+        res.writeHead(status, {
+          ...headers,
+          "content-type": "application/octet-stream",
+        });
+        res.end(Buffer.from("do-not-write-this-attachment", "utf8"));
+        return;
+      }
+      res.writeHead(status, {
+        ...headers,
+        "content-type": "application/json",
+      });
+      res.end(
+        status === 404
+          ? JSON.stringify({
+              code: "SESSION_NOT_FOUND",
+              message: "Legacy 404",
+            })
+          : JSON.stringify({ items: [], totalCount: 0 }),
+      );
+    });
+
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    t.after(async () => {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      });
+      rmSync(workDir, { recursive: true, force: true });
+    });
+
+    const addr = server.address();
+    assert.ok(addr !== null && typeof addr !== "string");
+    const env = {
+      STAR_HUB_READ_URL: `http://127.0.0.1:${String(addr.port)}`,
+      STAR_HUB_READ_TOKEN: "read-tok-v2-check",
+    };
+
+    const existingAttachment = path.join(workDir, "existing-att.bin");
+    writeFileSync(existingAttachment, "keep-existing-attachment", "utf8");
+    const exportDirNew = path.join(workDir, "never-created-export");
+
+    for (const incompatibleMode of [
+      "missing_200",
+      "v1_200",
+      "missing_404",
+      "v1_404",
+    ] as const) {
+      mode = incompatibleMode;
+
+      // JSON query
+      const nodesRun = testRuntime({ args: ["nodes"], env });
+      assert.equal(await runCli(nodesRun.runtime), 1, incompatibleMode);
+      assert.equal(nodesRun.stdout(), "");
+      assert.equal(
+        parseStructuredFailure(nodesRun.stderr()).data.code,
+        "PROTOCOL_INCOMPATIBLE",
+        incompatibleMode,
+      );
+
+      // Text output includes actionable Hub URL / protocol guidance
+      const textRun = testRuntime({
+        args: ["nodes", "--output", "text"],
+        env,
+      });
+      assert.equal(await runCli(textRun.runtime), 1, incompatibleMode);
+      assert.match(textRun.stderr(), /\[PROTOCOL_INCOMPATIBLE\]/u);
+      assert.match(textRun.stderr(), /X-Star-Archive-Protocol/u);
+
+      // Milestones stream (and no cross-scope fallback on headerless/v1 404)
+      requestedPaths.length = 0;
+      const logsRun = testRuntime({ args: ["logs", "ses_proto_check"], env });
+      assert.equal(await runCli(logsRun.runtime), 1, incompatibleMode);
+      const logsParsed = parseMilestoneJsonlOutput(logsRun.stdout());
+      assert.deepStrictEqual(logsParsed.milestones, [], incompatibleMode);
+      assert.equal(logsParsed.streamSuccessCount, 0, incompatibleMode);
+      assert.equal(
+        parseStructuredFailure(logsRun.stderr()).data.code,
+        "PROTOCOL_INCOMPATIBLE",
+        incompatibleMode,
+      );
+      assert.deepStrictEqual(requestedPaths, [
+        "/api/v2/sessions/ses_proto_check/milestones",
+      ]);
+
+      // Export stream must not create target directory or transcript.jsonl
+      const exportRun = testRuntime({
+        args: ["export", "--out", exportDirNew],
+        env,
+      });
+      assert.equal(await runCli(exportRun.runtime), 1, incompatibleMode);
+      assert.equal(
+        parseStructuredFailure(exportRun.stderr()).data.code,
+        "PROTOCOL_INCOMPATIBLE",
+        incompatibleMode,
+      );
+      assert.equal(existsSync(exportDirNew), false, incompatibleMode);
+
+      // Attachment download must not create new file or overwrite existing file
+      const newAttachment = path.join(
+        workDir,
+        `never-written-${incompatibleMode}.bin`,
+      );
+      const attNewRun = testRuntime({
+        args: ["attachment", "att_proto_1", "--out", newAttachment],
+        env,
+      });
+      assert.equal(await runCli(attNewRun.runtime), 1, incompatibleMode);
+      assert.equal(
+        parseStructuredFailure(attNewRun.stderr()).data.code,
+        "PROTOCOL_INCOMPATIBLE",
+        incompatibleMode,
+      );
+      assert.equal(existsSync(newAttachment), false, incompatibleMode);
+
+      const attExistingRun = testRuntime({
+        args: ["attachment", "att_proto_1", "--out", existingAttachment],
+        env,
+      });
+      assert.equal(await runCli(attExistingRun.runtime), 1, incompatibleMode);
+      assert.equal(
+        readFileSync(existingAttachment, "utf8"),
+        "keep-existing-attachment",
+        incompatibleMode,
+      );
+    }
+
+    // Valid v2 404 maps to NOT_FOUND (not PROTOCOL_INCOMPATIBLE), even with different package version header.
+    mode = "v2_404";
+    const notFoundRun = testRuntime({ args: ["node", "node_absent"], env });
+    assert.equal(await runCli(notFoundRun.runtime), 1);
+    const nfErr = JSON.parse(notFoundRun.stderr()) as {
+      readonly variant: string;
+      readonly data: { readonly code: string };
+    };
+    assert.equal(nfErr.variant, "notFound");
+    assert.equal(nfErr.data.code, "NOT_FOUND");
+
+    // Valid v2 200 interoperates regardless of component package version header.
+    mode = "v2_nodes_ok";
+    const okRun = testRuntime({ args: ["nodes"], env });
+    assert.equal(await runCli(okRun.runtime), 0);
+    assert.deepStrictEqual(parseStructuredData(okRun.stdout()), {
+      items: [],
+      totalCount: 0,
+    });
+  });
 });

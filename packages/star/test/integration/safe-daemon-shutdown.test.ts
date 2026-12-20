@@ -203,8 +203,11 @@ async function startBuiltHubWithToggleProxy(options: {
     const chunks: Buffer[] = [];
     req.on("data", (chunk: Buffer) => chunks.push(chunk));
     req.on("end", () => {
-      if (ingestUnavailable && req.url === "/api/v1/ingest/batch") {
-        res.writeHead(503, { "content-type": "application/json" });
+      if (ingestUnavailable && req.url === "/api/v2/ingest/batch") {
+        res.writeHead(503, {
+          "content-type": "application/json",
+          "x-star-archive-protocol": "2",
+        });
         res.end(
           JSON.stringify({
             code: "HUB_UNAVAILABLE",
@@ -405,13 +408,12 @@ void describe("Safe daemon shutdown and restart integration", () => {
             {
               schemaVersion: 2,
               nodeId,
-              defaultHubUrl: "http://127.0.0.1:4411",
-              hubs: {
-                "http://127.0.0.1:4411": {
-                  ingestToken: "tok_edited_valid",
-                  updatedAt: "2026-12-14T00:00:00Z",
-                },
+              hub: {
+                url: "http://127.0.0.1:4411",
+                ingestToken: "tok_edited_valid",
+                updatedAt: "2026-12-14T00:00:00Z",
               },
+              paused: false,
               updatedAt: "2026-12-14T00:00:00Z",
             },
             null,
@@ -1731,7 +1733,7 @@ rl.on("line", (line) => {
           await waitUntil(() => countPendingOutbox() === 0, 10_000, 50);
 
           const hubDiagRes = await fetch(
-            `${hubProxy.realHubUrl}/api/v1/diagnostics`,
+            `${hubProxy.realHubUrl}/api/v2/diagnostics`,
             {
               headers: { authorization: `Bearer ${readToken}` },
             },

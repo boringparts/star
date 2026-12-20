@@ -319,7 +319,7 @@ void describe("star-hub ledger command", () => {
           ],
         };
 
-        const ingestRes = await fetch(`${hub.baseUrl}/api/v1/ingest/batch`, {
+        const ingestRes = await fetch(`${hub.baseUrl}/api/v2/ingest/batch`, {
           method: "POST",
           headers: {
             authorization: `Bearer ${TEST_INGEST_TOKEN}`,

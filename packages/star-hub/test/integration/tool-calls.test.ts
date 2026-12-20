@@ -301,7 +301,7 @@ void describe("star-hub tools and tool commands", () => {
         };
 
         const rpc = hc<HubApi>(hub.baseUrl);
-        const ingestRes = await rpc.api.v1.ingest.batch.$post(
+        const ingestRes = await rpc.api.v2.ingest.batch.$post(
           { json: batch },
           { headers: { authorization: `Bearer ${TEST_INGEST_TOKEN}` } },
         );

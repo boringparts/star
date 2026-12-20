@@ -98,6 +98,14 @@ function makeRecord(options: {
       sessionId: "ses_deliv_1",
       turnSeq: 1,
       status: options.turnStatus ?? "completed",
+      replyDeliveryStatus:
+        options.turnStatus === "running" ||
+        options.turnStatus === "stopping" ||
+        options.turnStatus === "unknown"
+          ? "pending"
+          : options.turnStatus === "lost" || options.turnHasTranscriptGap
+            ? "unknown"
+            : "no_reply_body",
       requestedTarget: { harness: "codex", model: "gpt-5" },
       effortSelection: "harness_default",
       hasTranscriptGap: options.turnHasTranscriptGap ?? false,

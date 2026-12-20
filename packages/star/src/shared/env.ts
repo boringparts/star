@@ -249,7 +249,7 @@ function formatInvalidEnvHubUrlMessage(normalizedMessage: string): string {
 }
 
 function formatInvalidEnvIngestTokenMessage(validationMessage: string): string {
-  return `Invalid STAR_HUB_INGEST_TOKEN: ${validationMessage} Provide a single-line printable ASCII token, unset STAR_HUB_INGEST_TOKEN, run \`star setup --hub-url <url> --token-stdin\`, or pass \`--local-only\`.`;
+  return `Invalid STAR_HUB_INGEST_TOKEN: ${validationMessage} Provide a single-line printable ASCII token, unset STAR_HUB_INGEST_TOKEN, or run \`star setup --hub-url <url> --token-stdin\`.`;
 }
 
 /**
@@ -296,7 +296,7 @@ export function resolveArchiveConfig(
         ok: false,
         code: "INCOMPLETE_HUB_ENV_PAIR",
         message:
-          "Incomplete Hub environment configuration: STAR_HUB_INGEST_TOKEN is set without STAR_HUB_INGEST_URL. Provide both STAR_HUB_INGEST_URL and STAR_HUB_INGEST_TOKEN, unset STAR_HUB_INGEST_TOKEN, run `star setup --hub-url <url> --token-stdin`, or pass `--local-only`.",
+          "Incomplete Hub environment configuration: STAR_HUB_INGEST_TOKEN is set without STAR_HUB_INGEST_URL. Provide both STAR_HUB_INGEST_URL and STAR_HUB_INGEST_TOKEN, unset STAR_HUB_INGEST_TOKEN, or run `star setup --hub-url <url> --token-stdin`.",
       };
     }
     return { ok: true, archiveMode: "local_only" };
@@ -306,7 +306,7 @@ export function resolveArchiveConfig(
     return {
       ok: false,
       code: "INCOMPLETE_HUB_ENV_PAIR",
-      message: `Incomplete Hub environment configuration: STAR_HUB_INGEST_URL (${normalizedHubUrl}) is set without STAR_HUB_INGEST_TOKEN. Provide both STAR_HUB_INGEST_URL and STAR_HUB_INGEST_TOKEN (never mix env URL with saved disk tokens), unset STAR_HUB_INGEST_URL, run \`star setup --hub-url ${normalizedHubUrl} --token-stdin\`, or pass \`--local-only\`.`,
+      message: `Incomplete Hub environment configuration: STAR_HUB_INGEST_URL (${normalizedHubUrl}) is set without STAR_HUB_INGEST_TOKEN. Provide both STAR_HUB_INGEST_URL and STAR_HUB_INGEST_TOKEN (never mix env URL with saved disk tokens), unset STAR_HUB_INGEST_URL, or run \`star setup --hub-url ${normalizedHubUrl} --token-stdin\`.`,
     };
   }
   return {

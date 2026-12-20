@@ -225,7 +225,7 @@ export type SeededHubDataset = {
 };
 
 /**
- * Populates Hub A via the public `POST /api/v1/ingest/batch` contract with
+ * Populates Hub A via the public `POST /api/v2/ingest/batch` contract with
  * multi-node catalogs, dual-provider same-name models, single-provider & account
  * quota isolation, unknown/lost turns, thought variants, unknown native types,
  * parent/child tool calls, inline & external attachments, and >100 cross-page
@@ -1123,7 +1123,7 @@ export async function seedPrimaryHubDataset(options: {
   };
 
   for (const batch of [batchAlpha, batchBeta]) {
-    const res = await client.api.v1.ingest.batch.$post(
+    const res = await client.api.v2.ingest.batch.$post(
       { json: batch },
       { headers: authHeaders },
     );
@@ -1218,7 +1218,7 @@ export async function seedSecondaryHubDataset(options: {
     },
   };
 
-  const res = await client.api.v1.ingest.batch.$post(
+  const res = await client.api.v2.ingest.batch.$post(
     { json: batch },
     { headers: { authorization: `Bearer ${options.ingestToken}` } },
   );

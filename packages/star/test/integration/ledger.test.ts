@@ -829,7 +829,7 @@ void describe("Local usage ledger pagination, turn scoping, fidelity, and Hub pa
 
             const hubSesP1 = ledgerPageResponseSchema.parse(
               await (
-                await hubRpc.api.v1.sessions[":sessionId"].ledger.$get(
+                await hubRpc.api.v2.sessions[":sessionId"].ledger.$get(
                   { param: { sessionId: "ses_rich_55" }, query: {} },
                   { headers },
                 )
@@ -844,7 +844,7 @@ void describe("Local usage ledger pagination, turn scoping, fidelity, and Hub pa
 
             const hubSesP2 = ledgerPageResponseSchema.parse(
               await (
-                await hubRpc.api.v1.sessions[":sessionId"].ledger.$get(
+                await hubRpc.api.v2.sessions[":sessionId"].ledger.$get(
                   {
                     param: { sessionId: "ses_rich_55" },
                     query: { cursor: hubSesP1.nextCursor },
@@ -862,7 +862,7 @@ void describe("Local usage ledger pagination, turn scoping, fidelity, and Hub pa
 
             const hubTurn1P1 = ledgerPageResponseSchema.parse(
               await (
-                await hubRpc.api.v1.turns[":turnId"].ledger.$get(
+                await hubRpc.api.v2.turns[":turnId"].ledger.$get(
                   { param: { turnId: turn1Id }, query: {} },
                   { headers },
                 )
@@ -876,7 +876,7 @@ void describe("Local usage ledger pagination, turn scoping, fidelity, and Hub pa
 
             const hubTurn2Empty = ledgerPageResponseSchema.parse(
               await (
-                await hubRpc.api.v1.turns[":turnId"].ledger.$get(
+                await hubRpc.api.v2.turns[":turnId"].ledger.$get(
                   { param: { turnId: turn2EmptyId }, query: {} },
                   { headers },
                 )

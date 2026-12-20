@@ -21,7 +21,7 @@ In a managed session (`STAR_MANAGED=1`), report results to the outer caller. All
 
 - Passive checks that never start a stopped daemon: `star daemon status`, `star doctor --no-refresh`, `star daemon stop`, and `star setup` (hot-applies only if the daemon is running).
 - Run `star doctor` (`--refresh` default) to actively probe harnesses; check `overallStatus` (`ready`, `degraded`, `unhealthy`, `unknown`), `daemonRunning`, and `snapshotStatus`.
-- Persist Hub ingestion config with `star setup --hub-url <url> --token-stdin` (or `--no-hub`, `--auth-only`, `--apply`), or pass paired `STAR_HUB_INGEST_URL` + `STAR_HUB_INGEST_TOKEN` at daemon startup. Persisted config takes precedence over env; caller env must match the active daemon unless `--local-only` is passed.
+- Configure single-hub node ingestion with `star setup --hub-url <url> --token-stdin` (or `--no-hub` to pause new archiving while retaining queued records, or `--apply` to hot-reload manual config edits), or start the daemon with paired `STAR_HUB_INGEST_URL` + `STAR_HUB_INGEST_TOKEN`. Read queries (`star-hub`) use independent `STAR_HUB_READ_URL` + `STAR_HUB_READ_TOKEN` variables and never affect or conflict with node reporting. When a caller's `STAR_HUB_INGEST_*` environment conflicts with the active node setting, new sessions proceed as `local_only` with an explicit `archiveNotice` (`queued: false`, never backfilled).
 - Inspect native quota snapshots with `star quota [--refresh] [--harness <name>]`; treat quotas as advisory only (historical 429s do not block dispatch).
 
 ## Dispatch, wait, and follow-up

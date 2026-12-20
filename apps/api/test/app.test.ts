@@ -15,6 +15,8 @@ import type {
 import {
   buildSafeAttachmentExportPath,
   canonicalSha256,
+  HUB_ARCHIVE_PROTOCOL_HEADER,
+  HUB_ARCHIVE_PROTOCOL_VERSION,
   hubDiagnosticsSchema,
   hubExportRecordSchema,
   hubMilestonesListResponseSchema,
@@ -25,6 +27,7 @@ import {
   toolsPageResponseSchema,
   transcriptPageResponseSchema,
   turnsPageResponseSchema,
+  verifyHubArchiveProtocolHeader,
 } from "@star/protocol";
 import { hc } from "hono/client";
 
@@ -151,7 +154,7 @@ export async function verifyHubRpcCompileContracts(
     assert.equal(noPid, undefined);
   }
 
-  const diagRes = await client.api.v1.diagnostics.$get(undefined, {
+  const diagRes = await client.api.v2.diagnostics.$get(undefined, {
     headers: makeAuthHeaders(READ_TOKEN),
   });
   if (diagRes.status === 200) {
@@ -162,7 +165,7 @@ export async function verifyHubRpcCompileContracts(
     assert.equal(badDiagField, undefined);
   }
 
-  const sessionRes = await client.api.v1.sessions[":sessionId"].$get(
+  const sessionRes = await client.api.v2.sessions[":sessionId"].$get(
     { param: { sessionId: "ses_1" } },
     { headers: makeAuthHeaders(READ_TOKEN) },
   );
@@ -178,13 +181,13 @@ export async function verifyHubRpcCompileContracts(
     assert.equal(badTurnsField, undefined);
   }
 
-  await client.api.v1.sessions[":sessionId"].$get(
+  await client.api.v2.sessions[":sessionId"].$get(
     // @ts-expect-error slice query parameters are removed from Hub session detail
     { param: { sessionId: "ses_1" }, query: { cursor: "0", limit: "10" } },
     { headers: makeAuthHeaders(READ_TOKEN) },
   );
 
-  const turnRes = await client.api.v1.turns[":turnId"].$get(
+  const turnRes = await client.api.v2.turns[":turnId"].$get(
     { param: { turnId: "trn_1" } },
     { headers: makeAuthHeaders(READ_TOKEN) },
   );
@@ -196,14 +199,14 @@ export async function verifyHubRpcCompileContracts(
     assert.equal(badTurnSession, undefined);
   }
 
-  await client.api.v1.turns[":turnId"].$get(
+  await client.api.v2.turns[":turnId"].$get(
     // @ts-expect-error slice query parameters are removed from Hub turn detail
     { param: { turnId: "trn_1" }, query: { cursor: "0", limit: "10" } },
     { headers: makeAuthHeaders(READ_TOKEN) },
   );
 
   // Positive compile-time checks for node list, model catalog, session list, and export endpoints.
-  const nodesRes = await client.api.v1.nodes.$get(
+  const nodesRes = await client.api.v2.nodes.$get(
     { query: { nodeId: "node-a", limit: "10" } },
     { headers: makeAuthHeaders(READ_TOKEN) },
   );
@@ -221,7 +224,7 @@ export async function verifyHubRpcCompileContracts(
     assert.equal(badValField, undefined);
   }
 
-  const modelsRes = await client.api.v1.models.$get(
+  const modelsRes = await client.api.v2.models.$get(
     { query: { model: "vendor/same/id+v #1", provider: "star-one" } },
     { headers: makeAuthHeaders(READ_TOKEN) },
   );
@@ -233,7 +236,7 @@ export async function verifyHubRpcCompileContracts(
     assert.equal(badModelQuota, undefined);
   }
 
-  const sessionsRes = await client.api.v1.sessions.$get(
+  const sessionsRes = await client.api.v2.sessions.$get(
     { query: { summaryStatus: "idle", model: "vendor/same/id+v #1" } },
     { headers: makeAuthHeaders(READ_TOKEN) },
   );
@@ -245,53 +248,53 @@ export async function verifyHubRpcCompileContracts(
     assert.equal(badListEntries, undefined);
   }
 
-  await client.api.v1.export.jsonl.$get(
+  await client.api.v2.export.jsonl.$get(
     { query: { nodeId: "node-a", from: "2026-12-13T00:00:00Z" } },
     { headers: makeAuthHeaders(READ_TOKEN) },
   );
 
   // Negative compile-time checks.
-  await client.api.v1.nodes.$get({
-    // @ts-expect-error misspelled query parameter on /api/v1/nodes
+  await client.api.v2.nodes.$get({
+    // @ts-expect-error misspelled query parameter on /api/v2/nodes
     query: { node: "node-a" },
   });
 
-  await client.api.v1.models.$get({
-    // @ts-expect-error misspelled query parameter on /api/v1/models
+  await client.api.v2.models.$get({
+    // @ts-expect-error misspelled query parameter on /api/v2/models
     query: { modelName: "gpt-5" },
   });
 
-  await client.api.v1.sessions.$get({
-    // @ts-expect-error invalid summaryStatus literal on /api/v1/sessions
+  await client.api.v2.sessions.$get({
+    // @ts-expect-error invalid summaryStatus literal on /api/v2/sessions
     query: { summaryStatus: "bogus_status" },
   });
 
-  await client.api.v1.export.jsonl.$get({
-    // @ts-expect-error misspelled query parameter on /api/v1/export/jsonl
+  await client.api.v2.export.jsonl.$get({
+    // @ts-expect-error misspelled query parameter on /api/v2/export/jsonl
     query: { startAt: "2026-12-13T00:00:00Z" },
   });
 
-  // @ts-expect-error /api/v1/nodes exposes GET only, not POST
-  await client.api.v1.nodes.$post();
+  // @ts-expect-error /api/v2/nodes exposes GET only, not POST
+  await client.api.v2.nodes.$post();
 
-  // @ts-expect-error /api/v1/export/jsonl exposes GET only, not POST
-  await client.api.v1.export.jsonl.$post();
+  // @ts-expect-error /api/v2/export/jsonl exposes GET only, not POST
+  await client.api.v2.export.jsonl.$post();
   // @ts-expect-error missing required path parameter `sessionId`
-  await client.api.v1.sessions[":sessionId"].$get({ param: {} });
+  await client.api.v2.sessions[":sessionId"].$get({ param: {} });
 
   // @ts-expect-error missing required path parameter `turnId`
-  await client.api.v1.turns[":turnId"].$get({ param: {} });
+  await client.api.v2.turns[":turnId"].$get({ param: {} });
 
   // @ts-expect-error missing required path parameter `nodeId`
-  await client.api.v1.nodes[":nodeId"].$get({ param: {} });
+  await client.api.v2.nodes[":nodeId"].$get({ param: {} });
 
-  await client.api.v1.sessions[":sessionId"].$get({
+  await client.api.v2.sessions[":sessionId"].$get({
     param: { sessionId: "ses_1" },
     // @ts-expect-error unknown query field must be rejected by HubApi types
     query: { unknownQueryField: "1" },
   });
 
-  await client.api.v1.ingest.batch.$post({
+  await client.api.v2.ingest.batch.$post({
     json: {
       // @ts-expect-error nodeId must be string, not number
       nodeId: 123,
@@ -309,10 +312,13 @@ export async function verifyHubRpcCompileContracts(
   });
 
   // @ts-expect-error ingest batch exposes POST only, not GET
-  await client.api.v1.ingest.batch.$get();
+  await client.api.v2.ingest.batch.$get();
 
   // @ts-expect-error diagnostics exposes GET only, not POST
-  await client.api.v1.diagnostics.$post();
+  await client.api.v2.diagnostics.$post();
+
+  // @ts-expect-error /api/v1 routes were removed in Hub archive protocol v2
+  await client.api.v1.diagnostics.$get();
 }
 
 void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order & readback", () => {
@@ -337,12 +343,12 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
       // 2. Missing / invalid tokens return 401; wrong role tokens return 403.
       const protectedReadPaths = [
-        "/api/v1/diagnostics",
-        "/api/v1/nodes/node-a",
-        "/api/v1/sessions/ses_missing",
-        "/api/v1/turns/trn_missing",
-        "/api/v1/transcript-entries/ent_missing",
-        "/api/v1/attachments/att_missing",
+        "/api/v2/diagnostics",
+        "/api/v2/nodes/node-a",
+        "/api/v2/sessions/ses_missing",
+        "/api/v2/turns/trn_missing",
+        "/api/v2/transcript-entries/ent_missing",
+        "/api/v2/attachments/att_missing",
       ];
 
       for (const routePath of protectedReadPaths) {
@@ -378,12 +384,12 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         quotaSnapshots: [],
       };
 
-      const noAuthIngest = await client.api.v1.ingest.batch.$post({
+      const noAuthIngest = await client.api.v2.ingest.batch.$post({
         json: emptyBatchPayload,
       });
       assert.equal(noAuthIngest.status, 401);
 
-      const readOnIngest = await client.api.v1.ingest.batch.$post(
+      const readOnIngest = await client.api.v2.ingest.batch.$post(
         { json: emptyBatchPayload },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -391,7 +397,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
       // 3. Raw malformed HTTP requests must be rejected with 400 and cause ZERO DB writes.
       const badContentType = await fetch(
-        new URL("/api/v1/ingest/batch", hub.baseUrl),
+        new URL("/api/v2/ingest/batch", hub.baseUrl),
         {
           method: "POST",
           headers: {
@@ -404,7 +410,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       assert.equal(badContentType.status, 400);
 
       const malformedJson = await fetch(
-        new URL("/api/v1/ingest/batch", hub.baseUrl),
+        new URL("/api/v2/ingest/batch", hub.baseUrl),
         {
           method: "POST",
           headers: {
@@ -417,7 +423,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       assert.equal(malformedJson.status, 400);
 
       const credentialSmuggleCatalog = await fetch(
-        new URL("/api/v1/ingest/batch", hub.baseUrl),
+        new URL("/api/v2/ingest/batch", hub.baseUrl),
         {
           method: "POST",
           headers: {
@@ -448,7 +454,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       assert.equal(credentialSmuggleCatalog.status, 400);
 
       const crossNodeSpoof = await fetch(
-        new URL("/api/v1/ingest/batch", hub.baseUrl),
+        new URL("/api/v2/ingest/batch", hub.baseUrl),
         {
           method: "POST",
           headers: {
@@ -468,7 +474,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       );
       assert.equal(crossNodeSpoof.status, 400);
 
-      const diagAfterBad = await client.api.v1.diagnostics.$get(undefined, {
+      const diagAfterBad = await client.api.v2.diagnostics.$get(undefined, {
         headers: makeAuthHeaders(READ_TOKEN),
       });
       assert.equal(diagAfterBad.status, 200);
@@ -593,7 +599,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       const attHash = sha256Hex(attBytes);
 
       // 1. Send index entries BEFORE their blobs/inline attachments exist -> unconfirmed!
-      const unconfirmedAttempt = await client.api.v1.ingest.batch.$post(
+      const unconfirmedAttempt = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-prod-1",
@@ -1073,7 +1079,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         }),
       };
 
-      const fullRes = await client.api.v1.ingest.batch.$post(
+      const fullRes = await client.api.v2.ingest.batch.$post(
         { json: fullBatch },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -1084,7 +1090,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       assert.equal(fullAck.acked.length, 27);
 
       // 3. Lost-ack retry: exact same batch is idempotent and yields 200 with zero duplicates.
-      const retryRes = await client.api.v1.ingest.batch.$post(
+      const retryRes = await client.api.v2.ingest.batch.$post(
         { json: fullBatch },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
@@ -1093,7 +1099,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       assert.equal(retryAck.conflicts.length, 0);
 
       // 4. Immutable conflict (409): trying to overwrite confirmed delta `ent_d1` keeps original.
-      const deltaOverwriteAttempt = await client.api.v1.ingest.batch.$post(
+      const deltaOverwriteAttempt = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-prod-1",
@@ -1127,7 +1133,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       }
 
       // 5. Late final entry referencing already-stored `singleDeltaHash` without re-sending blob.
-      const lateFinalRes = await client.api.v1.ingest.batch.$post(
+      const lateFinalRes = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-prod-1",
@@ -1168,7 +1174,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       assert.equal(lateFinalRes.status, 200);
 
       // 6. Readback verification with READ_TOKEN (slim details + on-demand drill-down endpoints).
-      const sessionRes = await client.api.v1.sessions[":sessionId"].$get(
+      const sessionRes = await client.api.v2.sessions[":sessionId"].$get(
         { param: { sessionId: "ses_multi_1" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -1200,7 +1206,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         }
       }
 
-      const sessionTurnsRes = await client.api.v1.sessions[
+      const sessionTurnsRes = await client.api.v2.sessions[
         ":sessionId"
       ].turns.$get(
         { param: { sessionId: "ses_multi_1" } },
@@ -1215,7 +1221,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         assert.equal(turnsPage.items[1]?.status, "failed");
       }
 
-      const sessionToolsRes = await client.api.v1.sessions[
+      const sessionToolsRes = await client.api.v2.sessions[
         ":sessionId"
       ].tools.$get(
         { param: { sessionId: "ses_multi_1" } },
@@ -1232,7 +1238,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         assert.equal(childToolCall?.parentToolCallId, "tc_parent");
       }
 
-      const sessionLedgerRes = await client.api.v1.sessions[
+      const sessionLedgerRes = await client.api.v2.sessions[
         ":sessionId"
       ].ledger.$get(
         { param: { sessionId: "ses_multi_1" } },
@@ -1249,7 +1255,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         );
       }
 
-      const sessionMilestonesRes = await client.api.v1.sessions[
+      const sessionMilestonesRes = await client.api.v2.sessions[
         ":sessionId"
       ].milestones.$get(
         { param: { sessionId: "ses_multi_1" } },
@@ -1263,7 +1269,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         assert.equal(milResp.milestones.length, 2);
       }
 
-      const sessionTranscriptRes = await client.api.v1.sessions[
+      const sessionTranscriptRes = await client.api.v2.sessions[
         ":sessionId"
       ].transcript.$get(
         { param: { sessionId: "ses_multi_1" } },
@@ -1288,7 +1294,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
       // Querying session detail with legacy ?cursor=...&limit=... ignores slicing and returns slim overview only.
       const legacyQueryRes = await fetch(
-        `${hub.baseUrl}/api/v1/sessions/ses_multi_1?cursor=3&limit=2`,
+        `${hub.baseUrl}/api/v2/sessions/ses_multi_1?cursor=3&limit=2`,
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
       assert.equal(legacyQueryRes.status, 200);
@@ -1299,7 +1305,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       assert.equal("transcriptEntries" in legacyQueryBody, false);
       assert.equal("nextTranscriptCursor" in legacyQueryBody, false);
 
-      const turn2Res = await client.api.v1.turns[":turnId"].$get(
+      const turn2Res = await client.api.v2.turns[":turnId"].$get(
         { param: { turnId: "trn_m2" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -1323,7 +1329,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       }
 
       // Immutable conflicts on usageLedger and terminal turn preserve original records.
-      const ledgerConflictRes = await client.api.v1.ingest.batch.$post(
+      const ledgerConflictRes = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-prod-1",
@@ -1368,7 +1374,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         assert.equal(body.conflicts.length, 2);
       }
 
-      const turn1VerifyRes = await client.api.v1.turns[":turnId"].$get(
+      const turn1VerifyRes = await client.api.v2.turns[":turnId"].$get(
         { param: { turnId: "trn_m1" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -1378,7 +1384,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         assert.equal(turn1Detail.turn.status, "completed");
         assert.equal(turn1Detail.usageLedgerCount, 1);
       }
-      const turn1LedgerRes = await client.api.v1.turns[":turnId"].ledger.$get(
+      const turn1LedgerRes = await client.api.v2.turns[":turnId"].ledger.$get(
         { param: { turnId: "trn_m1" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -1395,7 +1401,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       }
 
       // Transcript record with extra unknown fields vs without extra fields.
-      const extraEntryRes = await client.api.v1["transcript-entries"][
+      const extraEntryRes = await client.api.v2["transcript-entries"][
         ":entryId"
       ].$get(
         { param: { entryId: "ent_thought" } },
@@ -1409,7 +1415,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         assert.deepStrictEqual(record.vendorExtension, { traceTag: "t-01" });
       }
 
-      const plainEntryRes = await client.api.v1["transcript-entries"][
+      const plainEntryRes = await client.api.v2["transcript-entries"][
         ":entryId"
       ].$get(
         { param: { entryId: "ent_plain" } },
@@ -1423,7 +1429,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       }
 
       // Late final record still returns full text while ent_delta_1 stays intact.
-      const lateFinalRead = await client.api.v1["transcript-entries"][
+      const lateFinalRead = await client.api.v2["transcript-entries"][
         ":entryId"
       ].$get(
         { param: { entryId: "ent_s_final" } },
@@ -1437,7 +1443,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       }
 
       // Binary attachment exact byte + X-Content-Sha256 verification; external_reference returns 422.
-      const attRes = await client.api.v1.attachments[":attachmentId"].$get(
+      const attRes = await client.api.v2.attachments[":attachmentId"].$get(
         { param: { attachmentId: "att_inline_1" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -1446,14 +1452,14 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       const downloadedBytes = Buffer.from(await attRes.arrayBuffer());
       assert.equal(Buffer.compare(downloadedBytes, attBytes), 0);
 
-      const extAttRes = await client.api.v1.attachments[":attachmentId"].$get(
+      const extAttRes = await client.api.v2.attachments[":attachmentId"].$get(
         { param: { attachmentId: "att_ext_1" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
       assert.equal(extAttRes.status, 422);
 
       // Node readback verifies multi-provider catalog & scoped quota isolation.
-      const nodeRes = await client.api.v1.nodes[":nodeId"].$get(
+      const nodeRes = await client.api.v2.nodes[":nodeId"].$get(
         { param: { nodeId: "node-prod-1" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -1465,7 +1471,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       }
 
       // Diagnostics separates Hub storage metrics (including gzip savings) from node diagnostics.
-      const diagRes = await client.api.v1.diagnostics.$get(undefined, {
+      const diagRes = await client.api.v2.diagnostics.$get(undefined, {
         headers: makeAuthHeaders(READ_TOKEN),
       });
       assert.equal(diagRes.status, 200);
@@ -1510,7 +1516,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       };
 
       // 1. Newer completed turn + open idle session + newer catalog/quota/diagnostics arrive first.
-      const firstBatch = await client.api.v1.ingest.batch.$post(
+      const firstBatch = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-rebuild",
@@ -1644,7 +1650,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       assert.equal(firstBatch.status, 200);
 
       // 2. Older out-of-order batch arrives -> must NOT regress turn, session, heartbeat, diagnostics, catalog, or quota!
-      const staleBatch = await client.api.v1.ingest.batch.$post(
+      const staleBatch = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-rebuild",
@@ -1727,7 +1733,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       );
       assert.equal(staleBatch.status, 200);
 
-      const afterStaleTurn = await client.api.v1.turns[":turnId"].$get(
+      const afterStaleTurn = await client.api.v2.turns[":turnId"].$get(
         { param: { turnId: "trn_r1" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -1739,7 +1745,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         assert.equal(turnDetail.sessionContext.lifecycle, "open");
         assert.equal("summaryStatus" in turnDetail.sessionContext, false);
       }
-      const afterStaleSession = await client.api.v1.sessions[":sessionId"].$get(
+      const afterStaleSession = await client.api.v2.sessions[":sessionId"].$get(
         { param: { sessionId: "ses_r1" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -1749,7 +1755,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         assert.equal(sesDetail.session.summaryStatus, "idle");
       }
 
-      const afterStaleNode = await client.api.v1.nodes[":nodeId"].$get(
+      const afterStaleNode = await client.api.v2.nodes[":nodeId"].$get(
         { param: { nodeId: "node-rebuild" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -1764,7 +1770,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
       // 3. Offline node's running turn must NOT be turned into synthetic lost/failed.
       // Also verify non-terminal status ordering: unknown does not regress to stopping/running.
-      const unknownUpdateRes = await client.api.v1.ingest.batch.$post(
+      const unknownUpdateRes = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-rebuild",
@@ -1799,7 +1805,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       );
       assert.equal(unknownUpdateRes.status, 200);
 
-      const staleStoppingRes = await client.api.v1.ingest.batch.$post(
+      const staleStoppingRes = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-rebuild",
@@ -1834,7 +1840,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       );
       assert.equal(staleStoppingRes.status, 200);
 
-      const offlineTurnRes = await client.api.v1.turns[":turnId"].$get(
+      const offlineTurnRes = await client.api.v2.turns[":turnId"].$get(
         { param: { turnId: "trn_r2_offline" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -1844,7 +1850,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         assert.equal(offlineTurn.turn.status, "unknown");
         assert.equal(offlineTurn.sessionContext.lifecycle, "open");
       }
-      const offlineSessionRes = await client.api.v1.sessions[":sessionId"].$get(
+      const offlineSessionRes = await client.api.v2.sessions[":sessionId"].$get(
         { param: { sessionId: "ses_r2_offline" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -1855,7 +1861,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       }
 
       // 4. Node rebuilt with same nodeId reports empty catalog & empty sessions -> archived history survives!
-      const rebuildBatch = await client.api.v1.ingest.batch.$post(
+      const rebuildBatch = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-rebuild",
@@ -1888,7 +1894,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       );
       assert.equal(rebuildBatch.status, 200);
 
-      const rebuiltNodeRes = await client.api.v1.nodes[":nodeId"].$get(
+      const rebuiltNodeRes = await client.api.v2.nodes[":nodeId"].$get(
         { param: { nodeId: "node-rebuild" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -1968,7 +1974,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       };
 
       // 1. Same updatedAt & turnCount out-of-order: unknown arrives first, running arrives second (hub_turns absent).
-      const unknownFirstRes = await client.api.v1.ingest.batch.$post(
+      const unknownFirstRes = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-order",
@@ -2008,7 +2014,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       );
       assert.equal(unknownFirstRes.status, 200);
 
-      const runningLateSameTsRes = await client.api.v1.ingest.batch.$post(
+      const runningLateSameTsRes = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-order",
@@ -2048,7 +2054,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       );
       assert.equal(runningLateSameTsRes.status, 200);
 
-      const sameTsSessionRes = await client.api.v1.sessions[":sessionId"].$get(
+      const sameTsSessionRes = await client.api.v2.sessions[":sessionId"].$get(
         { param: { sessionId: "ses_same_ts" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -2061,7 +2067,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       }
 
       // 2. Active running turn accepts model/rerouted observedTarget evolution (200) and updates readback.
-      const turnStartRes = await client.api.v1.ingest.batch.$post(
+      const turnStartRes = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-order",
@@ -2131,7 +2137,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       );
       assert.equal(turnStartRes.status, 200);
 
-      const reroutedRes = await client.api.v1.ingest.batch.$post(
+      const reroutedRes = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-order",
@@ -2174,7 +2180,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       );
       assert.equal(reroutedRes.status, 200);
 
-      const reroutedTurnRead = await client.api.v1.turns[":turnId"].$get(
+      const reroutedTurnRead = await client.api.v2.turns[":turnId"].$get(
         { param: { turnId: "trn_reroute_1" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -2187,7 +2193,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       }
 
       // 3. Forged factHash tampering on immutable entry returns 409, while incremental merge + full-row replay returns 200.
-      const entInitRes = await client.api.v1.ingest.batch.$post(
+      const entInitRes = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-order",
@@ -2243,7 +2249,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       assert.equal(entInitRes.status, 200);
 
       // Full-row terminal replay with different factHash succeeds idempotently.
-      const fullTurnReplayRes = await client.api.v1.ingest.batch.$post(
+      const fullTurnReplayRes = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-order",
@@ -2289,7 +2295,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       assert.equal(fullTurnReplayRes.status, 200);
 
       // 4. Mixed batch with 409 conflict rolls back ALL writes atomically (heartbeat, new session, polluted child turn, tampered entry).
-      const mixedConflictBatch = await client.api.v1.ingest.batch.$post(
+      const mixedConflictBatch = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-order",
@@ -2390,7 +2396,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       }
 
       // Verify zero DB side effects after 409 rollback.
-      const nodeOrderRes = await client.api.v1.nodes[":nodeId"].$get(
+      const nodeOrderRes = await client.api.v2.nodes[":nodeId"].$get(
         { param: { nodeId: "node-order" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -2401,7 +2407,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         assert.equal(nodeDetail.sessionsCount, 2);
       }
 
-      const uncommittedSessionRes = await client.api.v1.sessions[
+      const uncommittedSessionRes = await client.api.v2.sessions[
         ":sessionId"
       ].$get(
         { param: { sessionId: "ses_uncommitted_new" } },
@@ -2409,13 +2415,13 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       );
       assert.equal(uncommittedSessionRes.status, 404);
 
-      const pollutedTurnRes = await client.api.v1.turns[":turnId"].$get(
+      const pollutedTurnRes = await client.api.v2.turns[":turnId"].$get(
         { param: { turnId: "trn_polluted" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
       assert.equal(pollutedTurnRes.status, 404);
 
-      const rerouteSessionRes = await client.api.v1.sessions[":sessionId"].$get(
+      const rerouteSessionRes = await client.api.v2.sessions[":sessionId"].$get(
         { param: { sessionId: "ses_reroute" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -2426,7 +2432,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         assert.equal(detail.session.executionTarget.harness, "codex");
       }
 
-      const originalEntryRes = await client.api.v1["transcript-entries"][
+      const originalEntryRes = await client.api.v2["transcript-entries"][
         ":entryId"
       ].$get(
         { param: { entryId: "ent_forged_1" } },
@@ -2463,7 +2469,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
           recoverable: false,
         },
       ]) {
-        const stepRes = await client.api.v1.ingest.batch.$post(
+        const stepRes = await client.api.v2.ingest.batch.$post(
           {
             json: {
               nodeId: "node-order",
@@ -2504,7 +2510,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         assert.equal(stepRes.status, 200);
       }
 
-      const fwdSessionRead = await client.api.v1.sessions[":sessionId"].$get(
+      const fwdSessionRead = await client.api.v2.sessions[":sessionId"].$get(
         { param: { sessionId: "ses_same_ts_fwd" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -2516,7 +2522,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       }
 
       // 6. Active requestedTarget mutation -> 409; post-terminal observedTarget & tampered terminal resultText (forged factHash) -> 409; dup turnSeq -> 409.
-      const activeReqMutRes = await client.api.v1.ingest.batch.$post(
+      const activeReqMutRes = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-order",
@@ -2551,7 +2557,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       );
       assert.equal(activeReqMutRes.status, 200);
 
-      const badReqTargetRes = await client.api.v1.ingest.batch.$post(
+      const badReqTargetRes = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-order",
@@ -2586,7 +2592,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       );
       assert.equal(badReqTargetRes.status, 409);
 
-      const postTerminalObservedTamper = await client.api.v1.ingest.batch.$post(
+      const postTerminalObservedTamper = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-order",
@@ -2631,7 +2637,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       );
       assert.equal(postTerminalObservedTamper.status, 409);
 
-      const dupSeqHttpRes = await client.api.v1.ingest.batch.$post(
+      const dupSeqHttpRes = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-order",
@@ -2667,7 +2673,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       assert.equal(dupSeqHttpRes.status, 409);
 
       // 7. Cross-node child-only batch returns 409 (not 400) and rolls back node-cross-http.
-      const crossNodeChildHttpRes = await client.api.v1.ingest.batch.$post(
+      const crossNodeChildHttpRes = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-cross-http",
@@ -2702,14 +2708,14 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       );
       assert.equal(crossNodeChildHttpRes.status, 409);
 
-      const crossNodeRead = await client.api.v1.nodes[":nodeId"].$get(
+      const crossNodeRead = await client.api.v2.nodes[":nodeId"].$get(
         { param: { nodeId: "node-cross-http" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
       assert.equal(crossNodeRead.status, 404);
 
       // 8. Closed session replay (stale summaryStatus), post-close workspace GC evolution (200), and tampered closed session (409).
-      const closeSessionRes = await client.api.v1.ingest.batch.$post(
+      const closeSessionRes = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-order",
@@ -2767,7 +2773,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       // Note: changing workspace.mode/worktreePath on ses_reroute (which started as inherit) must conflict 409!
       assert.equal(closeSessionRes.status, 409);
 
-      const closeValidRes = await client.api.v1.ingest.batch.$post(
+      const closeValidRes = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-order",
@@ -2815,7 +2821,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       );
       assert.equal(closeValidRes.status, 200);
 
-      const replayClosedDiffHash = await client.api.v1.ingest.batch.$post(
+      const replayClosedDiffHash = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-order",
@@ -2863,7 +2869,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       );
       assert.equal(replayClosedDiffHash.status, 200);
 
-      const postCloseGcUpdate = await client.api.v1.ingest.batch.$post(
+      const postCloseGcUpdate = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-order",
@@ -2919,7 +2925,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       );
       assert.equal(postCloseGcUpdate.status, 200);
 
-      const afterGcSessionRes = await client.api.v1.sessions[":sessionId"].$get(
+      const afterGcSessionRes = await client.api.v2.sessions[":sessionId"].$get(
         { param: { sessionId: "ses_reroute" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -2937,7 +2943,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         assert.equal(detail.session.summaryStatus, "closed");
       }
 
-      const tamperedClosedRes = await client.api.v1.ingest.batch.$post(
+      const tamperedClosedRes = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-order",
@@ -3019,10 +3025,10 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
       // Auth check on new endpoints: missing -> 401, ingest token -> 403, invalid query -> 400.
       for (const routePath of [
-        "/api/v1/nodes",
-        "/api/v1/models",
-        "/api/v1/sessions",
-        "/api/v1/export/jsonl",
+        "/api/v2/nodes",
+        "/api/v2/models",
+        "/api/v2/sessions",
+        "/api/v2/export/jsonl",
       ]) {
         const unauth = await fetch(new URL(routePath, hub.baseUrl));
         assert.equal(unauth.status, 401);
@@ -3033,20 +3039,20 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       }
 
       const badLimit = await fetch(
-        new URL("/api/v1/nodes?limit=0", hub.baseUrl),
+        new URL("/api/v2/nodes?limit=0", hub.baseUrl),
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
       assert.equal(badLimit.status, 400);
 
       const badCursor = await fetch(
-        new URL("/api/v1/sessions?cursor=not-a-valid-cursor", hub.baseUrl),
+        new URL("/api/v2/sessions?cursor=not-a-valid-cursor", hub.baseUrl),
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
       assert.equal(badCursor.status, 400);
 
       const badRange = await fetch(
         new URL(
-          `/api/v1/export/jsonl?from=${encodeURIComponent(t3)}&to=${encodeURIComponent(t1)}`,
+          `/api/v2/export/jsonl?from=${encodeURIComponent(t3)}&to=${encodeURIComponent(t1)}`,
           hub.baseUrl,
         ),
         { headers: makeAuthHeaders(READ_TOKEN) },
@@ -3681,15 +3687,15 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       );
 
       for (const b of [batchA, batchB, batchC]) {
-        const res = await client.api.v1.ingest.batch.$post(
+        const res = await client.api.v2.ingest.batch.$post(
           { json: b },
           { headers: makeAuthHeaders(INGEST_TOKEN) },
         );
         assert.equal(res.status, 200);
       }
 
-      // 1. Paginated /api/v1/nodes (stable nodeId ASC sort, quota isolation).
-      const nodesPage1 = await client.api.v1.nodes.$get(
+      // 1. Paginated /api/v2/nodes (stable nodeId ASC sort, quota isolation).
+      const nodesPage1 = await client.api.v2.nodes.$get(
         { query: { limit: "2" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -3703,7 +3709,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       );
       assert.ok(np1.nextCursor !== undefined);
 
-      const nodesPage2 = await client.api.v1.nodes.$get(
+      const nodesPage2 = await client.api.v2.nodes.$get(
         { query: { cursor: np1.nextCursor, limit: "2" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -3733,8 +3739,8 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       )!;
       assert.equal(codexQuota.windows[0]?.scope, "account");
 
-      // 2. /api/v1/models lossless multi-slash filter, dual-provider separation, and pagination.
-      const modelsAll1 = await client.api.v1.models.$get(
+      // 2. /api/v2/models lossless multi-slash filter, dual-provider separation, and pagination.
+      const modelsAll1 = await client.api.v2.models.$get(
         { query: { limit: "3" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -3745,7 +3751,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       assert.equal(mp1.items.length, 3);
       assert.ok(mp1.nextCursor !== undefined);
 
-      const modelsAll2 = await client.api.v1.models.$get(
+      const modelsAll2 = await client.api.v2.models.$get(
         { query: { cursor: mp1.nextCursor, limit: "3" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -3755,7 +3761,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       assert.equal(mp2.items.length, 2);
       assert.equal(mp2.nextCursor, undefined);
 
-      const slashModelRes = await client.api.v1.models.$get(
+      const slashModelRes = await client.api.v2.models.$get(
         { query: { model: multiSlashModel } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -3770,8 +3776,8 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         "high",
       ]);
 
-      // 3. /api/v1/sessions filtering, pagination, derived summaryStatus, and ZERO large bodies.
-      const sessionsPage1 = await client.api.v1.sessions.$get(
+      // 3. /api/v2/sessions filtering, pagination, derived summaryStatus, and ZERO large bodies.
+      const sessionsPage1 = await client.api.v2.sessions.$get(
         { query: { limit: "2" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -3787,7 +3793,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       assert.equal(sp1.items.length, 2);
       assert.ok(sp1.nextCursor !== undefined);
 
-      const sessionsPage2 = await client.api.v1.sessions.$get(
+      const sessionsPage2 = await client.api.v2.sessions.$get(
         { query: { cursor: sp1.nextCursor, limit: "2" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -3797,13 +3803,13 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       assert.equal(sp2.items.length, 2);
       assert.equal(sp2.nextCursor, undefined);
 
-      const paddedCursorRes = await client.api.v1.sessions.$get(
+      const paddedCursorRes = await client.api.v2.sessions.$get(
         { query: { cursor: `${sp1.nextCursor}=`, limit: "2" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
       assert.equal(paddedCursorRes.status, 400);
 
-      const lostSessionsRes = await client.api.v1.sessions.$get(
+      const lostSessionsRes = await client.api.v2.sessions.$get(
         {
           query: {
             nodeId: "node-alpha",
@@ -3823,8 +3829,8 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       assert.equal(lostSessions.items[0]?.summaryStatus, "lost");
       assert.equal(lostSessions.items[0]?.transcriptGapsCount, 1);
 
-      // 4. Streaming /api/v1/export/jsonl with deterministic order and filters.
-      const exportAllRes = await client.api.v1.export.jsonl.$get(
+      // 4. Streaming /api/v2/export/jsonl with deterministic order and filters.
+      const exportAllRes = await client.api.v2.export.jsonl.$get(
         { query: { nodeId: "node-alpha" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -3868,7 +3874,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       assert.equal(parsedRecords[5]?.nativeType, "codex.custom_notice");
 
       // Time-window + session filter on export.
-      const exportWindowRes = await client.api.v1.export.jsonl.$get(
+      const exportWindowRes = await client.api.v2.export.jsonl.$get(
         {
           query: {
             sessionId: "ses_alpha_1",
@@ -3954,7 +3960,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       };
       const target = { harness: "codex", model: "gpt-5-codex" };
 
-      const ingestRes = await client.api.v1.ingest.batch.$post(
+      const ingestRes = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-att",
@@ -4056,7 +4062,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       );
       assert.equal(ingestRes.status, 200);
 
-      const exportRes = await client.api.v1.export.jsonl.$get(
+      const exportRes = await client.api.v2.export.jsonl.$get(
         { query: { nodeId: "node-att" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -4112,7 +4118,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       // 1a: ses_ooo_newer has turn 1 completed in hub_turns, then receives session snapshot turnCount=2, latestTurnId=trn_ooo_2, status=lost BEFORE trn_ooo_2 arrives.
       // 1b: ses_ooo_same_turn has turn 1 running in hub_turns, then receives session snapshot turnCount=1, latestTurnId=trn_same_1, status=lost.
       // 1c: ses_ooo_seq2_first receives reportedTurnCount=0 initially, then turnSeq=2 arrives before turnSeq=1.
-      const batch1 = await client.api.v1.ingest.batch.$post(
+      const batch1 = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-ooo",
@@ -4235,7 +4241,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       );
       assert.equal(batch1.status, 200);
 
-      const batch2 = await client.api.v1.ingest.batch.$post(
+      const batch2 = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-ooo",
@@ -4310,7 +4316,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       );
       assert.equal(batch2.status, 200);
 
-      const lostSessionsRes = await client.api.v1.sessions.$get(
+      const lostSessionsRes = await client.api.v2.sessions.$get(
         { query: { nodeId: "node-ooo", summaryStatus: "lost" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -4327,7 +4333,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         assert.equal(lostData.items[1]?.latestTurnStatus, "lost");
       }
 
-      const seq2SessionRes = await client.api.v1.sessions[":sessionId"].$get(
+      const seq2SessionRes = await client.api.v2.sessions[":sessionId"].$get(
         { param: { sessionId: "ses_ooo_seq2_first" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -4339,7 +4345,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         assert.equal(seq2Detail.session.summaryStatus, "idle");
       }
 
-      const oooExportRes = await client.api.v1.export.jsonl.$get(
+      const oooExportRes = await client.api.v2.export.jsonl.$get(
         { query: { sessionId: "ses_ooo_newer" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -4361,7 +4367,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         { id: "ses_tz_tie_ms", createdAt: "2026-12-13T11:00:00.000+00:00" }, // 11:00:00.000Z
       ] as const;
 
-      const tzBatchRes = await client.api.v1.ingest.batch.$post(
+      const tzBatchRes = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-tz",
@@ -4510,7 +4516,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       const pagedIds: string[] = [];
       let cursor: string | undefined;
       for (let i = 0; i < 10; i += 1) {
-        const pageRes = await client.api.v1.sessions.$get(
+        const pageRes = await client.api.v2.sessions.$get(
           {
             query: {
               nodeId: "node-tz",
@@ -4532,7 +4538,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       assert.deepStrictEqual(pagedIds, expectedTzSessionOrder);
 
       // Node detail sessions order must match listSessions order.
-      const tzNodeRes = await client.api.v1.nodes[":nodeId"].$get(
+      const tzNodeRes = await client.api.v2.nodes[":nodeId"].$get(
         { param: { nodeId: "node-tz" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -4546,7 +4552,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       }
 
       // Paginated tools endpoint must sort by UTC instant ASC.
-      const tzSesToolsRes = await client.api.v1.sessions[
+      const tzSesToolsRes = await client.api.v2.sessions[
         ":sessionId"
       ].tools.$get(
         { param: { sessionId: "ses_tz_oldest" } },
@@ -4561,7 +4567,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         );
       }
 
-      const tzTurnToolsRes = await client.api.v1.turns[":turnId"].tools.$get(
+      const tzTurnToolsRes = await client.api.v2.turns[":turnId"].tools.$get(
         { param: { turnId: "trn_ses_tz_oldest" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -4575,7 +4581,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       }
 
       // Cross-timezone window export filtering.
-      const tzExportRes = await client.api.v1.export.jsonl.$get(
+      const tzExportRes = await client.api.v2.export.jsonl.$get(
         {
           query: {
             nodeId: "node-tz",
@@ -4598,7 +4604,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
     },
   );
 
-  void it("exposes GET /diagnostics on root path with read-only auth and preserves turn targetDivergence across ingest/readback/export", async () => {
+  void it("removes unprefixed GET /diagnostics, enforces read-only auth on GET /api/v2/diagnostics, and preserves turn targetDivergence across ingest/readback/export", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "hub-diag-div-"));
     const storage = new HubStorage({
       dbPath: path.join(dir, "hub.sqlite"),
@@ -4614,26 +4620,41 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
     });
 
     try {
-      const noAuth = await app.request("/diagnostics");
-      assert.equal(noAuth.status, 401);
+      const removedRoot = await app.request("/diagnostics", {
+        headers: makeAuthHeaders(READ_TOKEN),
+      });
+      assert.equal(removedRoot.status, 404);
+      assert.equal(
+        removedRoot.headers.get(HUB_ARCHIVE_PROTOCOL_HEADER),
+        HUB_ARCHIVE_PROTOCOL_VERSION,
+      );
 
-      const wrongRole = await app.request("/diagnostics", {
+      const noAuthV2 = await client.api.v2.diagnostics.$get();
+      assert.equal(noAuthV2.status, 401);
+      assert.equal(
+        noAuthV2.headers.get(HUB_ARCHIVE_PROTOCOL_HEADER),
+        HUB_ARCHIVE_PROTOCOL_VERSION,
+      );
+
+      const wrongRoleV2 = await client.api.v2.diagnostics.$get(undefined, {
         headers: makeAuthHeaders(INGEST_TOKEN),
       });
-      assert.equal(wrongRole.status, 403);
+      assert.equal(wrongRoleV2.status, 403);
+      assert.equal(
+        wrongRoleV2.headers.get(HUB_ARCHIVE_PROTOCOL_HEADER),
+        HUB_ARCHIVE_PROTOCOL_VERSION,
+      );
 
-      const okRoot = await app.request("/diagnostics", {
+      const okV2 = await client.api.v2.diagnostics.$get(undefined, {
         headers: makeAuthHeaders(READ_TOKEN),
       });
-      assert.equal(okRoot.status, 200);
-      const okV1 = await client.api.v1.diagnostics.$get(undefined, {
-        headers: makeAuthHeaders(READ_TOKEN),
-      });
-      assert.equal(okV1.status, 200);
-      const rootBody = hubDiagnosticsSchema.parse(await okRoot.json());
-      const v1Body = hubDiagnosticsSchema.parse(await okV1.json());
-      assert.deepStrictEqual(rootBody.storage, v1Body.storage);
-      assert.deepStrictEqual(rootBody.nodes, v1Body.nodes);
+      assert.equal(okV2.status, 200);
+      assert.equal(
+        okV2.headers.get(HUB_ARCHIVE_PROTOCOL_HEADER),
+        HUB_ARCHIVE_PROTOCOL_VERSION,
+      );
+      const v2Body = hubDiagnosticsSchema.parse(await okV2.json());
+      assert.deepStrictEqual(v2Body.nodes, []);
 
       const baseTarget = {
         harness: "codex" as const,
@@ -4756,20 +4777,20 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         quotaSnapshots: [],
       };
 
-      const ingestRes = await client.api.v1.ingest.batch.$post(
+      const ingestRes = await client.api.v2.ingest.batch.$post(
         { json: batch },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
       assert.equal(ingestRes.status, 200);
 
       // Identical re-ingest with targetDivergence deduplicates without conflict.
-      const dedupRes = await client.api.v1.ingest.batch.$post(
+      const dedupRes = await client.api.v2.ingest.batch.$post(
         { json: { ...batch, sentAt: "2026-12-13T11:00:05.000Z" } },
         { headers: makeAuthHeaders(INGEST_TOKEN) },
       );
       assert.equal(dedupRes.status, 200);
 
-      const turnDetailRes = await client.api.v1.turns[":turnId"].$get(
+      const turnDetailRes = await client.api.v2.turns[":turnId"].$get(
         { param: { turnId: "trn_div_1" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -4780,7 +4801,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         assert.equal(turnDetail.milestonesCount, 1);
       }
 
-      const sesDetailRes = await client.api.v1.sessions[":sessionId"].$get(
+      const sesDetailRes = await client.api.v2.sessions[":sessionId"].$get(
         { param: { sessionId: "ses_div_1" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -4793,7 +4814,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         );
       }
 
-      const exportRes = await client.api.v1.export.jsonl.$get(
+      const exportRes = await client.api.v2.export.jsonl.$get(
         { query: { sessionId: "ses_div_1" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -4810,7 +4831,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
     }
   });
 
-  void it("serves identical merged harnesses on GET /api/v1/nodes and GET /api/v1/nodes/:nodeId while preserving raw catalog and diagnostics", async (t) => {
+  void it("serves identical merged harnesses on GET /api/v2/nodes and GET /api/v2/nodes/:nodeId while preserving raw catalog and diagnostics", async (t) => {
     const hub = await startTempHubServer();
     t.after(async () => {
       await hub.close();
@@ -4822,7 +4843,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
     const tNewer = "2026-12-13T10:05:00Z";
     const tNewerOffset = "2026-12-13T18:05:00+08:00";
 
-    const ingestMerged = await client.api.v1.ingest.batch.$post(
+    const ingestMerged = await client.api.v2.ingest.batch.$post(
       {
         json: {
           nodeId: "node-harness-parity",
@@ -4901,7 +4922,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
     assert.equal(ingestMerged.status, 200);
 
     // Single-source diagnostics-only node (no catalog at all).
-    const ingestDiagOnly = await client.api.v1.ingest.batch.$post(
+    const ingestDiagOnly = await client.api.v2.ingest.batch.$post(
       {
         json: {
           nodeId: "node-diag-only",
@@ -4935,7 +4956,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
     assert.equal(ingestDiagOnly.status, 200);
 
     // Single-source catalog-only node (no diagnostics at all).
-    const ingestCatalogOnly = await client.api.v1.ingest.batch.$post(
+    const ingestCatalogOnly = await client.api.v2.ingest.batch.$post(
       {
         json: {
           nodeId: "node-catalog-only",
@@ -4973,7 +4994,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
     );
     assert.equal(ingestCatalogOnly.status, 200);
 
-    const nodesRes = await client.api.v1.nodes.$get(undefined, {
+    const nodesRes = await client.api.v2.nodes.$get(undefined, {
       headers: makeAuthHeaders(READ_TOKEN),
     });
     assert.equal(nodesRes.status, 200);
@@ -4988,7 +5009,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       const listItem = nodesBody.items.find((n) => n.nodeId === nodeId);
       assert.ok(listItem !== undefined);
 
-      const detailRes = await client.api.v1.nodes[":nodeId"].$get(
+      const detailRes = await client.api.v2.nodes[":nodeId"].$get(
         { param: { nodeId } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -4998,7 +5019,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       assert.deepStrictEqual(detail.harnesses, listItem.harnesses);
     }
 
-    const parityDetailRes = await client.api.v1.nodes[":nodeId"].$get(
+    const parityDetailRes = await client.api.v2.nodes[":nodeId"].$get(
       { param: { nodeId: "node-harness-parity" } },
       { headers: makeAuthHeaders(READ_TOKEN) },
     );
@@ -5167,7 +5188,12 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                 },
               }
             : {}),
-        replyDeliveryStatus: (resultText !== undefined ? "delivered" : (isInterrupted || isFailed ? "unknown" : "no_reply_body")) as const,
+        replyDeliveryStatus:
+          resultText !== undefined
+            ? ("delivered" as const)
+            : isInterrupted || isFailed
+              ? ("unknown" as const)
+              : ("no_reply_body" as const),
         hasTranscriptGap: isInterrupted || isFailed,
         startedAt,
         endedAt,
@@ -5194,7 +5220,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       return { factHash: canonicalSha256(turn), turn };
     });
 
-    const ingestRes = await client.api.v1.ingest.batch.$post(
+    const ingestRes = await client.api.v2.ingest.batch.$post(
       {
         json: {
           nodeId: "node-turns",
@@ -5219,18 +5245,18 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
     // Auth enforcement: missing token 401, ingest token 403.
     const unauthRes = await fetch(
-      `${hub.baseUrl}/api/v1/sessions/${longSession.sessionId}/turns`,
+      `${hub.baseUrl}/api/v2/sessions/${longSession.sessionId}/turns`,
     );
     assert.equal(unauthRes.status, 401);
     const wrongRoleRes = await fetch(
-      `${hub.baseUrl}/api/v1/sessions/${longSession.sessionId}/turns`,
+      `${hub.baseUrl}/api/v2/sessions/${longSession.sessionId}/turns`,
       { headers: makeAuthHeaders(INGEST_TOKEN) },
     );
     assert.equal(wrongRoleRes.status, 403);
 
     // Unknown session -> 404 SESSION_NOT_FOUND even with malformed cursor.
     const missingRes = await fetch(
-      `${hub.baseUrl}/api/v1/sessions/ses_does_not_exist/turns?cursor=bad-cursor`,
+      `${hub.baseUrl}/api/v2/sessions/ses_does_not_exist/turns?cursor=bad-cursor`,
       { headers: makeAuthHeaders(READ_TOKEN) },
     );
     assert.equal(missingRes.status, 404);
@@ -5241,7 +5267,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
     // Known empty session -> 200 empty items without nextCursor.
     const emptyRes = await fetch(
-      `${hub.baseUrl}/api/v1/sessions/${emptySession.sessionId}/turns`,
+      `${hub.baseUrl}/api/v2/sessions/${emptySession.sessionId}/turns`,
       { headers: makeAuthHeaders(READ_TOKEN) },
     );
     assert.equal(emptyRes.status, 200);
@@ -5253,7 +5279,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
     // Default pagination (50) on 55-turn closed session: page 1 has 1..50, no body leaks.
     const page1Res = await fetch(
-      `${hub.baseUrl}/api/v1/sessions/${longSession.sessionId}/turns`,
+      `${hub.baseUrl}/api/v2/sessions/${longSession.sessionId}/turns`,
       { headers: makeAuthHeaders(READ_TOKEN) },
     );
     assert.equal(page1Res.status, 200);
@@ -5294,7 +5320,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
     const t30 = page1.items.find((item) => item.turnSeq === 30)!;
     assert.equal(t30.turnId, "trn_long_30");
     assert.equal(t30.targetDivergence?.reason, "fallback_model");
-    const t30DetailRes = await client.api.v1.turns[":turnId"].$get(
+    const t30DetailRes = await client.api.v2.turns[":turnId"].$get(
       { param: { turnId: t30.turnId } },
       { headers: makeAuthHeaders(READ_TOKEN) },
     );
@@ -5307,7 +5333,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
     // Page 2 with nextCursor: returns turns 51..55 without nextCursor.
     const page2Res = await fetch(
-      `${hub.baseUrl}/api/v1/sessions/${longSession.sessionId}/turns?cursor=${encodeURIComponent(page1.nextCursor)}`,
+      `${hub.baseUrl}/api/v2/sessions/${longSession.sessionId}/turns?cursor=${encodeURIComponent(page1.nextCursor)}`,
       { headers: makeAuthHeaders(READ_TOKEN) },
     );
     assert.equal(page2Res.status, 200);
@@ -5320,7 +5346,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
     // Cross-session cursor & invalid cursors & invalid limits -> 400 VALIDATION_ERROR.
     const crossSessionRes = await fetch(
-      `${hub.baseUrl}/api/v1/sessions/${otherSession.sessionId}/turns?cursor=${encodeURIComponent(page1.nextCursor)}`,
+      `${hub.baseUrl}/api/v2/sessions/${otherSession.sessionId}/turns?cursor=${encodeURIComponent(page1.nextCursor)}`,
       { headers: makeAuthHeaders(READ_TOKEN) },
     );
     assert.equal(crossSessionRes.status, 400);
@@ -5352,7 +5378,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
     ];
     for (const badCursor of badCursors) {
       const badRes = await fetch(
-        `${hub.baseUrl}/api/v1/sessions/${longSession.sessionId}/turns?cursor=${encodeURIComponent(badCursor)}`,
+        `${hub.baseUrl}/api/v2/sessions/${longSession.sessionId}/turns?cursor=${encodeURIComponent(badCursor)}`,
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
       assert.equal(badRes.status, 400);
@@ -5364,7 +5390,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
     for (const badLimit of ["0", "-1", "1001", "abc"]) {
       const badLimitRes = await fetch(
-        `${hub.baseUrl}/api/v1/sessions/${longSession.sessionId}/turns?limit=${badLimit}`,
+        `${hub.baseUrl}/api/v2/sessions/${longSession.sessionId}/turns?limit=${badLimit}`,
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
       assert.equal(badLimitRes.status, 400);
@@ -5426,7 +5452,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       },
     });
 
-    const ingestRes = await client.api.v1.ingest.batch.$post(
+    const ingestRes = await client.api.v2.ingest.batch.$post(
       {
         json: {
           nodeId: "node-api-mil",
@@ -5560,19 +5586,19 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
     assert.equal(ingestRes.status, 200);
 
     // Auth enforcement: unauthenticated -> 401, ingest token -> 403.
-    const unauthSession = await client.api.v1.sessions[
+    const unauthSession = await client.api.v2.sessions[
       ":sessionId"
     ].milestones.$get({ param: { sessionId: "ses_api_mil" } });
     assert.equal(unauthSession.status, 401);
 
-    const ingestOnTurn = await client.api.v1.turns[":turnId"].milestones.$get(
+    const ingestOnTurn = await client.api.v2.turns[":turnId"].milestones.$get(
       { param: { turnId: "trn_api_mil_1" } },
       { headers: makeAuthHeaders(INGEST_TOKEN) },
     );
     assert.equal(ingestOnTurn.status, 403);
 
     // Missing session/turn -> 404 with exact codes.
-    const missingSes = await client.api.v1.sessions[
+    const missingSes = await client.api.v2.sessions[
       ":sessionId"
     ].milestones.$get(
       { param: { sessionId: "ses_unknown" } },
@@ -5584,7 +5610,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       message: "Session 'ses_unknown' not found.",
     });
 
-    const missingTrn = await client.api.v1.turns[":turnId"].milestones.$get(
+    const missingTrn = await client.api.v2.turns[":turnId"].milestones.$get(
       { param: { turnId: "trn_unknown" } },
       { headers: makeAuthHeaders(READ_TOKEN) },
     );
@@ -5602,7 +5628,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       { afterSeq: "-1" },
       { afterSeq: "abc" },
     ]) {
-      const badRes = await client.api.v1.sessions[":sessionId"].milestones.$get(
+      const badRes = await client.api.v2.sessions[":sessionId"].milestones.$get(
         { param: { sessionId: "ses_api_mil" }, query: badQuery },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -5610,7 +5636,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
     }
 
     // Default session query returns latest 50 in ascending order, including session.closed.
-    const sesDefaultRes = await client.api.v1.sessions[
+    const sesDefaultRes = await client.api.v2.sessions[
       ":sessionId"
     ].milestones.$get(
       { param: { sessionId: "ses_api_mil" } },
@@ -5637,7 +5663,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
     assert.equal(sesDefault.milestones.at(-1)?.turnId, undefined);
 
     // afterSeq without tail returns >50 milestones without truncating to 50.
-    const sesAllAfterZeroRes = await client.api.v1.sessions[
+    const sesAllAfterZeroRes = await client.api.v2.sessions[
       ":sessionId"
     ].milestones.$get(
       { param: { sessionId: "ses_api_mil" }, query: { afterSeq: "0" } },
@@ -5653,7 +5679,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
     assert.equal(sesAllAfterZero.hasMore, false);
 
     // Turn query strictly scopes to turn 1 and applies afterSeq before tail.
-    const turn1Res = await client.api.v1.turns[":turnId"].milestones.$get(
+    const turn1Res = await client.api.v2.turns[":turnId"].milestones.$get(
       {
         param: { turnId: "trn_api_mil_1" },
         query: { afterSeq: "10", tail: "5" },
@@ -5676,7 +5702,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
     );
 
     // Empty matches on existing session/turn return 200 with [].
-    const emptyAfterRes = await client.api.v1.turns[":turnId"].milestones.$get(
+    const emptyAfterRes = await client.api.v2.turns[":turnId"].milestones.$get(
       {
         param: { turnId: "trn_api_mil_1" },
         query: { afterSeq: "999999" },
@@ -5734,7 +5760,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       };
 
       // 1. Seed a known empty session with a session-level null-turnId milestone.
-      const emptyIngest = await client.api.v1.ingest.batch.$post(
+      const emptyIngest = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-slim",
@@ -5784,7 +5810,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       );
       assert.equal(emptyIngest.status, 200);
 
-      const emptySesRes = await client.api.v1.sessions[":sessionId"].$get(
+      const emptySesRes = await client.api.v2.sessions[":sessionId"].$get(
         { param: { sessionId: "ses_slim_empty" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -5807,7 +5833,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       const turn1PromptBuf = Buffer.from(turn1Prompt, "utf8");
       const turn1ReplyBuf = Buffer.from(turn1Reply, "utf8");
 
-      const firstBatch = await client.api.v1.ingest.batch.$post(
+      const firstBatch = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-slim",
@@ -5960,13 +5986,13 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       assert.equal(firstBatch.status, 200);
 
       const initialSesText = await (
-        await client.api.v1.sessions[":sessionId"].$get(
+        await client.api.v2.sessions[":sessionId"].$get(
           { param: { sessionId: "ses_slim_long" } },
           { headers: makeAuthHeaders(READ_TOKEN) },
         )
       ).text();
       const initialTurn1Text = await (
-        await client.api.v1.turns[":turnId"].$get(
+        await client.api.v2.turns[":turnId"].$get(
           { param: { turnId: "trn_slim_001" } },
           { headers: makeAuthHeaders(READ_TOKEN) },
         )
@@ -6012,7 +6038,9 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
                 },
               }
             : {}),
-          replyDeliveryStatus: (isLast ? "unknown" : "no_reply_body") as const,
+          replyDeliveryStatus: isLast
+            ? ("unknown" as const)
+            : ("delivered" as const),
           hasTranscriptGap: isLast,
           startedAt: tLater,
           endedAt: tLater,
@@ -6119,7 +6147,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         }
       }
 
-      const bulkIngest = await client.api.v1.ingest.batch.$post(
+      const bulkIngest = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-slim",
@@ -6167,7 +6195,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
 
       // Re-fetch session detail & Turn 1 detail after appending 60 turns + large history:
       // neither payload grows with history, neither leaks unrelated body text, and Turn 1 never leaks final turn state.
-      const finalSesRes = await client.api.v1.sessions[":sessionId"].$get(
+      const finalSesRes = await client.api.v2.sessions[":sessionId"].$get(
         { param: { sessionId: "ses_slim_long" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -6214,7 +6242,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
         "FINAL_TURN_FAILURE_SHOULD_NOT_LEAK",
       );
 
-      const finalTurn1Res = await client.api.v1.turns[":turnId"].$get(
+      const finalTurn1Res = await client.api.v2.turns[":turnId"].$get(
         { param: { turnId: "trn_slim_001" } },
         { headers: makeAuthHeaders(READ_TOKEN) },
       );
@@ -6343,7 +6371,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       summary: "Interrupted thought gap with role=gap",
     };
 
-    const ingestRes = await client.api.v1.ingest.batch.$post(
+    const ingestRes = await client.api.v2.ingest.batch.$post(
       {
         json: {
           nodeId: "node-role-gap",
@@ -6370,7 +6398,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
     );
     assert.equal(ingestRes.status, 200);
 
-    const sesRes = await client.api.v1.sessions[":sessionId"].$get(
+    const sesRes = await client.api.v2.sessions[":sessionId"].$get(
       { param: { sessionId: "ses_role_gap" } },
       { headers: makeAuthHeaders(READ_TOKEN) },
     );
@@ -6378,7 +6406,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
     const sesDetail = hubSessionDetailResponseSchema.parse(await sesRes.json());
     assert.equal(sesDetail.transcriptGapsCount, 1);
 
-    const turnRes = await client.api.v1.turns[":turnId"].$get(
+    const turnRes = await client.api.v2.turns[":turnId"].$get(
       { param: { turnId: "trn_role_gap" } },
       { headers: makeAuthHeaders(READ_TOKEN) },
     );
@@ -6386,7 +6414,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
     const turnDetail = hubTurnDetailResponseSchema.parse(await turnRes.json());
     assert.equal(turnDetail.transcriptGapsCount, 1);
 
-    const sessionsRes = await client.api.v1.sessions.$get(
+    const sessionsRes = await client.api.v2.sessions.$get(
       { query: {} },
       { headers: makeAuthHeaders(READ_TOKEN) },
     );
@@ -6403,7 +6431,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       1,
     );
 
-    const nodesRes = await client.api.v1.nodes.$get(
+    const nodesRes = await client.api.v2.nodes.$get(
       { query: {} },
       { headers: makeAuthHeaders(READ_TOKEN) },
     );
@@ -6420,12 +6448,313 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       1,
     );
 
-    const diagRes = await client.api.v1.diagnostics.$get(
+    const diagRes = await client.api.v2.diagnostics.$get(
       {},
       { headers: makeAuthHeaders(READ_TOKEN) },
     );
     assert.equal(diagRes.status, 200);
     const diagBody = hubDiagnosticsSchema.parse(await diagRes.json());
     assert.equal(diagBody.storage.transcriptGapsCount, 1);
+  });
+
+  void it("serves /api/v2 routes exclusively, removes /api/v1 and /diagnostics, and sends X-Star-Archive-Protocol: 2 on all responses", async (t) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-hub-v2-hdr-"));
+    const storage = new HubStorage({ dbPath: path.join(dir, "hub.sqlite") });
+    t.after(() => {
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const app = createHubApp({
+      storage,
+      ingestToken: INGEST_TOKEN,
+      readToken: READ_TOKEN,
+    });
+
+    const assertV2Header = (res: Response, label: string): void => {
+      assert.equal(
+        res.headers.get(HUB_ARCHIVE_PROTOCOL_HEADER),
+        HUB_ARCHIVE_PROTOCOL_VERSION,
+        `Missing/invalid ${HUB_ARCHIVE_PROTOCOL_HEADER} on ${label} (HTTP ${String(res.status)})`,
+      );
+      assert.deepStrictEqual(verifyHubArchiveProtocolHeader(res.headers), {
+        ok: true,
+        version: "2",
+      });
+    };
+
+    // Public /healthz carries v2 header.
+    const healthRes = await app.request("/healthz");
+    assert.equal(healthRes.status, 200);
+    assertV2Header(healthRes, "GET /healthz");
+
+    // Removed v1 endpoints and unprefixed /diagnostics return 404 with v2 header.
+    for (const [method, removedPath] of [
+      ["GET", "/diagnostics"],
+      ["GET", "/api/v1/diagnostics"],
+      ["POST", "/api/v1/ingest/batch"],
+      ["GET", "/api/v1/nodes"],
+      ["GET", "/api/v1/models"],
+      ["GET", "/api/v1/sessions"],
+      ["GET", "/api/v1/export/jsonl"],
+      ["GET", "/api/v1/attachments/att_1"],
+      ["GET", "/unknown/route"],
+    ] as const) {
+      const removedRes = await app.request(removedPath, {
+        method,
+        headers: makeAuthHeaders(method === "POST" ? INGEST_TOKEN : READ_TOKEN),
+      });
+      assert.equal(
+        removedRes.status,
+        404,
+        `Expected 404 for removed route ${method} ${removedPath}`,
+      );
+      assertV2Header(removedRes, `${method} ${removedPath}`);
+    }
+
+    // 401 and 403 auth errors carry v2 header.
+    const noAuthRes = await app.request("/api/v2/diagnostics");
+    assert.equal(noAuthRes.status, 401);
+    assertV2Header(noAuthRes, "401 /api/v2/diagnostics");
+
+    const forbiddenRes = await app.request("/api/v2/diagnostics", {
+      headers: makeAuthHeaders(INGEST_TOKEN),
+    });
+    assert.equal(forbiddenRes.status, 403);
+    assertV2Header(forbiddenRes, "403 /api/v2/diagnostics");
+
+    // 400 validation errors (query, missing content-type, malformed JSON via onError).
+    const badQueryRes = await app.request("/api/v2/nodes?limit=0", {
+      headers: makeAuthHeaders(READ_TOKEN),
+    });
+    assert.equal(badQueryRes.status, 400);
+    assertV2Header(badQueryRes, "400 bad query");
+
+    const badContentTypeRes = await app.request("/api/v2/ingest/batch", {
+      method: "POST",
+      headers: makeAuthHeaders(INGEST_TOKEN),
+      body: "{}",
+    });
+    assert.equal(badContentTypeRes.status, 400);
+    assertV2Header(badContentTypeRes, "400 bad content-type");
+
+    const malformedJsonRes = await app.request("/api/v2/ingest/batch", {
+      method: "POST",
+      headers: {
+        ...makeAuthHeaders(INGEST_TOKEN),
+        "content-type": "application/json",
+      },
+      body: "{not-json",
+    });
+    assert.equal(malformedJsonRes.status, 400);
+    assertV2Header(malformedJsonRes, "400 malformed JSON");
+
+    // 404 resource missing carries v2 header.
+    const missingNodeRes = await app.request("/api/v2/nodes/node_missing", {
+      headers: makeAuthHeaders(READ_TOKEN),
+    });
+    assert.equal(missingNodeRes.status, 404);
+    assertV2Header(missingNodeRes, "404 missing node");
+
+    // Seed inline + external attachments, a session, a turn, and a tool call for 200/409/422 checks.
+    const t0 = "2026-12-13T10:00:00.000Z";
+    const inlineBytes = Buffer.from("v2-header-attachment-bytes", "utf8");
+    const inlineHash = sha256Hex(inlineBytes);
+    const seedPayload: HubIngestBatchRequest = {
+      nodeId: "node-v2-hdr",
+      sentAt: t0,
+      blobs: [
+        {
+          blobHash: inlineHash,
+          byteLength: inlineBytes.byteLength,
+          encoding: "base64",
+          contentBase64: inlineBytes.toString("base64"),
+        },
+      ],
+      attachments: [
+        {
+          attachmentId: "att_v2_inline",
+          sessionId: "ses_v2_hdr",
+          turnId: "trn_v2_hdr_1",
+          delivery: "inline_bytes",
+          mediaType: "text/plain",
+          originalName: "note.txt",
+          byteLength: inlineBytes.byteLength,
+          sha256: inlineHash,
+          blobHash: inlineHash,
+        },
+        {
+          attachmentId: "att_v2_ext",
+          sessionId: "ses_v2_hdr",
+          turnId: "trn_v2_hdr_1",
+          delivery: "external_reference",
+          externalUri: "https://example.invalid/file",
+        },
+      ],
+      sessions: [
+        {
+          factHash: sha256Hex("ses_v2_hdr_1"),
+          session: {
+            sessionId: "ses_v2_hdr",
+            nodeId: "node-v2-hdr",
+            lifecycle: "open",
+            summaryStatus: "running",
+            executionTarget: { harness: "codex", model: "gpt-5-codex" },
+            effortSelection: "harness_default",
+            workspace: {
+              mode: "inherit",
+              requestedCwd: "/repo",
+              effectiveCwd: "/repo",
+              keepWorktree: false,
+              worktreeRetained: false,
+            },
+            archiveMode: "hub",
+            nativeContextRecoverable: true,
+            turnCount: 2,
+            createdAt: t0,
+            updatedAt: t0,
+          },
+        },
+      ],
+      turns: [
+        {
+          factHash: sha256Hex("trn_v2_hdr_1"),
+          turn: {
+            turnId: "trn_v2_hdr_1",
+            sessionId: "ses_v2_hdr",
+            turnSeq: 1,
+            status: "completed",
+            replyDeliveryStatus: "no_reply_body",
+            requestedTarget: { harness: "codex", model: "gpt-5-codex" },
+            effortSelection: "harness_default",
+            hasTranscriptGap: false,
+            startedAt: t0,
+            endedAt: t0,
+          },
+        },
+        {
+          factHash: sha256Hex("trn_v2_hdr_2"),
+          turn: {
+            turnId: "trn_v2_hdr_2",
+            sessionId: "ses_v2_hdr",
+            turnSeq: 2,
+            status: "completed",
+            replyDeliveryStatus: "no_reply_body",
+            requestedTarget: { harness: "codex", model: "gpt-5-codex" },
+            effortSelection: "harness_default",
+            hasTranscriptGap: false,
+            startedAt: t0,
+            endedAt: t0,
+          },
+        },
+      ],
+      transcriptEntries: [],
+      toolCalls: [
+        {
+          factHash: sha256Hex("tc_v2_hdr_1"),
+          toolCall: {
+            sessionId: "ses_v2_hdr",
+            turnId: "trn_v2_hdr_1",
+            toolCallId: "tc_v2_1",
+            toolName: "shell",
+            status: "completed",
+            startedAt: t0,
+            endedAt: t0,
+            completeness: "complete",
+          },
+        },
+      ],
+      milestones: [],
+      usageLedger: [],
+      quotaSnapshots: [],
+    };
+
+    const ingestOkRes = await app.request("/api/v2/ingest/batch", {
+      method: "POST",
+      headers: {
+        ...makeAuthHeaders(INGEST_TOKEN),
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(seedPayload),
+    });
+    assert.equal(ingestOkRes.status, 200);
+    assertV2Header(ingestOkRes, "200 POST /api/v2/ingest/batch");
+
+    // 409 ingest conflict carries v2 header.
+    const conflictRes = await app.request("/api/v2/ingest/batch", {
+      method: "POST",
+      headers: {
+        ...makeAuthHeaders(INGEST_TOKEN),
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        ...seedPayload,
+        sessions: [
+          {
+            factHash: sha256Hex("ses_v2_hdr_conflicting"),
+            session: {
+              ...seedPayload.sessions[0]!.session,
+              executionTarget: { harness: "opencode", model: "other-model" },
+            },
+          },
+        ],
+      }),
+    });
+    assert.equal(conflictRes.status, 409);
+    assertV2Header(conflictRes, "409 POST /api/v2/ingest/batch");
+
+    // 409 tool turn mismatch carries v2 header.
+    const mismatchRes = await app.request(
+      "/api/v2/turns/trn_v2_hdr_2/tool?toolCallId=tc_v2_1",
+      { headers: makeAuthHeaders(READ_TOKEN) },
+    );
+    assert.equal(mismatchRes.status, 409);
+    assertV2Header(mismatchRes, "409 tool mismatch");
+
+    // 200 JSON, 200 NDJSON stream, 200 binary attachment, 422 external reference.
+    const diagRes = await app.request("/api/v2/diagnostics", {
+      headers: makeAuthHeaders(READ_TOKEN),
+    });
+    assert.equal(diagRes.status, 200);
+    assertV2Header(diagRes, "200 GET /api/v2/diagnostics");
+
+    const exportRes = await app.request("/api/v2/export/jsonl", {
+      headers: makeAuthHeaders(READ_TOKEN),
+    });
+    assert.equal(exportRes.status, 200);
+    assertV2Header(exportRes, "200 GET /api/v2/export/jsonl");
+    await exportRes.body?.cancel();
+
+    const attOkRes = await app.request("/api/v2/attachments/att_v2_inline", {
+      headers: makeAuthHeaders(READ_TOKEN),
+    });
+    assert.equal(attOkRes.status, 200);
+    assertV2Header(attOkRes, "200 GET /api/v2/attachments/att_v2_inline");
+    assert.deepStrictEqual(
+      Buffer.from(await attOkRes.arrayBuffer()),
+      inlineBytes,
+    );
+
+    const attExtRes = await app.request("/api/v2/attachments/att_v2_ext", {
+      headers: makeAuthHeaders(READ_TOKEN),
+    });
+    assert.equal(attExtRes.status, 422);
+    assertV2Header(attExtRes, "422 GET /api/v2/attachments/att_v2_ext");
+
+    // 500 internal error via onError carries v2 header.
+    const brokenApp = createHubApp({
+      storage: {
+        getDiagnostics() {
+          throw new Error("simulated internal failure");
+        },
+      } as unknown as HubStorage,
+      ingestToken: INGEST_TOKEN,
+      readToken: READ_TOKEN,
+    });
+    const errRes = await brokenApp.request("/api/v2/diagnostics", {
+      headers: makeAuthHeaders(READ_TOKEN),
+    });
+    assert.equal(errRes.status, 500);
+    assertV2Header(errRes, "500 GET /api/v2/diagnostics");
   });
 });

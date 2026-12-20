@@ -112,9 +112,19 @@ type InstalledStarClient = {
     readonly model: string;
     readonly workspace: "worktree" | "inherit";
     readonly cwd?: string;
-    readonly localOnly?: boolean;
   }): Promise<{
-    readonly session: { readonly sessionId: string };
+    readonly session: {
+      readonly sessionId: string;
+      readonly archiveMode?: string;
+      readonly archiveHubUrl?: string;
+    };
+    readonly archiveNotice?: {
+      readonly code: string;
+      readonly message: string;
+      readonly queued: boolean;
+      readonly callerHubUrl?: string;
+      readonly nodeHubUrl?: string;
+    };
   }>;
   invokeAndWait(input: {
     readonly harness: string;
@@ -122,7 +132,6 @@ type InstalledStarClient = {
     readonly workspace: "worktree" | "inherit";
     readonly cwd?: string;
     readonly prompt: string;
-    readonly localOnly?: boolean;
   }): Promise<{
     readonly session: {
       readonly sessionId: string;
@@ -132,6 +141,13 @@ type InstalledStarClient = {
     };
     readonly turn: { readonly turnId: string; readonly status: string };
     readonly wait: { readonly satisfied: boolean };
+    readonly archiveNotice?: {
+      readonly code: string;
+      readonly message: string;
+      readonly queued: boolean;
+      readonly callerHubUrl?: string;
+      readonly nodeHubUrl?: string;
+    };
   }>;
   waitForTurns(input: {
     readonly ids: readonly string[];
@@ -938,21 +954,21 @@ export async function runJointArtifactAcceptance(
     assert.equal(hubBHealthzRes.status, 200);
     assert.deepStrictEqual(await hubBHealthzRes.json(), { status: "ok" });
 
-    const unauthReadRes = await fetch(`${hubA.baseUrl}/api/v1/nodes`);
+    const unauthReadRes = await fetch(`${hubA.baseUrl}/api/v2/nodes`);
     assert.equal(unauthReadRes.status, 401);
-    const unauthIngestRes = await fetch(`${hubA.baseUrl}/api/v1/ingest/batch`, {
+    const unauthIngestRes = await fetch(`${hubA.baseUrl}/api/v2/ingest/batch`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: "{}",
     });
     assert.equal(unauthIngestRes.status, 401);
 
-    const ingestOnReadRes = await fetch(`${hubA.baseUrl}/api/v1/nodes`, {
+    const ingestOnReadRes = await fetch(`${hubA.baseUrl}/api/v2/nodes`, {
       headers: { authorization: `Bearer ${hubA.ingestToken}` },
     });
     assert.equal(ingestOnReadRes.status, 403);
 
-    const readOnIngestRes = await fetch(`${hubA.baseUrl}/api/v1/ingest/batch`, {
+    const readOnIngestRes = await fetch(`${hubA.baseUrl}/api/v2/ingest/batch`, {
       method: "POST",
       headers: {
         authorization: `Bearer ${hubA.readToken}`,
@@ -962,13 +978,13 @@ export async function runJointArtifactAcceptance(
     });
     assert.equal(readOnIngestRes.status, 403);
 
-    const hubBUnauthRes = await fetch(`${hubB.baseUrl}/api/v1/nodes`);
+    const hubBUnauthRes = await fetch(`${hubB.baseUrl}/api/v2/nodes`);
     assert.equal(hubBUnauthRes.status, 401);
-    const hubBIngestOnReadRes = await fetch(`${hubB.baseUrl}/api/v1/nodes`, {
+    const hubBIngestOnReadRes = await fetch(`${hubB.baseUrl}/api/v2/nodes`, {
       headers: { authorization: `Bearer ${hubB.ingestToken}` },
     });
     assert.equal(hubBIngestOnReadRes.status, 403);
-    const hubATokenOnHubBRes = await fetch(`${hubB.baseUrl}/api/v1/nodes`, {
+    const hubATokenOnHubBRes = await fetch(`${hubB.baseUrl}/api/v2/nodes`, {
       headers: { authorization: `Bearer ${hubA.readToken}` },
     });
     assert.equal(hubATokenOnHubBRes.status, 401);
@@ -1218,7 +1234,7 @@ export async function runJointArtifactAcceptance(
       ),
     );
 
-    // 3. Cross-terminal destination conflict rejection with zero session or worktree side effects.
+    // 3. Cross-terminal destination conflict degrades cleanly to local_only with archiveNotice (`queued: false`).
     const conflictEnv = {
       ...nodeCtx.starEnv,
       STAR_HUB_INGEST_URL: hubB.baseUrl,
@@ -1239,30 +1255,45 @@ export async function runJointArtifactAcceptance(
       ],
       { cwd: nodeCtx.repoDir, env: conflictEnv, redactSecrets: secrets },
     );
-    assert.equal(conflictCli.exitCode, 1);
+    assert.equal(conflictCli.exitCode, 0, conflictCli.stderr);
+    const conflictCliData = parseCliDataEnvelope(
+      conflictCli.stdout,
+      "conflict degraded create",
+      (raw) => {
+        const obj = asObjectRecord(raw, "conflict degraded create");
+        const notice = asObjectRecord(obj.archiveNotice, "archiveNotice");
+        return {
+          sessionId: String(obj.sessionId),
+          archiveMode: String(obj.archiveMode),
+          noticeCode: String(notice.code),
+          noticeQueued: Boolean(notice.queued),
+        };
+      },
+    );
+    assert.equal(conflictCliData.archiveMode, "local_only");
+    assert.equal(conflictCliData.noticeCode, "ARCHIVE_DESTINATION_CONFLICT");
+    assert.equal(conflictCliData.noticeQueued, false);
+    await sdk.closeSession({ sessionId: conflictCliData.sessionId });
 
     const conflictSdk = sdkModule.createStarClient({
       cwd: nodeCtx.repoDir,
       env: conflictEnv,
     });
-    await assert.rejects(
-      () =>
-        conflictSdk.createSession({
-          harness: "mcode",
-          model: FAKE_ACP_MODEL,
-          workspace: "worktree",
-          cwd: nodeCtx!.repoDir,
-        }),
-      (err) =>
-        sdkModule.isStarClientError(err) &&
-        err.category === "config_conflict" &&
-        err.code === "ARCHIVE_DESTINATION_CONFLICT",
+    const conflictSdkCreated = await conflictSdk.createSession({
+      harness: "mcode",
+      model: FAKE_ACP_MODEL,
+      workspace: "worktree",
+      cwd: nodeCtx.repoDir,
+    });
+    assert.equal(conflictSdkCreated.session.archiveMode, "local_only");
+    assert.equal(
+      conflictSdkCreated.archiveNotice?.code,
+      "ARCHIVE_DESTINATION_CONFLICT",
     );
-    assert.deepStrictEqual(
-      (await sdk.listSessions({ allRepos: true, includeClosed: true })).items,
-      [],
-    );
-    assert.deepStrictEqual(await readdir(nodeCtx.worktreesDir), []);
+    assert.equal(conflictSdkCreated.archiveNotice?.queued, false);
+    await sdk.closeSession({
+      sessionId: conflictSdkCreated.session.sessionId,
+    });
 
     // Same-terminal dual-Hub isolation: query Hub B via STAR_HUB_READ_* while persisting to Hub A,
     // including when all four STAR_HUB_INGEST_* and STAR_HUB_READ_* env vars coexist in one terminal.
@@ -1310,10 +1341,7 @@ export async function runJointArtifactAcceptance(
     );
     const starDoctorDualData = parseDoctorOutput(starDoctorWithReadEnv.stdout);
     assert.equal(starDoctorDualData.ok, true);
-    assert.equal(
-      starDoctorDualData.archiveSummary?.defaultHubUrl,
-      hubA.baseUrl,
-    );
+    assert.equal(starDoctorDualData.archiveSummary?.hubUrl, hubA.baseUrl);
     assert.equal(
       starDoctorDualData.configReport?.effective.archiveHubUrl,
       hubA.baseUrl,
@@ -2498,15 +2526,19 @@ export async function runJointArtifactAcceptance(
 
     // 6. Local-only canary isolation: stays exportable locally and never reaches Hub A or Hub B.
     const canaryMarker = `CANARY-${randomBytes(6).toString("hex")}`;
-    const localCanary = await sdk.invokeAndWait({
+    const localCanary = await conflictSdk.invokeAndWait({
       harness: "mcode",
       model: FAKE_ACP_MODEL,
       workspace: "inherit",
       cwd: inheritWorkDir,
-      localOnly: true,
       prompt: `local canary ${canaryMarker}`,
     });
     assert.equal(localCanary.turn.status, "completed");
+    assert.equal(
+      localCanary.archiveNotice?.code,
+      "ARCHIVE_DESTINATION_CONFLICT",
+    );
+    assert.equal(localCanary.archiveNotice?.queued, false);
     const localCanaryStatus = await sdk.getSessionStatus({
       sessionId: localCanary.session.sessionId,
     });
@@ -2536,7 +2568,7 @@ export async function runJointArtifactAcceptance(
     );
     assert.ok(canaryJsonl.includes(canaryMarker));
 
-    // 7. Hub switch (Hub A -> Hub B -> --no-hub) + paused Hub backlog recovery via --auth-only.
+    // 7. Hub switch (Hub A -> Hub B -> --no-hub pause) + backlog recovery by resuming Hub B.
     const switchHubB = await runCliSubprocess(
       starBinPath,
       ["setup", "--hub-url", hubB.baseUrl, "--token-stdin"],
@@ -2575,6 +2607,20 @@ export async function runJointArtifactAcceptance(
       redactSecrets: secrets,
     });
 
+    const pauseHubB = await hubB.stopGracefully(15);
+    assert.equal(pauseHubB.exitCode, 0);
+
+    const ephemRecoverySes = await sdk.invokeAndWait({
+      harness: "mcode",
+      model: FAKE_ACP_MODEL,
+      workspace: "inherit",
+      cwd: inheritWorkDir,
+      prompt: "Hub B recovery catch-up turn [INLINE_ATTACHMENT]",
+    });
+    await sdk.closeSession({
+      sessionId: ephemRecoverySes.session.sessionId,
+    });
+
     const noHubRes = await runCliSubprocess(
       starBinPath,
       ["setup", "--no-hub"],
@@ -2582,73 +2628,13 @@ export async function runJointArtifactAcceptance(
     );
     assert.equal(noHubRes.exitCode, 0, noHubRes.stderr);
     assert.equal(
-      (await sdk.getSessionStatus({ sessionId: sesHubB.session.sessionId }))
-        .archiveSync?.archiveHubUrl,
+      (
+        await sdk.getSessionStatus({
+          sessionId: ephemRecoverySes.session.sessionId,
+        })
+      ).archiveSync?.archiveHubUrl,
       hubB.baseUrl,
     );
-
-    // Restart while --no-hub so unreferenced Hub B credentials are pruned cleanly before simulating paused ephemeral backlog recovery.
-    const pruneRestart = await runCliSubprocess(
-      starBinPath,
-      ["daemon", "restart"],
-      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
-    );
-    assert.equal(pruneRestart.exitCode, 0, pruneRestart.stderr);
-    const prunedPid = parseCliDataEnvelope(
-      pruneRestart.stdout,
-      "prune restart",
-      (raw) => {
-        const obj = asObjectRecord(raw, "prune restart");
-        return typeof obj.pid === "number" ? obj.pid : undefined;
-      },
-    );
-    assert.ok(prunedPid !== undefined);
-    daemonPid = prunedPid;
-
-    const pauseHubB = await hubB.stopGracefully(15);
-    assert.equal(pauseHubB.exitCode, 0);
-
-    const stopBeforeEphem = await runCliSubprocess(
-      starBinPath,
-      ["daemon", "stop"],
-      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
-    );
-    assert.equal(stopBeforeEphem.exitCode, 0, stopBeforeEphem.stderr);
-    assert.equal(await waitForPidExit(daemonPid, 10_000), true);
-
-    const ephemHubBEnv = {
-      ...nodeCtx.starEnv,
-      STAR_NODE_NAME: nodeCtx.nodeId,
-      STAR_HUB_INGEST_URL: hubB.baseUrl,
-      STAR_HUB_INGEST_TOKEN: hubB.ingestToken,
-      STAR_HUB_READ_URL: hubA.baseUrl,
-      STAR_HUB_READ_TOKEN: hubA.readToken,
-    };
-    const ephemClient = sdkModule.createStarClient({
-      cwd: nodeCtx.repoDir,
-      env: ephemHubBEnv,
-    });
-    const ephemRecoverySes = await ephemClient.invokeAndWait({
-      harness: "mcode",
-      model: FAKE_ACP_MODEL,
-      workspace: "inherit",
-      cwd: inheritWorkDir,
-      prompt: "Hub B ephemeral recovery catch-up turn [INLINE_ATTACHMENT]",
-    });
-    await ephemClient.closeSession({
-      sessionId: ephemRecoverySes.session.sessionId,
-    });
-
-    const stopAfterEphem = await runCliSubprocess(
-      starBinPath,
-      ["daemon", "stop"],
-      { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
-    );
-    assert.equal(stopAfterEphem.exitCode, 0, stopAfterEphem.stderr);
-
-    const missingTokStart = await sdk.startDaemon();
-    assert.equal(missingTokStart.running, true);
-    daemonPid = missingTokStart.pid;
 
     const pausedDoc = parseDoctorOutput(
       (
@@ -2659,17 +2645,17 @@ export async function runJointArtifactAcceptance(
         })
       ).stdout,
     );
-    assert.ok(
-      pausedDoc.diagnostics?.outbox.hubs?.some(
-        (h) => h.hubUrl === hubB!.baseUrl && h.authState === "missing_token",
-      ),
-      `Expected missing_token state for Hub B outbox backlog: ${JSON.stringify(pausedDoc.diagnostics?.outbox)}`,
+    assert.equal(pausedDoc.diagnostics?.outbox.paused, true);
+    assert.equal(
+      pausedDoc.diagnostics?.outbox.sync?.hubUrl,
+      hubB.baseUrl,
+      `Expected queued Hub B sync summary while paused: ${JSON.stringify(pausedDoc.diagnostics?.outbox)}`,
     );
 
     await hubB.restart();
-    const authOnlyRes = await runCliSubprocess(
+    const resumeHubBRes = await runCliSubprocess(
       starBinPath,
-      ["setup", "--hub-url", hubB.baseUrl, "--token-stdin", "--auth-only"],
+      ["setup", "--hub-url", hubB.baseUrl, "--token-stdin"],
       {
         cwd: nodeCtx.repoDir,
         env: nodeCtx.starEnv,
@@ -2677,22 +2663,24 @@ export async function runJointArtifactAcceptance(
         redactSecrets: secrets,
       },
     );
-    assert.equal(authOnlyRes.exitCode, 0, authOnlyRes.stderr);
-    const authOnlyData = parseCliDataEnvelope(
-      authOnlyRes.stdout,
-      "star setup --auth-only",
+    assert.equal(resumeHubBRes.exitCode, 0, resumeHubBRes.stderr);
+    const resumeHubBData = parseCliDataEnvelope(
+      resumeHubBRes.stdout,
+      "star setup resume Hub B",
       (raw) => {
-        const obj = asObjectRecord(raw, "star setup --auth-only");
+        const obj = asObjectRecord(raw, "star setup resume Hub B");
         return {
           appliedToDaemon: obj.appliedToDaemon,
           archiveMode: obj.archiveMode,
           archiveHubUrl: obj.archiveHubUrl,
+          paused: obj.paused,
         };
       },
     );
-    assert.equal(authOnlyData.appliedToDaemon, true);
-    assert.equal(authOnlyData.archiveMode, "local_only");
-    assert.equal(authOnlyData.archiveHubUrl, undefined);
+    assert.equal(resumeHubBData.appliedToDaemon, true);
+    assert.equal(resumeHubBData.archiveMode, "hub");
+    assert.equal(resumeHubBData.archiveHubUrl, hubB.baseUrl);
+    assert.equal(resumeHubBData.paused, false);
 
     await waitForSessionsArchiveConfirmed({
       starBinPath,

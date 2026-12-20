@@ -316,7 +316,7 @@ void describe("star-hub transcript pagination command", () => {
         const ingestClient = hc<HubApi>(hub.baseUrl, {
           headers: { authorization: `Bearer ${TEST_INGEST_TOKEN}` },
         });
-        const ingestRes = await ingestClient.api.v1.ingest.batch.$post({
+        const ingestRes = await ingestClient.api.v2.ingest.batch.$post({
           json: batch,
         });
         assert.equal(ingestRes.status, 200);

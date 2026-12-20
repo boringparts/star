@@ -47,7 +47,7 @@ void describe("star-hub CLI --output text behavior and structured parity", () =>
 
       const client = hc<HubApi>(hub.baseUrl);
       const t0 = "2026-12-16T08:00:00.000Z";
-      const ingestRes = await client.api.v1.ingest.batch.$post(
+      const ingestRes = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-err-text",
@@ -230,7 +230,7 @@ void describe("star-hub CLI --output text behavior and structured parity", () =>
       const t1 = "2026-12-16T08:01:00.000Z";
 
       for (const [idx, nodeId] of ["node-pg-a", "node-pg-b"].entries()) {
-        const res = await client.api.v1.ingest.batch.$post(
+        const res = await client.api.v2.ingest.batch.$post(
           {
             json: {
               nodeId,
@@ -489,7 +489,7 @@ void describe("star-hub CLI --output text behavior and structured parity", () =>
         };
       });
 
-      const ingestRes = await client.api.v1.ingest.batch.$post(
+      const ingestRes = await client.api.v2.ingest.batch.$post(
         {
           json: {
             nodeId: "node-compact-1",

@@ -142,7 +142,7 @@ export async function verifyCrossPackageHubRpcTypes(
 ): Promise<void> {
   const client = hc<HubApi>(baseUrl);
 
-  const diagRes = await client.api.v1.diagnostics.$get(undefined, {
+  const diagRes = await client.api.v2.diagnostics.$get(undefined, {
     headers: bearer(READ_TOKEN),
   });
   if (diagRes.status === 200) {
@@ -153,7 +153,7 @@ export async function verifyCrossPackageHubRpcTypes(
     assert.equal(bad, undefined);
   }
 
-  const turnRes = await client.api.v1.turns[":turnId"].$get(
+  const turnRes = await client.api.v2.turns[":turnId"].$get(
     { param: { turnId: "trn_1" } },
     { headers: bearer(READ_TOKEN) },
   );
@@ -166,15 +166,15 @@ export async function verifyCrossPackageHubRpcTypes(
   }
 
   // @ts-expect-error missing required attachmentId path param
-  await client.api.v1.attachments[":attachmentId"].$get({ param: {} });
+  await client.api.v2.attachments[":attachmentId"].$get({ param: {} });
 
-  await client.api.v1.turns[":turnId"].$get({
+  await client.api.v2.turns[":turnId"].$get({
     param: { turnId: "trn_1" },
     // @ts-expect-error unexpected query field must fail compilation
     query: { badFilter: "true" },
   });
 
-  await client.api.v1.ingest.batch.$post({
+  await client.api.v2.ingest.batch.$post({
     json: {
       nodeId: "node-e2e",
       // @ts-expect-error sentAt must be ISO string, not number
@@ -193,6 +193,9 @@ export async function verifyCrossPackageHubRpcTypes(
 
   // @ts-expect-error /healthz only supports $get, not $post
   await client.healthz.$post();
+
+  // @ts-expect-error /api/v1 routes were removed in Hub archive protocol v2
+  await client.api.v1.diagnostics.$get();
 }
 
 void describe("E2E built @star/api/server restart persistence & @star/api/rpc", () => {
@@ -222,15 +225,18 @@ void describe("E2E built @star/api/server restart persistence & @star/api/rpc", 
       const client1 = hc<HubApi>(hub1.baseUrl);
       const health1 = await client1.healthz.$get();
       assert.equal(health1.status, 200);
+      assert.equal(health1.headers.get("x-star-archive-protocol"), "2");
       assert.deepStrictEqual(await health1.json(), { status: "ok" });
 
-      // Verify auth separation over live TCP HTTP.
-      const unauthDiag = await client1.api.v1.diagnostics.$get();
+      // Verify auth separation and mandatory v2 protocol header over live TCP HTTP.
+      const unauthDiag = await client1.api.v2.diagnostics.$get();
       assert.equal(unauthDiag.status, 401);
-      const wrongRoleDiag = await client1.api.v1.diagnostics.$get(undefined, {
+      assert.equal(unauthDiag.headers.get("x-star-archive-protocol"), "2");
+      const wrongRoleDiag = await client1.api.v2.diagnostics.$get(undefined, {
         headers: bearer(INGEST_TOKEN),
       });
       assert.equal(wrongRoleDiag.status, 403);
+      assert.equal(wrongRoleDiag.headers.get("x-star-archive-protocol"), "2");
 
       // Prepare rich sample with multi-turn, multi-provider catalog, unknown fields, and binary attachment.
       const t0 = "2026-12-13T06:00:00.000Z";
@@ -377,6 +383,7 @@ void describe("E2E built @star/api/server restart persistence & @star/api/rpc", 
               sessionId: "ses_e2e_1",
               turnSeq: 1,
               status: "completed",
+              replyDeliveryStatus: "delivered",
               requestedTarget: {
                 harness: "opencode",
                 model: "star-one/same/id",
@@ -404,6 +411,7 @@ void describe("E2E built @star/api/server restart persistence & @star/api/rpc", 
               sessionId: "ses_e2e_1",
               turnSeq: 2,
               status: "interrupted",
+              replyDeliveryStatus: "unknown",
               requestedTarget: {
                 harness: "opencode",
                 model: "star-one/same/id",
@@ -604,7 +612,7 @@ void describe("E2E built @star/api/server restart persistence & @star/api/rpc", 
         },
       };
 
-      const ingestRes = await client1.api.v1.ingest.batch.$post(
+      const ingestRes = await client1.api.v2.ingest.batch.$post(
         { json: batch },
         { headers: bearer(INGEST_TOKEN) },
       );
@@ -635,7 +643,7 @@ void describe("E2E built @star/api/server restart persistence & @star/api/rpc", 
       assert.deepStrictEqual(await health2.json(), { status: "ok" });
 
       // 4. Read back all archived entities by ID from restarted Hub with READ_TOKEN.
-      const diagRes = await client2.api.v1.diagnostics.$get(undefined, {
+      const diagRes = await client2.api.v2.diagnostics.$get(undefined, {
         headers: bearer(READ_TOKEN),
       });
       assert.equal(diagRes.status, 200);
@@ -652,7 +660,7 @@ void describe("E2E built @star/api/server restart persistence & @star/api/rpc", 
         assert.equal(diag.nodes[0]?.lastHeartbeatAt, t2);
       }
 
-      const nodeRes = await client2.api.v1.nodes[":nodeId"].$get(
+      const nodeRes = await client2.api.v2.nodes[":nodeId"].$get(
         { param: { nodeId: "node-e2e-1" } },
         { headers: bearer(READ_TOKEN) },
       );
@@ -664,7 +672,7 @@ void describe("E2E built @star/api/server restart persistence & @star/api/rpc", 
         assert.equal(nodeDetail.sessions[0]?.summaryStatus, "closed");
       }
 
-      const sessionRes = await client2.api.v1.sessions[":sessionId"].$get(
+      const sessionRes = await client2.api.v2.sessions[":sessionId"].$get(
         { param: { sessionId: "ses_e2e_1" } },
         { headers: bearer(READ_TOKEN) },
       );
@@ -682,7 +690,7 @@ void describe("E2E built @star/api/server restart persistence & @star/api/rpc", 
         assert.equal(sessionDetail.usageLedgerCount, 1);
       }
 
-      const sesTurnsRes = await client2.api.v1.sessions[
+      const sesTurnsRes = await client2.api.v2.sessions[
         ":sessionId"
       ].turns.$get(
         { param: { sessionId: "ses_e2e_1" } },
@@ -695,7 +703,7 @@ void describe("E2E built @star/api/server restart persistence & @star/api/rpc", 
         assert.equal(sesTurns.items[1]?.status, "interrupted");
       }
 
-      const sesToolsRes = await client2.api.v1.sessions[
+      const sesToolsRes = await client2.api.v2.sessions[
         ":sessionId"
       ].tools.$get(
         { param: { sessionId: "ses_e2e_1" } },
@@ -711,7 +719,7 @@ void describe("E2E built @star/api/server restart persistence & @star/api/rpc", 
         );
       }
 
-      const sesLedgerRes = await client2.api.v1.sessions[
+      const sesLedgerRes = await client2.api.v2.sessions[
         ":sessionId"
       ].ledger.$get(
         { param: { sessionId: "ses_e2e_1" } },
@@ -726,7 +734,7 @@ void describe("E2E built @star/api/server restart persistence & @star/api/rpc", 
         );
       }
 
-      const turnRes = await client2.api.v1.turns[":turnId"].$get(
+      const turnRes = await client2.api.v2.turns[":turnId"].$get(
         { param: { turnId: "trn_e2e_2" } },
         { headers: bearer(READ_TOKEN) },
       );
@@ -739,7 +747,7 @@ void describe("E2E built @star/api/server restart persistence & @star/api/rpc", 
         assert.equal(turnDetail.turn.hasTranscriptGap, true);
       }
 
-      const sesMilRes = await client2.api.v1.sessions[
+      const sesMilRes = await client2.api.v2.sessions[
         ":sessionId"
       ].milestones.$get(
         { param: { sessionId: "ses_e2e_1" } },
@@ -751,7 +759,7 @@ void describe("E2E built @star/api/server restart persistence & @star/api/rpc", 
         assert.equal(sesMil.milestones[0]?.milestoneId, "mil_e2e_1");
       }
 
-      const trn1MilRes = await client2.api.v1.turns[":turnId"].milestones.$get(
+      const trn1MilRes = await client2.api.v2.turns[":turnId"].milestones.$get(
         { param: { turnId: "trn_e2e_1" } },
         { headers: bearer(READ_TOKEN) },
       );
@@ -761,7 +769,7 @@ void describe("E2E built @star/api/server restart persistence & @star/api/rpc", 
         assert.equal(trn1Mil.milestones[0]?.milestoneId, "mil_e2e_1");
       }
 
-      const thoughtRead = await client2.api.v1["transcript-entries"][
+      const thoughtRead = await client2.api.v2["transcript-entries"][
         ":entryId"
       ].$get(
         { param: { entryId: "ent_e2e_thought" } },
@@ -777,7 +785,7 @@ void describe("E2E built @star/api/server restart persistence & @star/api/rpc", 
         });
       }
 
-      const attRead = await client2.api.v1.attachments[":attachmentId"].$get(
+      const attRead = await client2.api.v2.attachments[":attachmentId"].$get(
         { param: { attachmentId: "att_e2e_bin" } },
         { headers: bearer(READ_TOKEN) },
       );
@@ -786,7 +794,7 @@ void describe("E2E built @star/api/server restart persistence & @star/api/rpc", 
       const readBytes = Buffer.from(await attRead.arrayBuffer());
       assert.equal(Buffer.compare(readBytes, binaryAttachment), 0);
 
-      const extAttRead = await client2.api.v1.attachments[":attachmentId"].$get(
+      const extAttRead = await client2.api.v2.attachments[":attachmentId"].$get(
         { param: { attachmentId: "att_e2e_ext" } },
         { headers: bearer(READ_TOKEN) },
       );

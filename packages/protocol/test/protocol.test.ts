@@ -42,6 +42,8 @@ import {
   formatManagedSubagentCliFailure,
   gcRequestSchema,
   gcResponseSchema,
+  HUB_ARCHIVE_PROTOCOL_HEADER,
+  HUB_ARCHIVE_PROTOCOL_VERSION,
   hubDiagnosticsSchema,
   hubErrorBodySchema,
   hubExportJsonlQuerySchema,
@@ -105,6 +107,7 @@ import {
   turnIdSchema,
   turnSchema,
   turnsPageResponseSchema,
+  verifyHubArchiveProtocolHeader,
   turnSummarySchema,
   urlSafeIdSchema,
   usageLedgerEntrySchema,
@@ -531,14 +534,22 @@ void describe("@star/protocol domain contracts", () => {
       workspace: "worktree",
       cwd: "/tmp/repo",
       requestId: "req-create-1",
-      localOnly: true,
       callerArchiveIntent: {
         hubUrlPresent: false,
         ingestTokenPresent: false,
       },
     });
     assert.equal(createReq.workspace, "worktree");
-    assert.equal(createReq.localOnly, true);
+    assert.equal(
+      createSessionRequestSchema.safeParse({
+        harness: "codex",
+        model: "gpt-5-codex",
+        workspace: "worktree",
+        cwd: "/tmp/repo",
+        localOnly: true,
+      }).success,
+      false,
+    );
 
     assert.equal(
       createSessionRequestSchema.safeParse({
@@ -557,7 +568,6 @@ void describe("@star/protocol domain contracts", () => {
       workspace: "inherit",
       cwd: "/tmp/repo",
       prompt: "run once",
-      localOnly: false,
       callerArchiveIntent: {
         hubUrlPresent: true,
         hubUrl: "http://127.0.0.1:4310",
@@ -565,7 +575,18 @@ void describe("@star/protocol domain contracts", () => {
         ingestTokenFingerprint: "0123456789abcdef",
       },
     });
-    assert.equal(invokeReq.localOnly, false);
+    assert.equal(invokeReq.prompt, "run once");
+    assert.equal(
+      invokeRequestSchema.safeParse({
+        harness: "codex",
+        model: "gpt-5-codex",
+        workspace: "inherit",
+        cwd: "/tmp/repo",
+        prompt: "run once",
+        localOnly: true,
+      }).success,
+      false,
+    );
     assert.equal(
       callerArchiveIntentSchema.safeParse({
         hubUrlPresent: true,
@@ -1973,11 +1994,21 @@ void describe("@star/protocol domain contracts", () => {
     assert.equal(stoppedStatus.running, false);
 
     const applyReq = configApplyRequestSchema.parse({
-      preserveHubUrls: ["http://127.0.0.1:4310"],
-      pruneUnreferencedHubs: true,
       clearEphemeralDefault: false,
     });
-    assert.equal(applyReq.pruneUnreferencedHubs, true);
+    assert.equal(applyReq.clearEphemeralDefault, false);
+    assert.equal(
+      configApplyRequestSchema.safeParse({
+        preserveHubUrls: ["http://127.0.0.1:4310"],
+      }).success,
+      false,
+    );
+    assert.equal(
+      configApplyRequestSchema.safeParse({
+        pruneUnreferencedHubs: true,
+      }).success,
+      false,
+    );
     assert.equal(
       configApplyRequestSchema.safeParse({ extraField: 1 }).success,
       false,
@@ -1993,10 +2024,10 @@ void describe("@star/protocol domain contracts", () => {
       archiveMode: "hub",
       archiveHubUrl: "http://127.0.0.1:4310",
       effectiveSource: "persisted",
-      configuredHubUrls: ["http://127.0.0.1:4310"],
-      prunedHubUrls: [],
+      paused: false,
     });
     assert.equal(applyRes.applied, true);
+    assert.equal(applyRes.paused, false);
 
     const setupRes = nodeSetupResultSchema.parse({
       action: "configured",
@@ -2007,9 +2038,10 @@ void describe("@star/protocol domain contracts", () => {
       configDigest: "0123456789abcdef",
       archiveMode: "local_only",
       effectiveSource: "none",
-      configuredHubUrls: [],
+      paused: true,
     });
     assert.equal(setupRes.saved, true);
+    assert.equal(setupRes.paused, true);
 
     const stopBlocker = daemonStopBlockerSchema.parse({
       sessionId: "sess_abc123",
@@ -3446,5 +3478,76 @@ void describe("@star/protocol domain contracts", () => {
       "SQLITE_FULL while persisting final reply.",
     );
     assert.deepStrictEqual(summary.observationGaps, [gap]);
+  });
+
+  void it("verifies the X-Star-Archive-Protocol v2 header strictly and distinguishes missing from mismatch", () => {
+    assert.equal(HUB_ARCHIVE_PROTOCOL_HEADER, "x-star-archive-protocol");
+    assert.equal(HUB_ARCHIVE_PROTOCOL_VERSION, "2");
+
+    assert.deepStrictEqual(
+      verifyHubArchiveProtocolHeader(
+        new Headers({ "X-Star-Archive-Protocol": "2" }),
+      ),
+      { ok: true, version: "2" },
+    );
+    assert.deepStrictEqual(
+      verifyHubArchiveProtocolHeader(
+        new Headers({ "x-star-archive-protocol": "  2  " }),
+      ),
+      { ok: true, version: "2" },
+    );
+    assert.deepStrictEqual(
+      verifyHubArchiveProtocolHeader({ "X-Star-Archive-Protocol": "2" }),
+      { ok: true, version: "2" },
+    );
+    assert.deepStrictEqual(
+      verifyHubArchiveProtocolHeader({
+        "X-Star-Archive-Protocol": "2",
+        "x-star-archive-protocol": undefined,
+      }),
+      { ok: true, version: "2" },
+    );
+
+    for (const missingHeaders of [
+      new Headers(),
+      new Headers({ "x-star-archive-protocol": "" }),
+      new Headers({ "x-star-archive-protocol": "   " }),
+      {},
+      { "X-Star-Archive-Protocol": undefined },
+      { "x-star-archive-protocol": "  " },
+    ]) {
+      const result = verifyHubArchiveProtocolHeader(missingHeaders);
+      assert.equal(result.ok, false);
+      if (!result.ok) {
+        assert.equal(result.code, "HUB_PROTOCOL_MISSING");
+        assert.equal(result.actualVersion, undefined);
+        assert.match(result.message, /X-Star-Archive-Protocol: 2/u);
+        assert.match(result.message, /URL/iu);
+        assert.match(result.message, /upgrade/iu);
+      }
+    }
+
+    for (const [headers, expectedActual] of [
+      [new Headers({ "x-star-archive-protocol": "1" }), "1"],
+      [new Headers({ "x-star-archive-protocol": "3" }), "3"],
+      [new Headers({ "x-star-archive-protocol": "v2" }), "v2"],
+      [new Headers({ "x-star-archive-protocol": "2, 2" }), "2, 2"],
+      [new Headers({ "x-star-archive-protocol": "2, 1" }), "2, 1"],
+      [{ "x-star-archive-protocol": "1" }, "1"],
+      [
+        { "X-Star-Archive-Protocol": "2", "x-star-archive-protocol": "1" },
+        "2, 1",
+      ],
+    ] as const) {
+      const result = verifyHubArchiveProtocolHeader(headers);
+      assert.equal(result.ok, false);
+      if (!result.ok) {
+        assert.equal(result.code, "HUB_PROTOCOL_MISMATCH");
+        assert.equal(result.actualVersion, expectedActual);
+        assert.match(result.message, /expected '2'/iu);
+        assert.match(result.message, /URL/iu);
+        assert.match(result.message, /upgrade/iu);
+      }
+    }
   });
 });

@@ -1,5 +1,9 @@
 import type { HubApi } from "@star/api/rpc";
-import { hubErrorBodySchema, validationErrorBodySchema } from "@star/protocol";
+import {
+  hubErrorBodySchema,
+  validationErrorBodySchema,
+  verifyHubArchiveProtocolHeader,
+} from "@star/protocol";
 import { hc } from "hono/client";
 
 export type HubClient = ReturnType<typeof hc<HubApi>>;
@@ -24,6 +28,7 @@ export type HubConnectionFailure = {
     | "BAD_REQUEST"
     | "UNPROCESSABLE_ENTITY"
     | "HTTP_ERROR"
+    | "PROTOCOL_INCOMPATIBLE"
     | "ABORTED"
     | "INVALID_RESPONSE"
     | "WRITE_FAILED"
@@ -274,10 +279,38 @@ export function formatHubValidationIssues(
     .join("; ");
 }
 
+/**
+ * Checks a Hub HTTP response's `X-Star-Archive-Protocol` header before reading
+ * the body. Cancels incompatible response streams and returns a structured
+ * `PROTOCOL_INCOMPATIBLE` failure without guessing from HTTP status alone.
+ */
+export async function checkHubProtocolResponse(
+  response: {
+    readonly status: number;
+    readonly headers: Headers | Readonly<Record<string, string | undefined>>;
+    readonly body?: { cancel(): Promise<unknown> } | null;
+  },
+  baseUrl: string,
+): Promise<HubConnectionFailure | undefined> {
+  const protocolCheck = verifyHubArchiveProtocolHeader(response.headers);
+  if (protocolCheck.ok) {
+    return undefined;
+  }
+  await response.body?.cancel().catch(() => {});
+  return {
+    kind: "failure",
+    code: "PROTOCOL_INCOMPATIBLE",
+    serverCode: protocolCheck.code,
+    statusCode: response.status,
+    message: `Incompatible Hub archive protocol at '${baseUrl}' (HTTP ${String(response.status)}): ${protocolCheck.message}`,
+  };
+}
+
 /** Parses non-200 HTTP responses from Hub read endpoints into consistent CLI failures. */
 export async function readHubHttpFailure(
   response: {
     readonly status: number;
+    readonly headers: Headers | Readonly<Record<string, string | undefined>>;
     readonly body?: { cancel(): Promise<unknown> } | null;
     json(): Promise<unknown>;
   },
@@ -287,6 +320,11 @@ export async function readHubHttpFailure(
   if (signal?.aborted) {
     await response.body?.cancel().catch(() => {});
     return createAbortedFailure(baseUrl);
+  }
+
+  const protocolFailure = await checkHubProtocolResponse(response, baseUrl);
+  if (protocolFailure !== undefined) {
+    return protocolFailure;
   }
 
   let serverMessage: string | undefined;

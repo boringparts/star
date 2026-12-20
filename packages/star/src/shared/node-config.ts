@@ -84,73 +84,44 @@ export interface EffectiveArchiveSnapshot {
   readonly configDigest?: string;
   readonly archiveMode: "local_only" | "hub";
   readonly archiveHubUrl?: string;
+  readonly paused: boolean;
   readonly effectiveSource: "persisted" | "ephemeral_env" | "none";
-  readonly configuredHubUrls: readonly string[];
 }
 
-export const persistedHubCredentialSchema = z.strictObject({
-  ingestToken: z.string().min(1).refine(isValidIngestToken, {
-    message:
-      "Ingest token must not contain whitespace, newlines, or control characters.",
-  }),
-  updatedAt: z.string().min(1),
-});
-export type PersistedHubCredential = z.output<
-  typeof persistedHubCredentialSchema
->;
-
-export const persistedNodeConfigSchema = z
+export const persistedHubConfigSchema = z
   .strictObject({
-    schemaVersion: z.literal(2),
-    nodeId: nodeIdSchema.optional(),
-    defaultHubUrl: z.string().min(1).nullable(),
-    hubs: z.record(z.string(), persistedHubCredentialSchema),
+    url: z.string().min(1),
+    ingestToken: z.string().min(1).refine(isValidIngestToken, {
+      message:
+        "Ingest token must not contain whitespace, newlines, or control characters.",
+    }),
     updatedAt: z.string().min(1),
   })
-  .superRefine((cfg, ctx) => {
-    for (const url of Object.keys(cfg.hubs)) {
-      const normalized = normalizeHubUrl(url);
-      if (!normalized.ok) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["hubs", "<invalid-url>"],
-          message: normalized.message,
-        });
-      } else if (normalized.hubUrl !== url) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["hubs", url],
-          message: `Hub key '${url}' must be canonicalized as '${normalized.hubUrl}'.`,
-        });
-      }
-    }
-    if (cfg.defaultHubUrl !== null) {
-      const normalized = normalizeHubUrl(cfg.defaultHubUrl);
-      if (!normalized.ok) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["defaultHubUrl"],
-          message: normalized.message,
-        });
-      } else {
-        if (normalized.hubUrl !== cfg.defaultHubUrl) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["defaultHubUrl"],
-            message: `defaultHubUrl '${cfg.defaultHubUrl}' must be canonicalized as '${normalized.hubUrl}'.`,
-          });
-        }
-        const cred = cfg.hubs[cfg.defaultHubUrl];
-        if (cred === undefined || cred.ingestToken.trim().length === 0) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["defaultHubUrl"],
-            message: `defaultHubUrl '${cfg.defaultHubUrl}' requires a non-empty ingestToken in hubs.`,
-          });
-        }
-      }
+  .superRefine((hub, ctx) => {
+    const normalized = normalizeHubUrl(hub.url);
+    if (!normalized.ok) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["url"],
+        message: normalized.message,
+      });
+    } else if (normalized.hubUrl !== hub.url) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["url"],
+        message: `Hub URL '${hub.url}' must be canonicalized as '${normalized.hubUrl}'.`,
+      });
     }
   });
+export type PersistedHubConfig = z.output<typeof persistedHubConfigSchema>;
+
+export const persistedNodeConfigSchema = z.strictObject({
+  schemaVersion: z.literal(2),
+  nodeId: nodeIdSchema.optional(),
+  hub: persistedHubConfigSchema.nullable(),
+  paused: z.boolean(),
+  updatedAt: z.string().min(1),
+});
 export type PersistedNodeConfig = z.output<typeof persistedNodeConfigSchema>;
 
 export type NodeNameEnvValidation =
@@ -244,20 +215,21 @@ export function fingerprintToken(token: string): string {
 export function computePersistedConfigDigest(
   config: PersistedNodeConfig,
 ): string {
-  const hubFingerprints: Record<string, string> = {};
-  for (const url of Object.keys(config.hubs).toSorted()) {
-    const entry = config.hubs[url];
-    if (entry !== undefined) {
-      hubFingerprints[url] = fingerprintToken(entry.ingestToken);
-    }
-  }
   return createHash("sha256")
     .update(
       JSON.stringify({
         schemaVersion: config.schemaVersion,
         nodeId: config.nodeId ?? null,
-        defaultHubUrl: config.defaultHubUrl,
-        hubs: hubFingerprints,
+        hub:
+          config.hub !== null
+            ? {
+                url: config.hub.url,
+                ingestTokenFingerprint: fingerprintToken(
+                  config.hub.ingestToken,
+                ),
+              }
+            : null,
+        paused: config.paused,
       }),
       "utf8",
     )
@@ -340,18 +312,7 @@ function formatValidationIssuePath(issuePath: readonly PropertyKey[]): string {
   if (issuePath.length === 0) {
     return "";
   }
-  const parts: string[] = [];
-  for (let i = 0; i < issuePath.length; i += 1) {
-    const segment = String(issuePath[i]);
-    if (i === 1 && issuePath[0] === "hubs") {
-      if (segment === "<invalid-url>" || !normalizeHubUrl(segment).ok) {
-        parts[0] = "hubs[<invalid-url>]";
-        continue;
-      }
-    }
-    parts.push(segment);
-  }
-  return `${parts.join(".")}: `;
+  return `${issuePath.map(String).join(".")}: `;
 }
 
 function readStrictJsonFile<TSchema extends z.ZodType>(options: {
@@ -732,8 +693,8 @@ export function ensurePersistedNodeId(
   const initial: PersistedNodeConfig = {
     schemaVersion: 2,
     nodeId,
-    defaultHubUrl: null,
-    hubs: {},
+    hub: null,
+    paused: false,
     updatedAt: new Date().toISOString(),
   };
   writeNodeConfigAtomic(stateDirRealpath, initial);
@@ -762,10 +723,14 @@ export function summarizeDaemonConfig(options: {
   let archiveHubUrl: string | undefined;
   let archiveConfigError: string | undefined;
   let effectiveSource: "persisted" | "ephemeral_env" | "none" = "none";
+  const paused = disk.kind === "ok" ? disk.config.paused : false;
 
-  if (disk.kind === "ok" && disk.config.defaultHubUrl !== null) {
+  if (disk.kind === "ok" && disk.config.paused) {
+    archiveMode = "local_only";
+    effectiveSource = "none";
+  } else if (disk.kind === "ok" && disk.config.hub !== null) {
     archiveMode = "hub";
-    archiveHubUrl = disk.config.defaultHubUrl;
+    archiveHubUrl = disk.config.hub.url;
     effectiveSource = "persisted";
   } else if (!envArchive.ok) {
     archiveConfigError = envArchive.message;
@@ -789,6 +754,7 @@ export function summarizeDaemonConfig(options: {
     ...(disk.kind === "corrupt" ? { configError: disk.error } : {}),
     archiveMode,
     ...(archiveHubUrl !== undefined ? { archiveHubUrl } : {}),
+    paused,
     ...(archiveConfigError !== undefined ? { archiveConfigError } : {}),
     effectiveSource,
     hasPendingConfigChanges,
@@ -1031,28 +997,19 @@ function summarizePersistedConfigForDoctor(
       state: disk.kind,
       ...(disk.kind === "corrupt" ? { error: disk.error } : {}),
       archiveMode: "local_only",
-      configuredHubUrls: [],
-      configuredHubs: [],
+      hasIngestToken: false,
+      paused: false,
     };
   }
-  const hubUrls = Object.keys(disk.config.hubs).toSorted();
+  const hub = disk.config.hub;
+  const hasIngestToken = hub !== null && hub.ingestToken.trim().length > 0;
   return {
     configPath: disk.configPath,
     state: "ok",
-    archiveMode: disk.config.defaultHubUrl !== null ? "hub" : "local_only",
-    ...(disk.config.defaultHubUrl !== null
-      ? { defaultHubUrl: disk.config.defaultHubUrl }
-      : {}),
-    configuredHubUrls: hubUrls,
-    configuredHubs: hubUrls.map((hubUrl) => {
-      const entry = disk.config.hubs[hubUrl];
-      return {
-        hubUrl,
-        isDefault: disk.config.defaultHubUrl === hubUrl,
-        hasIngestToken:
-          entry !== undefined && entry.ingestToken.trim().length > 0,
-      };
-    }),
+    archiveMode: !disk.config.paused && hub !== null ? "hub" : "local_only",
+    ...(hub !== null ? { hubUrl: hub.url } : {}),
+    hasIngestToken,
+    paused: disk.config.paused,
     ...(disk.config.nodeId !== undefined ? { nodeId: disk.config.nodeId } : {}),
     digest: disk.digest,
   };

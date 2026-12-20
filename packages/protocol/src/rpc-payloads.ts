@@ -125,6 +125,15 @@ export const callerArchiveIntentSchema = z.strictObject({
 
 export type CallerArchiveIntent = z.infer<typeof callerArchiveIntentSchema>;
 
+export const archiveNoticeSchema = z.strictObject({
+  code: z.literal("ARCHIVE_DESTINATION_CONFLICT"),
+  message: z.string().min(1),
+  queued: z.literal(false),
+  callerHubUrl: z.string().min(1).optional(),
+  nodeHubUrl: z.string().min(1).optional(),
+});
+export type ArchiveNotice = z.output<typeof archiveNoticeSchema>;
+
 export const createSessionRequestSchema = z.strictObject({
   harness: harnessSchema,
   model: modelSchema,
@@ -132,7 +141,6 @@ export const createSessionRequestSchema = z.strictObject({
   workspace: workspaceModeSchema,
   cwd: z.string().min(1),
   requestId: requestIdSchema.optional(),
-  localOnly: z.boolean().optional(),
   callerArchiveIntent: callerArchiveIntentSchema.optional(),
 });
 export type CreateSessionRequest = z.output<typeof createSessionRequestSchema>;
@@ -141,6 +149,7 @@ export const createSessionResponseSchema = z.object({
   session: agentSessionSchema,
   idempotentReplay: z.boolean(),
   reused: z.boolean().optional(),
+  archiveNotice: archiveNoticeSchema.optional(),
 });
 export type CreateSessionResponse = z.output<
   typeof createSessionResponseSchema
@@ -160,7 +169,6 @@ export const invokeRequestSchema = z.strictObject({
   cwd: z.string().min(1),
   prompt: z.string().min(1),
   requestId: requestIdSchema.optional(),
-  localOnly: z.boolean().optional(),
   callerArchiveIntent: callerArchiveIntentSchema.optional(),
 });
 export type InvokeRequest = z.output<typeof invokeRequestSchema>;
@@ -189,6 +197,7 @@ export const invokeResponseSchema = z.object({
   idempotentReplay: z.boolean(),
   reused: z.boolean().optional(),
   archiveSync: sessionArchiveSyncStatusSchema.optional(),
+  archiveNotice: archiveNoticeSchema.optional(),
 });
 export type InvokeResponse = z.output<typeof invokeResponseSchema>;
 
@@ -826,11 +835,7 @@ export const hubExportRecordSchema = portableExportRecordSchema;
 export type HubExportRecord = PortableExportRecord;
 
 export const configApplyRequestSchema = z.strictObject({
-  preserveHubUrls: z.array(z.string().min(1)).optional(),
-  pruneUnreferencedHubs: z.boolean().optional(),
   clearEphemeralDefault: z.boolean().optional(),
-  mergeReferencedInMemoryHubs: z.boolean().optional(),
-  preserveInMemoryDefaultHub: z.boolean().optional(),
 });
 export type ConfigApplyRequest = z.output<typeof configApplyRequestSchema>;
 
@@ -844,8 +849,7 @@ export const configApplyResponseSchema = z.strictObject({
   archiveMode: archiveModeSchema,
   archiveHubUrl: z.string().min(1).optional(),
   effectiveSource: effectiveArchiveSourceSchema,
-  configuredHubUrls: z.array(z.string().min(1)),
-  prunedHubUrls: z.array(z.string().min(1)),
+  paused: z.boolean(),
 });
 export type ConfigApplyResponse = z.output<typeof configApplyResponseSchema>;
 
@@ -866,7 +870,6 @@ export const nodeSetupResultSchema = z.strictObject({
   archiveMode: archiveModeSchema,
   archiveHubUrl: z.string().min(1).optional(),
   effectiveSource: effectiveArchiveSourceSchema,
-  configuredHubUrls: z.array(z.string().min(1)),
-  prunedHubUrls: z.array(z.string().min(1)).optional(),
+  paused: z.boolean(),
 });
 export type NodeSetupResult = z.output<typeof nodeSetupResultSchema>;

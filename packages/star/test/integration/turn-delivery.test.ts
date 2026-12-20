@@ -175,14 +175,7 @@ void describe("Turn reply delivery, observation gaps, startup failure, and idemp
 
         // 2. Confirmed completed with NO reply body -> no_reply_body (distinct from delivered).
         const sendNoBody = await runSourceCliCommand({
-          args: [
-            "send",
-            sessionId,
-            "--prompt",
-            "no-body",
-            "--output",
-            "text",
-          ],
+          args: ["send", sessionId, "--prompt", "no-body", "--output", "text"],
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
@@ -369,8 +362,11 @@ void describe("Turn reply delivery, observation gaps, startup failure, and idemp
         // Repeat wait and status on failed accepted turn must not add turns or history.
         await sdk.waitForTurns({ ids: [startupFail.turn.turnId] });
         assert.equal(
-          (await sdk.getSessionStatus({ sessionId: startupFail.session.sessionId }))
-            .session.turnCount,
+          (
+            await sdk.getSessionStatus({
+              sessionId: startupFail.session.sessionId,
+            })
+          ).session.turnCount,
           1,
         );
         await sdk.closeSession({
@@ -432,12 +428,16 @@ void describe("Turn reply delivery, observation gaps, startup failure, and idemp
         assert.equal(firstReverify?.changed, true);
         assert.equal(firstReverify?.turn.status, "completed");
         assert.equal(firstReverify?.turn.replyDeliveryStatus, "delivered");
-        assert.equal(firstReverify?.turn.resultText, "Recovered final opinion.");
+        assert.equal(
+          firstReverify?.turn.resultText,
+          "Recovered final opinion.",
+        );
         assert.equal(firstReverify?.turn.hasTranscriptGap, true);
 
         const milestonesAfterFirst = storage.getMilestones("ses_rec_1", {});
         const completedMilestones = milestonesAfterFirst.filter(
-          (m) => m.kind === "turn.status_changed" && m.turnStatus === "completed",
+          (m) =>
+            m.kind === "turn.status_changed" && m.turnStatus === "completed",
         );
         assert.equal(completedMilestones.length, 1);
 

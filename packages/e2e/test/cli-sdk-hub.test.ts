@@ -151,10 +151,10 @@ void describe("Standalone Hub Compose deployment", () => {
       assert.deepStrictEqual(await healthRes.json(), { status: "ok" });
 
       // Deployer-chosen tokens enforce strict read vs ingest separation.
-      const unauthNodes = await fetch(`${primaryHub.baseUrl}/api/v1/nodes`);
+      const unauthNodes = await fetch(`${primaryHub.baseUrl}/api/v2/nodes`);
       assert.equal(unauthNodes.status, 401);
       const unauthIngest = await fetch(
-        `${primaryHub.baseUrl}/api/v1/ingest/batch`,
+        `${primaryHub.baseUrl}/api/v2/ingest/batch`,
         {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -163,13 +163,13 @@ void describe("Standalone Hub Compose deployment", () => {
       );
       assert.equal(unauthIngest.status, 401);
 
-      const ingestOnRead = await fetch(`${primaryHub.baseUrl}/api/v1/nodes`, {
+      const ingestOnRead = await fetch(`${primaryHub.baseUrl}/api/v2/nodes`, {
         headers: { authorization: `Bearer ${customIngestToken}` },
       });
       assert.equal(ingestOnRead.status, 403);
 
       const readOnIngest = await fetch(
-        `${primaryHub.baseUrl}/api/v1/ingest/batch`,
+        `${primaryHub.baseUrl}/api/v2/ingest/batch`,
         {
           method: "POST",
           headers: {
@@ -182,7 +182,7 @@ void describe("Standalone Hub Compose deployment", () => {
       assert.equal(readOnIngest.status, 403);
 
       const authorizedNodes = await fetch(
-        `${primaryHub.baseUrl}/api/v1/nodes`,
+        `${primaryHub.baseUrl}/api/v2/nodes`,
         {
           headers: { authorization: `Bearer ${customReadToken}` },
         },
@@ -252,6 +252,7 @@ void describe("Standalone Hub Compose deployment", () => {
               sessionId,
               turnSeq: 1,
               status: "completed",
+              replyDeliveryStatus: "delivered",
               requestedTarget: {
                 harness: "mcode",
                 model: FAKE_ACP_MODEL,
@@ -291,7 +292,7 @@ void describe("Standalone Hub Compose deployment", () => {
       };
 
       const ingestRes = await fetch(
-        `${primaryHub.baseUrl}/api/v1/ingest/batch`,
+        `${primaryHub.baseUrl}/api/v2/ingest/batch`,
         {
           method: "POST",
           headers: {
@@ -335,7 +336,7 @@ void describe("Standalone Hub Compose deployment", () => {
       await primaryHub.restart();
 
       const sessionAfterRestartRes = await fetch(
-        `${primaryHub.baseUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}`,
+        `${primaryHub.baseUrl}/api/v2/sessions/${encodeURIComponent(sessionId)}`,
         {
           headers: { authorization: `Bearer ${customReadToken}` },
         },
@@ -350,7 +351,7 @@ void describe("Standalone Hub Compose deployment", () => {
       assert.equal(sessionAfterRestart.transcriptEntriesCount, 1);
 
       const transcriptAfterRestartRes = await fetch(
-        `${primaryHub.baseUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/transcript`,
+        `${primaryHub.baseUrl}/api/v2/sessions/${encodeURIComponent(sessionId)}/transcript`,
         {
           headers: { authorization: `Bearer ${customReadToken}` },
         },
@@ -363,7 +364,7 @@ void describe("Standalone Hub Compose deployment", () => {
       assert.equal(transcriptAfterRestart.items[0]?.entryId, entryId);
 
       const entryAfterRestartRes = await fetch(
-        `${primaryHub.baseUrl}/api/v1/transcript-entries/${encodeURIComponent(entryId)}`,
+        `${primaryHub.baseUrl}/api/v2/transcript-entries/${encodeURIComponent(entryId)}`,
         {
           headers: { authorization: `Bearer ${customReadToken}` },
         },
