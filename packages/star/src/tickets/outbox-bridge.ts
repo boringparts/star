@@ -38,7 +38,10 @@ import {
 import { probeOwnerSocket } from "../shared/owner-probe.ts";
 import { ensureCanonicalDirectory, resolveStarPaths } from "../shared/paths.ts";
 import { assertSupportedStateDirGeneration } from "../shared/state-generation.ts";
-import type { PendingArchiveObservationHook } from "./history-store.ts";
+import {
+  hasWrittenTicketChange,
+  type PendingArchiveObservationHook,
+} from "./history-store.ts";
 
 function sha256BytesHex(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
@@ -315,18 +318,11 @@ async function wakeOrSpawnDaemonForOutbox(
   }
 }
 
-const TICKET_WRITE_OPERATIONS = new Set<
-  PendingArchiveObservationHook["operation"]
->(["create", "batch", "status", "deps"]);
-
 function resolveHubTicketChangeOrigin(
   obs: PendingArchiveObservationHook,
   items: readonly ArchivedTicketItem[],
 ): { readonly sessionId: string; readonly turnId: string } | undefined {
-  if (!TICKET_WRITE_OPERATIONS.has(obs.operation)) {
-    return undefined;
-  }
-  if (!items.some((item) => item.fileState === "written")) {
+  if (!hasWrittenTicketChange(obs.operation, items)) {
     return undefined;
   }
   if (obs.archiveMode !== "hub" || obs.archiveHubUrl === undefined) {

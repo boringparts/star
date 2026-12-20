@@ -944,6 +944,35 @@ export function presentLocalTurnsText(payload: TurnsPageResponse) {
   return text.lines(lines);
 }
 
+function appendTicketArchiveStatusLine(
+  lines: string[],
+  archiveStatus: TicketArchiveStatus | undefined,
+  includeQueued: boolean,
+): void {
+  if (archiveStatus === undefined) {
+    return;
+  }
+  if (includeQueued && archiveStatus.state === "queued") {
+    const target = archiveStatus.archiveHubUrl ?? "-";
+    const factPart =
+      archiveStatus.factId !== undefined
+        ? ` factId=${archiveStatus.factId}`
+        : "";
+    lines.push(
+      `Archive: queued target=${toSingleSafeLine(target, "-")}${factPart}`,
+    );
+  } else if (archiveStatus.state === "failed") {
+    const target = archiveStatus.archiveHubUrl ?? "-";
+    const errPart =
+      archiveStatus.error !== undefined
+        ? ` ${toSingleSafeLine(archiveStatus.error, "-")}`
+        : "";
+    lines.push(
+      `Archive: failed target=${toSingleSafeLine(target, "-")}${errPart}`,
+    );
+  }
+}
+
 function appendTicketHistoryStatusLines(
   lines: string[],
   historyRecorded: boolean,
@@ -964,25 +993,59 @@ function appendTicketHistoryStatusLines(
       `ArchiveNotice: [${archiveNotice.code}] queued=${String(archiveNotice.queued)} ${toSingleSafeLine(archiveNotice.message, "-")}`,
     );
   }
-  if (archiveStatus !== undefined && archiveStatus.state === "queued") {
-    const target = archiveStatus.archiveHubUrl ?? "-";
-    const factPart =
-      archiveStatus.factId !== undefined
-        ? ` factId=${archiveStatus.factId}`
-        : "";
+  appendTicketArchiveStatusLine(lines, archiveStatus, true);
+}
+
+// Keep routine Hub queueing silent on successful status/deps text output so
+// exceptions (history gaps, enqueue failures, conflicts) stand out immediately.
+// When a local history gap occurs, still surface a queued archive line so
+// callers can distinguish a local history gap from an archive enqueue failure.
+function appendTicketExceptionLines(
+  lines: string[],
+  historyRecorded: boolean,
+  historyGap?: TicketHistoryGap,
+  archiveStatus?: TicketArchiveStatus,
+  archiveNotice?: ArchiveNotice,
+): void {
+  const hasHistoryException = !historyRecorded || historyGap !== undefined;
+  if (hasHistoryException) {
+    lines.push(`HistoryRecorded: ${String(historyRecorded)}`);
+  }
+  if (historyGap !== undefined) {
     lines.push(
-      `Archive: queued target=${toSingleSafeLine(target, "-")}${factPart}`,
-    );
-  } else if (archiveStatus !== undefined && archiveStatus.state === "failed") {
-    const target = archiveStatus.archiveHubUrl ?? "-";
-    const errPart =
-      archiveStatus.error !== undefined
-        ? ` ${toSingleSafeLine(archiveStatus.error, "-")}`
-        : "";
-    lines.push(
-      `Archive: failed target=${toSingleSafeLine(target, "-")}${errPart}`,
+      `HistoryGap: [${toSingleSafeLine(historyGap.code, "HISTORY_GAP")}] ${toSingleSafeLine(historyGap.message, "-")}`,
     );
   }
+  if (hasHistoryException) {
+    appendTicketArchiveStatusLine(lines, archiveStatus, true);
+  }
+  if (archiveNotice !== undefined) {
+    lines.push(
+      `ArchiveNotice: [${archiveNotice.code}] queued=${String(archiveNotice.queued)} ${toSingleSafeLine(archiveNotice.message, "-")}`,
+    );
+  }
+  if (!hasHistoryException) {
+    appendTicketArchiveStatusLine(lines, archiveStatus, false);
+  }
+}
+
+function formatTicketStatusItemSummary(item: {
+  readonly fileState: string;
+  readonly beforeStatus?: string | undefined;
+  readonly afterStatus?: string | undefined;
+}): string | undefined {
+  if (item.beforeStatus === undefined && item.afterStatus === undefined) {
+    return undefined;
+  }
+  const before = toSingleSafeLine(item.beforeStatus ?? "-", "-");
+  const after = toSingleSafeLine(item.afterStatus ?? "-", "-");
+  if (item.fileState === "unchanged") {
+    return `${toSingleSafeLine(item.afterStatus ?? item.beforeStatus ?? "-", "-")} (unchanged)`;
+  }
+  if (item.fileState === "not_attempted") {
+    return `${before} (not_attempted)`;
+  }
+  return `${before} -> ${after}`;
 }
 
 export function presentTicketsInitText(payload: InitTicketGraphResult) {
@@ -1073,6 +1136,8 @@ export function formatTicketFailureText(
           readonly ref?: string | undefined;
           readonly ticketId: string;
           readonly filePath?: string | undefined;
+          readonly beforeStatus?: string | undefined;
+          readonly afterStatus?: string | undefined;
           readonly fileState: string;
           readonly historyState: string;
           readonly error?: TicketHistoryError | undefined;
@@ -1090,8 +1155,8 @@ export function formatTicketFailureText(
       );
     }
   }
-  if (payload.historyRecorded === false) {
-    lines.push("HistoryRecorded: false");
+  if (payload.historyRecorded === false || payload.historyGap !== undefined) {
+    lines.push(`HistoryRecorded: ${String(payload.historyRecorded ?? false)}`);
   }
   if (payload.historyGap !== undefined) {
     lines.push(
@@ -1103,25 +1168,7 @@ export function formatTicketFailureText(
       `ArchiveNotice: [${payload.archiveNotice.code}] queued=${String(payload.archiveNotice.queued)} ${toSingleSafeLine(payload.archiveNotice.message, "-")}`,
     );
   }
-  if (payload.archiveStatus?.state === "queued") {
-    const target = payload.archiveStatus.archiveHubUrl ?? "-";
-    const factPart =
-      payload.archiveStatus.factId !== undefined
-        ? ` factId=${payload.archiveStatus.factId}`
-        : "";
-    lines.push(
-      `Archive: queued target=${toSingleSafeLine(target, "-")}${factPart}`,
-    );
-  } else if (payload.archiveStatus?.state === "failed") {
-    const target = payload.archiveStatus.archiveHubUrl ?? "-";
-    const errPart =
-      payload.archiveStatus.error !== undefined
-        ? ` ${toSingleSafeLine(payload.archiveStatus.error, "-")}`
-        : "";
-    lines.push(
-      `Archive: failed target=${toSingleSafeLine(target, "-")}${errPart}`,
-    );
-  }
+  appendTicketArchiveStatusLine(lines, payload.archiveStatus, true);
   if (payload.issues !== undefined) {
     for (const issue of payload.issues) {
       const locParts: string[] = [];
@@ -1157,6 +1204,9 @@ export function formatTicketFailureText(
         item.ref !== undefined
           ? `  ref=${toSingleSafeLine(item.ref, "-")}`
           : "";
+      const statusSummary = formatTicketStatusItemSummary(item);
+      const statusPart =
+        statusSummary !== undefined ? `  ${statusSummary}` : "";
       const errPart =
         item.error !== undefined
           ? `  error=[${toSingleSafeLine(item.error.code, "ERROR")}]`
@@ -1170,7 +1220,7 @@ export function formatTicketFailureText(
           ? `  file=${toSingleSafeLine(item.filePath, "-")}`
           : "";
       lines.push(
-        `  ${item.ticketId}${refPart}  fileState=${item.fileState}  historyState=${item.historyState}${errPart}${gapPart}${filePart}`,
+        `  ${item.ticketId}${refPart}${statusPart}  fileState=${item.fileState}  historyState=${item.historyState}${errPart}${gapPart}${filePart}`,
       );
     }
   }
@@ -1266,9 +1316,16 @@ export function presentTicketsListText(payload: ListTicketsResult) {
 
 export function presentTicketsStatusText(payload: UpdateTicketStatusResult) {
   const lines: [string, ...string[]] = [
-    `TicketGraph: ${payload.ticketGraphId} status=${toSingleSafeLine(payload.status, "-")} count=${String(payload.items.length)}`,
+    `TicketGraph: ${payload.ticketGraphId}`,
   ];
   for (const item of payload.items) {
+    const statusSummary =
+      formatTicketStatusItemSummary(item) ??
+      toSingleSafeLine(item.afterStatus, "-");
+    if (item.fileState === "written" || item.fileState === "unchanged") {
+      lines.push(`  ${item.ticketId}  ${statusSummary}`);
+      continue;
+    }
     const errSuffix =
       item.error !== undefined
         ? `  error=[${toSingleSafeLine(item.error.code, "ERROR")}]`
@@ -1278,10 +1335,10 @@ export function presentTicketsStatusText(payload: UpdateTicketStatusResult) {
         ? `  historyGap=[${toSingleSafeLine(item.historyGap.code, "HISTORY_GAP")}]`
         : "";
     lines.push(
-      `  ${item.ticketId}  ${toSingleSafeLine(item.beforeStatus, "-")} -> ${toSingleSafeLine(item.afterStatus, "-")}  completed=${String(item.completed)}  fileWritten=${String(item.fileWritten)}  fileState=${item.fileState}  historyState=${item.historyState}${errSuffix}${gapSuffix}  file=${toSingleSafeLine(item.filePath, "-")}`,
+      `  ${item.ticketId}  ${statusSummary}  fileState=${item.fileState}  historyState=${item.historyState}${errSuffix}${gapSuffix}`,
     );
   }
-  appendTicketHistoryStatusLines(
+  appendTicketExceptionLines(
     lines,
     payload.historyRecorded,
     payload.historyGap,
@@ -1300,14 +1357,15 @@ export function presentTicketsDepsText(payload: UpdateTicketDepsResult) {
     payload.afterBlockedBy.length > 0
       ? payload.afterBlockedBy.join(", ")
       : "none";
+  const changeSummary =
+    payload.fileState === "unchanged"
+      ? `${toSingleSafeLine(after, "none")} (unchanged)`
+      : `${toSingleSafeLine(before, "none")} -> ${toSingleSafeLine(after, "none")}`;
   const lines: [string, ...string[]] = [
     `TicketGraph: ${payload.ticketGraphId}`,
-    `Ticket: ${payload.ticketId} fileWritten=${String(payload.fileWritten)}`,
-    `BeforeBlockedBy: ${toSingleSafeLine(before, "none")}`,
-    `AfterBlockedBy: ${toSingleSafeLine(after, "none")}`,
-    `File: ${toSingleSafeLine(payload.filePath, "-")}`,
+    `  ${payload.ticketId}  blocked_by: ${changeSummary}`,
   ];
-  appendTicketHistoryStatusLines(
+  appendTicketExceptionLines(
     lines,
     payload.historyRecorded,
     payload.historyGap,

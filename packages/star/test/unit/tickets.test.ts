@@ -1031,6 +1031,7 @@ void describe("local ticket graph SDK", () => {
         beforeBlockedBy: ["14"],
         afterBlockedBy: ["16"],
         fileWritten: true,
+        fileState: "written",
         historyRecorded: true,
       });
       assert.equal(
@@ -1099,6 +1100,7 @@ void describe("local ticket graph SDK", () => {
         blockedBy: [],
       });
       assert.equal(clear15.fileWritten, true);
+      assert.equal(clear15.fileState, "written");
       assert.equal(
         readFileSync(path15, "utf8"),
         original15.replace(
@@ -1111,6 +1113,7 @@ void describe("local ticket graph SDK", () => {
         blockedBy: [],
       });
       assert.equal(clear15Noop.fileWritten, false);
+      assert.equal(clear15Noop.fileState, "unchanged");
 
       const path14 = path.join(issuesDir, "14.md");
       writeFileSync(
@@ -2572,6 +2575,11 @@ void describe("local ticket graph SDK", () => {
         ticketsDir: "issues",
         completedStatuses: ["resolved"],
       });
+      const t0 = await client.createTicket({
+        id: "00",
+        status: "resolved",
+        body: "# 00\n",
+      });
       const t1 = await client.createTicket({
         id: "01",
         status: "open",
@@ -2600,7 +2608,7 @@ void describe("local ticket graph SDK", () => {
           `import { createTicketsClient, isStarTicketsError } from ${JSON.stringify(TICKETS_SDK_ENTRY)};`,
           `const client = createTicketsClient({ cwd: ${JSON.stringify(root)}, stateDir: ${JSON.stringify(stateDir)} });`,
           "try {",
-          '  await client.updateTicketStatus({ ticketIds: ["01", "02", "03"], status: "resolved" });',
+          '  await client.updateTicketStatus({ ticketIds: ["00", "01", "02", "03"], status: "resolved" });',
           "  process.stdout.write(JSON.stringify({ ok: true }));",
           "} catch (error) {",
           "  if (isStarTicketsError(error)) {",
@@ -2641,6 +2649,7 @@ void describe("local ticket graph SDK", () => {
         chmodSync(stateDir, 0o755);
         chmodSync(t2.ticket.filePath, 0o444);
         if (isRoot) {
+          chownSync(t0.ticket.filePath, 65534, 65534);
           chownSync(t1.ticket.filePath, 65534, 65534);
           chownSync(t3.ticket.filePath, 65534, 65534);
           chownSync(stateDir, 65534, 65534);
@@ -2659,6 +2668,8 @@ void describe("local ticket graph SDK", () => {
         assert.equal(outcome.error?.details?.fileWritten, undefined);
         const items = outcome.error?.details?.items as ReadonlyArray<{
           readonly ticketId: string;
+          readonly beforeStatus: string;
+          readonly afterStatus: string;
           readonly fileWritten: boolean;
           readonly fileState: string;
           readonly historyState: string;
@@ -2667,6 +2678,8 @@ void describe("local ticket graph SDK", () => {
         assert.deepStrictEqual(
           items.map((item) => ({
             ticketId: item.ticketId,
+            beforeStatus: item.beforeStatus,
+            afterStatus: item.afterStatus,
             fileWritten: item.fileWritten,
             fileState: item.fileState,
             historyState: item.historyState,
@@ -2674,7 +2687,18 @@ void describe("local ticket graph SDK", () => {
           })),
           [
             {
+              ticketId: "00",
+              beforeStatus: "resolved",
+              afterStatus: "resolved",
+              fileWritten: false,
+              fileState: "unchanged",
+              historyState: "recorded",
+              hasError: false,
+            },
+            {
               ticketId: "01",
+              beforeStatus: "open",
+              afterStatus: "resolved",
               fileWritten: true,
               fileState: "written",
               historyState: "recorded",
@@ -2682,6 +2706,8 @@ void describe("local ticket graph SDK", () => {
             },
             {
               ticketId: "02",
+              beforeStatus: "open",
+              afterStatus: "resolved",
               fileWritten: false,
               fileState: "failed",
               historyState: "recorded",
@@ -2689,6 +2715,8 @@ void describe("local ticket graph SDK", () => {
             },
             {
               ticketId: "03",
+              beforeStatus: "open",
+              afterStatus: "resolved",
               fileWritten: false,
               fileState: "not_attempted",
               historyState: "not_attempted",
@@ -2699,6 +2727,7 @@ void describe("local ticket graph SDK", () => {
       } finally {
         chmodSync(t2.ticket.filePath, originalMode || 0o644);
         if (isRoot) {
+          chownSync(t0.ticket.filePath, 0, 0);
           chownSync(t1.ticket.filePath, 0, 0);
           chownSync(t3.ticket.filePath, 0, 0);
           chownSync(stateDir, 0, 0);
@@ -2707,6 +2736,10 @@ void describe("local ticket graph SDK", () => {
       }
 
       // Verify on-disk states and recorded history observation.
+      assert.equal(
+        (await client.showTicket({ ticketId: "00" })).ticket.status,
+        "resolved",
+      );
       assert.equal(
         (await client.showTicket({ ticketId: "01" })).ticket.status,
         "resolved",
@@ -2730,6 +2763,12 @@ void describe("local ticket graph SDK", () => {
           hasError: item.error !== undefined,
         })),
         [
+          {
+            ticketId: "00",
+            fileState: "unchanged",
+            historyState: "recorded",
+            hasError: false,
+          },
           {
             ticketId: "01",
             fileState: "written",
@@ -3622,12 +3661,31 @@ void describe("local ticket graph SDK", () => {
           completedStatuses: ["done"],
         });
 
-        const unmanagedCreate = await plainA.createTicket({
-          id: "04",
-          status: "open",
-          body: "# Ticket 04\n",
-        });
-        assert.equal(unmanagedCreate.historyRecorded, true);
+        // Hand-write ticket markdown files directly instead of calling createTicket.
+        const graphAIssuesDir = path.join(graphADir, "issues");
+        const graphBIssuesDir = path.join(graphBDir, "issues");
+        mkdirSync(graphAIssuesDir, { recursive: true });
+        mkdirSync(graphBIssuesDir, { recursive: true });
+        const ticket04Path = path.join(graphAIssuesDir, "04.md");
+        const ticket07Path = path.join(graphAIssuesDir, "07.md");
+        const graphB01Path = path.join(graphBIssuesDir, "01.md");
+        writeFileSync(
+          ticket04Path,
+          '---\nid: "04"\nstatus: "open"\nblocked_by: []\n---\n\n# Ticket 04\n',
+          "utf8",
+        );
+        writeFileSync(
+          ticket07Path,
+          '---\nid: "07"\nstatus: "open"\nblocked_by: []\n---\n\n# Ticket 07 v1\n',
+          "utf8",
+        );
+        writeFileSync(
+          graphB01Path,
+          '---\nid: "01"\nstatus: "open"\nblocked_by: []\n---\n\n# Graph B 01\n',
+          "utf8",
+        );
+        const initialSyncA = await plainA.syncGraph();
+        assert.equal(initialSyncA.historyRecorded, true);
 
         const managedEnv = {
           STAR_MANAGED: "1",
@@ -3654,15 +3712,13 @@ void describe("local ticket graph SDK", () => {
             archiveHubUrl: "https://hub.example.invalid",
           },
         };
-        await managedA.createTicket({
-          id: "07",
-          status: "open",
-          body: "# Ticket 07 v1\n",
+        await managedA.updateTicketStatus({
+          ticketIds: ["07"],
+          status: "in_progress",
         });
-        await managedB.createTicket({
-          id: "01",
-          status: "open",
-          body: "# Graph B 01\n",
+        await managedB.updateTicketStatus({
+          ticketIds: ["01"],
+          status: "in_progress",
         });
 
         // Origin probe must send only managed headers and an empty JSON body without sessionId.
@@ -3700,16 +3756,18 @@ void describe("local ticket graph SDK", () => {
 
         // Pure read queries never produce origin probes or new history.
         const reqCountBeforeReads = seenRequests.length;
-        await managedA.showTicket({ ticketId: "07" });
-        await managedA.listTickets();
+        const listedA = await managedA.listTickets();
+        const listed07 = listedA.items.find((item) => item.id === "07");
+        assert.ok(listed07 !== undefined);
+        assert.match(readFileSync(listed07.filePath, "utf8"), /Ticket 07 v1/u);
         await managedA.checkGraph();
         assert.equal(seenRequests.length, reqCountBeforeReads);
 
         // Project files must contain zero origin fields or turn/session IDs.
         for (const filePath of [
           graphA.configPath,
-          path.join(graphADir, "issues", "07.md"),
-          path.join(graphADir, "issues", "04.md"),
+          ticket07Path,
+          ticket04Path,
         ]) {
           const text = readFileSync(filePath, "utf8");
           assert.equal(text.includes("origin"), false);
@@ -3764,11 +3822,12 @@ void describe("local ticket graph SDK", () => {
             isStarTicketsError(error) && error.code === "INVALID_CURSOR",
         );
 
-        // Forward lookup shows omitted fields for unmanaged, resolved:false, and no-turn writes.
+        // Forward lookup shows omitted fields for unmanaged sync, resolved:false, and no-turn writes.
         const hist04 = await plainA.listHistory({ ticketId: "04" });
         assert.equal(hist04.items[0]?.originSessionId, "ses_idle");
         assert.equal(hist04.items[0]?.originTurnId, undefined);
         assert.equal(hist04.items[0]?.originArchiveMode, "local_only");
+        assert.equal(hist04.items[1]?.operation, "sync");
         assert.equal(hist04.items[1]?.originSessionId, undefined);
         assert.equal(hist04.items[1]?.originTurnId, undefined);
 
@@ -3776,6 +3835,8 @@ void describe("local ticket graph SDK", () => {
         assert.equal(hist07.items[0]?.originSessionId, undefined);
         assert.equal(hist07.items[0]?.originTurnId, undefined);
         assert.equal(hist07.items[1]?.originTurnId, "trn_alpha");
+        assert.equal(hist07.items[2]?.operation, "sync");
+        assert.equal(hist07.items[2]?.originTurnId, undefined);
 
         // Managed caller with credentials is still denied when daemon returns 403, allowed when 200.
         const credManagedClient = createTicketsClient({
@@ -3955,5 +4016,403 @@ void describe("local ticket graph SDK", () => {
       assert.ok(checkRes.issues.some((i) => i.code === "DUPLICATE_TICKET_ID"));
       assert.ok(checkRes.issues.some((i) => i.code === "TICKET_FILE_INVALID"));
     });
+  });
+
+  void it("records local write origin only for actual written items and filters turnId history to written entries", async () => {
+    await withTempDir(async (root, stateDir) => {
+      const projectDir = path.join(root, "origin-filter-project");
+      mkdirSync(path.join(projectDir, "issues"), { recursive: true });
+
+      const socketPath = path.join(stateDir, "mock-daemon.sock");
+      writeFileSync(
+        path.join(stateDir, "daemon.endpoint"),
+        `${socketPath}\n`,
+        "utf8",
+      );
+      const server = http.createServer((req, res) => {
+        if (req.url === "/v1/managed/resolve-write-origin") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              resolved: true,
+              origin: {
+                sessionId: "ses_writer",
+                turnId: "trn_writer",
+                archiveMode: "local_only",
+              },
+            }),
+          );
+          return;
+        }
+        if (req.url === "/v1/sessions?allRepos=true&limit=1") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ items: [] }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      await new Promise<void>((resolve) => {
+        server.listen(socketPath, resolve);
+      });
+
+      try {
+        const managed = createTicketsClient({
+          cwd: projectDir,
+          stateDir,
+          env: {
+            STAR_MANAGED: "1",
+            STAR_MANAGED_STATE_DIR: stateDir,
+            STAR_MANAGED_WORKER_TOKEN: "wtok_writer",
+          },
+        });
+        writeFileSync(
+          path.join(projectDir, "issues", "01.md"),
+          '---\nid: "01"\nstatus: "in_progress"\nblocked_by: []\n---\n\n# Ticket 01\n',
+          "utf8",
+        );
+        writeFileSync(
+          path.join(projectDir, "issues", "02.md"),
+          '---\nid: "02"\nstatus: "open"\nblocked_by: ["01"]\n---\n\n# Ticket 02\n',
+          "utf8",
+        );
+
+        await managed.initGraph({
+          ticketsDir: "issues",
+          completedStatuses: ["resolved"],
+        });
+        await managed.syncGraph();
+        await managed.updateTicketStatus({
+          ticketIds: ["01"],
+          status: "in_progress",
+        });
+        await managed.updateTicketDeps({
+          ticketId: "01",
+          blockedBy: [],
+        });
+
+        const mixed = await managed.updateTicketStatus({
+          ticketIds: ["01", "02"],
+          status: "in_progress",
+        });
+        assert.deepStrictEqual(
+          mixed.items.map((item) => ({
+            ticketId: item.ticketId,
+            fileState: item.fileState,
+          })),
+          [
+            { ticketId: "01", fileState: "unchanged" },
+            { ticketId: "02", fileState: "written" },
+          ],
+        );
+
+        const reader = createTicketsClient({
+          cwd: projectDir,
+          stateDir,
+          env: {},
+        });
+        // Non-write operations (init, sync) and no-op status/deps must leave origin unset.
+        const allObs = await reader.listHistory({ limit: 50 });
+        for (const obs of allObs.items) {
+          if (
+            obs.operation === "init" ||
+            obs.operation === "sync" ||
+            obs.operation === "deps" ||
+            (obs.operation === "status" && obs.items.length === 1)
+          ) {
+            assert.equal(
+              obs.originSessionId,
+              undefined,
+              `Expected no originSessionId on ${obs.operation}`,
+            );
+            assert.equal(
+              obs.originTurnId,
+              undefined,
+              `Expected no originTurnId on ${obs.operation}`,
+            );
+          }
+        }
+
+        // Reverse lookup by turnId returns only the mixed status observation and only written item 02.
+        const byTurn = await reader.listHistory({ turnId: "trn_writer" });
+        assert.equal(byTurn.items.length, 1);
+        assert.equal(byTurn.items[0]?.operation, "status");
+        assert.equal(byTurn.items[0]?.originSessionId, "ses_writer");
+        assert.equal(byTurn.items[0]?.originTurnId, "trn_writer");
+        assert.deepStrictEqual(
+          byTurn.items[0]?.items.map((item) => ({
+            ticketId: item.ticketId,
+            fileState: item.fileState,
+          })),
+          [{ ticketId: "02", fileState: "written" }],
+        );
+
+        // Filtering by both turnId and an unchanged ticket in the same observation yields empty.
+        const byTurnUnchanged = await reader.listHistory({
+          turnId: "trn_writer",
+          ticketId: "01",
+        });
+        assert.deepStrictEqual(byTurnUnchanged.items, []);
+
+        // Filtering by both turnId and the written ticket yields that observation and item.
+        const byTurnWritten = await reader.listHistory({
+          turnId: "trn_writer",
+          ticketId: "02",
+        });
+        assert.equal(byTurnWritten.items.length, 1);
+        assert.deepStrictEqual(
+          byTurnWritten.items[0]?.items.map((item) => item.ticketId),
+          ["02"],
+        );
+      } finally {
+        await new Promise<void>((resolve) => {
+          server.close(() => resolve());
+        });
+      }
+    });
+  });
+
+  void it("completes standalone handwritten Markdown workflow without node config, daemon, harness, or Hub", async () => {
+    const trapHits: string[] = [];
+    const trapServer = http.createServer((req, res) => {
+      trapHits.push(`${req.method ?? "GET"} ${req.url ?? "/"}`);
+      res.writeHead(200);
+      res.end("must-not-be-fetched");
+    });
+    await new Promise<void>((resolve) => {
+      trapServer.listen(0, "127.0.0.1", resolve);
+    });
+    const addr = trapServer.address();
+    assert.ok(addr !== null && typeof addr !== "string");
+    const trapUrl = `http://127.0.0.1:${String(addr.port)}/referenced-spec`;
+
+    try {
+      await withTempDir(async (root, stateDir) => {
+        const projectDir = path.join(root, "handwritten-project");
+        const issuesDir = path.join(projectDir, "issues");
+        mkdirSync(path.join(issuesDir, "area"), { recursive: true });
+        const missingLocalRef = path.join(root, "missing-dir", "spec.md");
+
+        const client = createTicketsClient({ cwd: projectDir, stateDir });
+        await client.initGraph({
+          ticketsDir: "issues",
+          completedStatuses: ["resolved"],
+        });
+
+        // Write leading-zero `01`, unpadded `1`, and renamed `02` with unknown fields, CRLF, and verbatim links.
+        const file01 = path.join(issuesDir, "01.md");
+        const file1 = path.join(issuesDir, "1.md");
+        const file02 = path.join(issuesDir, "area", "renamed-two.md");
+        const raw01 = [
+          "---",
+          'id: "01"',
+          'status: "open"',
+          "owner: author-a",
+          "blocked_by: []",
+          "---",
+          "",
+          "# Zero-padded 01",
+          "",
+          `Local ref: ${missingLocalRef}`,
+          `HTTP ref: ${trapUrl}`,
+          "",
+        ].join("\r\n");
+        const raw1 = [
+          "---",
+          'id: "1"',
+          'status: "open"',
+          "blocked_by:",
+          '  - "01"',
+          "---",
+          "",
+          "# Unpadded 1",
+          "",
+          "Distinct from 01.",
+          "",
+        ].join("\n");
+        const raw02 = [
+          "---",
+          'id: "02"',
+          'status: "open"',
+          "custom_meta: keep-me",
+          'blocked_by: ["01", "1"]',
+          "---",
+          "",
+          "# Renamed Two",
+          "",
+          "Direct prereqs: 01 and 1.",
+          "",
+        ].join("\n");
+        writeFileSync(file01, raw01, "utf8");
+        writeFileSync(file1, raw1, "utf8");
+        writeFileSync(file02, raw02, "utf8");
+
+        // Snapshot before pure reads/checks.
+        const beforeHistoryCount = (await client.listHistory()).items.length;
+        const mtimesBefore = new Map<string, number>(
+          [file01, file1, file02].map((p) => [p, statSync(p).mtimeMs]),
+        );
+
+        const cleanCheck = await client.checkGraph();
+        assert.equal(cleanCheck.ok, true);
+        assert.equal(cleanCheck.ticketCount, 3);
+
+        const listedAll = await client.listTickets();
+        assert.deepStrictEqual(
+          listedAll.items.map((item) => item.id),
+          ["01", "02", "1"],
+        );
+        const unblocked = await client.listTickets({ filter: "unblocked" });
+        assert.deepStrictEqual(
+          unblocked.items.map((item) => item.id),
+          ["01"],
+        );
+        const blocked = await client.listTickets({ filter: "blocked" });
+        assert.deepStrictEqual(
+          blocked.items.map((item) => item.id),
+          ["02", "1"],
+        );
+
+        // Open raw text using filePath returned by listTickets; verify links untouched and never fetched.
+        const entry01 = listedAll.items.find((item) => item.id === "01")!;
+        assert.equal(entry01.filePath, file01);
+        assert.equal(readFileSync(entry01.filePath, "utf8"), raw01);
+        assert.equal(
+          (await client.listHistory()).items.length,
+          beforeHistoryCount,
+        );
+        for (const [p, mtime] of mtimesBefore) {
+          assert.equal(statSync(p).mtimeMs, mtime);
+        }
+        assert.deepStrictEqual(trapHits, []);
+
+        // Advance ticket 02 despite unfinished direct prerequisites, then complete 01 and reopen it.
+        await client.updateTicketStatus({
+          ticketIds: ["02"],
+          status: "in_progress",
+        });
+        await client.updateTicketStatus({
+          ticketIds: ["01"],
+          status: "resolved",
+        });
+        assert.deepStrictEqual(
+          (await client.listTickets({ filter: "unblocked" })).items.map(
+            (item) => item.id,
+          ),
+          ["1"],
+        );
+        await client.updateTicketStatus({
+          ticketIds: ["01"],
+          status: "open",
+        });
+        assert.deepStrictEqual(
+          (await client.listTickets({ filter: "unblocked" })).items.map(
+            (item) => item.id,
+          ),
+          ["01"],
+        );
+        // Unrelated frontmatter, CRLF, and body remain intact.
+        assert.equal(readFileSync(file01, "utf8"), raw01);
+
+        // Explicit sync captures current raw files verbatim.
+        const synced = await client.syncGraph();
+        assert.equal(synced.complete, true);
+        assert.deepStrictEqual(synced.manifestTicketIds, ["01", "02", "1"]);
+        const hist02 = await client.listHistory({
+          ticketId: "02",
+          includeContent: true,
+        });
+        assert.equal(hist02.items[0]?.operation, "sync");
+        assert.equal(hist02.items[0]?.originTurnId, undefined);
+        assert.ok(
+          hist02.items[0]?.items[0]?.content?.includes("custom_meta: keep-me"),
+        );
+
+        // Introduce invalid field, missing ref, duplicate ID, self-dep, and cycle in one batch of edits.
+        writeFileSync(
+          path.join(issuesDir, "03.md"),
+          '---\nid: "03"\nstatus: ""\nblocked_by: []\n---\n# Invalid\n',
+          "utf8",
+        );
+        writeFileSync(
+          path.join(issuesDir, "04.md"),
+          '---\nid: "04"\nstatus: "open"\nblocked_by: ["99"]\n---\n# Missing\n',
+          "utf8",
+        );
+        writeFileSync(
+          path.join(issuesDir, "05a.md"),
+          '---\nid: "05"\nstatus: "open"\n---\n# Dup A\n',
+          "utf8",
+        );
+        writeFileSync(
+          path.join(issuesDir, "05b.md"),
+          '---\nid: "05"\nstatus: "open"\n---\n# Dup B\n',
+          "utf8",
+        );
+        writeFileSync(
+          path.join(issuesDir, "06.md"),
+          '---\nid: "06"\nstatus: "open"\nblocked_by: ["06"]\n---\n# Self\n',
+          "utf8",
+        );
+        writeFileSync(
+          path.join(issuesDir, "07.md"),
+          '---\nid: "07"\nstatus: "open"\nblocked_by: ["08"]\n---\n# Cyc 7\n',
+          "utf8",
+        );
+        writeFileSync(
+          path.join(issuesDir, "08.md"),
+          '---\nid: "08"\nstatus: "open"\nblocked_by: ["07"]\n---\n# Cyc 8\n',
+          "utf8",
+        );
+
+        const brokenCheck = await client.checkGraph();
+        assert.equal(brokenCheck.ok, false);
+        for (const expectedCode of [
+          "TICKET_FILE_INVALID",
+          "MISSING_PREREQUISITE",
+          "DUPLICATE_TICKET_ID",
+          "SELF_DEPENDENCY",
+          "DEPENDENCY_CYCLE",
+        ]) {
+          assert.ok(
+            brokenCheck.issues.some((issue) => issue.code === expectedCode),
+            `Expected issue code ${expectedCode}`,
+          );
+        }
+
+        // Fix only ticket 06's self-dependency; all other pending issues must remain intact.
+        await client.updateTicketDeps({ ticketId: "06", blockedBy: [] });
+        const partialCheck = await client.checkGraph();
+        assert.equal(partialCheck.ok, false);
+        assert.equal(
+          partialCheck.issues.some((issue) => issue.code === "SELF_DEPENDENCY"),
+          false,
+        );
+        for (const remainingCode of [
+          "TICKET_FILE_INVALID",
+          "MISSING_PREREQUISITE",
+          "DUPLICATE_TICKET_ID",
+          "DEPENDENCY_CYCLE",
+        ]) {
+          assert.ok(
+            partialCheck.issues.some((issue) => issue.code === remainingCode),
+            `Expected remaining issue code ${remainingCode}`,
+          );
+        }
+
+        // Pure local ticket graph never creates node state files or fetches referenced links.
+        assert.equal(existsSync(path.join(stateDir, "star.sqlite")), false);
+        assert.equal(existsSync(path.join(stateDir, "config.json")), false);
+        assert.equal(
+          existsSync(path.join(stateDir, "node-identity.json")),
+          false,
+        );
+        assert.deepStrictEqual(trapHits, []);
+      });
+    } finally {
+      await new Promise<void>((resolve) => {
+        trapServer.close(() => resolve());
+      });
+    }
   });
 });

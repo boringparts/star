@@ -1083,7 +1083,7 @@ void client.configureNode({ hubUrl: "http://127.0.0.1:4310", ingestToken: "tok",
           path.join(consumerDir, "verify-runtime.mjs"),
           `import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 
@@ -1097,10 +1097,7 @@ import {
   isStarClientError,
   StarClientError,
 } from "@boringparts/star/client";
-import {
-  createTicketsClient,
-  isStarTicketsError,
-} from "@boringparts/star/tickets";
+import { createTicketsClient } from "@boringparts/star/tickets";
 
 const packedBin = process.env.PACKED_BIN;
 const repoDir = process.env.TEST_REPO_DIR;
@@ -1196,16 +1193,17 @@ execFileSync(
   ["tickets", "init", "--tickets-dir", "issues", "--completed-status", "resolved"],
   { cwd: managedTicketDir, env: managedTicketEnv, encoding: "utf8" },
 );
+const managedTicketIssuesDir = path.join(managedTicketDir, "issues");
+mkdirSync(managedTicketIssuesDir, { recursive: true });
+writeFileSync(
+  path.join(managedTicketIssuesDir, "06.md"),
+  '---\\nid: "06"\\nstatus: "open"\\nblocked_by: []\\n---\\n\\n# Packed Managed Ticket\\n',
+  "utf8",
+);
 const managedTicketsSdk = createTicketsClient({
   cwd: managedTicketDir,
   env: managedTicketEnv,
 });
-const managedTicket = await managedTicketsSdk.createTicket({
-  id: "06",
-  status: "open",
-  body: "# Packed Managed Ticket\\n",
-});
-assert.equal(managedTicket.ticket.id, "06");
 const managedTicketCliStatus = JSON.parse(
   execFileSync(
     packedBin,
@@ -1214,7 +1212,11 @@ const managedTicketCliStatus = JSON.parse(
   ),
 );
 assert.equal(managedTicketCliStatus.data.items[0].completed, true);
-assert.equal((await managedTicketsSdk.showTicket({ ticketId: "06" })).ticket.status, "resolved");
+const managedListed = await managedTicketsSdk.listTickets();
+const managed06 = managedListed.items.find((item) => item.id === "06");
+assert.ok(managed06 !== undefined);
+assert.equal(managed06.status, "resolved");
+assert.match(readFileSync(managed06.filePath, "utf8"), /Packed Managed Ticket/u);
 assert.equal(existsSync(untouchedStateDir), false);
 assert.equal(existsSync(untouchedSocketPath), false);
 assert.equal(existsSync(path.join(managedTicketStateDir, "star.sqlite")), false);
@@ -1281,42 +1283,27 @@ assert.equal(ticketInitOut.kind, "data");
 assert.equal(ticketInitOut.data.historyRecorded, true);
 assert.match(ticketInitOut.data.ticketGraphId, /^tg_[0-9a-f]{24}$/u);
 
-const ticketsSdk = createTicketsClient({ cwd: ticketProjectDir, env: ticketEnv });
-const sdkTicket = await ticketsSdk.createTicket({
-  id: "01",
-  status: "open",
-  body: "# Packed Ticket\\n\\nUnreachable: https://127.0.0.1:1/never\\n",
-});
-assert.equal(sdkTicket.ticket.id, "01");
-const sdkTicketOne = await ticketsSdk.createTicket({
-  id: "1",
-  status: "resolved",
-  blockedBy: ["01"],
-  body: "# Unpadded One\\n",
-});
-assert.equal(sdkTicketOne.ticket.id, "1");
+const ticketIssuesDir = path.join(ticketProjectDir, "issues");
+mkdirSync(ticketIssuesDir, { recursive: true });
+const ticket01Path = path.join(ticketIssuesDir, "01.md");
+const ticketOnePath = path.join(ticketIssuesDir, "1.md");
+writeFileSync(
+  ticket01Path,
+  '---\\nid: "01"\\nstatus: "open"\\nblocked_by: []\\n---\\n\\n# Packed Ticket\\n\\nUnreachable: https://127.0.0.1:1/never\\n',
+  "utf8",
+);
+writeFileSync(
+  ticketOnePath,
+  '---\\nid: "1"\\nstatus: "resolved"\\nblocked_by: ["01"]\\n---\\n\\n# Unpadded One\\n',
+  "utf8",
+);
 
-const editedTicketText = readFileSync(sdkTicket.ticket.filePath, "utf8").replace(
+const ticketsSdk = createTicketsClient({ cwd: ticketProjectDir, env: ticketEnv });
+const editedTicketText = readFileSync(ticket01Path, "utf8").replace(
   "# Packed Ticket",
   "# Packed Ticket Edited",
 );
-writeFileSync(sdkTicket.ticket.filePath, editedTicketText, "utf8");
-const shownPackedTicket = JSON.parse(
-  execFileSync(packedBin, ["tickets", "show", "01"], {
-    cwd: ticketProjectDir,
-    env: ticketEnv,
-    encoding: "utf8",
-  }),
-);
-assert.equal(shownPackedTicket.data.ticket.title, "Packed Ticket Edited");
-assert.equal(
-  shownPackedTicket.data.ticket.body.includes("https://127.0.0.1:1/never"),
-  true,
-);
-assert.deepStrictEqual(
-  shownPackedTicket.data.ticket.unfinishedDirectPrerequisites,
-  [],
-);
+writeFileSync(ticket01Path, editedTicketText, "utf8");
 const listedPackedTickets = JSON.parse(
   execFileSync(packedBin, ["tickets", "list"], {
     cwd: ticketProjectDir,
@@ -1328,6 +1315,14 @@ assert.deepStrictEqual(
   listedPackedTickets.data.items.map((item) => item.id),
   ["01", "1"],
 );
+const listedPacked01 = listedPackedTickets.data.items.find((item) => item.id === "01");
+assert.ok(listedPacked01 !== undefined);
+assert.equal(listedPacked01.title, "Packed Ticket Edited");
+assert.equal(
+  readFileSync(listedPacked01.filePath, "utf8").includes("https://127.0.0.1:1/never"),
+  true,
+);
+assert.deepStrictEqual(listedPacked01.unfinishedDirectPrerequisites, []);
 const packedUnblocked = JSON.parse(
   execFileSync(packedBin, ["tickets", "list", "--filter", "unblocked"], {
     cwd: ticketProjectDir,
@@ -1347,6 +1342,8 @@ const packedCheck = JSON.parse(
   }),
 );
 assert.equal(packedCheck.data.ok, true);
+const packedSyncBefore = await ticketsSdk.syncGraph();
+assert.equal(packedSyncBefore.complete, true);
 const packedStatusOut = JSON.parse(
   execFileSync(
     packedBin,
@@ -1365,21 +1362,53 @@ const packedDepsOut = JSON.parse(
 assert.deepStrictEqual(packedDepsOut.data.afterBlockedBy, []);
 await ticketsSdk.updateTicketStatus({ ticketIds: ["01"], status: "open" });
 await ticketsSdk.updateTicketDeps({ ticketId: "1", blockedBy: ["01"] });
-assert.equal(
-  readFileSync(sdkTicket.ticket.filePath, "utf8"),
-  editedTicketText,
-);
+assert.equal(readFileSync(ticket01Path, "utf8"), editedTicketText);
 
-await assert.rejects(
-  () =>
-    ticketsSdk.createTicket({
-      id: "01",
-      status: "resolved",
-      body: "# Should fail\\n",
-    }),
-  (err) => isStarTicketsError(err) && err.code === "TICKET_ID_ALREADY_EXISTS",
+// Reuse tickets by copying issues/ only and initializing a fresh graph (independent ticketGraphId).
+const packedReuseOnlyDir = path.join(path.dirname(repoDir), "packed-tickets-reuse-only");
+cpSync(ticketIssuesDir, path.join(packedReuseOnlyDir, "issues"), { recursive: true });
+const packedReuseInitOut = JSON.parse(
+  execFileSync(
+    packedBin,
+    ["tickets", "init", "--tickets-dir", "issues", "--completed-status", "resolved"],
+    { cwd: packedReuseOnlyDir, env: ticketEnv, encoding: "utf8" },
+  ),
 );
-assert.equal(readFileSync(sdkTicket.ticket.filePath, "utf8"), editedTicketText);
+assert.notEqual(packedReuseInitOut.data.ticketGraphId, ticketInitOut.data.ticketGraphId);
+const packedReuseListOut = JSON.parse(
+  execFileSync(packedBin, ["tickets", "list"], {
+    cwd: packedReuseOnlyDir,
+    env: ticketEnv,
+    encoding: "utf8",
+  }),
+);
+assert.deepStrictEqual(
+  packedReuseListOut.data.items.map((item) => item.id),
+  ["01", "1"],
+);
+rmSync(packedReuseOnlyDir, { recursive: true, force: true });
+
+// Keep parallel copy with star-tickets.json sharing the same ticketGraphId.
+const packedParallelCopyDir = path.join(path.dirname(repoDir), "packed-tickets-parallel-copy");
+mkdirSync(packedParallelCopyDir, { recursive: true });
+cpSync(
+  path.join(ticketProjectDir, "star-tickets.json"),
+  path.join(packedParallelCopyDir, "star-tickets.json"),
+);
+cpSync(ticketIssuesDir, path.join(packedParallelCopyDir, "issues"), { recursive: true });
+const packedParallelListOut = JSON.parse(
+  execFileSync(packedBin, ["tickets", "list"], {
+    cwd: packedParallelCopyDir,
+    env: ticketEnv,
+    encoding: "utf8",
+  }),
+);
+assert.equal(packedParallelListOut.data.ticketGraphId, ticketInitOut.data.ticketGraphId);
+assert.deepStrictEqual(
+  packedParallelListOut.data.items.map((item) => item.id),
+  ["01", "1"],
+);
+rmSync(packedParallelCopyDir, { recursive: true, force: true });
 
 const packedHistoryCli = JSON.parse(
   execFileSync(
@@ -1395,7 +1424,7 @@ const packedHistorySdk = await ticketsSdk.listHistory({
 assert.deepStrictEqual(packedHistoryCli.data, packedHistorySdk);
 assert.deepStrictEqual(
   packedHistorySdk.items.map((obs) => obs.operation),
-  ["status", "status", "create"],
+  ["status", "status", "sync"],
 );
 rmSync(ticketProjectDir, { recursive: true, force: true });
 const packedHistoryAfterDelete = JSON.parse(
@@ -1409,13 +1438,18 @@ assert.equal(
   packedHistoryAfterDelete.data.ticketGraphId,
   ticketInitOut.data.ticketGraphId,
 );
-assert.equal(packedHistoryAfterDelete.data.items.length, 7);
+assert.equal(packedHistoryAfterDelete.data.items.length, 6);
 
 // Exercise replica sync, history --replica, and fork-id on a fresh copy without starting a daemon.
 const packedReplicaDir = path.join(path.dirname(repoDir), "packed-tickets-replica");
 const packedReplicaSdk = createTicketsClient({ cwd: packedReplicaDir, env: ticketEnv });
 await packedReplicaSdk.initGraph({ ticketsDir: "issues", completedStatuses: ["resolved"] });
-await packedReplicaSdk.createTicket({ id: "01", status: "open", body: "# Replica One\\n" });
+mkdirSync(path.join(packedReplicaDir, "issues"), { recursive: true });
+writeFileSync(
+  path.join(packedReplicaDir, "issues", "01.md"),
+  '---\\nid: "01"\\nstatus: "open"\\nblocked_by: []\\n---\\n\\n# Replica One\\n',
+  "utf8",
+);
 const packedSyncOut = JSON.parse(
   execFileSync(packedBin, ["tickets", "sync"], {
     cwd: packedReplicaDir,

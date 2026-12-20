@@ -209,30 +209,46 @@ void describe("local ticket write-origin tracing", () => {
       mkdirSync(extraGraphDir, { recursive: true });
       mkdirSync(forkedGraphDir, { recursive: true });
 
+      const issuesDir = path.join(projectDir, "issues");
+      mkdirSync(issuesDir, { recursive: true });
       const tickets = createTicketsClient({ cwd: projectDir, env: cleanEnv });
       const graph = await tickets.initGraph({
         configPath,
         ticketsDir: "issues",
         completedStatuses: ["resolved"],
       });
-      await tickets.createTicket({
-        configPath,
-        id: "01",
-        status: "resolved",
-        body: "# Prerequisite 01\n",
-      });
-      await tickets.createTicket({
-        configPath,
-        id: "04",
-        status: "open",
-        body: "# Ticket 04 Review Target\n\nPrompt asks to review 04 only.\n",
-      });
-      await tickets.createTicket({
-        configPath,
-        id: "07",
-        status: "open",
-        body: "# Ticket 07 Original Body\n\nVersion zero.\n",
-      });
+      writeFileSync(
+        path.join(issuesDir, "01.md"),
+        '---\nid: "01"\nstatus: "resolved"\nblocked_by: []\n---\n\n# Prerequisite 01\n',
+        "utf8",
+      );
+      writeFileSync(
+        path.join(issuesDir, "04.md"),
+        '---\nid: "04"\nstatus: "open"\nblocked_by: []\n---\n\n# Ticket 04 Review Target\n\nPrompt asks to review 04 only.\n',
+        "utf8",
+      );
+      writeFileSync(
+        path.join(issuesDir, "07.md"),
+        '---\nid: "07"\nstatus: "open"\nblocked_by: []\n---\n\n# Ticket 07 Original Body\n\nVersion zero.\n',
+        "utf8",
+      );
+      writeFileSync(
+        path.join(issuesDir, "08.md"),
+        '---\nid: "08"\nstatus: "open"\nblocked_by: ["07"]\n---\n\n# Ticket 08 Turn Snapshot\n\nCaptured inside turn.\n',
+        "utf8",
+      );
+      writeFileSync(
+        path.join(issuesDir, "09.md"),
+        '---\nid: "09"\nstatus: "open"\nblocked_by: ["01"]\n---\n\n# Ticket 09 Mixed Write\n',
+        "utf8",
+      );
+      writeFileSync(
+        path.join(issuesDir, "10.md"),
+        '---\nid: "10"\nstatus: "in_progress"\nblocked_by: []\n---\n\n# Ticket 10 Unchanged\n',
+        "utf8",
+      );
+      // Record an initial unmanaged sync so ticket 04 has an observation with no write origin.
+      await tickets.syncGraph({ configPath });
 
       // Prepare a separate graph so we also cover fork-id and init inside a managed turn.
       const forkedConfigPath = path.join(forkedGraphDir, "star-tickets.json");
@@ -242,28 +258,13 @@ void describe("local ticket write-origin tracing", () => {
         completedStatuses: ["done"],
       });
 
-      const batchInputPath = path.join(outDir, "batch.json");
-      writeFileSync(
-        batchInputPath,
-        JSON.stringify({
-          tickets: [
-            {
-              id: "09",
-              status: "open",
-              blockedBy: ["01"],
-              body: "# Ticket 09 Batch Body\n",
-            },
-          ],
-        }),
-        "utf8",
-      );
-
       // Script run inside the unauthorized managed turn to write via SDK and verify turn lookup rejection.
       const sdkProbePath = path.join(outDir, "turn-sdk-probe.mjs");
       writeFileSync(
         sdkProbePath,
         `
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createTicketsClient, isStarTicketsError } from ${JSON.stringify(new URL(`file://${TICKETS_SDK_PATH}`).href)};
 
 const configPath = process.argv[2];
@@ -272,15 +273,18 @@ const extraGraphDir = process.argv[4];
 const forkedConfigPath = process.argv[5];
 
 const tickets = createTicketsClient({ cwd: projectDir, env: process.env });
-await tickets.showTicket({ configPath, ticketId: "04" });
-const created08 = await tickets.createTicket({
+const listed = await tickets.listTickets({ configPath });
+const ticket04 = listed.items.find((item) => item.id === "04");
+assert.ok(ticket04 !== undefined);
+assert.match(readFileSync(ticket04.filePath, "utf8"), /Review Target/u);
+
+const updated08 = await tickets.updateTicketStatus({
   configPath,
-  id: "08",
-  status: "open",
-  blockedBy: ["07"],
-  body: "# Ticket 08 Turn Snapshot\\n\\nCaptured inside turn.\\n",
+  ticketIds: ["08"],
+  status: "in_progress",
 });
-assert.equal(created08.historyRecorded, true);
+assert.equal(updated08.historyRecorded, true);
+assert.equal(updated08.items[0].fileState, "written");
 await tickets.updateTicketDeps({
   configPath,
   ticketId: "07",
@@ -308,11 +312,11 @@ console.log(JSON.stringify({ ok: true }));
       );
 
       const outs = {
-        show04: path.join(outDir, "show-04.json"),
         list: path.join(outDir, "list.json"),
         check: path.join(outDir, "check.json"),
         status07: path.join(outDir, "status-07.json"),
-        batch09: path.join(outDir, "batch-09.json"),
+        status07Noop: path.join(outDir, "status-07-noop.json"),
+        statusMixed: path.join(outDir, "status-mixed.json"),
         sdkProbe: path.join(outDir, "sdk-probe.json"),
         cliTurnDenied: path.join(outDir, "cli-turn-denied.json"),
       };
@@ -332,20 +336,13 @@ console.log(JSON.stringify({ ok: true }));
         turns: [
           {
             matchPromptIncludes: "REVIEW_04_WRITE_07",
+            observedTarget: {
+              provider: "acme",
+              model: "acme/shared-model",
+              effort: "medium",
+            },
             resultText: "review-complete-no-ticket-embedded",
             runCommands: [
-              {
-                bin: process.execPath,
-                args: [
-                  ...CLI_PREFIX,
-                  "tickets",
-                  "show",
-                  "04",
-                  "--config",
-                  configPath,
-                ],
-                outputFile: outs.show04,
-              },
               {
                 bin: process.execPath,
                 args: [
@@ -387,13 +384,29 @@ console.log(JSON.stringify({ ok: true }));
                 args: [
                   ...CLI_PREFIX,
                   "tickets",
-                  "batch",
-                  "--input",
-                  batchInputPath,
+                  "status",
+                  "07",
+                  "--status",
+                  "in_progress",
                   "--config",
                   configPath,
                 ],
-                outputFile: outs.batch09,
+                outputFile: outs.status07Noop,
+              },
+              {
+                bin: process.execPath,
+                args: [
+                  ...CLI_PREFIX,
+                  "tickets",
+                  "status",
+                  "09",
+                  "10",
+                  "--status",
+                  "in_progress",
+                  "--config",
+                  configPath,
+                ],
+                outputFile: outs.statusMixed,
               },
               {
                 bin: process.execPath,
@@ -435,14 +448,14 @@ console.log(JSON.stringify({ ok: true }));
       assert.equal(run.session.allowNestedDispatch, false);
       assert.equal(run.turn.status, "completed");
 
-      const show04Res = readCapturedResult(outs.show04);
-      assert.equal(show04Res.hasCallerToken, false);
-      assert.equal(show04Res.hasWorkerToken, true);
-      assert.equal(show04Res.status, 0, show04Res.stderr);
-      assert.equal(readCapturedResult(outs.list).status, 0);
+      const listRes = readCapturedResult(outs.list);
+      assert.equal(listRes.hasCallerToken, false);
+      assert.equal(listRes.hasWorkerToken, true);
+      assert.equal(listRes.status, 0, listRes.stderr);
       assert.equal(readCapturedResult(outs.check).status, 0);
       assert.equal(readCapturedResult(outs.status07).status, 0);
-      assert.equal(readCapturedResult(outs.batch09).status, 0);
+      assert.equal(readCapturedResult(outs.status07Noop).status, 0);
+      assert.equal(readCapturedResult(outs.statusMixed).status, 0);
       const sdkProbeRes = readCapturedResult(outs.sdkProbe);
       assert.equal(sdkProbeRes.status, 0, sdkProbeRes.stderr);
       assertManagedForbiddenCliResult(
@@ -511,17 +524,34 @@ console.log(JSON.stringify({ ok: true }));
         ticketId: "08",
         includeContent: true,
       });
-      const create08Obs = hist08.items.find(
-        (obs) => obs.operation === "create",
+      const status08Obs = hist08.items.find(
+        (obs) => obs.operation === "status" && obs.originTurnId === turnId,
       )!;
-      assert.equal(create08Obs.originSessionId, sessionId);
-      assert.equal(create08Obs.originTurnId, turnId);
+      assert.equal(status08Obs.originSessionId, sessionId);
+      assert.equal(status08Obs.originTurnId, turnId);
       assert.match(
-        create08Obs.items[0]?.content ?? "",
+        status08Obs.items[0]?.content ?? "",
         /Ticket 08 Turn Snapshot/u,
       );
 
-      // Reverse lookup via CLI without --config or --graph-id returns all 7 write operations from the turn.
+      // Non-write operations inside the turn (init, sync, fork_id) must leave origin empty.
+      const extraHist = await tickets.listHistory({
+        configPath: path.join(extraGraphDir, "star-tickets.json"),
+      });
+      assert.equal(extraHist.items.length, 2);
+      for (const obs of extraHist.items) {
+        assert.equal(obs.originSessionId, undefined);
+        assert.equal(obs.originTurnId, undefined);
+      }
+      const forkedHist = await tickets.listHistory({
+        configPath: forkedConfigPath,
+      });
+      for (const obs of forkedHist.items) {
+        assert.equal(obs.originSessionId, undefined);
+        assert.equal(obs.originTurnId, undefined);
+      }
+
+      // Reverse lookup via CLI without --config or --graph-id returns only the 4 actual write observations.
       const byTurnCli = await runStarCli(
         ["tickets", "history", "--turn", turnId, "--include-content"],
         { cwd: ctx.rootDir, env: cleanEnv },
@@ -537,6 +567,7 @@ console.log(JSON.stringify({ ok: true }));
             readonly originTurnId?: string;
             readonly items: readonly {
               readonly ticketId: string;
+              readonly fileState: string;
               readonly content?: string;
             }[];
           }[];
@@ -546,15 +577,22 @@ console.log(JSON.stringify({ ok: true }));
       assert.equal(byTurnData.ticketGraphId, undefined);
       assert.deepStrictEqual(
         byTurnData.items.map((obs) => obs.operation).toSorted(),
-        ["batch", "create", "deps", "fork_id", "init", "status", "sync"],
+        ["deps", "status", "status", "status"],
       );
-      const nonSyncTicketIds = byTurnData.items
-        .filter((obs) => obs.operation !== "sync")
-        .flatMap((obs) => obs.items.map((item) => item.ticketId));
-      assert.equal(nonSyncTicketIds.includes("04"), false);
-      assert.equal(nonSyncTicketIds.includes("07"), true);
-      assert.equal(nonSyncTicketIds.includes("08"), true);
-      assert.equal(nonSyncTicketIds.includes("09"), true);
+      const writtenTicketIds = byTurnData.items.flatMap((obs) =>
+        obs.items.map((item) => item.ticketId),
+      );
+      assert.equal(writtenTicketIds.includes("04"), false);
+      assert.equal(writtenTicketIds.includes("10"), false);
+      assert.equal(writtenTicketIds.includes("07"), true);
+      assert.equal(writtenTicketIds.includes("08"), true);
+      assert.equal(writtenTicketIds.includes("09"), true);
+      assert.equal(
+        byTurnData.items.every((obs) =>
+          obs.items.every((item) => item.fileState === "written"),
+        ),
+        true,
+      );
 
       // Text output includes Origin line on forward & reverse queries.
       const byTurnText = await runStarCli(
@@ -589,15 +627,12 @@ console.log(JSON.stringify({ ok: true }));
         }
         cursor = page.nextCursor;
       }
-      assert.equal(pagedIds.length, 4); // status, batch, create, deps
+      assert.equal(pagedIds.length, 4); // status(07), status(09), status(08), deps(07)
       assert.equal(new Set(pagedIds).size, 4);
 
       // Repeated reads of ordinary views must not add history or embed cross-side artifacts.
-      const show07 = await tickets.showTicket({ configPath, ticketId: "07" });
       const listAll = await tickets.listTickets({ configPath });
       const checkRes = await tickets.checkGraph({ configPath });
-      assert.equal("originTurnId" in show07.ticket, false);
-      assert.equal("originSessionId" in show07.ticket, false);
       assert.equal(
         listAll.items.some((item) => "originTurnId" in item),
         false,
@@ -640,18 +675,30 @@ console.log(JSON.stringify({ ok: true }));
       mkdirSync(flagsDir, { recursive: true });
       mkdirSync(outDir, { recursive: true });
 
+      const issuesDir = path.join(projectDir, "issues");
+      mkdirSync(issuesDir, { recursive: true });
       const tickets = createTicketsClient({ cwd: projectDir, env: cleanEnv });
       await tickets.initGraph({
         configPath,
         ticketsDir: "issues",
         completedStatuses: ["resolved"],
       });
-      await tickets.createTicket({
-        configPath,
-        id: "04",
-        status: "open",
-        body: "# Shared Read Target\n",
-      });
+      writeFileSync(
+        path.join(issuesDir, "04.md"),
+        '---\nid: "04"\nstatus: "open"\nblocked_by: []\n---\n\n# Shared Read Target\n',
+        "utf8",
+      );
+      writeFileSync(
+        path.join(issuesDir, "11.md"),
+        '---\nid: "11"\nstatus: "open"\nblocked_by: []\n---\n\n# Written by ambiguous session A\n',
+        "utf8",
+      );
+      writeFileSync(
+        path.join(issuesDir, "12.md"),
+        '---\nid: "12"\nstatus: "open"\nblocked_by: []\n---\n\n# Written by ambiguous session B\n',
+        "utf8",
+      );
+      await tickets.syncGraph({ configPath });
 
       const aStarted = path.join(flagsDir, "a-started");
       const bStarted = path.join(flagsDir, "b-started");
@@ -684,8 +731,7 @@ console.log(JSON.stringify({ ok: true }));
                 args: [
                   ...CLI_PREFIX,
                   "tickets",
-                  "show",
-                  "04",
+                  "list",
                   "--config",
                   configPath,
                 ],
@@ -696,15 +742,12 @@ console.log(JSON.stringify({ ok: true }));
                 args: [
                   ...CLI_PREFIX,
                   "tickets",
-                  "create",
-                  "--config",
-                  configPath,
-                  "--id",
+                  "status",
                   "11",
                   "--status",
-                  "open",
-                  "--body",
-                  "# Written by ambiguous session A\n",
+                  "in_progress",
+                  "--config",
+                  configPath,
                 ],
                 outputFile: aWriteOut,
               },
@@ -721,15 +764,12 @@ console.log(JSON.stringify({ ok: true }));
                 args: [
                   ...CLI_PREFIX,
                   "tickets",
-                  "create",
-                  "--config",
-                  configPath,
-                  "--id",
+                  "status",
                   "12",
                   "--status",
-                  "open",
-                  "--body",
-                  "# Written by ambiguous session B\n",
+                  "in_progress",
+                  "--config",
+                  configPath,
                 ],
                 outputFile: bWriteOut,
               },
@@ -777,10 +817,12 @@ console.log(JSON.stringify({ ok: true }));
       // Ambiguous shared worker writes succeed with empty origin (never guessed from cwd/pid/overlap).
       const hist11 = await tickets.listHistory({ configPath, ticketId: "11" });
       const hist12 = await tickets.listHistory({ configPath, ticketId: "12" });
-      assert.equal(hist11.items.length, 1);
+      assert.equal(hist11.items.length, 2);
+      assert.equal(hist11.items[0]?.operation, "status");
       assert.equal(hist11.items[0]?.originSessionId, undefined);
       assert.equal(hist11.items[0]?.originTurnId, undefined);
-      assert.equal(hist12.items.length, 1);
+      assert.equal(hist12.items.length, 2);
+      assert.equal(hist12.items[0]?.operation, "status");
       assert.equal(hist12.items[0]?.originSessionId, undefined);
       assert.equal(hist12.items[0]?.originTurnId, undefined);
 
@@ -809,7 +851,8 @@ console.log(JSON.stringify({ ok: true }));
       const projectDir = path.join(ctx.rootDir, "shared-auth-tickets");
       const configPath = path.join(projectDir, "star-tickets.json");
       const outDir = path.join(ctx.rootDir, "out");
-      mkdirSync(projectDir, { recursive: true });
+      const issuesDir = path.join(projectDir, "issues");
+      mkdirSync(issuesDir, { recursive: true });
       mkdirSync(outDir, { recursive: true });
 
       const tickets = createTicketsClient({ cwd: projectDir, env: cleanEnv });
@@ -818,6 +861,21 @@ console.log(JSON.stringify({ ok: true }));
         ticketsDir: "issues",
         completedStatuses: ["resolved"],
       });
+      writeFileSync(
+        path.join(issuesDir, "21.md"),
+        '---\nid: "21"\nstatus: "open"\nblocked_by: []\n---\n\n# Written by unauth native session\n',
+        "utf8",
+      );
+      writeFileSync(
+        path.join(issuesDir, "22.md"),
+        '---\nid: "22"\nstatus: "open"\nblocked_by: []\n---\n\n# Written by exclusive authorized session\n',
+        "utf8",
+      );
+      writeFileSync(
+        path.join(issuesDir, "23.md"),
+        '---\nid: "23"\nstatus: "open"\nblocked_by: []\n---\n\n# Written by shared ordinary worker\n',
+        "utf8",
+      );
 
       const unauthSingleWriteOut = path.join(outDir, "unauth-write.json");
       const unauthSharedWriteOut = path.join(
@@ -883,15 +941,12 @@ if (mode === "deny") {
                 args: [
                   ...CLI_PREFIX,
                   "tickets",
-                  "create",
-                  "--config",
-                  configPath,
-                  "--id",
+                  "status",
                   "21",
                   "--status",
-                  "open",
-                  "--body",
-                  "# Written by single-session ordinary worker\n",
+                  "in_progress",
+                  "--config",
+                  configPath,
                 ],
                 outputFile: unauthSingleWriteOut,
               },
@@ -936,15 +991,12 @@ if (mode === "deny") {
                 args: [
                   ...CLI_PREFIX,
                   "tickets",
-                  "create",
-                  "--config",
-                  configPath,
-                  "--id",
+                  "status",
                   "22",
                   "--status",
-                  "open",
-                  "--body",
-                  "# Written by exclusive authorized session\n",
+                  "in_progress",
+                  "--config",
+                  configPath,
                 ],
                 outputFile: authWriteOut,
               },
@@ -982,15 +1034,12 @@ if (mode === "deny") {
                 args: [
                   ...CLI_PREFIX,
                   "tickets",
-                  "create",
-                  "--config",
-                  configPath,
-                  "--id",
+                  "status",
                   "23",
                   "--status",
-                  "open",
-                  "--body",
-                  "# Written by shared ordinary worker\n",
+                  "in_progress",
+                  "--config",
+                  configPath,
                 ],
                 outputFile: unauthSharedWriteOut,
               },

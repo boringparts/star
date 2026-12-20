@@ -324,17 +324,19 @@ void describe("ticket 21: full graph sync, fork-id, multi-replica isolation, and
 
     try {
       // --- AC1: Local-only changes 甲 -> 乙 -> 丙, then enable reporting and explicitly sync ---
+      const wtAIssues = path.join(wtA, "issues");
+      mkdirSync(wtAIssues, { recursive: true });
       const initRes = await sdkA.initGraph({
         ticketsDir: "issues",
         completedStatuses: ["resolved"],
       });
       const graphId = initRes.ticketGraphId;
-      await sdkA.createTicket({
-        id: "01",
-        status: "open",
-        body: "# Ticket 01\nVERSION_ALPHA_甲\n",
-      });
-      const ticket01Path = path.join(wtA, "issues", "01.md");
+      const ticket01Path = path.join(wtAIssues, "01.md");
+      writeFileSync(
+        ticket01Path,
+        '---\nid: "01"\nstatus: "open"\nblocked_by: []\n---\n\n# Ticket 01\nVERSION_ALPHA_甲\n',
+        "utf8",
+      );
       // Edit locally from 甲 -> 乙 via Star status update (records local history) and 乙 -> 丙 on disk.
       await sdkA.updateTicketStatus({
         ticketIds: ["01"],
@@ -355,25 +357,24 @@ void describe("ticket 21: full graph sync, fork-id, multi-replica isolation, and
       );
       writeFileSync(ticket01Path, mdGamma, "utf8");
 
-      // Also create 07 and 08 locally before enabling reporting for AC3/AC4.
-      await sdkA.createTicket({
-        id: "07",
-        status: "open",
-        blockedBy: ["08"],
-        body: "# Ticket 07\nINITIAL_07\n",
-      });
-      await sdkA.createTicket({
-        id: "08",
-        status: "open",
-        body: "# Ticket 08\nINITIAL_08\n",
-      });
+      // Hand-write 07 and 08 locally before enabling reporting for AC3/AC4.
+      writeFileSync(
+        path.join(wtAIssues, "07.md"),
+        '---\nid: "07"\nstatus: "open"\nblocked_by: ["08"]\n---\n\n# Ticket 07\nINITIAL_07\n',
+        "utf8",
+      );
+      writeFileSync(
+        path.join(wtAIssues, "08.md"),
+        '---\nid: "08"\nstatus: "open"\nblocked_by: []\n---\n\n# Ticket 08\nINITIAL_08\n',
+        "utf8",
+      );
 
       const localHistoryBefore = await sdkA.listHistory({
         graphId,
         ticketId: "01",
         includeContent: true,
       });
-      assert.ok(localHistoryBefore.items.length >= 3);
+      assert.ok(localHistoryBefore.items.length >= 2);
       assert.equal(existsSync(path.join(stateDir, "star.sqlite")), false);
 
       // Copy wtA -> wtB and wtFork sharing the same ticketGraphId before enabling reporting.

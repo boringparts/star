@@ -54,6 +54,7 @@ import { StarTicketsError, type StarTicketsErrorCategory } from "./errors.ts";
 import {
   assertSupportedStateDir,
   generateObservationId,
+  hasWrittenTicketChange,
   listTicketHistory,
   loadKnownTicketIds,
   recordTicketObservation,
@@ -552,7 +553,9 @@ function tryRecordObservation(
   }
   const observationId = input.observationId ?? generateObservationId();
   const observedAt = input.observedAt ?? new Date().toISOString();
-  const origin = input.writeOrigin ?? historyContext.writeOrigin;
+  const origin = hasWrittenTicketChange(input.operation, input.items)
+    ? (input.writeOrigin ?? historyContext.writeOrigin)
+    : undefined;
   const emitPending = (params: {
     readonly historyRecorded: boolean;
     readonly historyGap?: TicketHistoryGap | undefined;
@@ -2997,6 +3000,7 @@ export function updateTicketDeps(
     beforeBlockedBy: [...target.blockedBy],
     afterBlockedBy: [...nextBlockedBy],
     fileWritten: !unchanged,
+    fileState: unchanged ? "unchanged" : "written",
     historyRecorded: recorded.historyRecorded,
     ...(recorded.historyGap !== undefined
       ? { historyGap: recorded.historyGap }
