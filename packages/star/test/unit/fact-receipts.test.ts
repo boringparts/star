@@ -485,4 +485,85 @@ void describe("Node outbox independent factId and strict receipt verification", 
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  void it("emits distinct tool_call_observation factIds for started and completed while keeping terminal state on late started updates", () => {
+    const { dir, storage } = createTempStorage("node-tool-history");
+    const hubUrl = "http://127.0.0.1:4397";
+    try {
+      const accepted = storage.acceptInvoke({
+        requestedTarget: { harness: "codex", model: "gpt-5-codex" },
+        requestHash: sha256Hex("req-tool-hist"),
+        effortSelection: "harness_default",
+        workspace: {
+          mode: "inherit",
+          requestedCwd: dir,
+          effectiveCwd: dir,
+          repoRoot: dir,
+          keepWorktree: false,
+          worktreeRetained: false,
+        },
+        archiveMode: "hub",
+        archiveHubUrl: hubUrl,
+        prompt: "inspect tool observations",
+      });
+      assert.equal(accepted.kind, "accepted");
+      const { session, turn } = accepted;
+
+      storage.upsertToolCall({
+        sessionId: session.sessionId,
+        turnId: turn.turnId,
+        toolCallId: "call_1",
+        toolName: "read_file",
+        status: "started",
+        startedAt: "2026-12-20T02:00:00.000Z",
+        completeness: "unknown",
+      });
+      storage.upsertToolCall({
+        sessionId: session.sessionId,
+        turnId: turn.turnId,
+        toolCallId: "call_1",
+        toolName: "read_file",
+        status: "completed",
+        startedAt: "2026-12-20T02:00:00.000Z",
+        endedAt: "2026-12-20T02:00:02.000Z",
+        durationMs: 2000,
+        completeness: "complete",
+      });
+      // Late started frame must not regress completed state.
+      const afterLate = storage.upsertToolCall({
+        sessionId: session.sessionId,
+        turnId: turn.turnId,
+        toolCallId: "call_1",
+        toolName: "read_file",
+        status: "started",
+        startedAt: "2026-12-20T02:00:00.000Z",
+        completeness: "unknown",
+      });
+      assert.equal(afterLate.status, "completed");
+      assert.equal(afterLate.durationMs, 2000);
+
+      const batch = storage.readPendingOutboxBatch({
+        targetHubUrl: hubUrl,
+        maxItems: 200,
+      });
+      assert.ok(batch !== undefined);
+      const toolFacts = batch.request.facts.filter(
+        (
+          fact,
+        ): fact is Extract<
+          ArchiveFact,
+          { factType: "tool_call_observation" }
+        > => fact.factType === "tool_call_observation",
+      );
+      assert.equal(toolFacts.length, 2);
+      assert.notEqual(toolFacts[0]!.factId, toolFacts[1]!.factId);
+      assert.deepStrictEqual(
+        toolFacts.map((fact) => fact.payload.status),
+        ["started", "completed"],
+      );
+    } finally {
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

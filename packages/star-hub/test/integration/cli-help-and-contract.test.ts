@@ -195,6 +195,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
               command: z.string(),
               name: z.string(),
               kind: z.enum(["group", "command"]),
+              path: z.array(z.string()),
               nextArgv: z.array(z.string()),
             }),
           ),
@@ -206,11 +207,13 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
         readonly command: string;
         readonly name: string;
         readonly kind: "group" | "command";
+        readonly path: string[];
         readonly nextArgv: string[];
         readonly prefix: string[];
       }> = rootSchema.children.map((child) => ({ ...child, prefix: [] }));
       for (const child of queue) {
         const expectedPath = [...child.prefix, child.name];
+        assert.deepStrictEqual(child.path, expectedPath);
         assert.deepStrictEqual(
           child.nextArgv.slice(0, expectedPath.length),
           expectedPath,
@@ -227,6 +230,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
                   command: z.string(),
                   name: z.string(),
                   kind: z.enum(["group", "command"]),
+                  path: z.array(z.string()),
                   nextArgv: z.array(z.string()),
                 }),
               ),

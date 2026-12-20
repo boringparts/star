@@ -15,6 +15,7 @@ import {
   hubTicketHistoryPageResponseSchema,
   hubTicketObservationDetailResponseSchema,
   hubTicketObservationsPageResponseSchema,
+  hubToolCallHistoryPageResponseSchema,
   hubTurnDetailResponseSchema,
   isoTimestampSchema,
   ledgerPageResponseSchema,
@@ -159,6 +160,14 @@ export const toolInputSchema = z.object({
   ...connectionInputShape,
 });
 
+export const toolHistoryInputSchema = z.object({
+  id: urlSafeIdSchema,
+  toolCallId: toolCallIdSchema,
+  cursor: z.string().min(1).optional(),
+  limit: positiveIntStringSchema.optional(),
+  ...connectionInputShape,
+});
+
 export const transcriptInputSchema = z.object({
   id: urlSafeIdSchema,
   cursor: z.string().min(1).optional(),
@@ -202,6 +211,7 @@ export const turnDetailOutputSchema = hubTurnDetailResponseSchema;
 export const ledgerOutputSchema = ledgerPageResponseSchema;
 export const toolsOutputSchema = toolsPageResponseSchema;
 export const toolOutputSchema = toolCallDetailResponseSchema;
+export const toolHistoryOutputSchema = hubToolCallHistoryPageResponseSchema;
 export const transcriptOutputSchema = transcriptPageResponseSchema;
 export const entryDetailOutputSchema = transcriptRecordSchema;
 export const diagnosticsOutputSchema = hubDiagnosticsSchema;

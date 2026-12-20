@@ -981,7 +981,13 @@ void describe("Local tool calls pagination and detail queries (SDK & storage)", 
               const hubDet = toolCallDetailResponseSchema.parse(
                 await hubDetRes.json(),
               );
-              assert.deepStrictEqual(hubDet, localDetails.get(tcId));
+              assert.ok(
+                hubDet.observationsCount !== undefined &&
+                  hubDet.observationsCount >= 1,
+                `Expected Hub observationsCount >= 1 for ${tcId}`,
+              );
+              const { observationsCount: _obsCount, ...hubDetParity } = hubDet;
+              assert.deepStrictEqual(hubDetParity, localDetails.get(tcId));
             }
 
             // Cross-turn ownership check on Hub also returns 409 TOOL_CALL_TURN_MISMATCH.

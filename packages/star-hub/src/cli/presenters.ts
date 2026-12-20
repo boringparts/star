@@ -14,6 +14,7 @@ import {
   type HubTicketHistoryPageResponse,
   type HubTicketObservationDetailResponse,
   type HubTicketObservationsPageResponse,
+  type HubToolCallHistoryPageResponse,
   type HubTurnDetailResponse,
   type LedgerPageResponse,
   type MilestoneEvent,
@@ -839,8 +840,12 @@ export function presentToolDetailText(payload: ToolCallDetailResponse) {
   const tc = payload.toolCall;
   const children =
     tc.childToolCallIds.length > 0 ? tc.childToolCallIds.join(",") : "none";
+  const observationsPart =
+    payload.observationsCount !== undefined
+      ? ` observationsCount=${String(payload.observationsCount)}`
+      : "";
   const lines: [string, ...string[]] = [
-    `ToolCall ${toSingleSafeLine(tc.toolCallId, "tool")}: session=${payload.sessionId} turn=${payload.turnId} name=${toSingleSafeLine(tc.toolName, "tool")} status=${payload.result.status} completeness=${payload.result.completeness}`,
+    `ToolCall ${toSingleSafeLine(tc.toolCallId, "tool")}: session=${payload.sessionId} turn=${payload.turnId} name=${toSingleSafeLine(tc.toolName, "tool")} status=${payload.result.status} completeness=${payload.result.completeness}${observationsPart}`,
     `Links: parent=${tc.parentToolCallId !== undefined ? toSingleSafeLine(tc.parentToolCallId, "root") : "root"} children=${toSingleSafeLine(children, "none")} startedAt=${payload.result.startedAt} endedAt=${payload.result.endedAt ?? "-"} durationMs=${payload.result.durationMs !== undefined ? String(payload.result.durationMs) : "-"} hasKnownGap=${String(payload.result.hasKnownGap)} hasTruncation=${String(payload.result.hasTruncation)}`,
   ];
   lines.push(...formatToolCallSectionLines("Input", payload.input));
@@ -860,6 +865,30 @@ export function presentToolDetailText(payload: ToolCallDetailResponse) {
     lines.push(
       `  RelatedEntry [#${String(entry.sequence)}] ${entry.entryId}: kind=${entry.kind} role=${entry.role} bytes=${String(entry.byteLength)} completeness=${entry.completeness}${omitted}${summaryInfo}`,
     );
+  }
+  return text.lines(lines);
+}
+
+export function presentToolHistoryText(
+  payload: HubToolCallHistoryPageResponse,
+) {
+  const turnLabel =
+    payload.turnId !== undefined ? ` turn=${payload.turnId}` : "";
+  const lines: [string, ...string[]] = [
+    `ToolCallHistory: session=${payload.sessionId}${turnLabel} toolCall=${toSingleSafeLine(payload.toolCallId, "tool")} count=${String(payload.items.length)}`,
+  ];
+  if (payload.items.length === 0) {
+    lines.push("  (no tool call observations recorded)");
+  } else {
+    for (const item of payload.items) {
+      const tc = item.toolCall;
+      lines.push(
+        `  Observation ${item.factId}: observedAt=${item.observedAt} status=${item.status} completeness=${tc.completeness} turn=${item.turnId} parent=${tc.parentToolCallId !== undefined ? toSingleSafeLine(tc.parentToolCallId, "root") : "root"} endedAt=${tc.endedAt ?? "-"} durationMs=${tc.durationMs !== undefined ? String(tc.durationMs) : "-"} inputEntry=${tc.inputEntryId ?? "-"} outputEntry=${tc.outputEntryId ?? "-"}`,
+      );
+    }
+  }
+  if (payload.nextCursor !== undefined) {
+    lines.push(`NextCursor: ${payload.nextCursor}`);
   }
   return text.lines(lines);
 }
