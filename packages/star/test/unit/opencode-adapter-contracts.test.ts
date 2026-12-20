@@ -2582,7 +2582,8 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (body.text === "503-ambiguous") {
-      s.outcome = "running";
+      // OpenCode V2 leaves Session.Info.outcome null/undefined until terminal settlement.
+      s.outcome = null;
       const ambigFile = s.dir + "/oc-503-progress.txt";
       fs.appendFileSync(ambigFile, "tick-1\\n", "utf8");
       res.statusCode = 503;
@@ -2618,7 +2619,7 @@ const server = http.createServer(async (req, res) => {
     if (body.text === "delay-ack-and-write") {
       const progressFile = s.dir + "/oc-progress.txt";
       let count = 0;
-      s.outcome = "running";
+      s.outcome = null;
       const iv = setInterval(() => {
         count += 1;
         fs.appendFileSync(progressFile, "oc-" + count + "\\n", "utf8");
@@ -2648,7 +2649,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (body.text === "crash-with-live-tool") {
-      s.outcome = "running";
+      s.outcome = null;
       const toolFile = path.join(s.dir, "oc-tool-bg.txt");
       const toolChild = spawn(
         process.execPath,
@@ -2670,7 +2671,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (body.text === "sse-disconnect-write") {
-      s.outcome = "running";
+      s.outcome = null;
       res.setHeader("content-type", "application/json");
       res.end(JSON.stringify({ data: { id: "inb_sse_1", sessionID: sid } }));
       emitSse({ id: "e_sse_start", type: "session.execution.started", data: { sessionID: sid } });
@@ -3611,7 +3612,7 @@ const server = http.createServer(async (req, res) => {
     const s = sessions.get(sid);
     const body = await readJson(req);
     s.promptText = body.text;
-    s.outcome = "running";
+    s.outcome = null;
     if (body.text === "hang-and-catch-sigterm") {
       ignoreStdinEnd = true;
       return;

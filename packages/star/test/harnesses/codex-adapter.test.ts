@@ -1151,4 +1151,52 @@ void describe("CodexAdapter probe, lifecycle, tools, interrupt, resume, usage, a
       await fakeServer.close();
     }
   });
+
+  void it("fails cold thread/resume for a nonexistent nativeSessionId without contacting the Fake LLM", async (t) => {
+    const fakeServer = await startFakeResponsesServer();
+    try {
+      await withIsolatedCodexTestEnv(
+        t,
+        {
+          configOverrides: buildFakeCodexConfigOverrides({
+            responsesBaseUrl: fakeServer.responsesBaseUrl,
+          }),
+        },
+        async (envCtx) => {
+          const pool = new StdioWorkerPool();
+          const adapter = new CodexAdapter({
+            daemonEnv: envCtx.env,
+            pool,
+          });
+          try {
+            const probed = await adapter.probe(envCtx.repoDir);
+            assert.equal(probed.health.status, "ready");
+            const chosenModel = probed.models[0];
+            assert.ok(chosenModel !== undefined);
+
+            fakeServer.clearRequests();
+            const missingResume = await adapter.runTurn(
+              {
+                sessionId: "ses_codex_missing_resume",
+                turnId: "trn_codex_missing_resume",
+                nativeSessionId: "00000000-0000-4000-8000-000000000000",
+                target: { harness: "codex", model: chosenModel.model },
+                prompt: "must-not-reach-llm",
+                cwd: envCtx.repoDir,
+                tracingEnabled: false,
+              },
+              () => {},
+            );
+            assert.equal(missingResume.status, "failed");
+            assert.equal(missingResume.nativeContextRecoverable, false);
+            assert.equal(fakeServer.recordedRequests.length, 0);
+          } finally {
+            await adapter.shutdown();
+          }
+        },
+      );
+    } finally {
+      await fakeServer.close();
+    }
+  });
 });
