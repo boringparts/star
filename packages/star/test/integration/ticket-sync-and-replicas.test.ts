@@ -245,7 +245,7 @@ void describe("ticket 21: full graph sync, tickets-dir-only re-init, multi-repli
     }
 
     const realHub = await startBuiltHubServer({
-      dbPath: path.join(root, "hub-v2.sqlite"),
+      dbPath: path.join(root, "hub-v3.sqlite"),
       ingestToken: INGEST_TOKEN,
       readToken: READ_TOKEN,
     });
@@ -882,8 +882,7 @@ void describe("ticket 21: full graph sync, tickets-dir-only re-init, multi-repli
             true,
         );
         assert.ok(
-          eaccesDetail.gaps?.some((g) => g.filePath === "issues/restricted") ===
-            true,
+          eaccesDetail.gaps?.some((g) => g.filePath === "issues/restricted"),
         );
       }
 

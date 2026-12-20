@@ -49,7 +49,7 @@ async function startBuiltHubWithReceiptDropProxy(): Promise<{
   readonly close: () => Promise<void>;
 }> {
   const dir = mkdtempSync(path.join(tmpdir(), "star-th-hub-"));
-  const dbPath = path.join(dir, "hub-v2.sqlite");
+  const dbPath = path.join(dir, "hub-v3.sqlite");
   const entry = fileURLToPath(import.meta.resolve("@star/api/server"));
 
   const server: ChildProcess = spawn(

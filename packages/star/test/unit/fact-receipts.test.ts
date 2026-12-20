@@ -459,7 +459,7 @@ void describe("Node outbox independent factId and strict receipt verification", 
       assert.equal(appliedUnconfirmed.deletedCount, 0);
 
       // Now confirm both blob and fact cleanly.
-      const fact = batch.request.facts[0]!;
+      const fact = batch.request.facts[0];
       const appliedOk = storage.applyHubBatchAck({
         targetHubUrl: hubUrl,
         sentRows: batch.sentRows,

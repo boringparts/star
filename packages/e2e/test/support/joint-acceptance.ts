@@ -28,6 +28,7 @@ import {
   hubSessionsResponseSchema,
   hubTicketGraphsPageResponseSchema,
   hubTicketHistoryPageResponseSchema,
+  hubTicketObservationDetailResponseSchema,
   hubTurnDetailResponseSchema,
   ledgerPageResponseSchema,
   sessionListResponseSchema,
@@ -180,6 +181,7 @@ type InstalledStarClient = {
     readonly kind: "session";
     readonly session: {
       readonly sessionId: string;
+      readonly workspace: { readonly worktreePath?: string };
       readonly observedTarget?: { readonly nativeSessionId?: string };
     };
     readonly latestTurn?: {
@@ -507,6 +509,27 @@ function assertWorkspaceHasNoLiveGitFields(
     false,
     `${label}.workspace must not expose legacy dirty`,
   );
+}
+
+function assertNoSessionArchiveSyncFields(value: object, label: string): void {
+  assert.equal(
+    "archiveSync" in value,
+    false,
+    `${label} must not expose redundant archiveSync`,
+  );
+  assert.equal(
+    "archiveSyncBySessionId" in value,
+    false,
+    `${label} must not expose redundant archiveSyncBySessionId`,
+  );
+}
+
+function assertRawEnvelopeNoArchiveSync(stdout: string, label: string): void {
+  parseCliDataEnvelope(stdout, label, (raw) => {
+    const obj = asObjectRecord(raw, `${label}.data`);
+    assertNoSessionArchiveSyncFields(obj, label);
+    return obj;
+  });
 }
 
 async function runGitCommand(
@@ -1295,11 +1318,40 @@ export async function runJointArtifactAcceptance(
     assert.equal(existsSync(path.join(nodeCtx.stateDir, "star.sqlite")), false);
 
     // Ticket 26 Step 1: Pure local start without node config or daemon using CLI and SDK alternately.
+    const ticketsSchemaRes = await runCliSubprocess(
+      starBinPath,
+      ["tickets", "--schema"],
+      { cwd: starInstallDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+    );
+    assert.equal(ticketsSchemaRes.exitCode, 0, ticketsSchemaRes.stderr);
+    const ticketsSchemaDoc = asObjectRecord(
+      JSON.parse(ticketsSchemaRes.stdout),
+      "star tickets --schema",
+    );
+    assert.equal(ticketsSchemaDoc.schemaVersion, "7");
+    assert.equal(ticketsSchemaDoc.kind, "directory");
+    assert.ok(Array.isArray(ticketsSchemaDoc.children));
+    assert.deepStrictEqual(
+      ticketsSchemaDoc.children
+        .map((entry) => String(asObjectRecord(entry, "ticket child").name))
+        .toSorted(),
+      ["check", "deps", "history", "init", "list", "status", "sync"],
+    );
+
     const ticketsSdk = sdkModule.createTicketsClient({
       cwd: ticketsRepoDir,
       env: nodeCtx.starEnv,
       stateDir: nodeCtx.stateDir,
     });
+    assert.deepStrictEqual(Object.keys(ticketsSdk).toSorted(), [
+      "checkGraph",
+      "initGraph",
+      "listHistory",
+      "listTickets",
+      "syncGraph",
+      "updateTicketDeps",
+      "updateTicketStatus",
+    ]);
     const initGraphRes = await runCliSubprocess(
       starBinPath,
       [
@@ -1397,6 +1449,50 @@ export async function runJointArtifactAcceptance(
         },
       );
       assert.notEqual(reusedGraph.ticketGraphId, ticketGraphId);
+      const reusedInitHistoryRes = await runCliSubprocess(
+        starBinPath,
+        ["tickets", "history", "--graph-id", reusedGraph.ticketGraphId],
+        { cwd: reuseOnlyDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+      );
+      assert.equal(
+        reusedInitHistoryRes.exitCode,
+        0,
+        reusedInitHistoryRes.stderr,
+      );
+      const reusedInitHistory = parseCliDataEnvelope(
+        reusedInitHistoryRes.stdout,
+        "reused tickets init history",
+        (raw) => asObjectRecord(raw, "reused tickets init history"),
+      );
+      assert.ok(
+        Array.isArray(reusedInitHistory.items) &&
+          reusedInitHistory.items.length === 1,
+      );
+      const reusedInitObs = asObjectRecord(
+        reusedInitHistory.items[0],
+        "reused init obs",
+      );
+      assert.equal(reusedInitObs.operation, "init");
+      assert.equal(reusedInitObs.completeness, "partial");
+      assert.deepStrictEqual(reusedInitObs.items, []);
+      const reusedInitDetails = asObjectRecord(
+        reusedInitObs.details,
+        "reused init obs.details",
+      );
+      assert.equal(reusedInitDetails.manifestTicketIds, undefined);
+
+      // Leading zeros remain distinct: "01" (copied) and "1" (added) coexist with separate filePaths.
+      await writeFile(
+        path.join(reuseOnlyDir, "issues", "1.md"),
+        '---\nid: "1"\nstatus: "open"\nblocked_by: []\n---\n\n# Ticket 1\n\nNo leading zero.\n',
+        "utf8",
+      );
+      const reusedCheckRes = await runCliSubprocess(
+        starBinPath,
+        ["tickets", "check"],
+        { cwd: reuseOnlyDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+      );
+      assert.equal(reusedCheckRes.exitCode, 0, reusedCheckRes.stderr);
       const reusedListRes = await runCliSubprocess(
         starBinPath,
         ["tickets", "list"],
@@ -1409,11 +1505,24 @@ export async function runJointArtifactAcceptance(
         (raw) => asObjectRecord(raw, "reused tickets list"),
       );
       assert.ok(Array.isArray(reusedList.items));
+      const reusedItems = reusedList.items.map((item) =>
+        asObjectRecord(item, "reused ticket"),
+      );
       assert.deepStrictEqual(
-        reusedList.items.map((item) =>
-          String(asObjectRecord(item, "reused ticket").id),
-        ),
-        ["01", "02", "03"],
+        reusedItems.map((item) => String(item.id)).toSorted(),
+        ["01", "02", "03", "1"],
+      );
+      const item01 = reusedItems.find((item) => item.id === "01");
+      const item1 = reusedItems.find((item) => item.id === "1");
+      assert.ok(item01 !== undefined && item1 !== undefined);
+      assert.notEqual(item01.filePath, item1.filePath);
+      assert.match(
+        await readFile(String(item01.filePath), "utf8"),
+        /Seed explicit ticket/u,
+      );
+      assert.match(
+        await readFile(String(item1.filePath), "utf8"),
+        /No leading zero/u,
       );
 
       await cp(
@@ -1441,6 +1550,37 @@ export async function runJointArtifactAcceptance(
           String(asObjectRecord(item, "parallel ticket").id),
         ),
         ["01", "02", "03"],
+      );
+      const parallelSyncRes = await runCliSubprocess(
+        starBinPath,
+        ["tickets", "sync"],
+        { cwd: parallelCopyDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+      );
+      assert.equal(parallelSyncRes.exitCode, 0, parallelSyncRes.stderr);
+      const sharedGraphHistoryRes = await runCliSubprocess(
+        starBinPath,
+        ["tickets", "history", "--graph-id", ticketGraphId],
+        { cwd: parallelCopyDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+      );
+      assert.equal(
+        sharedGraphHistoryRes.exitCode,
+        0,
+        sharedGraphHistoryRes.stderr,
+      );
+      const sharedGraphHistory = parseCliDataEnvelope(
+        sharedGraphHistoryRes.stdout,
+        "shared graph replica history",
+        (raw) => asObjectRecord(raw, "shared graph replica history"),
+      );
+      assert.ok(Array.isArray(sharedGraphHistory.items));
+      const observedCopyRoots = new Set(
+        sharedGraphHistory.items.map((entry) =>
+          String(asObjectRecord(entry, "shared hist entry").copyRoot),
+        ),
+      );
+      assert.ok(
+        observedCopyRoots.size >= 2,
+        `Expected separate copyRoot histories for parallel replicas, got ${[...observedCopyRoots].join(", ")}`,
       );
     } finally {
       await rm(reuseOnlyDir, { recursive: true, force: true });
@@ -1620,6 +1760,81 @@ export async function runJointArtifactAcceptance(
     assert.ok(synced.manifestTicketIds.includes("09"));
     assert.equal(synced.archiveMode, "hub");
     assert.equal(synced.queued, true);
+
+    // Post-enable reuse-only init (copy issues/ without config) must record partial_write on Hub A
+    // rather than scanning existing tickets or claiming an empty manifest.
+    const hubReuseOnlyDir = path.join(nodeCtx.rootDir, "hub-reuse-only");
+    await cp(issuesDir, path.join(hubReuseOnlyDir, "issues"), {
+      recursive: true,
+    });
+    const hubReuseInitRes = await runCliSubprocess(
+      starBinPath,
+      [
+        "tickets",
+        "init",
+        "--tickets-dir",
+        "issues",
+        "--completed-status",
+        "resolved",
+      ],
+      { cwd: hubReuseOnlyDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+    );
+    assert.equal(hubReuseInitRes.exitCode, 0, hubReuseInitRes.stderr);
+    const hubReusedGraph = parseCliDataEnvelope(
+      hubReuseInitRes.stdout,
+      "hub-enabled reuse-only init",
+      (raw) => {
+        const obj = asObjectRecord(raw, "hub-enabled reuse-only init");
+        const archive = asObjectRecord(
+          obj.archiveStatus,
+          "hub-enabled reuse init archiveStatus",
+        );
+        return {
+          ticketGraphId: String(obj.ticketGraphId),
+          historyRecorded: Boolean(obj.historyRecorded),
+          archiveMode: String(archive.archiveMode),
+          queued: Boolean(archive.queued),
+        };
+      },
+    );
+    const hubReusedGraphId = hubReusedGraph.ticketGraphId;
+    assert.notEqual(hubReusedGraphId, ticketGraphId);
+    assert.equal(hubReusedGraph.historyRecorded, true);
+    assert.equal(hubReusedGraph.archiveMode, "hub");
+    assert.equal(hubReusedGraph.queued, true);
+    const hubReuseLocalHistRes = await runCliSubprocess(
+      starBinPath,
+      ["tickets", "history", "--graph-id", hubReusedGraphId],
+      { cwd: hubReuseOnlyDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+    );
+    assert.equal(hubReuseLocalHistRes.exitCode, 0, hubReuseLocalHistRes.stderr);
+    const hubReuseLocalHist = parseCliDataEnvelope(
+      hubReuseLocalHistRes.stdout,
+      "hub-enabled reuse local history",
+      (raw) => asObjectRecord(raw, "hub-enabled reuse local history"),
+    );
+    assert.ok(
+      Array.isArray(hubReuseLocalHist.items) &&
+        hubReuseLocalHist.items.length === 1,
+    );
+    const hubReuseLocalObs = asObjectRecord(
+      hubReuseLocalHist.items[0],
+      "hub-enabled reuse local obs",
+    );
+    assert.equal(hubReuseLocalObs.operation, "init");
+    assert.equal(hubReuseLocalObs.completeness, "partial");
+    assert.deepStrictEqual(hubReuseLocalObs.items, []);
+    assert.equal(
+      asObjectRecord(hubReuseLocalObs.details, "hub-enabled reuse details")
+        .manifestTicketIds,
+      undefined,
+    );
+    await waitForNodeOutboxDrained({
+      starBinPath,
+      cwd: nodeCtx.repoDir,
+      env: nodeCtx.starEnv,
+      redactSecrets: secrets,
+    });
 
     await runGitCommand(ticketsRepoDir, ["add", "."]);
     await runGitCommand(ticketsRepoDir, [
@@ -1927,11 +2142,13 @@ export async function runJointArtifactAcceptance(
       },
     );
     assert.equal(send1Res.exitCode, 0, send1Res.stderr);
+    assertRawEnvelopeNoArchiveSync(send1Res.stdout, "star send turn 1");
     const send1 = parseSendOutput(send1Res.stdout, "star send turn 1");
     assertWorkspaceHasNoLiveGitFields(send1.workspace, "star send turn 1");
     const turn1Id = send1.turnId;
 
     const sdkWait1 = await sdk.waitForTurns({ ids: [turn1Id], mode: "all" });
+    assertNoSessionArchiveSyncFields(sdkWait1, "sdk.waitForTurns turn 1");
     assert.equal(sdkWait1.satisfied, true);
     assert.equal(sdkWait1.turns[0]?.status, "completed");
 
@@ -2037,6 +2254,8 @@ export async function runJointArtifactAcceptance(
       cwd: inheritWorkDir,
       prompt: "SDK-to-CLI invoke",
     });
+    assertNoSessionArchiveSyncFields(sdkToCli, "sdk.invokeAndWait");
+    assertNoSessionArchiveSyncFields(sdkToCli.wait, "sdk.invokeAndWait.wait");
     assert.equal(sdkToCli.turn.status, "completed");
     assert.equal(sdkToCli.session.archiveMode, "hub");
     assert.equal(sdkToCli.session.archiveHubUrl, hubA.baseUrl);
@@ -2162,6 +2381,10 @@ export async function runJointArtifactAcceptance(
       { cwd: nodeCtx.repoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
     assert.equal(waitResumedRes.exitCode, 0, waitResumedRes.stderr);
+    assertRawEnvelopeNoArchiveSync(
+      waitResumedRes.stdout,
+      "star wait after latch release",
+    );
     const waitResumed = parseWaitOutput(
       waitResumedRes.stdout,
       "star wait after latch release",
@@ -2183,6 +2406,7 @@ export async function runJointArtifactAcceptance(
       },
     );
     assert.equal(send3Res.exitCode, 0, send3Res.stderr);
+    assertRawEnvelopeNoArchiveSync(send3Res.stdout, "star send turn 3");
     const send3 = parseSendOutput(send3Res.stdout, "star send turn 3");
     assert.equal(send3.status, "completed");
     assertWorkspaceHasNoLiveGitFields(send3.workspace, "star send turn 3");
@@ -2282,6 +2506,10 @@ export async function runJointArtifactAcceptance(
       },
     );
     assert.equal(wtBranchInvokeRes.exitCode, 0, wtBranchInvokeRes.stderr);
+    assertRawEnvelopeNoArchiveSync(
+      wtBranchInvokeRes.stdout,
+      "invoke branch worktree",
+    );
     const wtBranchInvoke = parseCliDataEnvelope(
       wtBranchInvokeRes.stdout,
       "invoke branch worktree",
@@ -3261,6 +3489,7 @@ export async function runJointArtifactAcceptance(
       },
     );
     assert.equal(outerSend1Res.exitCode, 0, outerSend1Res.stderr);
+    assertRawEnvelopeNoArchiveSync(outerSend1Res.stdout, "outer send turn 1");
     const outerSend1 = parseSendOutput(
       outerSend1Res.stdout,
       "outer send turn 1",
@@ -3273,6 +3502,7 @@ export async function runJointArtifactAcceptance(
       { cwd: ticketsRepoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
     assert.equal(outerWait1Res.exitCode, 0, outerWait1Res.stderr);
+    assertRawEnvelopeNoArchiveSync(outerWait1Res.stdout, "outer wait turn 1");
     const outerWait1 = parseWaitOutput(
       outerWait1Res.stdout,
       "outer wait turn 1",
@@ -3332,6 +3562,7 @@ export async function runJointArtifactAcceptance(
       { cwd: ticketsRepoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
     assert.equal(childWaitRes.exitCode, 0, childWaitRes.stderr);
+    assertRawEnvelopeNoArchiveSync(childWaitRes.stdout, "child wait turn 1");
     const childWait = parseWaitOutput(childWaitRes.stdout, "child wait turn 1");
     assert.equal(childWait.satisfied, true);
     const childTurn1 = childWait.turns[0]!;
@@ -3374,12 +3605,63 @@ export async function runJointArtifactAcceptance(
       },
     );
     assert.equal(outerReviewSendRes.exitCode, 0, outerReviewSendRes.stderr);
+    assertRawEnvelopeNoArchiveSync(
+      outerReviewSendRes.stdout,
+      "outer read-only review turn",
+    );
     const outerReview = parseSendOutput(
       outerReviewSendRes.stdout,
       "outer read-only review turn",
     );
     assert.equal(outerReview.status, "completed");
     const outerReviewTurnId = outerReview.turnId;
+
+    // Separate turn running `star tickets sync` must not be attributed as writing tickets 09-13.
+    const outerSyncDirective = `[RUN_STAR_TICKETS:${JSON.stringify({
+      cwd: outerWorktreePath,
+      commands: [{ args: ["sync"] }],
+    })}]`;
+    const outerSyncSendRes = await runCliSubprocess(
+      starBinPath,
+      ["send", outerSessionId, "--prompt-stdin"],
+      {
+        cwd: ticketsRepoDir,
+        env: nodeCtx.starEnv,
+        stdin: [
+          "Sync ticket graph snapshot only; do not modify any tickets.",
+          outerSyncDirective,
+        ].join("\n"),
+        redactSecrets: secrets,
+      },
+    );
+    assert.equal(outerSyncSendRes.exitCode, 0, outerSyncSendRes.stderr);
+    assertRawEnvelopeNoArchiveSync(outerSyncSendRes.stdout, "outer sync turn");
+    const outerSyncSend = parseSendOutput(
+      outerSyncSendRes.stdout,
+      "outer sync turn",
+    );
+    assert.equal(outerSyncSend.status, "completed");
+    const outerSyncTurnId = outerSyncSend.turnId;
+    const outerSyncWaitRes = await runCliSubprocess(
+      starBinPath,
+      ["wait", outerSyncTurnId, "--timeout-ms", "60000"],
+      { cwd: ticketsRepoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+    );
+    assert.equal(outerSyncWaitRes.exitCode, 0, outerSyncWaitRes.stderr);
+    assertRawEnvelopeNoArchiveSync(outerSyncWaitRes.stdout, "outer sync wait");
+    const outerSyncWait = parseWaitOutput(
+      outerSyncWaitRes.stdout,
+      "outer sync wait",
+    );
+    const outerSyncDirectives = parseDirectiveResultsFromReply(
+      outerSyncWait.turns[0]?.resultText,
+      "outerSyncTurn directives",
+    );
+    assert.equal(
+      outerSyncDirectives.tickets[0]!.outputs[0]!.exitCode,
+      0,
+      outerSyncDirectives.tickets[0]!.outputs[0]!.stderr,
+    );
 
     // Close outer session FIRST: worktree must be retained as `shared_in_use` while child is active.
     await assertGitRepoUnmodified(ticketsRepoDir, ticketsRepoHeadSha);
@@ -3768,7 +4050,67 @@ export async function runJointArtifactAcceptance(
       redactSecrets: secrets,
     });
 
-    // Blocker 3: retained archived worktree blocks Hub switch even with 0 pending and 0 open sessions.
+    // Blocker 3: a non-final retained archived worktree (dirty_workspace) blocks Hub switch
+    // even with 0 pending and 0 open sessions, whereas finalized explicit_keep `sessionId` does not.
+    const dirtyRetainedCreateRes = await runCliSubprocess(
+      starBinPath,
+      [
+        "create",
+        "--harness",
+        "mcode",
+        "--model",
+        FAKE_ACP_MODEL,
+        "--workspace",
+        "worktree",
+        "--cwd",
+        ticketsRepoDir,
+      ],
+      { cwd: ticketsRepoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+    );
+    assert.equal(
+      dirtyRetainedCreateRes.exitCode,
+      0,
+      dirtyRetainedCreateRes.stderr,
+    );
+    const dirtyRetained = parseCreateOutput(dirtyRetainedCreateRes.stdout);
+    const dirtyRetainedSessionId = dirtyRetained.sessionId;
+    const dirtyRetainedPath = dirtyRetained.workspace.worktreePath;
+    assert.ok(dirtyRetainedPath !== undefined);
+    await writeFile(
+      path.join(dirtyRetainedPath, "uncommitted-blocker.txt"),
+      "keep this dirty worktree pending reclamation\n",
+      "utf8",
+    );
+    const dirtyRetainedCloseRes = await runCliSubprocess(
+      starBinPath,
+      ["close", dirtyRetainedSessionId],
+      { cwd: ticketsRepoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+    );
+    assert.equal(
+      dirtyRetainedCloseRes.exitCode,
+      0,
+      dirtyRetainedCloseRes.stderr,
+    );
+    const dirtyRetainedClosed = parseCloseOutput(
+      dirtyRetainedCloseRes.stdout,
+      "close dirty retained worktree",
+    );
+    assert.equal(dirtyRetainedClosed.worktreeRetained, true);
+    assert.equal(dirtyRetainedClosed.worktreeRetainedReason, "dirty_workspace");
+    await waitForSessionsArchiveConfirmed({
+      starBinPath,
+      cwd: ticketsRepoDir,
+      env: nodeCtx.starEnv,
+      sessionIds: [dirtyRetainedSessionId],
+      redactSecrets: secrets,
+    });
+    await waitForNodeOutboxDrained({
+      starBinPath,
+      cwd: ticketsRepoDir,
+      env: nodeCtx.starEnv,
+      redactSecrets: secrets,
+    });
+
     const blockedWorktreeRes = await runCliSubprocess(
       starBinPath,
       ["setup", "--hub-url", hubB.baseUrl, "--token-stdin"],
@@ -3789,12 +4131,20 @@ export async function runJointArtifactAcceptance(
     assert.deepStrictEqual(blockedWorktreeErr.data.openSessionIds, []);
     assert.ok(
       Array.isArray(blockedWorktreeErr.data.pendingWorktreeSessionIds) &&
-        blockedWorktreeErr.data.pendingWorktreeSessionIds.includes(sessionId),
-      `Expected pendingWorktreeSessionIds to include ${sessionId}, got ${JSON.stringify(blockedWorktreeErr.data)}`,
+        blockedWorktreeErr.data.pendingWorktreeSessionIds.includes(
+          dirtyRetainedSessionId,
+        ),
+      `Expected pendingWorktreeSessionIds to include ${dirtyRetainedSessionId}, got ${JSON.stringify(blockedWorktreeErr.data)}`,
+    );
+    assert.equal(
+      blockedWorktreeErr.data.pendingWorktreeSessionIds.includes(sessionId),
+      false,
+      `Finalized explicit_keep session ${sessionId} must not block Hub switch once confirmed`,
     );
 
-    // 7. Unblocked Hub switch (Hub A -> Hub B -> --no-hub pause) + backlog recovery on a clean node
-    //    with no retained Hub A worktrees or open sessions.
+    // 7. Unblocked Hub switch (Hub A -> Hub B -> --no-hub pause) including a shared worktree
+    //    closed with explicit --keep-worktree (unblocked without deleting the directory) plus
+    //    duplicate close and post-switch --workspace inherit reuse isolation.
     switchCtx = await createIsolatedNodeContext({
       mode: "fake",
       hub: hubA,
@@ -3836,11 +4186,134 @@ export async function runJointArtifactAcceptance(
       prompt: "Hub A clean session before switch",
     });
     await switchSdk.closeSession({ sessionId: sesSwitchA.session.sessionId });
+
+    // Shared worktree with explicit --keep-worktree: creator closes first -> shared user exits ->
+    // Hub A confirms terminal explicit_keep fact -> switch to Hub B succeeds without deleting dir.
+    const sharedKeepCreator = await switchSdk.invokeAndWait({
+      harness: "mcode",
+      model: FAKE_ACP_MODEL,
+      workspace: "worktree",
+      cwd: switchCtx.repoDir,
+      prompt: "Shared explicit-keep creator turn",
+    });
+    const sharedKeepCreatorId = sharedKeepCreator.session.sessionId;
+    const sharedKeepCreatorStatus = await switchSdk.getSessionStatus({
+      sessionId: sharedKeepCreatorId,
+    });
+    const sharedKeepWorktreePath =
+      sharedKeepCreatorStatus.session.workspace.worktreePath;
+    assert.ok(sharedKeepWorktreePath !== undefined);
+
+    const sharedKeepUser = await switchSdk.invokeAndWait({
+      harness: "mcode",
+      model: FAKE_ACP_MODEL,
+      workspace: "inherit",
+      cwd: sharedKeepWorktreePath,
+      prompt: "Shared explicit-keep user turn",
+    });
+    const sharedKeepUserId = sharedKeepUser.session.sessionId;
+
+    const sharedKeepCreatorCloseRes = await runCliSubprocess(
+      starBinPath,
+      ["close", sharedKeepCreatorId, "--keep-worktree"],
+      {
+        cwd: switchCtx.repoDir,
+        env: switchCtx.starEnv,
+        redactSecrets: secrets,
+      },
+    );
+    assert.equal(
+      sharedKeepCreatorCloseRes.exitCode,
+      0,
+      sharedKeepCreatorCloseRes.stderr,
+    );
+    const sharedKeepCreatorClosed = parseCloseOutput(
+      sharedKeepCreatorCloseRes.stdout,
+      "close shared explicit-keep creator first",
+    );
+    assert.equal(sharedKeepCreatorClosed.worktreeRetained, true);
+    assert.equal(
+      sharedKeepCreatorClosed.worktreeRetainedReason,
+      "explicit_keep",
+    );
+    assert.match(
+      sharedKeepCreatorClosed.worktreeRetainedDetail ?? "",
+      new RegExp(`still in use by active session.*${sharedKeepUserId}`, "u"),
+    );
+    assert.equal(sharedKeepCreatorClosed.reclamation, undefined);
+    assert.equal(existsSync(sharedKeepWorktreePath), true);
+
+    await waitForNodeOutboxDrained({
+      starBinPath,
+      cwd: switchCtx.repoDir,
+      env: switchCtx.starEnv,
+      redactSecrets: secrets,
+    });
+    const sharedKeepHubAReclWhileInUse = await runStarHub(
+      hubA,
+      [
+        "execution-events",
+        "--kind",
+        "worktree_reclamation",
+        "--session",
+        sharedKeepCreatorId,
+      ],
+      "shared explicit-keep premature reclamation check",
+      (raw) => hubExecutionEventsPageResponseSchema.parse(raw),
+    );
+    assert.deepStrictEqual(sharedKeepHubAReclWhileInUse.items, []);
+    const blockedSharedKeepRes = await runCliSubprocess(
+      starBinPath,
+      ["setup", "--hub-url", hubB.baseUrl, "--token-stdin"],
+      {
+        cwd: switchCtx.repoDir,
+        env: switchCtx.starEnv,
+        stdin: `${hubB.ingestToken}\n`,
+        redactSecrets: secrets,
+      },
+    );
+    assert.equal(blockedSharedKeepRes.exitCode, 1);
+    const blockedSharedKeepErr = parseCliFailureEnvelope(
+      blockedSharedKeepRes.stderr,
+      "HUB_SWITCH_BLOCKED shared explicit-keep still in use",
+    );
+    assert.equal(blockedSharedKeepErr.data.code, "HUB_SWITCH_BLOCKED");
+    assert.ok(
+      Array.isArray(blockedSharedKeepErr.data.openSessionIds) &&
+        blockedSharedKeepErr.data.openSessionIds.includes(sharedKeepUserId),
+    );
+    assert.ok(
+      Array.isArray(blockedSharedKeepErr.data.pendingWorktreeSessionIds) &&
+        blockedSharedKeepErr.data.pendingWorktreeSessionIds.includes(
+          sharedKeepCreatorId,
+        ),
+    );
+
+    const sharedKeepUserCloseRes = await runCliSubprocess(
+      starBinPath,
+      ["close", sharedKeepUserId],
+      {
+        cwd: switchCtx.repoDir,
+        env: switchCtx.starEnv,
+        redactSecrets: secrets,
+      },
+    );
+    assert.equal(
+      sharedKeepUserCloseRes.exitCode,
+      0,
+      sharedKeepUserCloseRes.stderr,
+    );
+    assert.equal(existsSync(sharedKeepWorktreePath), true);
+
     await waitForSessionsArchiveConfirmed({
       starBinPath,
       cwd: switchCtx.repoDir,
       env: switchCtx.starEnv,
-      sessionIds: [sesSwitchA.session.sessionId],
+      sessionIds: [
+        sesSwitchA.session.sessionId,
+        sharedKeepCreatorId,
+        sharedKeepUserId,
+      ],
       redactSecrets: secrets,
     });
     await waitForNodeOutboxDrained({
@@ -3849,6 +4322,38 @@ export async function runJointArtifactAcceptance(
       env: switchCtx.starEnv,
       redactSecrets: secrets,
     });
+
+    const sharedKeepHubARecl = await runStarHub(
+      hubA,
+      [
+        "execution-events",
+        "--kind",
+        "worktree_reclamation",
+        "--session",
+        sharedKeepCreatorId,
+      ],
+      "shared explicit-keep reclamation on Hub A",
+      (raw) => hubExecutionEventsPageResponseSchema.parse(raw),
+    );
+    const sharedKeepFinalFact = sharedKeepHubARecl.items.find(
+      (item) =>
+        item.factType === "worktree_reclamation" &&
+        item.payload.outcome === "retained" &&
+        item.payload.final === true &&
+        item.payload.retentionReason === "explicit_keep",
+    );
+    assert.ok(
+      sharedKeepFinalFact !== undefined,
+      `Expected final explicit_keep worktree_reclamation fact on Hub A for ${sharedKeepCreatorId}, got ${JSON.stringify(sharedKeepHubARecl.items)}`,
+    );
+    const sharedKeepHubAFactsBeforeSwitch = await runStarHub(
+      hubA,
+      ["execution-events", "--session", sharedKeepCreatorId, "--limit", "100"],
+      "shared explicit-keep Hub A events before switch",
+      (raw) => hubExecutionEventsPageResponseSchema.parse(raw),
+    );
+    const sharedKeepHubAFactCountBeforeSwitch =
+      sharedKeepHubAFactsBeforeSwitch.items.length;
 
     const switchHubB = await runCliSubprocess(
       starBinPath,
@@ -3861,6 +4366,40 @@ export async function runJointArtifactAcceptance(
       },
     );
     assert.equal(switchHubB.exitCode, 0, switchHubB.stderr);
+    assert.equal(
+      existsSync(sharedKeepWorktreePath),
+      true,
+      "Retained worktree directory must remain on disk after switching to Hub B",
+    );
+
+    // Duplicate closes on the already-finalized retained worktree stay no-ops without new archive records.
+    for (const dupArgs of [
+      ["close", sharedKeepCreatorId],
+      ["close", sharedKeepCreatorId, "--keep-worktree"],
+    ]) {
+      const dupCloseRes = await runCliSubprocess(starBinPath, dupArgs, {
+        cwd: switchCtx.repoDir,
+        env: switchCtx.starEnv,
+        redactSecrets: secrets,
+      });
+      assert.equal(dupCloseRes.exitCode, 0, dupCloseRes.stderr);
+      assert.equal(existsSync(sharedKeepWorktreePath), true);
+    }
+
+    // Reusing the retained directory with --workspace inherit after switching decouples from old tree records.
+    const postSwitchReuse = await switchSdk.invokeAndWait({
+      harness: "mcode",
+      model: FAKE_ACP_MODEL,
+      workspace: "inherit",
+      cwd: sharedKeepWorktreePath,
+      prompt: "Post-switch inherit reuse on kept directory",
+    });
+    assert.equal(postSwitchReuse.session.archiveMode, "hub");
+    assert.equal(postSwitchReuse.session.archiveHubUrl, hubB.baseUrl);
+    await switchSdk.closeSession({
+      sessionId: postSwitchReuse.session.sessionId,
+    });
+    assert.equal(existsSync(sharedKeepWorktreePath), true);
 
     // Existing Hub A session retains its original archive destination after switching default hub.
     const existingStatusAfterSwitch = await switchSdk.getSessionStatus({
@@ -3971,7 +4510,10 @@ export async function runJointArtifactAcceptance(
       starBinPath,
       cwd: switchCtx.repoDir,
       env: switchCtx.starEnv,
-      sessionIds: [ephemRecoverySes.session.sessionId],
+      sessionIds: [
+        postSwitchReuse.session.sessionId,
+        ephemRecoverySes.session.sessionId,
+      ],
       redactSecrets: secrets,
     });
 
@@ -3980,9 +4522,15 @@ export async function runJointArtifactAcceptance(
       cwd: switchCtx.repoDir,
       env: switchCtx.starEnv,
       ...(switchDaemonPid !== undefined ? { knownPid: switchDaemonPid } : {}),
+      expectedRetainedWorktrees: [
+        {
+          worktreePath: sharedKeepWorktreePath,
+        },
+      ],
       redactSecrets: secrets,
     });
     switchDaemonPid = undefined;
+    assert.equal(existsSync(sharedKeepWorktreePath), true);
 
     const hubASessionsCheck = await runStarHub(
       hubA,
@@ -3999,11 +4547,36 @@ export async function runJointArtifactAcceptance(
     const hubASids = new Set(hubASessionsCheck.items.map((s) => s.sessionId));
     const hubBSids = new Set(hubBSessionsCheck.items.map((s) => s.sessionId));
     assert.equal(hubASids.has(sesSwitchA.session.sessionId), true);
+    assert.equal(hubASids.has(sharedKeepCreatorId), true);
+    assert.equal(hubASids.has(sharedKeepUserId), true);
+    assert.equal(hubASids.has(postSwitchReuse.session.sessionId), false);
     assert.equal(hubASids.has(sesHubB.session.sessionId), false);
     assert.equal(hubASids.has(localCanary.session.sessionId), false);
+    assert.equal(hubBSids.has(sharedKeepCreatorId), false);
+    assert.equal(hubBSids.has(sharedKeepUserId), false);
+    assert.equal(hubBSids.has(postSwitchReuse.session.sessionId), true);
     assert.equal(hubBSids.has(sesHubB.session.sessionId), true);
     assert.equal(hubBSids.has(ephemRecoverySes.session.sessionId), true);
     assert.equal(hubBSids.has(localCanary.session.sessionId), false);
+
+    const sharedKeepHubAFactsAfterSwitch = await runStarHub(
+      hubA,
+      ["execution-events", "--session", sharedKeepCreatorId, "--limit", "100"],
+      "shared explicit-keep Hub A events after switch",
+      (raw) => hubExecutionEventsPageResponseSchema.parse(raw),
+    );
+    assert.equal(
+      sharedKeepHubAFactsAfterSwitch.items.length,
+      sharedKeepHubAFactCountBeforeSwitch,
+      "Hub A must not receive appended records for finalized explicit-keep worktree after switch",
+    );
+    const sharedKeepHubBFacts = await runStarHub(
+      hubB,
+      ["execution-events", "--session", sharedKeepCreatorId, "--limit", "100"],
+      "shared explicit-keep Hub B events isolation",
+      (raw) => hubExecutionEventsPageResponseSchema.parse(raw),
+    );
+    assert.deepStrictEqual(sharedKeepHubBFacts.items, []);
 
     // Verify hubB runtime identity after restart, full detail queries, and offline export.
     const hubBRestartedRuntime = await hubB.inspectRuntimeEvidence();
@@ -5081,6 +5654,29 @@ export async function runJointArtifactAcceptance(
         `refs/star/sessions/${outerSessionId}`,
       );
 
+      // Finalized explicit_keep worktree reclamation fact for single-session `sessionId`.
+      const singleKeepEvents = await runEnvHub(
+        [
+          "execution-events",
+          "--kind",
+          "worktree_reclamation",
+          "--session",
+          sessionId,
+        ],
+        "execution-events single session explicit keep",
+        (raw) => hubExecutionEventsPageResponseSchema.parse(raw),
+      );
+      assert.ok(
+        singleKeepEvents.items.some(
+          (item) =>
+            item.factType === "worktree_reclamation" &&
+            item.payload.outcome === "retained" &&
+            item.payload.final === true &&
+            item.payload.retentionReason === "explicit_keep",
+        ),
+        `Expected final explicit_keep fact for ${sessionId}`,
+      );
+
       // Turn daemonVersion, replyDeliveryStatus, and running+completed turn_observation history.
       const outerTurn1Detail = await runEnvHub(
         ["turn", outerTurn1Id],
@@ -5236,6 +5832,71 @@ export async function runJointArtifactAcceptance(
         (raw) => hubTicketHistoryPageResponseSchema.parse(raw),
       );
       assert.equal(childPauseChanges.items.length, 0);
+      const outerSyncTurnChanges = await runEnvHub(
+        ["tickets", "history", "--turn", outerSyncTurnId],
+        "tickets history outerSyncTurn",
+        (raw) => hubTicketHistoryPageResponseSchema.parse(raw),
+      );
+      assert.equal(outerSyncTurnChanges.items.length, 0);
+
+      // Filtered ticket history returns only the matched item; tickets observation recovers full batch.
+      const ticket10Filtered = await runEnvHub(
+        ["tickets", "history", "--graph", ticketGraphId, "--ticket", "10"],
+        "tickets history filtered ticket 10",
+        (raw) => hubTicketHistoryPageResponseSchema.parse(raw),
+      );
+      const ticket10WriteObs = ticket10Filtered.items.find(
+        (obs) => obs.ticketChangeOrigin?.turnId === outerTurn1Id,
+      );
+      assert.ok(
+        ticket10WriteObs !== undefined,
+        "Expected write observation matching ticket 10",
+      );
+      assert.deepStrictEqual(
+        ticket10WriteObs.items.map((i) => i.ticketId),
+        ["10"],
+      );
+      const fullBatchObs = await runEnvHub(
+        [
+          "tickets",
+          "observation",
+          ticket10WriteObs.factId,
+          "--include-content",
+        ],
+        "tickets observation full batch context",
+        (raw) => hubTicketObservationDetailResponseSchema.parse(raw),
+      );
+      assert.deepStrictEqual(
+        fullBatchObs.items.map((i) => i.ticketId).toSorted(),
+        ["10", "11", "12", "13"],
+      );
+      assert.ok(
+        fullBatchObs.items.every(
+          (i) => typeof i.content === "string" && i.content.length > 0,
+        ),
+      );
+
+      // Post-enable reuse-only init observation recorded on Hub A as partial_write (no empty manifest).
+      const hubReusedHistory = await runEnvHub(
+        ["tickets", "history", "--graph", hubReusedGraphId],
+        "tickets history hub reused graph init",
+        (raw) => hubTicketHistoryPageResponseSchema.parse(raw),
+      );
+      assert.equal(hubReusedHistory.items.length, 1);
+      const hubReusedInitObs = hubReusedHistory.items[0]!;
+      assert.equal(hubReusedInitObs.operation, "init");
+      assert.equal(hubReusedInitObs.completeness, "partial_write");
+      assert.equal(hubReusedInitObs.manifestTicketIdsCount, undefined);
+      assert.equal(hubReusedInitObs.totalItemsCount, 0);
+      assert.deepStrictEqual(hubReusedInitObs.items, []);
+      const hubReusedInitDetail = await runEnvHub(
+        ["tickets", "observation", hubReusedInitObs.factId],
+        "tickets observation hub reused graph init",
+        (raw) => hubTicketObservationDetailResponseSchema.parse(raw),
+      );
+      assert.equal(hubReusedInitDetail.completeness, "partial_write");
+      assert.equal(hubReusedInitDetail.manifestTicketIds, undefined);
+      assert.deepStrictEqual(hubReusedInitDetail.items, []);
 
       // Ticket graph queries: graphs, list, history (Version Gamma only), observations.
       const graphsPage = await runEnvHub(
@@ -5320,6 +5981,7 @@ export async function runJointArtifactAcceptance(
         expectedTurnIds: [
           outerTurn1Id,
           outerReviewTurnId,
+          outerSyncTurnId,
           childTurnId,
           childPauseTurnId,
           childOutageTurnId,
@@ -5363,6 +6025,79 @@ export async function runJointArtifactAcceptance(
         movedExportDir: tktWinMovedDir,
         forbiddenRecordTypes: EXECUTION_EXPORT_RECORD_TYPES,
       });
+      assert.equal(tktWinVerified.verifiedAttachments.length, 0);
+      assert.equal(tktWinVerified.sessionIds.length, 0);
+      assert.equal(tktWinVerified.turnIds.length, 0);
+
+      // Scope conflict rejections on unified `star-hub tickets export`.
+      for (const invalidExport of [
+        {
+          label: "--include-write-turns without --graph",
+          args: ["--include-write-turns"],
+          outDir: path.join(standaloneEmptyDir, "bad-export-no-graph"),
+        },
+        {
+          label: "--include-write-turns with --node",
+          args: [
+            "--graph",
+            ticketGraphId,
+            "--include-write-turns",
+            "--node",
+            nodeCtx.nodeId,
+          ],
+          outDir: path.join(standaloneEmptyDir, "bad-export-with-node"),
+        },
+        {
+          label: "--include-write-turns with --from",
+          args: [
+            "--graph",
+            ticketGraphId,
+            "--include-write-turns",
+            "--from",
+            "2026-01-01T00:00:00Z",
+          ],
+          outDir: path.join(standaloneEmptyDir, "bad-export-with-from"),
+        },
+        {
+          label: "--include-write-turns with --to",
+          args: [
+            "--graph",
+            ticketGraphId,
+            "--include-write-turns",
+            "--to",
+            "2026-12-31T23:59:59Z",
+          ],
+          outDir: path.join(standaloneEmptyDir, "bad-export-with-to"),
+        },
+      ]) {
+        const badRes = await runCliSubprocess(
+          starHubBinPath,
+          [
+            "tickets",
+            "export",
+            ...invalidExport.args,
+            "--out",
+            invalidExport.outDir,
+          ],
+          { cwd: standaloneEmptyDir, env: envHubVars, redactSecrets: secrets },
+        );
+        assert.equal(
+          badRes.exitCode,
+          1,
+          `${invalidExport.label} expected exit 1, got ${String(badRes.exitCode)}`,
+        );
+        assert.equal(badRes.stdout, "");
+        const badErr = parseCliFailureEnvelope(
+          badRes.stderr,
+          `tickets export ${invalidExport.label}`,
+        );
+        assert.equal(badErr.data.code, "BAD_REQUEST");
+        assert.equal(
+          existsSync(invalidExport.outDir),
+          false,
+          `${invalidExport.label} must not create outDir`,
+        );
+      }
       const tktWinMarkdown = tktWinVerified.records
         .filter(
           (
@@ -5430,6 +6165,7 @@ export async function runJointArtifactAcceptance(
           requireSparseCostUnknown: true,
           excludedTurnIds: [
             outerReviewTurnId,
+            outerSyncTurnId,
             childTurnId,
             childPauseTurnId,
             childOutageTurnId,

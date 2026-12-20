@@ -806,8 +806,8 @@ export function syncGraph(
     completedStatuses: [...loaded.config.completedStatuses],
     ...(recorded.observation !== undefined
       ? {
-          observationId: recorded.observation.observationId as `obs_${string}`,
-          factId: recorded.observation.factId as `obs_${string}`,
+          observationId: recorded.observation.observationId,
+          factId: recorded.observation.factId,
         }
       : {}),
     observedAt,

@@ -63,7 +63,7 @@ function makeTicketFact(input: {
 
 function createTestHub() {
   const dir = mkdtempSync(path.join(tmpdir(), "star-hub-tickets-test-"));
-  const storage = new HubStorage({ dbPath: path.join(dir, "hub-v2.sqlite") });
+  const storage = new HubStorage({ dbPath: path.join(dir, "hub-v3.sqlite") });
   const app = createHubApp({
     storage,
     ingestToken: INGEST_TOKEN,

@@ -107,7 +107,7 @@ function makeSession(
 void describe("Hub v2 execution-events and export/execution", () => {
   void it("paginates two-node execution events by original observedAt, keeps offline-delayed facts, excludes non-execution facts, preserves fidelity without backfilling, and deduplicates export records", async (t) => {
     const dir = mkdtempSync(path.join(tmpdir(), "hub-exec-export-"));
-    const dbPath = path.join(dir, "hub-v2.sqlite");
+    const dbPath = path.join(dir, "hub-v3.sqlite");
     const storage = new HubStorage({ dbPath });
     const app = createHubApp({
       storage,

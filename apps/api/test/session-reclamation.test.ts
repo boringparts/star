@@ -107,7 +107,7 @@ async function postFacts(
 void describe("Hub v2 monotonic session reclamation projection", () => {
   void it("keeps out-of-order reclamation non-regressive, deduplicates retries, enforces monotonicity, and rejects conflicting invariants", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "hub-session-ooo-"));
-    const dbPath = path.join(dir, "hub-v2.sqlite");
+    const dbPath = path.join(dir, "hub-v3.sqlite");
     const storage = new HubStorage({ dbPath });
     try {
       const app = createHubApp({
@@ -487,7 +487,7 @@ void describe("Hub v2 monotonic session reclamation projection", () => {
 
   void it("treats final explicit_keep as terminal rank 2, prevents non-final regression, deduplicates retries, and rejects mutually exclusive terminal conflicts", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "hub-session-final-keep-"));
-    const dbPath = path.join(dir, "hub-v2.sqlite");
+    const dbPath = path.join(dir, "hub-v3.sqlite");
     const storage = new HubStorage({ dbPath });
     try {
       const app = createHubApp({

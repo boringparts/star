@@ -68,7 +68,7 @@ function makeFact<T extends ArchiveFact["factType"]>(input: {
 
 function createTestHub() {
   const dir = mkdtempSync(path.join(tmpdir(), "star-hub-write-origin-"));
-  const storage = new HubStorage({ dbPath: path.join(dir, "hub-v2.sqlite") });
+  const storage = new HubStorage({ dbPath: path.join(dir, "hub-v3.sqlite") });
   const app = createHubApp({
     storage,
     ingestToken: INGEST_TOKEN,

@@ -65,7 +65,7 @@ async function runCliBin(
         ],
         {
           cwd: options.cwd,
-          env: options.env as NodeJS.ProcessEnv,
+          env: options.env,
           stdio: ["pipe", "pipe", "pipe"],
         },
       );
@@ -100,7 +100,7 @@ async function runCliBin(
       ],
       {
         cwd: options.cwd,
-        env: options.env as NodeJS.ProcessEnv,
+        env: options.env,
         timeout: 30_000,
       },
     );

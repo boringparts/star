@@ -78,7 +78,7 @@ async function runStarCli(
       [...CLI_PREFIX, ...args],
       {
         cwd: options.cwd,
-        env: options.env as NodeJS.ProcessEnv,
+        env: options.env,
         timeout: 30_000,
       },
     );

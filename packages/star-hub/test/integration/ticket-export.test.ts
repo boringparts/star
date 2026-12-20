@@ -116,7 +116,7 @@ function listenNodeServer(
 }
 
 void describe("star-hub tickets export command", () => {
-  void it("paginates tickets observations and exports filtered archive.jsonl offline without execution records, protecting reserved names and blocking --strict gaps", async () => {
+  void it("paginates ticket observations via tickets history and exports filtered archive.jsonl offline without execution records, protecting reserved names and blocking --strict gaps", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "star-hub-cli-texp-"));
     const hub = await startBuiltHubServer({
       ingestToken: INGEST_TOKEN,

@@ -748,7 +748,7 @@ export function isArchiveExportRecordIncomplete(
     case "turn":
     case "turn_observation":
       return (
-        record.hasTranscriptGap === true ||
+        record.hasTranscriptGap ||
         (record.observationGaps !== undefined &&
           record.observationGaps.length > 0) ||
         record.replyDeliveryStatus === "delivery_failed" ||
