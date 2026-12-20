@@ -20,6 +20,7 @@ import {
 import {
   assertManagedTurnHistoryAuthorized,
   resolveManagedWriteOrigin,
+  resolveTicketArchiveMetaFromDaemon,
 } from "./origin.ts";
 import { finalizeTicketArchiveObservation } from "./outbox-bridge.ts";
 import type {
@@ -140,11 +141,15 @@ export function createTicketsClient(
       options?.stateDir,
       env,
     );
-    const writeOrigin = await resolveManagedWriteOrigin(env, stateDirRealpath);
+    const [writeOrigin, resolvedArchiveMeta] = await Promise.all([
+      resolveManagedWriteOrigin(env, stateDirRealpath),
+      resolveTicketArchiveMetaFromDaemon(env, stateDirRealpath),
+    ]);
     return {
       stateDirRealpath,
       env,
       ...(writeOrigin !== undefined ? { writeOrigin } : {}),
+      ...(resolvedArchiveMeta !== undefined ? { resolvedArchiveMeta } : {}),
     };
   };
 

@@ -1596,6 +1596,7 @@ export class DaemonCoordinator {
 
   #resolveArchiveIntentForRequest(input: {
     readonly callerArchiveIntent?: CallerArchiveIntent | undefined;
+    readonly allowUnsetCallerForEphemeralEnv?: boolean | undefined;
   }): SessionArchiveIntentResolution {
     const disk = readNodeConfig(this.#stateDirRealpath, {
       expectedNodeId: this.#storage.nodeId,
@@ -1657,6 +1658,12 @@ export class DaemonCoordinator {
       ...(input.callerArchiveIntent !== undefined
         ? { callerArchiveIntent: input.callerArchiveIntent }
         : {}),
+      ...(input.allowUnsetCallerForEphemeralEnv !== undefined
+        ? {
+            allowUnsetCallerForEphemeralEnv:
+              input.allowUnsetCallerForEphemeralEnv,
+          }
+        : {}),
       daemon: {
         configState,
         ...(configError !== undefined ? { configError } : {}),
@@ -1672,6 +1679,92 @@ export class DaemonCoordinator {
           : {}),
       },
     });
+  }
+
+  /**
+   * Resolves the authoritative reporting destination for a local ticket write
+   * against the running daemon without exposing tokens. Verified managed callers
+   * whose `STAR_HUB_*` environment was stripped inherit the daemon's active
+   * ephemeral environment Hub rather than triggering a caller-mismatch conflict.
+   */
+  resolveArchiveIntent(input: {
+    readonly callerArchiveIntent?: CallerArchiveIntent | undefined;
+    readonly headers?: Headers | undefined;
+  }): SessionArchiveIntentResolution {
+    const caller = input.callerArchiveIntent;
+    const callerHasEnv =
+      caller?.hubUrlPresent === true || caller?.ingestTokenPresent === true;
+    const isVerifiedManagedCaller =
+      !callerHasEnv &&
+      input.headers !== undefined &&
+      this.resolveManagedWriteOrigin(input.headers).resolved;
+    const resolution = this.#resolveArchiveIntentForRequest({
+      callerArchiveIntent: caller,
+      allowUnsetCallerForEphemeralEnv: isVerifiedManagedCaller,
+    });
+    if (
+      !resolution.ok &&
+      resolution.code === "INCOMPLETE_HUB_ENV_PAIR" &&
+      caller?.hubUrlPresent === true &&
+      caller.hubUrl !== undefined &&
+      caller.hubUrl !== "<invalid>" &&
+      !caller.ingestTokenPresent
+    ) {
+      // Match offline ticket resolution: a valid caller URL differing from an
+      // active or paused node reporting destination is a destination conflict
+      // even when the caller omitted STAR_HUB_INGEST_TOKEN.
+      const normalizedCaller = normalizeHubUrl(caller.hubUrl);
+      if (normalizedCaller.ok) {
+        const disk = readNodeConfig(this.#stateDirRealpath, {
+          expectedNodeId: this.#storage.nodeId,
+        });
+        const hasPendingConfigChanges =
+          disk.kind === "ok"
+            ? disk.digest !== this.#loadedConfigDigest
+            : disk.kind === "missing"
+              ? this.#loadedConfigDigest !== null
+              : false;
+        if (disk.kind !== "corrupt" && !hasPendingConfigChanges) {
+          if (this.#persistedPaused) {
+            return {
+              ok: true,
+              archiveMode: "local_only",
+              archiveNotice: {
+                code: "ARCHIVE_DESTINATION_CONFLICT",
+                queued: false,
+                callerHubUrl: normalizedCaller.hubUrl,
+                message: `Archive destination conflict: caller STAR_HUB_INGEST_URL (${normalizedCaller.hubUrl}) conflicts with paused node reporting configuration. Continuing in local-only mode; this ticket operation was not queued and will not be backfilled when configuration later matches.`,
+              },
+            };
+          }
+          const envArchive = resolveArchiveConfig(this.#daemonEnv);
+          const effectiveHubUrl =
+            this.#persistedHub?.url ??
+            (!this.#ephemeralDefaultSuppressed &&
+            envArchive.ok &&
+            envArchive.archiveMode === "hub"
+              ? envArchive.archiveHubUrl
+              : undefined);
+          if (
+            effectiveHubUrl !== undefined &&
+            normalizedCaller.hubUrl !== effectiveHubUrl
+          ) {
+            return {
+              ok: true,
+              archiveMode: "local_only",
+              archiveNotice: {
+                code: "ARCHIVE_DESTINATION_CONFLICT",
+                queued: false,
+                callerHubUrl: normalizedCaller.hubUrl,
+                nodeHubUrl: effectiveHubUrl,
+                message: `Archive destination conflict: caller STAR_HUB_INGEST_URL (${normalizedCaller.hubUrl}) conflicts with node reporting Hub (${effectiveHubUrl}). Continuing in local-only mode; this ticket operation was not queued and will not be backfilled when configuration later matches.`,
+              },
+            };
+          }
+        }
+      }
+    }
+    return resolution;
   }
 
   /**
@@ -2809,7 +2902,7 @@ export class DaemonCoordinator {
             ? { sync: diagnostics.outbox.sync }
             : {}),
           scopeNote:
-            "sync reflects single-hub session archive outbox delivery and node heartbeat contact; turn outcomes are scoped per turn.",
+            "sync reflects single-hub pending archive queue delivery and node heartbeat contact; turn outcomes are scoped per turn.",
         },
         diagnostics,
       },

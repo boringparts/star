@@ -1182,7 +1182,7 @@ export function formatHubSwitchBlockedMessage(
   const reasons: string[] = [];
   if (blocker.pendingOutboxCount > 0) {
     reasons.push(
-      `${String(blocker.pendingOutboxCount)} pending outbox entr${blocker.pendingOutboxCount === 1 ? "y" : "ies"}`,
+      `${String(blocker.pendingOutboxCount)} pending archive upload${blocker.pendingOutboxCount === 1 ? "" : "s"}`,
     );
   }
   if (blocker.openSessionIds.length > 0) {

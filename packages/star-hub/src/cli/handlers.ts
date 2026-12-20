@@ -1426,25 +1426,41 @@ export async function executeExecutionEventsCommand(
  * external references without fetching them, and commits files atomically only
  * after full completion.
  */
-async function deliverHubArchiveExportStream(options: {
-  readonly deps: HubCliDependencies;
-  readonly input: ConnectionInput & {
-    readonly out: string;
-    readonly strict?: boolean | undefined;
-  };
-  readonly exportKind: "execution_window" | "ticket_graph";
-  readonly endpointLabel: string;
-  readonly openStream: (args: {
-    readonly client: HubClient;
-    readonly headers: Readonly<Record<string, string>>;
-    readonly signal: AbortSignal | undefined;
-  }) => Promise<{
-    readonly status: number;
-    readonly headers: Headers | Readonly<Record<string, string | undefined>>;
-    readonly body: ReadableStream<Uint8Array> | null;
-    json(): Promise<unknown>;
-  }>;
-}): Promise<HubQueryResult<ArchiveExportOutput>> {
+async function deliverHubArchiveExportStream(
+  options: {
+    readonly deps: HubCliDependencies;
+    readonly input: ConnectionInput & {
+      readonly out: string;
+      readonly strict?: boolean | undefined;
+    };
+    readonly endpointLabel: string;
+    readonly openStream: (args: {
+      readonly client: HubClient;
+      readonly headers: Readonly<Record<string, string>>;
+      readonly signal: AbortSignal | undefined;
+    }) => Promise<{
+      readonly status: number;
+      readonly headers: Headers | Readonly<Record<string, string | undefined>>;
+      readonly body: ReadableStream<Uint8Array> | null;
+      json(): Promise<unknown>;
+    }>;
+  } & (
+    | {
+        readonly exportKind: "execution_window" | "ticket_graph";
+        readonly deliver?: undefined;
+      }
+    | {
+        readonly exportKind?: undefined;
+        readonly deliver: (args: {
+          readonly stream: ReadableStream<Uint8Array>;
+          readonly outputDir: string;
+          readonly cwd: string;
+          readonly strict: boolean | undefined;
+          readonly signal: AbortSignal | undefined;
+        }) => Promise<ArchiveExportOutput>;
+      }
+  ),
+): Promise<HubQueryResult<ArchiveExportOutput>> {
   const { deps, input } = options;
   const conn = resolveHubConnection({
     hubUrl: input.hubUrl,
@@ -1527,24 +1543,33 @@ async function deliverHubArchiveExportStream(options: {
   }
 
   try {
-    const delivered = await deliverArchiveExportBundleToDirectory({
-      stream: exportResponse.body,
-      outputDir: input.out,
-      exportKind: options.exportKind,
-      cwd: deps.cwd,
-      ...(input.strict !== undefined ? { strict: input.strict } : {}),
-      ...(deps.signal !== undefined ? { signal: deps.signal } : {}),
-      fetchAttachment: (att, signal) =>
-        openHubAttachmentPayload({
-          client: conn.client,
-          baseUrl: conn.baseUrl,
-          headers: conn.headers,
-          signal,
-          attachmentId: att.attachmentId,
-          expectedByteLength: att.byteLength,
-          expectedSha256: att.sha256,
-        }),
-    });
+    const delivered =
+      options.deliver !== undefined
+        ? await options.deliver({
+            stream: exportResponse.body,
+            outputDir: input.out,
+            cwd: deps.cwd,
+            strict: input.strict,
+            signal: deps.signal,
+          })
+        : await deliverArchiveExportBundleToDirectory({
+            stream: exportResponse.body,
+            outputDir: input.out,
+            exportKind: options.exportKind,
+            cwd: deps.cwd,
+            ...(input.strict !== undefined ? { strict: input.strict } : {}),
+            ...(deps.signal !== undefined ? { signal: deps.signal } : {}),
+            fetchAttachment: (att, signal) =>
+              openHubAttachmentPayload({
+                client: conn.client,
+                baseUrl: conn.baseUrl,
+                headers: conn.headers,
+                signal,
+                attachmentId: att.attachmentId,
+                expectedByteLength: att.byteLength,
+                expectedSha256: att.sha256,
+              }),
+          });
 
     return {
       kind: "ok",
@@ -1949,104 +1974,24 @@ export async function executeTicketsExportCommand(
     };
   }
 
-  const conn = resolveHubConnection({
-    hubUrl: input.hubUrl,
-    token: input.token,
-    env: deps.env,
+  return deliverHubArchiveExportStream({
+    deps,
+    input,
+    endpointLabel: "ticket export",
+    openStream: ({ client, headers, signal }) =>
+      client.api.v2.export.tickets.$get(
+        {
+          query: parsedQuery.data,
+        },
+        requestInit(headers, signal),
+      ),
+    deliver: ({ stream, outputDir, cwd, strict, signal }) =>
+      deliverTicketArchiveExport({
+        stream,
+        outputDir,
+        cwd,
+        ...(strict !== undefined ? { strict } : {}),
+        ...(signal !== undefined ? { signal } : {}),
+      }),
   });
-  if (!conn.ok) {
-    return conn.failure;
-  }
-
-  try {
-    validateExportDirectoryDestination(input.out, deps.cwd);
-  } catch (error) {
-    return mapExportDeliveryFailure(error, conn.baseUrl, deps.signal);
-  }
-
-  let exportResponse: Awaited<
-    ReturnType<HubClient["api"]["v2"]["export"]["tickets"]["$get"]>
-  >;
-  try {
-    exportResponse = await conn.client.api.v2.export.tickets.$get(
-      {
-        query: parsedQuery.data,
-      },
-      requestInit(conn.headers, deps.signal),
-    );
-  } catch (error) {
-    return redactHubFailure(
-      mapHubRequestException(error, conn.baseUrl, deps.signal),
-      conn.headers,
-    );
-  }
-
-  const protocolFailure = await checkHubProtocolResponse(
-    exportResponse,
-    conn.baseUrl,
-  );
-  if (protocolFailure !== undefined) {
-    return redactHubFailure(protocolFailure, conn.headers);
-  }
-  if (exportResponse.status !== 200) {
-    return redactHubFailure(
-      await readHubHttpFailure(exportResponse, conn.baseUrl, deps.signal),
-      conn.headers,
-    );
-  }
-  if (deps.signal?.aborted) {
-    await exportResponse.body?.cancel().catch(() => {});
-    return redactHubFailure(createAbortedFailure(conn.baseUrl), conn.headers);
-  }
-  const mediaType = exportResponse.headers
-    .get("content-type")
-    ?.split(";")[0]
-    ?.trim()
-    .toLowerCase();
-  if (
-    mediaType !== "application/x-ndjson" &&
-    mediaType !== "application/ndjson" &&
-    mediaType !== "application/jsonl"
-  ) {
-    await exportResponse.body?.cancel().catch(() => {});
-    const contentTypeDetail =
-      mediaType !== undefined && mediaType.length > 0
-        ? `unexpected Content-Type '${mediaType}'`
-        : "missing Content-Type";
-    return redactHubFailure(
-      {
-        kind: "failure",
-        code: "INVALID_RESPONSE",
-        statusCode: 200,
-        message: `Hub at '${conn.baseUrl}' returned ${contentTypeDetail} for NDJSON ticket export.`,
-      },
-      conn.headers,
-    );
-  }
-  if (exportResponse.body === null) {
-    return {
-      kind: "failure",
-      code: "EXPORT_FAILED",
-      message: "Hub ticket export endpoint returned an empty response body.",
-    };
-  }
-
-  try {
-    const delivered = await deliverTicketArchiveExport({
-      stream: exportResponse.body,
-      outputDir: input.out,
-      cwd: deps.cwd,
-      ...(input.strict !== undefined ? { strict: input.strict } : {}),
-      ...(deps.signal !== undefined ? { signal: deps.signal } : {}),
-    });
-    return {
-      kind: "ok",
-      data: delivered,
-    };
-  } catch (error) {
-    return redactHubFailure(
-      mapExportDeliveryFailure(error, conn.baseUrl, deps.signal),
-      conn.headers,
-    );
-  }
 }

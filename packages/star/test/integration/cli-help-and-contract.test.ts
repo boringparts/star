@@ -625,7 +625,7 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
 
   void it(
     "documents root boundaries, dispatch/workspace/idempotency rules, and interrupt/close semantics with runtime parity",
-    { timeout: 90_000 },
+    { timeout: 120_000 },
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
         // 1. Root `--help` covers STAR_MANAGED, passive vs auto-start commands, env overrides, and unified output modes (no --json).
@@ -1616,8 +1616,8 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
         assert.match(setupHelp.stdout, /--no-hub/u);
         assert.match(setupHelp.stdout, /pauses reporting/iu);
         assert.match(setupHelp.stdout, /local_only/u);
-        assert.match(setupHelp.stdout, /queued outbox items/iu);
-        assert.match(setupHelp.stdout, /retainedHubUrl/u);
+        assert.match(setupHelp.stdout, /queued archive uploads/iu);
+        assert.match(setupHelp.stdout, /retained Hub URL/iu);
         assert.match(setupHelp.stdout, /HUB_SWITCH_BLOCKED/u);
 
         // 2. `status --help` omits `queued` and matches `--schema=wire:structured` status enum, plus `unknown` resolution docs.

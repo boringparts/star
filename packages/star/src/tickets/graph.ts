@@ -588,6 +588,7 @@ function tryRecordObservation(
       archiveMode: params.archiveMeta.archiveMode,
       archiveHubUrl: params.archiveMeta.archiveHubUrl,
       archiveNotice: params.archiveMeta.archiveNotice,
+      archiveError: params.archiveMeta.archiveError,
     });
   };
   try {
@@ -607,10 +608,12 @@ function tryRecordObservation(
       archiveMode: "local_only",
     };
     try {
-      archiveMeta = resolveTicketObservationArchiveMeta(
-        historyContext.stateDirRealpath,
-        historyContext.env,
-      );
+      archiveMeta =
+        historyContext.resolvedArchiveMeta ??
+        resolveTicketObservationArchiveMeta(
+          historyContext.stateDirRealpath,
+          historyContext.env,
+        );
     } catch {
       // Keep local_only fallback if node config cannot be read.
     }
@@ -1038,11 +1041,11 @@ export function createTicket(
     });
   }
 
-  const existingTickets = loadAllTickets(
+  const scanned = scanTicketsLenient(
     loaded.ticketsDirPath,
     loaded.config.completedStatuses,
   );
-  const existingIds = new Set(existingTickets.map((ticket) => ticket.id));
+  const existingIds = new Set(scanned.filesById.keys());
 
   let ticketId: string;
   if (input.id !== undefined) {
@@ -1056,6 +1059,19 @@ export function createTicket(
       });
     }
     ticketId = idParsed.data;
+    const existingFiles = scanned.filesById.get(ticketId);
+    if (existingFiles !== undefined && existingFiles.length > 1) {
+      throw new StarTicketsError({
+        category: "state_conflict",
+        code: "DUPLICATE_TICKET_ID",
+        message: `Ticket ID '${ticketId}' is already ambiguous across ${existingFiles.map((p) => `'${p}'`).join(", ")}.`,
+        details: {
+          ticketGraphId: loaded.config.ticketGraphId,
+          ticketId,
+          filePaths: existingFiles,
+        },
+      });
+    }
     if (existingIds.has(ticketId)) {
       throw new StarTicketsError({
         category: "state_conflict",
@@ -1082,6 +1098,20 @@ export function createTicket(
       }
     }
     ticketId = allocateNextTicketId(occupiedIds);
+  }
+
+  if (blockedByParsed.data.includes(ticketId)) {
+    throw new StarTicketsError({
+      category: "state_conflict",
+      code: "SELF_DEPENDENCY",
+      message: `Ticket '${ticketId}' cannot depend on itself.`,
+      details: {
+        ticketGraphId: loaded.config.ticketGraphId,
+        ticketId,
+        field: "blockedBy",
+        cyclePath: [ticketId, ticketId],
+      },
+    });
   }
 
   const filePath = resolveTargetTicketFilePath(
@@ -1192,9 +1222,16 @@ export function createTicket(
   }
 
   const parsedWritten = parseTicketMarkdown(content, filePath);
-  const completedById = new Map(
-    existingTickets.map((existing) => [existing.id, existing.completed]),
-  );
+  const completedById = new Map<string, boolean>();
+  for (const [existingId, records] of scanned.validById.entries()) {
+    const existingFiles = scanned.filesById.get(existingId);
+    if (
+      records.length === 1 &&
+      (existingFiles === undefined || existingFiles.length === 1)
+    ) {
+      completedById.set(existingId, records[0]!.completed);
+    }
+  }
   const completed = loaded.config.completedStatuses.includes(statusParsed.data);
   completedById.set(ticketId, completed);
   const ticket: TicketRecord = {
@@ -1365,26 +1402,24 @@ export function batchCreateTickets(
     loaded.ticketsDirPath,
     loaded.config.completedStatuses,
   );
-  const issues: TicketBatchIssue[] = scanned.issues.map((issue) => ({
-    code: issue.code,
-    message: issue.message,
-    ...(issue.ticketId !== undefined ? { ticketId: issue.ticketId } : {}),
-    ...(issue.filePath !== undefined ? { filePath: issue.filePath } : {}),
-    ...(issue.field !== undefined ? { field: issue.field } : {}),
-    ...(issue.cyclePath !== undefined ? { cyclePath: issue.cyclePath } : {}),
-  }));
+  // Reject unsupported legacy Tickets 2.0 files upfront, but let unrelated
+  // corrupt/unreadable/duplicate files be repaired via backfill batches as long
+  // as no entry collides with an existing ID or references an ambiguous ID.
+  const issues: TicketBatchIssue[] = scanned.issues
+    .filter((issue) => issue.code === "UNSUPPORTED_LEGACY_TICKET_FORMAT")
+    .map((issue) => ({
+      code: issue.code,
+      message: issue.message,
+      ...(issue.ticketId !== undefined ? { ticketId: issue.ticketId } : {}),
+      ...(issue.filePath !== undefined ? { filePath: issue.filePath } : {}),
+      ...(issue.field !== undefined ? { field: issue.field } : {}),
+      ...(issue.cyclePath !== undefined ? { cyclePath: issue.cyclePath } : {}),
+    }));
   const existingDuplicateIds = new Set<string>();
   for (const id of [...scanned.filesById.keys()].toSorted(compareAscii)) {
     const filePaths = scanned.filesById.get(id)!;
     if (filePaths.length > 1) {
       existingDuplicateIds.add(id);
-      issues.push({
-        code: "DUPLICATE_TICKET_ID",
-        ticketId: id,
-        filePath: filePaths[0]!,
-        field: "id",
-        message: `Duplicate ticket ID '${id}' found in ${filePaths.map((p) => `'${p}'`).join(", ")}.`,
-      });
     }
   }
 

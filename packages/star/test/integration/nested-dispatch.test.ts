@@ -24,7 +24,6 @@ type CliRunResult = {
 };
 
 const STAR_CLI_PATH = path.join(packageRoot, "src/cli.ts");
-const STAR_HUB_CLI_PATH = path.resolve(packageRoot, "../star-hub/src/cli.ts");
 
 async function runCliBin(
   entryPath: string,
@@ -37,7 +36,12 @@ async function runCliBin(
   try {
     const { stdout, stderr } = await execFileAsync(
       process.execPath,
-      ["--conditions=source", entryPath, ...args],
+      [
+        "--disable-warning=ExperimentalWarning",
+        "--conditions=source",
+        entryPath,
+        ...args,
+      ],
       {
         cwd: options.cwd,
         env: options.env as NodeJS.ProcessEnv,
@@ -67,16 +71,6 @@ function runStarCli(
   },
 ): Promise<CliRunResult> {
   return runCliBin(STAR_CLI_PATH, args, options);
-}
-
-function runStarHubCli(
-  args: readonly string[],
-  options: {
-    readonly cwd: string;
-    readonly env: Readonly<Record<string, string | undefined>>;
-  },
-): Promise<CliRunResult> {
-  return runCliBin(STAR_HUB_CLI_PATH, args, options);
 }
 
 function parseJson<T>(raw: string): T {
@@ -270,6 +264,7 @@ void describe("session-scoped nested dispatch integration", () => {
               {
                 bin: process.execPath,
                 args: [
+                  "--disable-warning=ExperimentalWarning",
                   "--conditions=source",
                   STAR_CLI_PATH,
                   "status",
@@ -280,6 +275,7 @@ void describe("session-scoped nested dispatch integration", () => {
               {
                 bin: process.execPath,
                 args: [
+                  "--disable-warning=ExperimentalWarning",
                   "--conditions=source",
                   STAR_CLI_PATH,
                   "invoke",
@@ -307,6 +303,7 @@ void describe("session-scoped nested dispatch integration", () => {
               {
                 bin: process.execPath,
                 args: [
+                  "--disable-warning=ExperimentalWarning",
                   "--conditions=source",
                   STAR_CLI_PATH,
                   "invoke",
@@ -333,6 +330,7 @@ void describe("session-scoped nested dispatch integration", () => {
               {
                 bin: process.execPath,
                 args: [
+                  "--disable-warning=ExperimentalWarning",
                   "--conditions=source",
                   STAR_CLI_PATH,
                   "list",
@@ -343,6 +341,7 @@ void describe("session-scoped nested dispatch integration", () => {
               {
                 bin: process.execPath,
                 args: [
+                  "--disable-warning=ExperimentalWarning",
                   "--conditions=source",
                   STAR_CLI_PATH,
                   "invoke",
@@ -566,6 +565,7 @@ void describe("session-scoped nested dispatch integration", () => {
                 {
                   bin: process.execPath,
                   args: [
+                    "--disable-warning=ExperimentalWarning",
                     "--conditions=source",
                     STAR_CLI_PATH,
                     "list",
@@ -582,6 +582,7 @@ void describe("session-scoped nested dispatch integration", () => {
                 {
                   bin: process.execPath,
                   args: [
+                    "--disable-warning=ExperimentalWarning",
                     "--conditions=source",
                     STAR_CLI_PATH,
                     "list",
@@ -592,6 +593,7 @@ void describe("session-scoped nested dispatch integration", () => {
                 {
                   bin: process.execPath,
                   args: [
+                    "--disable-warning=ExperimentalWarning",
                     "--conditions=source",
                     STAR_CLI_PATH,
                     "list",
@@ -722,6 +724,7 @@ void describe("session-scoped nested dispatch integration", () => {
               {
                 bin: process.execPath,
                 args: [
+                  "--disable-warning=ExperimentalWarning",
                   "--conditions=source",
                   STAR_CLI_PATH,
                   "invoke",
@@ -749,6 +752,7 @@ void describe("session-scoped nested dispatch integration", () => {
               {
                 bin: process.execPath,
                 args: [
+                  "--disable-warning=ExperimentalWarning",
                   "--conditions=source",
                   STAR_CLI_PATH,
                   "status",
@@ -760,6 +764,7 @@ void describe("session-scoped nested dispatch integration", () => {
               {
                 bin: process.execPath,
                 args: [
+                  "--disable-warning=ExperimentalWarning",
                   "--conditions=source",
                   STAR_CLI_PATH,
                   "invoke",
@@ -781,6 +786,7 @@ void describe("session-scoped nested dispatch integration", () => {
               {
                 bin: process.execPath,
                 args: [
+                  "--disable-warning=ExperimentalWarning",
                   "--conditions=source",
                   STAR_CLI_PATH,
                   "wait",
@@ -792,6 +798,7 @@ void describe("session-scoped nested dispatch integration", () => {
               {
                 bin: process.execPath,
                 args: [
+                  "--disable-warning=ExperimentalWarning",
                   "--conditions=source",
                   STAR_CLI_PATH,
                   "interrupt",
@@ -1146,6 +1153,7 @@ void describe("session-scoped nested dispatch integration", () => {
               {
                 bin: process.execPath,
                 args: [
+                  "--disable-warning=ExperimentalWarning",
                   "--conditions=source",
                   STAR_CLI_PATH,
                   "invoke",
@@ -1324,19 +1332,8 @@ void describe("session-scoped nested dispatch integration", () => {
           STAR_MANAGED_WORKER_TOKEN: unauthEnv.STAR_MANAGED_WORKER_TOKEN,
         },
       ]) {
-        // star-hub is always forbidden.
-        const hubRes = await runStarHubCli(["--help"], {
-          cwd: ctx.repoDir,
-          env: managedEnv,
-        });
-        assert.equal(hubRes.exitCode, 1);
-        assert.equal(
-          parseJson<{ readonly data: { readonly code: string } }>(hubRes.stderr)
-            .data.code,
-          "MANAGED_RECURSION_FORBIDDEN",
-        );
-
-        // star setup and star daemon are always forbidden even with nested dispatch token.
+        // star setup and star daemon are always forbidden even with nested dispatch token
+        // (star-hub managed rejection is covered in packages/star-hub and packages/e2e).
         for (const args of [
           ["setup", "--no-hub"],
           ["--output", "text", "setup", "--no-hub"],

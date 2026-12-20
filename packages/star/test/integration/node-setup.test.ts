@@ -1774,7 +1774,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
   );
 
   void it(
-    "suppresses startup ephemeral STAR_HUB_INGEST_URL on star setup --apply when config.json sets defaultHubUrl to null while retaining ephemeral token for existing backlog",
+    "suppresses startup ephemeral STAR_HUB_INGEST_URL on star setup --apply when config.json sets hub to null while retaining ephemeral token for existing backlog",
     { timeout: 60_000 },
     async () => {
       const sb = createSetupSandbox("ephem-apply");
@@ -2329,7 +2329,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
       assert.equal(pauseTextCli.exitCode, 0, pauseTextCli.stderr);
       assert.match(pauseTextCli.stdout, /paused=true/u);
       assert.ok(pauseTextCli.stdout.includes(`RetainedHub: ${proxyUrl}`));
-      assert.ok(pauseTextCli.stdout.includes("PendingOutbox:"));
+      assert.ok(pauseTextCli.stdout.includes("PendingArchiveUploads:"));
       assert.ok(
         pauseTextCli.stdout.includes(
           `ActiveArchivedSessions: ${sArchived.session.sessionId}`,

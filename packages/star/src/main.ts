@@ -348,7 +348,7 @@ const STAR_FAILURE_NEXT_STEPS: Readonly<Record<string, string>> = {
   NODE_CONFIG_CORRUPT:
     "Fix or re-write config.json via 'star setup --hub-url <url> --token-stdin' (or '--no-hub'), then run 'star setup --apply'.",
   HUB_SWITCH_BLOCKED:
-    "Close all open archived sessions, reclaim retained archived worktrees, and resume/drain pending outbox entries to the original Hub before switching (or update the token for the original Hub directly).",
+    "Close all open archived sessions, reclaim retained archived worktrees, and resume/drain pending archive uploads to the original Hub before switching (or update the token for the original Hub directly).",
   UNAPPLIED_NODE_CONFIG:
     "Run 'star setup --apply' or 'star daemon restart' to activate the updated config.json.",
   NODE_ALREADY_INITIALIZED:
@@ -445,7 +445,7 @@ const STAR_FAILURE_NEXT_STEPS: Readonly<Record<string, string>> = {
   NODE_IDENTITY_CONFLICT:
     "Ensure 'STAR_STATE_DIR' and 'STAR_NODE_NAME' match the node initialized in that directory.",
   LEGACY_STATE_DIR_UNSUPPORTED:
-    "Use a fresh STAR_STATE_DIR (default <xdgData>/star-v2). Upgrade order: finish active turns, worktrees, and outbox with Star 0.2.0 and stop old daemon/Hub -> deploy new Hub with fresh STAR_HUB_DB_PATH (/data/hub-v2.sqlite) -> start new node with fresh STAR_STATE_DIR and configure reporting -> switch to new star-hub.",
+    "Use a fresh STAR_STATE_DIR (default <xdgData>/star-v2). Upgrade order: finish active turns, worktrees, and pending archive uploads with Star 0.2.0 and stop old daemon/Hub -> deploy new Hub with fresh STAR_HUB_DB_PATH (/data/hub-v2.sqlite) -> start new node with fresh STAR_STATE_DIR and configure reporting -> switch to new star-hub.",
   STATE_DIR_GENERATION_MISMATCH:
     "Use a fresh STAR_STATE_DIR (default <xdgData>/star-v2); refusing to modify an incompatible storage generation.",
   STATE_DIR_ALREADY_MANAGED:
@@ -1250,7 +1250,7 @@ function formatSetupResultText(result: NodeSetupResult) {
       lines.push(`RetainedHub: ${result.retainedHubUrl}`);
     }
     if (result.pendingOutboxCount !== undefined) {
-      lines.push(`PendingOutbox: ${String(result.pendingOutboxCount)}`);
+      lines.push(`PendingArchiveUploads: ${String(result.pendingOutboxCount)}`);
     }
     if (result.activeArchivedSessionIds !== undefined) {
       lines.push(
@@ -5868,7 +5868,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "Initialize, check, create, inspect, list, update, and query local history for Markdown ticket graphs.",
         helpSupplement: text.lines([
           "Local-only operation:",
-          "  All `star tickets` subcommands read and write the graph configuration (`star-tickets.json` by default) and Markdown ticket files inside `ticketsDir`, storing local operation history outside the project in `<stateDir>/tickets.sqlite`. They never require node setup, a running daemon, harnesses, or a Hub.",
+          "  All `star tickets` subcommands read and write the graph configuration (`star-tickets.json` by default) and Markdown ticket files inside `ticketsDir`, storing local operation history outside the project in this node's local ticket history storage. They never require node setup, a running daemon, harnesses, or a Hub.",
           "  Hub reporting & transcript boundary: ticket changes upload according to the node reporting setting active when each write runs; a write-origin link (`ticketChangeOrigin`) uploads only when both the originating turn/session and the ticket write report to the same Hub (never backfilled after later setting changes). Ticket text pasted into prompts or emitted by harness tool output is archived verbatim inside that session's transcript; Star never rewrites transcript text or infers `ticketChangeOrigin` from it.",
           "  Managed sub-agents (`STAR_MANAGED=1`) may run `star tickets` directly without `--allow-nested-dispatch` (except `history --turn`, which requires nested dispatch authorization); doing so never grants session control, `setup`/`daemon` access, or `star-hub` access.",
           "  Queries (`check`, `list`, `show`, `history`) are strictly read-only and never add history observations.",
@@ -6993,7 +6993,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         description:
           "Query local ticket graph or single-ticket observation history without adding new records.",
         helpSupplement: text.lines([
-          "Strictly read-only: reads `<stateDir>/tickets.sqlite` without starting a daemon or adding observations.",
+          "Strictly read-only: reads this node's local ticket history storage without starting a daemon or adding observations.",
           "Use `--config <path>` (default: `star-tickets.json` in cwd) or `--graph-id <id>` (mutually exclusive) so history remains queryable even after moving or deleting the original worktree.",
           "Pass `--turn <turnId>` to reverse-lookup ticket writes confirmed from a specific turn (works with or without `--config`/`--graph-id`; in managed sessions, `--turn` requires nested dispatch authorization and fails with `MANAGED_RECURSION_FORBIDDEN` otherwise).",
           "Pass `--replica <copyRoot>` to filter observations to a single replica directory, `--ticket <ticketId>` to filter to one exact ticket ID (leading zeros preserved), `--include-content` to include saved Markdown snapshots, and `--limit`/`--cursor` for opaque cursor pagination.",

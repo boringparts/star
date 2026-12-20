@@ -5,6 +5,7 @@ import path from "node:path";
 
 import {
   archiveModeSchema,
+  archiveNoticeSchema,
   sessionIdSchema,
   turnIdSchema,
   type ArchiveMode,
@@ -12,11 +13,13 @@ import {
 import { z } from "zod";
 
 import {
+  buildCallerArchiveIntent,
   buildManagedCallerHeaders,
   inspectManagedCallerEnv,
 } from "../shared/env.ts";
 import { resolveStarPaths } from "../shared/paths.ts";
 import { StarTicketsError } from "./errors.ts";
+import type { ResolvedObservationArchiveMeta } from "./history-store.ts";
 
 const IPC_PROBE_TIMEOUT_MS = 1500;
 const MAX_ENDPOINT_RECORD_BYTES = 1024;
@@ -34,6 +37,20 @@ const resolvedWriteOriginResponseSchema = z.discriminatedUnion("resolved", [
       archiveMode: archiveModeSchema,
       archiveHubUrl: z.string().min(1).optional(),
     }),
+  }),
+]);
+
+const resolvedTicketArchiveResponseSchema = z.discriminatedUnion("ok", [
+  z.object({
+    ok: z.literal(true),
+    archiveMode: archiveModeSchema,
+    archiveHubUrl: z.string().min(1).optional(),
+    archiveNotice: archiveNoticeSchema.optional(),
+  }),
+  z.object({
+    ok: z.literal(false),
+    code: z.string().min(1),
+    message: z.string().min(1),
   }),
 ]);
 
@@ -303,6 +320,109 @@ export async function resolveManagedWriteOrigin(
     originArchiveMode: parsed.data.origin.archiveMode,
     ...(parsed.data.origin.archiveHubUrl !== undefined
       ? { originArchiveHubUrl: parsed.data.origin.archiveHubUrl }
+      : {}),
+  };
+}
+
+/**
+ * Passively asks a running daemon for `stateDirRealpath` to resolve the
+ * effective reporting destination for a ticket operation without creating
+ * directories, starting a daemon, or forwarding raw tokens. Returns `undefined`
+ * when no daemon is reachable so callers fall back to passive disk/env checks.
+ */
+export async function resolveTicketArchiveMetaFromDaemon(
+  env: Readonly<Record<string, string | undefined>>,
+  stateDirRealpath: string,
+): Promise<ResolvedObservationArchiveMeta | undefined> {
+  const candidates = resolveCandidateDaemonSockets(env, stateDirRealpath);
+  if (candidates.length === 0) {
+    return undefined;
+  }
+
+  const managedEnv = inspectManagedCallerEnv(env);
+  let sameStateDirAsManaged = false;
+  if (managedEnv.isManaged) {
+    if (managedEnv.stateDir === undefined) {
+      sameStateDirAsManaged = true;
+    } else {
+      try {
+        const home = env.HOME ?? homedir();
+        const managedStateDir = resolveStarPaths(
+          { ...env, STAR_STATE_DIR: managedEnv.stateDir },
+          home,
+        ).stateDirRealpath;
+        sameStateDirAsManaged = managedStateDir === stateDirRealpath;
+      } catch {
+        sameStateDirAsManaged = false;
+      }
+    }
+  }
+
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    ...(sameStateDirAsManaged ? buildManagedCallerHeaders(managedEnv) : {}),
+  };
+  const callerArchiveIntent = buildCallerArchiveIntent(env);
+
+  const outcome = await probeRunningDaemon(candidates, {
+    method: "POST",
+    path: "/v1/tickets/resolve-archive",
+    headers,
+    body: JSON.stringify({ callerArchiveIntent }),
+    readBody: true,
+  });
+  if (outcome.kind === "unreachable") {
+    return undefined;
+  }
+  if (outcome.kind !== "response" || outcome.statusCode !== 200) {
+    return {
+      archiveMode: "local_only",
+      archiveConflictReason: "DAEMON_ARCHIVE_RESOLVE_FAILED",
+      archiveError:
+        "Could not align archive settings with the running daemon; saved locally without queuing for upload.",
+    };
+  }
+
+  let rawJson: unknown;
+  try {
+    rawJson = JSON.parse(outcome.body);
+  } catch {
+    return {
+      archiveMode: "local_only",
+      archiveConflictReason: "DAEMON_ARCHIVE_RESOLVE_FAILED",
+      archiveError:
+        "Running daemon returned an invalid archive resolution response; saved locally without queuing for upload.",
+    };
+  }
+
+  const parsed = resolvedTicketArchiveResponseSchema.safeParse(rawJson);
+  if (!parsed.success) {
+    return {
+      archiveMode: "local_only",
+      archiveConflictReason: "DAEMON_ARCHIVE_RESOLVE_FAILED",
+      archiveError:
+        "Running daemon returned an invalid archive resolution response; saved locally without queuing for upload.",
+    };
+  }
+
+  if (!parsed.data.ok) {
+    return {
+      archiveMode: "local_only",
+      archiveConflictReason: parsed.data.code,
+      archiveError: parsed.data.message,
+    };
+  }
+
+  return {
+    archiveMode: parsed.data.archiveMode,
+    ...(parsed.data.archiveHubUrl !== undefined
+      ? { archiveHubUrl: parsed.data.archiveHubUrl }
+      : {}),
+    ...(parsed.data.archiveNotice !== undefined
+      ? {
+          archiveConflictReason: parsed.data.archiveNotice.code,
+          archiveNotice: parsed.data.archiveNotice,
+        }
       : {}),
   };
 }

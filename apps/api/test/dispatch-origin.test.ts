@@ -13,7 +13,9 @@ import {
   hubDispatchedPageResponseSchema,
   hubIngestBatchAckSchema,
   hubSessionDetailResponseSchema,
+  hubSessionsResponseSchema,
   hubTurnDetailResponseSchema,
+  turnsPageResponseSchema,
   type ArchiveFact,
 } from "@star/protocol";
 
@@ -346,6 +348,33 @@ void describe("Hub v2 dispatchOrigin index and reverse lookup endpoints", () => 
       assert.equal(parentIngestRes.status, 200);
 
       // Forward lookups return archived dispatchOrigin on session and turn details.
+      const parentSesDetail = hubSessionDetailResponseSchema.parse(
+        await (
+          await app.request("/api/v2/sessions/ses_parent_1", {
+            headers: { authorization: `Bearer ${READ_TOKEN}` },
+          })
+        ).json(),
+      );
+      assert.equal(parentSesDetail.session.allowNestedDispatch, true);
+
+      const sessionsList = hubSessionsResponseSchema.parse(
+        await (
+          await app.request("/api/v2/sessions?nodeId=node-do-1", {
+            headers: { authorization: `Bearer ${READ_TOKEN}` },
+          })
+        ).json(),
+      );
+      assert.equal(
+        sessionsList.items.find((s) => s.sessionId === "ses_parent_1")
+          ?.allowNestedDispatch,
+        true,
+      );
+      assert.equal(
+        sessionsList.items.find((s) => s.sessionId === "ses_child_1")
+          ?.allowNestedDispatch,
+        false,
+      );
+
       const childSesDetail = hubSessionDetailResponseSchema.parse(
         await (
           await app.request("/api/v2/sessions/ses_child_1", {
@@ -353,10 +382,84 @@ void describe("Hub v2 dispatchOrigin index and reverse lookup endpoints", () => 
           })
         ).json(),
       );
+      assert.equal(childSesDetail.session.allowNestedDispatch, false);
       assert.deepStrictEqual(childSesDetail.session.dispatchOrigin, {
         sessionId: "ses_parent_1",
         turnId: "trn_parent_1",
       });
+      assert.deepStrictEqual(childSesDetail.latestTurn?.dispatchOrigin, {
+        sessionId: "ses_parent_1",
+        turnId: "trn_parent_1",
+      });
+
+      const childTurnsPage = turnsPageResponseSchema.parse(
+        await (
+          await app.request("/api/v2/sessions/ses_child_1/turns", {
+            headers: { authorization: `Bearer ${READ_TOKEN}` },
+          })
+        ).json(),
+      );
+      assert.equal(childTurnsPage.items.length, 1);
+      assert.deepStrictEqual(childTurnsPage.items[0]?.dispatchOrigin, {
+        sessionId: "ses_parent_1",
+        turnId: "trn_parent_1",
+      });
+
+      const parentExportRes = await app.request(
+        "/api/v2/export/execution?sessionId=ses_parent_1",
+        {
+          headers: { authorization: `Bearer ${READ_TOKEN}` },
+        },
+      );
+      assert.equal(parentExportRes.status, 200);
+      const exportRecords = (await parentExportRes.text())
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      const exportedParentSession = exportRecords.find(
+        (rec) =>
+          rec.recordType === "session" && rec.sessionId === "ses_parent_1",
+      ) as { readonly allowNestedDispatch?: boolean } | undefined;
+      assert.equal(exportedParentSession?.allowNestedDispatch, true);
+
+      // Flipping immutable allowNestedDispatch on an existing session conflicts.
+      const conflictingNestedFact = makeNormalizedFact({
+        factId: "fct_000000000000000000002299",
+        factType: "session_state",
+        nodeId: "node-do-1",
+        observedAt: t3,
+        subject: { sessionId: "ses_parent_1" },
+        payload: {
+          ...(
+            parentSessionFact as Extract<
+              ArchiveFact,
+              { factType: "session_state" }
+            >
+          ).payload,
+          allowNestedDispatch: false,
+        },
+      });
+      const nestedConflictRes = await app.request("/api/v2/ingest/batch", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${INGEST_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          nodeId: "node-do-1",
+          sentAt: t3,
+          blobs: [],
+          facts: [conflictingNestedFact],
+        }),
+      });
+      assert.equal(nestedConflictRes.status, 409);
+      const nestedConflictAck = hubIngestBatchAckSchema.parse(
+        await nestedConflictRes.json(),
+      );
+      assert.equal(
+        nestedConflictAck.conflicts[0]?.reason,
+        "OBJECT_INVARIANT_CONFLICT",
+      );
       const childSes2Detail = hubSessionDetailResponseSchema.parse(
         await (
           await app.request("/api/v2/sessions/ses_child_2", {

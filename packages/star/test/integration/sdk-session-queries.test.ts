@@ -1906,6 +1906,13 @@ void describe("@boringparts/star/client SDK session queries and CLI parity", () 
           assert.deepStrictEqual(emptyTurnsSdk, {
             sessionId: emptySession.session.sessionId,
             items: [],
+            archiveSync: {
+              scope: "session",
+              archiveMode: "local_only",
+              state: "local_only",
+              pendingCount: 0,
+              pendingBytes: 0,
+            },
           });
           const emptyTurnsCli = await runSourceCliCommand({
             args: ["turns", emptySession.session.sessionId],
