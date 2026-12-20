@@ -803,7 +803,7 @@ console.log(JSON.stringify({ ok: true }));
     });
   });
 
-  void it("enforces per-session turn lookup authorization on a shared worker with native session identity and rejects forged tokens", async (t) => {
+  void it("enforces exclusive-worker turn lookup authorization, clears write origin after a shared worker serves two sessions, and rejects forged native env or tokens", async (t) => {
     await withIsolatedTestEnv(t, {}, async (ctx) => {
       const cleanEnv = stripManagedEnv(ctx.env);
       const projectDir = path.join(ctx.rootDir, "shared-auth-tickets");
@@ -819,7 +819,11 @@ console.log(JSON.stringify({ ok: true }));
         completedStatuses: ["resolved"],
       });
 
-      const unauthWriteOut = path.join(outDir, "unauth-write.json");
+      const unauthSingleWriteOut = path.join(outDir, "unauth-write.json");
+      const unauthSharedWriteOut = path.join(
+        outDir,
+        "unauth-shared-write.json",
+      );
       const unauthTurnCliOut = path.join(outDir, "unauth-turn-cli.json");
       const unauthTurnSdkOut = path.join(outDir, "unauth-turn-sdk.json");
       const authWriteOut = path.join(outDir, "auth-write.json");
@@ -860,7 +864,6 @@ if (mode === "deny") {
       ctx.writeFakeConfig({
         harnessVersion: "0.8.8",
         authenticated: true,
-        perSessionEnvIdentity: true,
         models: [
           {
             model: "acme/shared-model",
@@ -872,7 +875,7 @@ if (mode === "deny") {
         ],
         turns: [
           {
-            matchPrompt: "NATIVE_UNAUTH_WRITE",
+            matchPrompt: "UNAUTH_SINGLE_WRITE",
             resultText: "unauth-done",
             runCommands: [
               {
@@ -888,20 +891,13 @@ if (mode === "deny") {
                   "--status",
                   "open",
                   "--body",
-                  "# Written by unauth native session\n",
+                  "# Written by single-session ordinary worker\n",
                 ],
-                injectNativeSessionEnv: true,
-                outputFile: unauthWriteOut,
+                outputFile: unauthSingleWriteOut,
               },
             ],
           },
         ],
-      });
-
-      await client.listModels({
-        cwd: ctx.repoDir,
-        refresh: true,
-        harness: "mcode",
       });
 
       const unauthRun = await client.invokeAndWait({
@@ -909,15 +905,18 @@ if (mode === "deny") {
         model: "acme/shared-model",
         workspace: "inherit",
         cwd: ctx.repoDir,
-        prompt: "NATIVE_UNAUTH_WRITE",
+        prompt: "UNAUTH_SINGLE_WRITE",
       });
       assert.equal(unauthRun.turn.status, "completed");
 
-      // Reconfigure turn commands now that we know the exact unauth turnId.
+      const unauthSingleWrite = readCapturedResult(unauthSingleWriteOut);
+      assert.equal(unauthSingleWrite.status, 0, unauthSingleWrite.stderr);
+      assert.equal(unauthSingleWrite.hasCallerToken, false);
+
+      // Reconfigure turn commands now that we know the exact unauth turnId and nativeSessionId.
       ctx.writeFakeConfig({
         harnessVersion: "0.8.8",
         authenticated: true,
-        perSessionEnvIdentity: true,
         models: [
           {
             model: "acme/shared-model",
@@ -929,7 +928,7 @@ if (mode === "deny") {
         ],
         turns: [
           {
-            matchPrompt: "NATIVE_AUTH_LOOKUP",
+            matchPrompt: "AUTH_EXCL_LOOKUP",
             resultText: "auth-lookup-done",
             runCommands: [
               {
@@ -945,9 +944,8 @@ if (mode === "deny") {
                   "--status",
                   "open",
                   "--body",
-                  "# Written by auth native session\n",
+                  "# Written by exclusive authorized session\n",
                 ],
-                injectNativeSessionEnv: true,
                 outputFile: authWriteOut,
               },
               {
@@ -959,7 +957,6 @@ if (mode === "deny") {
                   "--turn",
                   unauthRun.turn.turnId,
                 ],
-                injectNativeSessionEnv: true,
                 outputFile: authTurnCliOut,
               },
               {
@@ -972,15 +969,31 @@ if (mode === "deny") {
                   unauthRun.turn.turnId,
                   projectDir,
                 ],
-                injectNativeSessionEnv: true,
                 outputFile: authTurnSdkOut,
               },
             ],
           },
           {
-            matchPrompt: "NATIVE_UNAUTH_DENY",
-            resultText: "unauth-deny-done",
+            matchPrompt: "UNAUTH_SHARED_WRITE_AND_DENY",
+            resultText: "unauth-shared-done",
             runCommands: [
+              {
+                bin: process.execPath,
+                args: [
+                  ...CLI_PREFIX,
+                  "tickets",
+                  "create",
+                  "--config",
+                  configPath,
+                  "--id",
+                  "23",
+                  "--status",
+                  "open",
+                  "--body",
+                  "# Written by shared ordinary worker\n",
+                ],
+                outputFile: unauthSharedWriteOut,
+              },
               {
                 bin: process.execPath,
                 args: [
@@ -990,7 +1003,9 @@ if (mode === "deny") {
                   "--turn",
                   unauthRun.turn.turnId,
                 ],
-                injectNativeSessionEnv: true,
+                extraEnv: {
+                  MCODE_SESSION_ID: unauthSingleWrite.nativeSessionId,
+                },
                 outputFile: unauthTurnCliOut,
               },
               {
@@ -1003,7 +1018,9 @@ if (mode === "deny") {
                   unauthRun.turn.turnId,
                   projectDir,
                 ],
-                injectNativeSessionEnv: true,
+                extraEnv: {
+                  MCODE_SESSION_ID: unauthSingleWrite.nativeSessionId,
+                },
                 outputFile: unauthTurnSdkOut,
               },
             ],
@@ -1016,26 +1033,33 @@ if (mode === "deny") {
         model: "acme/shared-model",
         workspace: "inherit",
         cwd: ctx.repoDir,
-        prompt: "NATIVE_AUTH_LOOKUP",
+        prompt: "AUTH_EXCL_LOOKUP",
         allowNestedDispatch: true,
       });
       assert.equal(authRun.turn.status, "completed");
 
-      const unauthDeny = await client.sendTurnAndWait({
-        sessionId: unauthRun.session.sessionId,
-        prompt: "NATIVE_UNAUTH_DENY",
+      const secondUnauthRun = await client.invokeAndWait({
+        harness: "mcode",
+        model: "acme/shared-model",
+        workspace: "inherit",
+        cwd: ctx.repoDir,
+        prompt: "UNAUTH_SHARED_WRITE_AND_DENY",
       });
-      assert.equal(unauthDeny.turn.status, "completed");
+      assert.equal(secondUnauthRun.turn.status, "completed");
 
-      const unauthWrite = readCapturedResult(unauthWriteOut);
       const authWrite = readCapturedResult(authWriteOut);
-      assert.equal(unauthWrite.workerPid, authWrite.workerPid);
-      assert.equal(unauthWrite.hasCallerToken, false);
-      assert.equal(authWrite.hasCallerToken, false);
+      const unauthSharedWrite = readCapturedResult(unauthSharedWriteOut);
+      assert.notEqual(authWrite.workerPid, unauthSingleWrite.workerPid);
+      assert.equal(unauthSharedWrite.workerPid, unauthSingleWrite.workerPid);
+      assert.equal(authWrite.hasCallerToken, true);
+      assert.equal(unauthSharedWrite.hasCallerToken, false);
+      assert.equal(unauthSharedWrite.status, 0, unauthSharedWrite.stderr);
 
-      // Both writes on the shared worker with native session identity map accurately.
+      // Single-session ordinary write (21) and exclusive authorized write (22) resolve origin;
+      // write (23) after the ordinary worker serves a second session leaves origin empty.
       const hist21 = await tickets.listHistory({ configPath, ticketId: "21" });
       const hist22 = await tickets.listHistory({ configPath, ticketId: "22" });
+      const hist23 = await tickets.listHistory({ configPath, ticketId: "23" });
       assert.equal(
         hist21.items[0]?.originSessionId,
         unauthRun.session.sessionId,
@@ -1043,8 +1067,10 @@ if (mode === "deny") {
       assert.equal(hist21.items[0]?.originTurnId, unauthRun.turn.turnId);
       assert.equal(hist22.items[0]?.originSessionId, authRun.session.sessionId);
       assert.equal(hist22.items[0]?.originTurnId, authRun.turn.turnId);
+      assert.equal(hist23.items[0]?.originSessionId, undefined);
+      assert.equal(hist23.items[0]?.originTurnId, undefined);
 
-      // Authorized session can reverse-lookup via both CLI and SDK.
+      // Authorized session on exclusive worker can reverse-lookup via both CLI and SDK.
       const authCli = readCapturedResult(authTurnCliOut);
       assert.equal(authCli.status, 0, authCli.stderr);
       assert.equal(
@@ -1060,10 +1086,10 @@ if (mode === "deny") {
         turnId: unauthRun.turn.turnId,
       });
 
-      // Unauthorized session on the SAME worker is rejected for both CLI and SDK --turn lookup.
+      // Unauthorized session on shared worker is rejected for both CLI and SDK --turn lookup even with forged MCODE_SESSION_ID.
       assertManagedForbiddenCliResult(
         readCapturedResult(unauthTurnCliOut),
-        "shared-worker unauth CLI --turn",
+        "shared-worker unauth CLI --turn with forged MCODE_SESSION_ID",
       );
       const unauthSdk = readCapturedResult(unauthTurnSdkOut);
       assert.equal(unauthSdk.status, 0, unauthSdk.stderr);

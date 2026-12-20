@@ -63,7 +63,6 @@ export type FakeAcpTurnRule = {
         readonly outputFile: string;
         readonly cwd?: string | undefined;
         readonly extraEnv?: Readonly<Record<string, string>> | undefined;
-        readonly injectNativeSessionEnv?: boolean | undefined;
       }[]
     | undefined;
 };
@@ -73,7 +72,6 @@ export type FakeAcpConfig = {
   readonly recordEnvPath?: string | undefined;
   readonly recordEnvLogPath?: string | undefined;
   readonly turnExecLogPath?: string | undefined;
-  readonly perSessionEnvIdentity?: boolean | undefined;
   readonly versionExitCode?: number | undefined;
   readonly versionStderr?: string | undefined;
   readonly acpExitCode?: number | undefined;
@@ -358,9 +356,6 @@ rl.on("line", (line) => {
       agentCapabilities: {
         loadSession: true,
         sessionCapabilities: { resume: {}, close: {}, list: {}, fork: {} },
-        ...(cfg.perSessionEnvIdentity
-          ? { _meta: { starPerSessionEnvIdentity: true } }
-          : {}),
       },
       authMethods: cfg.authenticated === false ? [{ id: "oauth", name: "OAuth" }] : [],
     });
@@ -562,7 +557,6 @@ rl.on("line", (line) => {
           for (const cmd of rule.runCommands) {
             const childEnv = {
               ...process.env,
-              ...(cmd.injectNativeSessionEnv ? { MCODE_SESSION_ID: sid } : {}),
               ...(cmd.extraEnv ?? {}),
             };
             const res = await new Promise((resolveCmd) => {

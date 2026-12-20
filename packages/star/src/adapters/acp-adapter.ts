@@ -82,7 +82,6 @@ export type AcpAdapterOptions = {
   readonly dispatchAckTimeoutMs?: number | undefined;
   readonly promptTimeoutMs?: number | undefined;
   readonly managedWorkerCallbacks?: ManagedWorkerLifecycleCallbacks | undefined;
-  readonly supportsPerSessionEnvIdentity?: boolean | undefined;
 };
 
 type CachedAcpSessionState = {
@@ -216,8 +215,6 @@ export class AcpAdapter implements HarnessAdapter {
   readonly #managedWorkerCallbacks?:
     | ManagedWorkerLifecycleCallbacks
     | undefined;
-  readonly #supportsPerSessionEnvIdentity: boolean;
-  #perSessionEnvIdentitySupported = false;
   readonly #workerMeta = new WeakMap<PooledWorker, WorkerMetadata>();
   readonly #initByClient = new WeakMap<JsonRpcStdioClient, AcpInitializeInfo>();
   readonly #latestWorkerBySession = new Map<string, PooledWorker>();
@@ -247,8 +244,6 @@ export class AcpAdapter implements HarnessAdapter {
         ? options.dispatchAckTimeoutMs
         : ACP_DISPATCH_ACK_TIMEOUT_MS;
     this.#managedWorkerCallbacks = options.managedWorkerCallbacks;
-    this.#supportsPerSessionEnvIdentity =
-      options.supportsPerSessionEnvIdentity === true;
     this.#promptTimeoutMs =
       options.promptTimeoutMs !== undefined &&
       Number.isSafeInteger(options.promptTimeoutMs) &&
@@ -323,8 +318,6 @@ export class AcpAdapter implements HarnessAdapter {
       ACP_CONTROL_RPC_TIMEOUT_MS,
     );
     const parsed = parseAcpInitializeResult(rawInit);
-    this.#perSessionEnvIdentitySupported =
-      parsed.capabilities.perSessionEnvIdentity === true;
     if (parsed.harnessVersion !== undefined || cliVersion === undefined) {
       return parsed;
     }
@@ -914,13 +907,8 @@ export class AcpAdapter implements HarnessAdapter {
     });
     this.#inflightTurnsBySession.set(request.sessionId, sessionFlightPromise);
 
-    const shareByPerSessionEnv =
-      this.#supportsPerSessionEnvIdentity ||
-      this.#perSessionEnvIdentitySupported;
     const exclusiveSessionId =
-      request.allowNestedDispatch === true && !shareByPerSessionEnv
-        ? request.sessionId
-        : undefined;
+      request.allowNestedDispatch === true ? request.sessionId : undefined;
     let acquired: { readonly worker: PooledWorker; readonly cacheHit: boolean };
     try {
       try {
@@ -940,9 +928,6 @@ export class AcpAdapter implements HarnessAdapter {
               harness: this.harness,
               ...(exclusiveSessionId !== undefined
                 ? { exclusiveSessionId }
-                : {}),
-              ...(shareByPerSessionEnv
-                ? { supportsPerSessionEnvIdentity: true }
                 : {}),
             });
             const extraManagedEnv: Record<string, string> = {

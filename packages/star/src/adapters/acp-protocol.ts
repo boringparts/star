@@ -98,7 +98,6 @@ export type AcpInitializeInfo = {
     readonly supportsLoadSession: boolean;
     readonly supportsList: boolean;
     readonly supportsFork: boolean;
-    readonly perSessionEnvIdentity?: boolean | undefined;
   };
   readonly raw: Record<string, unknown>;
 };
@@ -229,9 +228,6 @@ export function parseAcpInitializeResult(raw: unknown): AcpInitializeInfo {
         (sessionCaps !== undefined && "load" in sessionCaps),
       supportsList: sessionCaps !== undefined && "list" in sessionCaps,
       supportsFork: sessionCaps !== undefined && "fork" in sessionCaps,
-      ...(caps?._meta?.starPerSessionEnvIdentity === true
-        ? { perSessionEnvIdentity: true }
-        : {}),
     },
     raw: parsed,
   };

@@ -3914,4 +3914,274 @@ process.stdin.on("end", () => {
       });
     },
   );
+
+  void it(
+    "propagates exclusiveSessionId on isolated OpenCode leases so closeSession and evictIdleWorkers release them without leaking",
+    { timeout: 30_000 },
+    async () => {
+      await withPackageTempDir("oc-excl-", async (tmpDir) => {
+        const binDir = path.join(tmpDir, "bin");
+        const workDir = path.join(tmpDir, "work");
+        const dbFilePath = path.join(tmpDir, "opencode.db");
+        mkdirSync(binDir, { recursive: true });
+        mkdirSync(workDir, { recursive: true });
+
+        const isolatedPath = buildIsolatedPathWithoutHarnesses(
+          `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+          new Set(["agy", "codex", "mcode"]),
+          tmpDir,
+        );
+        writeMockOpenCodeBinary(
+          binDir,
+          `
+${mockOpenCodeServerPreamble}
+let seq = 0;
+const server = http.createServer(async (req, res) => {
+  if (req.headers.authorization !== expectedAuth) {
+    res.statusCode = 401;
+    res.end("Unauthorized");
+    return;
+  }
+  const u = new URL(req.url, "http://127.0.0.1");
+  if (u.pathname === "/api/info") {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ version: "2.4.5", pid: process.pid }));
+    return;
+  }
+  if (u.pathname === "/api/event") {
+    res.statusCode = 200;
+    res.setHeader("content-type", "text/event-stream");
+    res.flushHeaders();
+    sseClients.add(res);
+    res.write("data: " + JSON.stringify({ id: "evt_0", type: "server.connected", data: { stream: "s1" } }) + "\\n\\n");
+    req.on("close", () => sseClients.delete(res));
+    return;
+  }
+  if (u.pathname === "/api/plugin") {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ data: [{ id: "builtin", features: { server: true }, state: { status: "active" } }] }));
+    return;
+  }
+  if (u.pathname === "/api/provider") {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ data: [{ id: "acme", activation: "enabled" }] }));
+    return;
+  }
+  if (u.pathname === "/api/model") {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({
+      data: [{
+        id: "shared-model",
+        modelID: "shared-model",
+        providerID: "acme",
+        name: "shared-model",
+        type: "chat",
+        enabled: true,
+        status: "active",
+        variants: [],
+        cost: [],
+      }],
+    }));
+    return;
+  }
+  if (req.method === "POST" && u.pathname === "/api/session") {
+    const body = await readJson(req);
+    seq += 1;
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({
+      data: { id: "ses_oc_" + String(process.pid) + "_" + String(seq), model: body.model, location: body.location },
+    }));
+    return;
+  }
+  const promptMatch = u.pathname.match(/^\\/api\\/session\\/([^/]+)\\/prompt$/u);
+  if (req.method === "POST" && promptMatch) {
+    const nativeId = decodeURIComponent(promptMatch[1]);
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ data: { id: "inb_" + nativeId, sessionID: nativeId } }));
+    setTimeout(() => {
+      emitSse({ id: "e1_" + nativeId, type: "session.execution.started", data: { sessionID: nativeId } });
+      emitSse({ id: "e2_" + nativeId, type: "session.inbox.delivered", data: { sessionID: nativeId, inboxID: "inb_" + nativeId } });
+      emitSse({ id: "e3_" + nativeId, type: "session.text.ended", data: { sessionID: nativeId, assistantMessageID: "m_" + nativeId, ordinal: 0, text: "pid=" + String(process.pid) } });
+      emitSse({ id: "e4_" + nativeId, type: "session.execution.succeeded", data: { sessionID: nativeId } });
+    }, 30);
+    return;
+  }
+  res.statusCode = 404;
+  res.end();
+});
+server.listen(0, "127.0.0.1", () => {
+  process.stdout.write(JSON.stringify({ url: "http://127.0.0.1:" + server.address().port }) + "\\n");
+});
+process.stdin.resume();
+process.stdin.on("end", () => {
+  server.closeAllConnections();
+  server.close(() => process.exit(0));
+});
+`,
+        );
+
+        const createdWorkers = new Map<string, string | undefined>();
+        const closedWorkers = new Set<string>();
+        const adapter = new OpenCodeAdapter({
+          daemonEnv: sanitizeIsolatedBaseEnv(process.env, {
+            PATH: isolatedPath,
+            OPENCODE_DB: dbFilePath,
+          }),
+          catalogSettleTimeoutMs: 5000,
+          managedWorkerCallbacks: {
+            onWorkerCreated: (info) => {
+              createdWorkers.set(info.workerId, info.exclusiveSessionId);
+              return {
+                workerToken: `wtok_${info.workerId}`,
+                env: { STAR_MANAGED_WORKER_TOKEN: `wtok_${info.workerId}` },
+              };
+            },
+            onWorkerClosed: (workerId) => {
+              closedWorkers.add(workerId);
+            },
+          },
+        });
+
+        const workerBySession = new Map<
+          string,
+          { workerId: string; pid: number }
+        >();
+        try {
+          const recordWorker =
+            (sessionId: string) =>
+            (w: { workerId: string; pid?: number | undefined }) => {
+              if (w.pid !== undefined) {
+                workerBySession.set(sessionId, {
+                  workerId: w.workerId,
+                  pid: w.pid,
+                });
+              }
+            };
+
+          const [norm1, norm2, auth1, auth2] = await Promise.all([
+            adapter.runTurn(
+              {
+                sessionId: "ses_oc_norm_1",
+                turnId: "trn_oc_norm_1",
+                target: { harness: "opencode", model: "acme/shared-model" },
+                prompt: "normal 1",
+                cwd: workDir,
+                tracingEnabled: false,
+              },
+              () => {},
+              recordWorker("ses_oc_norm_1"),
+            ),
+            adapter.runTurn(
+              {
+                sessionId: "ses_oc_norm_2",
+                turnId: "trn_oc_norm_2",
+                target: { harness: "opencode", model: "acme/shared-model" },
+                prompt: "normal 2",
+                cwd: workDir,
+                tracingEnabled: false,
+              },
+              () => {},
+              recordWorker("ses_oc_norm_2"),
+            ),
+            adapter.runTurn(
+              {
+                sessionId: "ses_oc_auth_1",
+                turnId: "trn_oc_auth_1",
+                target: { harness: "opencode", model: "acme/shared-model" },
+                prompt: "auth 1",
+                cwd: workDir,
+                tracingEnabled: false,
+                allowNestedDispatch: true,
+                managedCallerEnv: {
+                  sessionId: "ses_oc_auth_1",
+                  callerToken: "ctok_1",
+                },
+              },
+              () => {},
+              recordWorker("ses_oc_auth_1"),
+            ),
+            adapter.runTurn(
+              {
+                sessionId: "ses_oc_auth_2",
+                turnId: "trn_oc_auth_2",
+                target: { harness: "opencode", model: "acme/shared-model" },
+                prompt: "auth 2",
+                cwd: workDir,
+                tracingEnabled: false,
+                allowNestedDispatch: true,
+                managedCallerEnv: {
+                  sessionId: "ses_oc_auth_2",
+                  callerToken: "ctok_2",
+                },
+              },
+              () => {},
+              recordWorker("ses_oc_auth_2"),
+            ),
+          ]);
+
+          assert.equal(norm1.status, "completed", JSON.stringify(norm1));
+          assert.equal(norm2.status, "completed", JSON.stringify(norm2));
+          assert.equal(auth1.status, "completed", JSON.stringify(auth1));
+          assert.equal(auth2.status, "completed", JSON.stringify(auth2));
+
+          const wNorm1 = workerBySession.get("ses_oc_norm_1");
+          const wNorm2 = workerBySession.get("ses_oc_norm_2");
+          const wAuth1 = workerBySession.get("ses_oc_auth_1");
+          const wAuth2 = workerBySession.get("ses_oc_auth_2");
+          assert.ok(wNorm1 && wNorm2 && wAuth1 && wAuth2);
+
+          // Two ordinary sessions share one process; two authorized sessions each own an exclusive process.
+          assert.equal(wNorm1.pid, wNorm2.pid);
+          assert.equal(new Set([wNorm1.pid, wAuth1.pid, wAuth2.pid]).size, 3);
+          assert.equal(createdWorkers.get(wNorm1.workerId), undefined);
+          assert.equal(createdWorkers.get(wAuth1.workerId), "ses_oc_auth_1");
+          assert.equal(createdWorkers.get(wAuth2.workerId), "ses_oc_auth_2");
+
+          const statsBefore = adapter.getWorkerPoolStats();
+          assert.ok(statsBefore.hits >= 1);
+          assert.equal(statsBefore.managedProcesses.length, 3);
+          assert.equal(
+            statsBefore.managedProcesses.find((p) => p.pid === wNorm1.pid)
+              ?.activeSessions,
+            2,
+          );
+          assert.equal(
+            statsBefore.managedProcesses.find((p) => p.pid === wAuth1.pid)
+              ?.activeSessions,
+            1,
+          );
+          assert.equal(
+            statsBefore.managedProcesses.find((p) => p.pid === wAuth2.pid)
+              ?.activeSessions,
+            1,
+          );
+
+          // Closing auth1 must immediately terminate and remove its isolated lease without affecting auth2 or shared.
+          await adapter.closeSession("ses_oc_auth_1");
+          assert.equal(isPidAlive(wAuth1.pid), false);
+          assert.equal(closedWorkers.has(wAuth1.workerId), true);
+          assert.equal(isPidAlive(wAuth2.pid), true);
+          assert.equal(isPidAlive(wNorm1.pid), true);
+          assert.deepStrictEqual(
+            adapter
+              .getWorkerPoolStats()
+              .managedProcesses.map((p) => p.pid)
+              .sort((a, b) => a - b),
+            [wNorm1.pid, wAuth2.pid].sort((a, b) => a - b),
+          );
+
+          // Idle eviction must terminate and remove auth2's isolated lease and the shared lease cleanly.
+          const evicted = await adapter.evictIdleWorkers(0);
+          assert.equal(evicted.evictedCount, 2);
+          assert.equal(isPidAlive(wAuth2.pid), false);
+          assert.equal(isPidAlive(wNorm1.pid), false);
+          assert.equal(closedWorkers.has(wAuth2.workerId), true);
+          assert.equal(closedWorkers.has(wNorm1.workerId), true);
+          assert.equal(adapter.getWorkerPoolStats().managedProcesses.length, 0);
+        } finally {
+          await adapter.shutdown();
+        }
+      });
+    },
+  );
 });
