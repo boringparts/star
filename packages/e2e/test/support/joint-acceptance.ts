@@ -5231,7 +5231,7 @@ export async function runJointArtifactAcceptance(
       const graphExportDir = path.join(standaloneEmptyDir, "graph-export");
       const graphMovedDir = path.join(standaloneEmptyDir, "graph-export-moved");
       await assertExportConflictAndCleanSibling({
-        label: "star-hub tickets export-graph",
+        label: "star-hub tickets export --include-write-turns",
         exportDir: graphExportDir,
         artifactFileName: "archive.jsonl",
         siblingName: "keep-graph.txt",
@@ -5240,7 +5240,15 @@ export async function runJointArtifactAcceptance(
         runExport: () =>
           runCliSubprocess(
             starHubBinPath,
-            ["tickets", "export-graph", ticketGraphId, "--out", graphExportDir],
+            [
+              "tickets",
+              "export",
+              "--graph",
+              ticketGraphId,
+              "--include-write-turns",
+              "--out",
+              graphExportDir,
+            ],
             {
               cwd: standaloneEmptyDir,
               env: envHubVars,

@@ -141,7 +141,7 @@ void describe("Codex JSON schema compatibility", () => {
   void it("fails explicitly when the pinned codex binary is missing or version-mismatched", async () => {
     assert.throws(
       () => assertPinnedCodexBinary("/tmp/star-nonexistent-codex-bin"),
-      /not found on PATH/u,
+      /Isolated verification harness 'codex'.*missing.*setup:verification-env/u,
     );
 
     await withPackageTempDir("codex-mismatch-", (binDir) => {
@@ -150,7 +150,7 @@ void describe("Codex JSON schema compatibility", () => {
       chmodSync(fakeCodex, 0o755);
       assert.throws(
         () => assertPinnedCodexBinary(binDir),
-        /Codex binary version mismatch/u,
+        /Isolated verification harness 'codex' version mismatch.*setup:verification-env/u,
       );
     });
   });

@@ -9,6 +9,7 @@
     "*.config.ts",
     "verule.ts",
     "harness-versions.ts",
+    "verification-env.ts",
     "postbuild.ts",
     "rules/**/*.ts"
   ]
