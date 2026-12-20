@@ -13,6 +13,7 @@ import {
   updateTicketStatus,
 } from "./graph.ts";
 import {
+  assertSupportedStateDir,
   resolveTicketsStateDirRealpath,
   type PendingArchiveObservationHook,
   type TicketHistoryContext,
@@ -141,6 +142,7 @@ export function createTicketsClient(
       options?.stateDir,
       env,
     );
+    assertSupportedStateDir(stateDirRealpath);
     const [writeOrigin, resolvedArchiveMeta] = await Promise.all([
       resolveManagedWriteOrigin(env, stateDirRealpath),
       resolveTicketArchiveMetaFromDaemon(env, stateDirRealpath),
@@ -244,10 +246,14 @@ export function createTicketsClient(
       input?: ListTicketHistoryInput,
     ): Promise<ListTicketHistoryResult> {
       return Promise.resolve().then(async () => {
+        const stateDirRealpath = resolveTicketsStateDirRealpath(
+          cwd,
+          options?.stateDir,
+          env,
+        );
+        assertSupportedStateDir(stateDirRealpath);
         if (input?.turnId !== undefined) {
-          await assertManagedTurnHistoryAuthorized(env, () =>
-            resolveTicketsStateDirRealpath(cwd, options?.stateDir, env),
-          );
+          await assertManagedTurnHistoryAuthorized(env, () => stateDirRealpath);
         }
         return listHistory(cwd, input, resolveHistoryContext());
       });

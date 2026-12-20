@@ -796,7 +796,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
     // Manual edit on disk must not take effect until applyOnly is called.
     const hubC = "http://127.0.0.1:4323";
     writeNodeConfigAtomic(realpathSync(sb.stateDir), {
-      schemaVersion: 2,
+      schemaVersion: 3,
       nodeId: started.nodeId,
       hub: {
         url: hubC,
@@ -838,7 +838,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
 
     // Repair config on disk, stop daemon, then validate stopped applyOnly without starting daemon.
     writeNodeConfigAtomic(realpathSync(sb.stateDir), {
-      schemaVersion: 2,
+      schemaVersion: 3,
       nodeId: started.nodeId,
       hub: null,
       paused: true,
@@ -1389,7 +1389,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
     // 1. config.json as symlink pointing to external file -> read and write refused, target untouched.
     const externalTarget = path.join(sb.rootDir, "external-target.json");
     const externalBody = JSON.stringify({
-      schemaVersion: 2,
+      schemaVersion: 3,
       hub: {
         url: "http://127.0.0.1:4399",
         ingestToken: "tok_external_untouched",
@@ -1471,7 +1471,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
     writeFileSync(
       externalAnchor,
       JSON.stringify({
-        schemaVersion: 2,
+        schemaVersion: 3,
         nodeId: "spoofed-node",
         initializedAt: "2026-01-01T00:00:00.000Z",
       }),
@@ -1541,7 +1541,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
 
     writeFileSync(
       configPath,
-      JSON.stringify({ schemaVersion: 999, wrong: true }),
+      JSON.stringify({ schemaVersion: 3, wrong: true }),
       "utf8",
     );
     const coldNoHubFixed = await client.configureNode({ noHub: true });
@@ -1831,7 +1831,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
       // Manually edit config.json with hub: null, paused: true and run star setup --apply -> must clear ephemeral default and pause syncer.
       const stateReal = realpathSync(sb.stateDir);
       writeNodeConfigAtomic(stateReal, {
-        schemaVersion: 2,
+        schemaVersion: 3,
         nodeId: started.nodeId,
         hub: null,
         paused: true,
@@ -1928,7 +1928,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
     );
     ensureNodeIdentityAnchor(stateAnchor, "anchored-cold-node");
     const savedAnchorCfg = writeNodeConfigAtomic(stateAnchor, {
-      schemaVersion: 2,
+      schemaVersion: 3,
       nodeId: "anchored-cold-node",
       hub: {
         url: "http://127.0.0.1:4351",
@@ -1967,7 +1967,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
     });
     storage.close();
     const savedSqliteCfg = writeNodeConfigAtomic(stateSqlite, {
-      schemaVersion: 2,
+      schemaVersion: 3,
       hub: {
         url: "http://127.0.0.1:4352",
         ingestToken: "tok_sqlite_keep",
@@ -2612,7 +2612,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
 
         // Wiped config.json (hub: null, paused: true) STILL blocked from star.sqlite alone!
         writeNodeConfigAtomic(stateReal, {
-          schemaVersion: 2,
+          schemaVersion: 3,
           nodeId: "guard-node",
           hub: null,
           paused: true,

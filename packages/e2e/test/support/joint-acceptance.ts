@@ -1150,11 +1150,11 @@ export async function runJointArtifactAcceptance(
 
     const healthzRes = await fetch(`${hubA.baseUrl}/healthz`);
     assert.equal(healthzRes.status, 200);
-    assert.equal(healthzRes.headers.get("x-star-archive-protocol"), "2");
+    assert.equal(healthzRes.headers.get("x-star-archive-protocol"), "3");
     assert.deepStrictEqual(await healthzRes.json(), { status: "ok" });
     const hubBHealthzRes = await fetch(`${hubB.baseUrl}/healthz`);
     assert.equal(hubBHealthzRes.status, 200);
-    assert.equal(hubBHealthzRes.headers.get("x-star-archive-protocol"), "2");
+    assert.equal(hubBHealthzRes.headers.get("x-star-archive-protocol"), "3");
     assert.deepStrictEqual(await hubBHealthzRes.json(), { status: "ok" });
 
     const unauthReadRes = await fetch(`${hubA.baseUrl}/api/v2/nodes`);

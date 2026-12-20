@@ -1514,7 +1514,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
       try {
         legacyDb.exec(`
           CREATE TABLE node_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
-          INSERT INTO node_meta (key, value) VALUES ('storage_generation', '2'), ('schema_version', '2');
+          INSERT INTO node_meta (key, value) VALUES ('storage_generation', '3'), ('schema_version', '3');
           CREATE TABLE hub_sync_state (
             target_hub_url TEXT PRIMARY KEY,
             acked_count INTEGER NOT NULL DEFAULT 0,
@@ -2878,7 +2878,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
       const hubB = "http://127.0.0.1:65439";
 
       writeNodeConfigAtomic(dir, {
-        schemaVersion: 2,
+        schemaVersion: 3,
         nodeId: "node-apply-unit",
         hub: {
           url: hubA,
@@ -2920,7 +2920,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
 
       // Switch single Hub A -> B on disk while ses_open_a is still open -> 409 HUB_SWITCH_BLOCKED.
       const savedSwitch = writeNodeConfigAtomic(dir, {
-        schemaVersion: 2,
+        schemaVersion: 3,
         nodeId: "node-apply-unit",
         hub: {
           url: hubB,
@@ -2977,7 +2977,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
 
       // Restore valid disk config pointing to Hub A -> closing ses_open_a drains cleanly to Hub A.
       writeNodeConfigAtomic(dir, {
-        schemaVersion: 2,
+        schemaVersion: 3,
         nodeId: "node-apply-unit",
         hub: {
           url: hubA,
@@ -3014,7 +3014,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
 
       // Once ses_open_a is closed and Hub A outbox is drained, switching Hub A -> B succeeds.
       const savedAfterDrain = writeNodeConfigAtomic(dir, {
-        schemaVersion: 2,
+        schemaVersion: 3,
         nodeId: "node-apply-unit",
         hub: {
           url: hubB,
@@ -3073,7 +3073,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
     let coord: DaemonCoordinator | undefined;
     try {
       writeNodeConfigAtomic(dir, {
-        schemaVersion: 2,
+        schemaVersion: 3,
         nodeId: "node-ephem-clear",
         hub: null,
         paused: false,
@@ -3257,7 +3257,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
       const hubA = `http://127.0.0.1:${String(addr.port)}`;
 
       writeNodeConfigAtomic(dir, {
-        schemaVersion: 2,
+        schemaVersion: 3,
         nodeId: "node-backoff-unit",
         hub: {
           url: hubA,
@@ -3351,7 +3351,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
     let coord: DaemonCoordinator | undefined;
     try {
       writeNodeConfigAtomic(dir, {
-        schemaVersion: 2,
+        schemaVersion: 3,
         nodeId: "node-deferred-switch",
         hub: {
           url: hubA,
@@ -3432,7 +3432,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
       assert.equal(storage.hasPendingOutboxForHub(hubA), false);
 
       writeNodeConfigAtomic(dir, {
-        schemaVersion: 2,
+        schemaVersion: 3,
         nodeId: "node-deferred-switch",
         hub: {
           url: hubB,
@@ -3927,7 +3927,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
         assert.ok(storage3b.getStorageAndOutboxStats().outbox.pendingCount > 0);
 
         writeNodeConfigAtomic(dir, {
-          schemaVersion: 2,
+          schemaVersion: 3,
           nodeId: "node-corrupt-coord",
           hub: {
             url: liveHubUrl,
@@ -4117,7 +4117,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
     }
   });
 
-  void it("preserves pending outbox items and cancels response bodies on missing or mismatched X-Star-Archive-Protocol headers, then syncs once upgraded to v2", async () => {
+  void it("preserves pending outbox items and cancels response bodies on missing or mismatched X-Star-Archive-Protocol headers or forged receipts, then syncs once upgraded to v3", async () => {
     const { dir, storage } = createTempStorage("node-proto-check");
     const hubUrl = "http://hub-compat.test";
     try {
@@ -4141,8 +4141,12 @@ void describe("Outbox storage and OutboxSyncer", () => {
         storage.getHubSyncContext(hubUrl)?.status.pendingCount ?? 0;
       assert.ok(initialPendingCount > 0);
 
-      let mode: "200_missing" | "200_v1" | "404_missing" | "200_v2" =
-        "200_missing";
+      let mode:
+        | "200_missing"
+        | "200_v2"
+        | "200_mismatched_ack"
+        | "404_missing"
+        | "200_v3" = "200_missing";
       const requestedUrls: string[] = [];
       let cancelledBodies = 0;
 
@@ -4182,6 +4186,10 @@ void describe("Outbox storage and OutboxSyncer", () => {
                 : input.url;
           requestedUrls.push(url);
           assert.equal(url, `${hubUrl}/api/v2/ingest/batch`);
+          assert.equal(
+            new Headers(init?.headers).get(HUB_ARCHIVE_PROTOCOL_HEADER),
+            HUB_ARCHIVE_PROTOCOL_VERSION,
+          );
           const payload = hubIngestBatchRequestSchema.parse(
             JSON.parse(typeof init?.body === "string" ? init.body : ""),
           );
@@ -4194,14 +4202,37 @@ void describe("Outbox storage and OutboxSyncer", () => {
               },
             );
           }
-          if (mode === "200_v1") {
+          if (mode === "200_v2") {
             return new Response(
               makeTrackedStream(JSON.stringify(buildFullAck(payload))),
               {
                 status: 200,
                 headers: {
                   "content-type": "application/json",
-                  [HUB_ARCHIVE_PROTOCOL_HEADER]: "1",
+                  [HUB_ARCHIVE_PROTOCOL_HEADER]: "2",
+                },
+              },
+            );
+          }
+          if (mode === "200_mismatched_ack") {
+            const forged = buildFullAck(payload);
+            return new Response(
+              JSON.stringify({
+                ...forged,
+                ackedBlobs: forged.ackedBlobs.map((item) => ({
+                  ...item,
+                  blobHash: "e".repeat(64),
+                })),
+                acked: forged.acked.map((item) => ({
+                  ...item,
+                  contentSha256: "f".repeat(64),
+                })),
+              }),
+              {
+                status: 200,
+                headers: {
+                  "content-type": "application/json",
+                  [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
                 },
               },
             );
@@ -4242,8 +4273,8 @@ void describe("Outbox storage and OutboxSyncer", () => {
         assert.match(state?.lastSyncError ?? "", /URL/iu);
         assert.match(state?.lastSyncError ?? "", /upgrade/iu);
 
-        // 2. Legacy Hub returns 200 ack with X-Star-Archive-Protocol: 1.
-        mode = "200_v1";
+        // 2. Development v2 Hub (9ee7329) returns 200 ack with X-Star-Archive-Protocol: 2.
+        mode = "200_v2";
         await syncer.flushOnce();
         assert.equal(cancelledBodies, 2);
         state = storage.getHubSyncContext(hubUrl)?.status;
@@ -4255,13 +4286,19 @@ void describe("Outbox storage and OutboxSyncer", () => {
         );
         assert.match(state?.lastSyncError ?? "", /upgrade/iu);
 
-        // 3. Wrong URL / legacy Hub returns headerless 404.
+        // 3. Mismatched receipt digest under protocol 3 must not delete pending outbox rows.
+        mode = "200_mismatched_ack";
+        await syncer.flushOnce();
+        state = storage.getHubSyncContext(hubUrl)?.status;
+        assert.equal(state?.pendingCount, initialPendingCount);
+
+        // 4. Wrong URL / legacy Hub returns headerless 404.
         mode = "404_missing";
         await syncer.flushOnce();
         assert.equal(cancelledBodies, 3);
         state = storage.getHubSyncContext(hubUrl)?.status;
         assert.equal(state?.pendingCount, initialPendingCount);
-        assert.match(state?.lastSyncError ?? "", /X-Star-Archive-Protocol: 2/u);
+        assert.match(state?.lastSyncError ?? "", /X-Star-Archive-Protocol: 3/u);
         assert.match(state?.lastSyncError ?? "", /URL/iu);
 
         // 4. Local work continues unblocked while Hub is incompatible.
@@ -4278,8 +4315,8 @@ void describe("Outbox storage and OutboxSyncer", () => {
         assert.equal(secondSession.kind, "accepted");
         assert.equal(secondSession.session.lifecycle, "open");
 
-        // 5. Hub upgrades to protocol v2 (different component version still interoperates).
-        mode = "200_v2";
+        // 5. Hub upgrades to protocol v3 (different component version still interoperates).
+        mode = "200_v3";
         await syncer.flushOnce();
         state = storage.getHubSyncContext(hubUrl)?.status;
         assert.equal(state?.pendingCount, 0);
@@ -4295,7 +4332,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
         );
 
         // Never downgraded to /api/v1.
-        assert.equal(requestedUrls.length, 4);
+        assert.equal(requestedUrls.length, 5);
         assert.ok(
           requestedUrls.every((u) => u === `${hubUrl}/api/v2/ingest/batch`),
         );

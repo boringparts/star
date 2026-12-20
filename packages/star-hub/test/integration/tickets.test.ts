@@ -388,7 +388,7 @@ void describe("star-hub tickets read-only commands", () => {
       } finally {
         await legacyServer.close();
       }
-      assert.ok(HUB_ARCHIVE_PROTOCOL_VERSION.length > 0);
+      assert.equal(HUB_ARCHIVE_PROTOCOL_VERSION, "3");
     } finally {
       await hub.stop();
       rmSync(dir, { recursive: true, force: true });

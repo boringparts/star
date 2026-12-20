@@ -446,7 +446,7 @@ export async function executeConfigureNode(options: {
     existingDisk.kind === "ok"
       ? existingDisk.config
       : {
-          schemaVersion: 2,
+          schemaVersion: 3,
           hub: null,
           paused: false,
           updatedAt: nowIso,
@@ -523,7 +523,7 @@ export async function executeConfigureNode(options: {
   }
 
   const nextConfig: PersistedNodeConfig = {
-    schemaVersion: 2,
+    schemaVersion: 3,
     ...(nextNodeId !== undefined ? { nodeId: nextNodeId } : {}),
     hub: nextHub,
     paused: nextPaused,

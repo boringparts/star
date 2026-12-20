@@ -309,7 +309,7 @@ void describe("Hub API execution evidence, sparse ledger, quotas, and node telem
         headers: authHeaders(READ_TOKEN),
       });
       assert.equal(turn1Res.status, 200);
-      assert.equal(turn1Res.headers.get("x-star-archive-protocol"), "2");
+      assert.equal(turn1Res.headers.get("x-star-archive-protocol"), "3");
       const turn1Detail = hubTurnDetailResponseSchema.parse(
         await turn1Res.json(),
       );
@@ -445,7 +445,7 @@ void describe("Hub API execution evidence, sparse ledger, quotas, and node telem
         headers: authHeaders(READ_TOKEN),
       });
       assert.equal(page1Res.status, 200);
-      assert.equal(page1Res.headers.get("x-star-archive-protocol"), "2");
+      assert.equal(page1Res.headers.get("x-star-archive-protocol"), "3");
       const page1 = hubQuotasResponseSchema.parse(await page1Res.json());
       assert.deepStrictEqual(
         page1.items.map((s) => s.snapshotId),

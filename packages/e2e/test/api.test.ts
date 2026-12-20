@@ -429,18 +429,18 @@ void describe("E2E built @star/api/server restart persistence & @star/api/rpc", 
       const client1 = hc<HubApi>(hub1.baseUrl);
       const health1 = await client1.healthz.$get();
       assert.equal(health1.status, 200);
-      assert.equal(health1.headers.get("x-star-archive-protocol"), "2");
+      assert.equal(health1.headers.get("x-star-archive-protocol"), "3");
       assert.deepStrictEqual(await health1.json(), { status: "ok" });
 
       // Verify auth separation and mandatory v2 protocol header over live TCP HTTP.
       const unauthDiag = await client1.api.v2.diagnostics.$get();
       assert.equal(unauthDiag.status, 401);
-      assert.equal(unauthDiag.headers.get("x-star-archive-protocol"), "2");
+      assert.equal(unauthDiag.headers.get("x-star-archive-protocol"), "3");
       const wrongRoleDiag = await client1.api.v2.diagnostics.$get(undefined, {
         headers: bearer(INGEST_TOKEN),
       });
       assert.equal(wrongRoleDiag.status, 403);
-      assert.equal(wrongRoleDiag.headers.get("x-star-archive-protocol"), "2");
+      assert.equal(wrongRoleDiag.headers.get("x-star-archive-protocol"), "3");
 
       // Prepare rich sample with multi-turn, multi-provider catalog, unknown fields, and binary attachment.
       const t0 = "2026-12-13T06:00:00.000Z";

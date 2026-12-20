@@ -101,7 +101,7 @@ export function ensureWorktreesDirOwnership(options: {
       worktreeOwnerMarkerFileName,
     );
     const marker: WorktreeOwnerMarker = {
-      schemaVersion: 2,
+      schemaVersion: 3,
       stateDirRealpathHash: inspected.expectedHash,
       stateDirRealpath: inspected.realStateDir,
       nodeId: options.ownership.nodeId,

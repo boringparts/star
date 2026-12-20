@@ -40,6 +40,11 @@ import {
 } from "@star/protocol";
 
 import {
+  LEGACY_STATE_DIR_UNSUPPORTED,
+  STATE_DIR_GENERATION_MISMATCH,
+  StateGenerationError,
+} from "../shared/state-generation.ts";
+import {
   forkTicketGraphConfig,
   initTicketGraph as initTicketGraphConfig,
   loadTicketGraphConfig,
@@ -47,6 +52,7 @@ import {
 } from "./config.ts";
 import { StarTicketsError, type StarTicketsErrorCategory } from "./errors.ts";
 import {
+  assertSupportedStateDir,
   generateObservationId,
   listTicketHistory,
   loadKnownTicketIds,
@@ -603,6 +609,22 @@ function tryRecordObservation(
     });
     return { historyRecorded: true, observation };
   } catch (error) {
+    if (error instanceof StateGenerationError) {
+      throw new StarTicketsError({
+        category: "state_conflict",
+        code: error.code,
+        message: error.message,
+        details: error.details,
+        cause: error,
+      });
+    }
+    if (
+      error instanceof StarTicketsError &&
+      (error.code === LEGACY_STATE_DIR_UNSUPPORTED ||
+        error.code === STATE_DIR_GENERATION_MISMATCH)
+    ) {
+      throw error;
+    }
     const historyGap = toTicketHistoryGap(error);
     let archiveMeta: ReturnType<typeof resolveTicketObservationArchiveMeta> = {
       archiveMode: "local_only",
@@ -634,6 +656,9 @@ export function forkGraphId(
   input?: ForkTicketGraphIdInput,
   historyContext?: TicketHistoryContext,
 ): ForkTicketGraphIdResult {
+  if (historyContext !== undefined) {
+    assertSupportedStateDir(historyContext.stateDirRealpath);
+  }
   const forked = forkTicketGraphConfig(cwd, input?.configPath);
   const observedAt = new Date().toISOString();
   const recorded = tryRecordObservation(historyContext, {
@@ -838,6 +863,9 @@ export function syncGraph(
   input?: SyncTicketGraphInput,
   historyContext?: TicketHistoryContext,
 ): SyncTicketGraphResult {
+  if (historyContext !== undefined) {
+    assertSupportedStateDir(historyContext.stateDirRealpath);
+  }
   const configPath = resolveTicketGraphConfigPath(cwd, input?.configPath);
   const loaded = loadTicketGraphConfig(configPath);
   const observedAt = new Date().toISOString();
@@ -927,6 +955,9 @@ export function initGraph(
   input: InitTicketGraphInput,
   historyContext?: TicketHistoryContext,
 ): InitTicketGraphResult {
+  if (historyContext !== undefined) {
+    assertSupportedStateDir(historyContext.stateDirRealpath);
+  }
   let initialized: Omit<
     InitTicketGraphResult,
     "historyRecorded" | "historyGap"
@@ -1015,6 +1046,9 @@ export function createTicket(
   input: CreateTicketInput,
   historyContext?: TicketHistoryContext,
 ): CreateTicketResult {
+  if (historyContext !== undefined) {
+    assertSupportedStateDir(historyContext.stateDirRealpath);
+  }
   const configPath = resolveTicketGraphConfigPath(cwd, input.configPath);
   const loaded = loadTicketGraphConfig(configPath);
 
@@ -1375,6 +1409,9 @@ export function batchCreateTickets(
   input: BatchCreateTicketsInput,
   historyContext?: TicketHistoryContext,
 ): BatchCreateTicketsResult {
+  if (historyContext !== undefined) {
+    assertSupportedStateDir(historyContext.stateDirRealpath);
+  }
   const configPath = resolveTicketGraphConfigPath(cwd, input.configPath);
   const loaded = loadTicketGraphConfig(configPath);
   if (!Array.isArray(input.tickets) || input.tickets.length === 0) {
@@ -2135,6 +2172,7 @@ export function listHistory(
   input: ListTicketHistoryInput | undefined,
   historyContext: TicketHistoryContext,
 ): ListTicketHistoryResult {
+  assertSupportedStateDir(historyContext.stateDirRealpath);
   if (input?.configPath !== undefined && input.graphId !== undefined) {
     throw new StarTicketsError({
       category: "invalid_argument",
@@ -2461,6 +2499,9 @@ export function updateTicketStatus(
   input: UpdateTicketStatusInput,
   historyContext?: TicketHistoryContext,
 ): UpdateTicketStatusResult {
+  if (historyContext !== undefined) {
+    assertSupportedStateDir(historyContext.stateDirRealpath);
+  }
   const statusParsed = ticketStatusSchema.safeParse(input.status);
   if (!statusParsed.success) {
     throw new StarTicketsError({
@@ -2727,6 +2768,9 @@ export function updateTicketDeps(
   input: UpdateTicketDepsInput,
   historyContext?: TicketHistoryContext,
 ): UpdateTicketDepsResult {
+  if (historyContext !== undefined) {
+    assertSupportedStateDir(historyContext.stateDirRealpath);
+  }
   const idParsed = ticketIdSchema.safeParse(input.ticketId);
   if (!idParsed.success) {
     throw new StarTicketsError({

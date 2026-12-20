@@ -1230,7 +1230,7 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
       writeFileSync(
         path.join(stateUnapplied, "config.json"),
         JSON.stringify({
-          schemaVersion: 2,
+          schemaVersion: 3,
           nodeId: "node-unapplied",
           paused: false,
           hub: {

@@ -861,7 +861,7 @@ void describe("External Git worktree manager", () => {
           "utf8",
         ),
       ) as { schemaVersion?: unknown };
-      assert.equal(writtenMarker.schemaVersion, 2);
+      assert.equal(writtenMarker.schemaVersion, 3);
 
       const rejectedB = ensureWorktreesDirOwnership({
         worktreesDir: aliasTwo,

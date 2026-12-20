@@ -717,7 +717,7 @@ void describe("IPC endpoint and SQLite storage", () => {
       ] as const;
       for (const badCase of badHubInputs) {
         const candidateCfg = {
-          schemaVersion: 2,
+          schemaVersion: 3,
           hub: {
             url: badCase.url,
             ingestToken: badCase.ingestToken,
@@ -903,7 +903,7 @@ void describe("IPC endpoint and SQLite storage", () => {
       `);
       rawDb
         .prepare(
-          "INSERT INTO node_meta (key, value) VALUES ('storage_generation', '2'), ('schema_version', '2'), ('node_id', 'v1-node')",
+          "INSERT INTO node_meta (key, value) VALUES ('storage_generation', '3'), ('schema_version', '3'), ('node_id', 'v1-node')",
         )
         .run();
 
@@ -1781,7 +1781,7 @@ void describe("IPC endpoint and SQLite storage", () => {
       mkdirSync(stateDir, { mode: 0o755 });
       chmodSync(stateDir, 0o755);
       const saved = writeNodeConfigAtomic(stateDir, {
-        schemaVersion: 2,
+        schemaVersion: 3,
         hub: {
           url: "http://127.0.0.1:4310",
           ingestToken: "tok_secret_1",
@@ -1798,7 +1798,7 @@ void describe("IPC endpoint and SQLite storage", () => {
       const symDir = mkdtempSync(path.join(dir, "sym-"));
       const extConfig = path.join(dir, "ext-config.json");
       const extBody = JSON.stringify({
-        schemaVersion: 2,
+        schemaVersion: 3,
         hub: null,
         paused: false,
         updatedAt: new Date().toISOString(),
@@ -1809,7 +1809,7 @@ void describe("IPC endpoint and SQLite storage", () => {
       assert.equal(readNodeConfig(symDir).kind, "corrupt");
       assert.throws(() =>
         writeNodeConfigAtomic(symDir, {
-          schemaVersion: 2,
+          schemaVersion: 3,
           hub: null,
           paused: false,
           updatedAt: new Date().toISOString(),
@@ -1824,7 +1824,7 @@ void describe("IPC endpoint and SQLite storage", () => {
       assert.equal(readNodeConfig(symDir).kind, "corrupt");
       assert.throws(() =>
         writeNodeConfigAtomic(symDir, {
-          schemaVersion: 2,
+          schemaVersion: 3,
           hub: null,
           paused: false,
           updatedAt: new Date().toISOString(),
@@ -1847,7 +1847,7 @@ void describe("IPC endpoint and SQLite storage", () => {
         chmodSync(roDir, 0o500);
         assert.throws(() =>
           writeNodeConfigAtomic(roDir, {
-            schemaVersion: 2,
+            schemaVersion: 3,
             hub: null,
             paused: false,
             updatedAt: new Date().toISOString(),
@@ -2084,7 +2084,7 @@ void describe("IPC endpoint and SQLite storage", () => {
       const legacyDb = new DatabaseSync(dbPath);
       legacyDb.exec(`
         CREATE TABLE node_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
-        INSERT INTO node_meta (key, value) VALUES ('storage_generation', '2'), ('schema_version', '2');
+        INSERT INTO node_meta (key, value) VALUES ('storage_generation', '3'), ('schema_version', '3');
         CREATE TABLE quota_snapshots (
           snapshot_id TEXT PRIMARY KEY,
           node_id TEXT NOT NULL,
@@ -2668,42 +2668,30 @@ void describe("IPC endpoint and SQLite storage", () => {
         transcriptGapsCount: 0,
       });
 
-      // 1. Legacy single snapshot WITHOUT observedCwd must not be attributed to any directory.
+      // 1. Legacy single snapshot WITHOUT observedCwd is rejected as corrupt under schemaVersion 3.
       writeFileSync(
         path.join(stateDir, "last-diagnostics.json"),
         JSON.stringify(baseDiag("2026-01-01T00:01:00.000Z", "ready")),
         "utf8",
       );
       const legacyUnknown = readPersistedDiagnosticsSnapshot(stateDir, dirA);
-      assert.equal(legacyUnknown.kind, "ok");
-      if (legacyUnknown.kind === "ok") {
-        assert.equal(legacyUnknown.entry, undefined);
-        assert.equal(legacyUnknown.nodeReportedAt, "2026-01-01T00:01:00.000Z");
-      }
+      assert.equal(legacyUnknown.kind, "corrupt");
 
-      // 2. Legacy single snapshot WITH observedCwd=dirA matches dirA only, never dirB.
+      // 2. Legacy single snapshot WITH observedCwd=dirA is also rejected (no union fallback).
       writeFileSync(
         path.join(stateDir, "last-diagnostics.json"),
         JSON.stringify(baseDiag("2026-01-01T00:02:00.000Z", "ready", dirA)),
         "utf8",
       );
       const legacyMatchA = readPersistedDiagnosticsSnapshot(stateDir, dirA);
-      assert.equal(legacyMatchA.kind, "ok");
-      if (legacyMatchA.kind === "ok") {
-        assert.equal(legacyMatchA.entry?.observedCwd, canonicalizePath(dirA));
-        assert.equal(
-          legacyMatchA.entry?.observedAt,
-          "2026-01-01T00:02:00.000Z",
-        );
-      }
-      const legacyMissB = readPersistedDiagnosticsSnapshot(stateDir, dirB);
-      assert.equal(legacyMissB.kind, "ok");
-      if (legacyMissB.kind === "ok") {
-        assert.equal(legacyMissB.entry, undefined);
-        assert.equal(legacyMissB.nodeReportedCwd, canonicalizePath(dirA));
-      }
+      assert.equal(legacyMatchA.kind, "corrupt");
 
-      // 3. Multi-directory v2 writes preserve dirA while adding dirB, leaving dirC absent.
+      // 3. Multi-directory v3 writes persist dirA and preserve it while adding dirB, leaving dirC absent.
+      writePersistedDiagnosticsSnapshotAtomic(stateDir, {
+        diagnostics: baseDiag("2026-01-01T00:02:00.000Z", "ready", dirA),
+        observedCwd: dirA,
+        observedAt: "2026-01-01T00:02:00.000Z",
+      });
       writePersistedDiagnosticsSnapshotAtomic(stateDir, {
         diagnostics: baseDiag("2026-01-01T00:03:00.000Z", "not_found", dirB),
         observedCwd: dirB,

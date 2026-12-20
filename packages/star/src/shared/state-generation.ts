@@ -27,19 +27,19 @@ function loadDatabaseSync(): typeof DatabaseSync {
   return cachedDatabaseSync;
 }
 
-import type { HubWorkSummary } from "@star/protocol";
+import { daemonDiagnosticsSchema, type HubWorkSummary } from "@star/protocol";
 
 import { normalizeHubUrl } from "./env.ts";
 import { canonicalizePath } from "./paths.ts";
 
-export const STAR_STORAGE_GENERATION = "2" as const;
+export const STAR_STORAGE_GENERATION = "3" as const;
 export const LEGACY_STATE_DIR_UNSUPPORTED =
   "LEGACY_STATE_DIR_UNSUPPORTED" as const;
 export const STATE_DIR_GENERATION_MISMATCH =
   "STATE_DIR_GENERATION_MISMATCH" as const;
 
 export const UPGRADE_ORDER_HINT =
-  "Upgrade order: (1) finish active turns, handle worktrees, and flush pending archive uploads with Star 0.2.0, then stop the old daemon and Hub; (2) deploy the new Hub with a fresh STAR_HUB_DB_PATH (default /data/hub-v2.sqlite); (3) start the new node with a fresh STAR_STATE_DIR (default <xdgData>/star-v2) and configure reporting; (4) switch readers to the new star-hub client.";
+  "Upgrade order: (1) finish active turns, handle worktrees, and flush pending archive uploads with your previous Star installation (0.2.0 or development v2), then stop the old daemon and Hub; (2) deploy the new Hub with a fresh STAR_HUB_DB_PATH (default /data/hub-v3.sqlite); (3) start the new node with a fresh STAR_STATE_DIR (default <xdgData>/star-v3) and configure reporting; (4) switch readers to the new star-hub client.";
 
 const legacyNodeTableNames = new Set([
   "sessions",
@@ -58,11 +58,22 @@ const legacyNodeTableNames = new Set([
   "hub_acked_blobs",
 ]);
 
+const legacyTicketsTableNames = new Set([
+  "ticket_graphs",
+  "ticket_id_registry",
+  "ticket_content_blobs",
+  "ticket_observations",
+  "ticket_observation_items",
+]);
+
+const CURRENT_JSON_SCHEMA_VERSION = 3;
+const CURRENT_TICKETS_SCHEMA_VERSION = "2";
+
 export type StateDirGenerationInspection =
   | { readonly status: "fresh" }
-  | { readonly status: "current_v2" }
+  | { readonly status: "current_v3" }
   | {
-      readonly status: "legacy_v1";
+      readonly status: "legacy_unsupported";
       readonly stateDirRealpath: string;
       readonly reasons: readonly string[];
       readonly message: string;
@@ -109,14 +120,18 @@ function getFsErrnoCode(error: unknown): string | undefined {
     : undefined;
 }
 
-function readRegularJsonSchemaVersion(
-  filePath: string,
-): number | "missing_or_unreadable" {
+type JsonVersionProbe =
+  | { readonly kind: "missing_or_unreadable" }
+  | { readonly kind: "version"; readonly version: number }
+  | { readonly kind: "invalid_version"; readonly value: unknown }
+  | { readonly kind: "unversioned"; readonly value: Record<string, unknown> };
+
+function readRegularJsonVersionProbe(filePath: string): JsonVersionProbe {
   let fd: number | undefined;
   try {
     const st = lstatSync(filePath);
     if (st.isSymbolicLink() || !st.isFile()) {
-      return "missing_or_unreadable";
+      return { kind: "missing_or_unreadable" };
     }
     fd = openSync(
       filePath,
@@ -124,17 +139,21 @@ function readRegularJsonSchemaVersion(
     );
     const parsed: unknown = JSON.parse(readFileSync(fd, "utf8"));
     if (
-      typeof parsed === "object" &&
-      parsed !== null &&
-      !Array.isArray(parsed) &&
-      "schemaVersion" in parsed &&
-      typeof parsed.schemaVersion === "number"
+      typeof parsed !== "object" ||
+      parsed === null ||
+      Array.isArray(parsed)
     ) {
-      return parsed.schemaVersion;
+      return { kind: "missing_or_unreadable" };
     }
-    return "missing_or_unreadable";
+    const record = parsed as Record<string, unknown>;
+    if ("schemaVersion" in record) {
+      return typeof record.schemaVersion === "number"
+        ? { kind: "version", version: record.schemaVersion }
+        : { kind: "invalid_version", value: record.schemaVersion };
+    }
+    return { kind: "unversioned", value: record };
   } catch {
-    return "missing_or_unreadable";
+    return { kind: "missing_or_unreadable" };
   } finally {
     if (fd !== undefined) {
       try {
@@ -146,28 +165,76 @@ function readRegularJsonSchemaVersion(
   }
 }
 
+function classifyJsonSchemaMarker(options: {
+  readonly label: string;
+  readonly probe: JsonVersionProbe;
+  readonly legacyReasons: string[];
+  readonly mismatchReasons: string[];
+  readonly allowUnversionedLegacyDiagnostics?: boolean;
+}): boolean {
+  const { label, probe, legacyReasons, mismatchReasons } = options;
+  if (probe.kind === "missing_or_unreadable") {
+    return false;
+  }
+  if (probe.kind === "invalid_version") {
+    mismatchReasons.push(
+      `${label} has non-numeric schemaVersion (${JSON.stringify(probe.value)}; expected ${String(CURRENT_JSON_SCHEMA_VERSION)})`,
+    );
+    return false;
+  }
+  if (probe.kind === "unversioned") {
+    if (
+      options.allowUnversionedLegacyDiagnostics === true &&
+      daemonDiagnosticsSchema.safeParse(probe.value).success
+    ) {
+      legacyReasons.push(
+        `${label} uses an unversioned legacy diagnostics snapshot (Star 0.2.0)`,
+      );
+    }
+    return false;
+  }
+  if (probe.version === CURRENT_JSON_SCHEMA_VERSION) {
+    return true;
+  }
+  if (probe.version === 1 || probe.version === 2) {
+    const genLabel = probe.version === 1 ? "Star 0.2.0" : "development v2";
+    legacyReasons.push(
+      `${label} has schemaVersion ${String(probe.version)} (${genLabel})`,
+    );
+    return false;
+  }
+  mismatchReasons.push(
+    `${label} has unsupported schemaVersion ${String(probe.version)} (expected ${String(CURRENT_JSON_SCHEMA_VERSION)})`,
+  );
+  return false;
+}
+
 type SqliteProbeOutcome =
   | { readonly status: "absent_or_empty" }
-  | { readonly status: "current_v2" }
-  | { readonly status: "legacy_v1"; readonly reason: string }
+  | { readonly status: "unreadable_corrupt" }
+  | { readonly status: "current_v3" }
+  | { readonly status: "legacy_unsupported"; readonly reason: string }
   | { readonly status: "generation_mismatch"; readonly reason: string }
   | { readonly status: "inconclusive" };
 
-function inspectOpenedNodeSqlite(
-  db: DatabaseSync,
-  dbPath: string,
-): SqliteProbeOutcome {
+function listUserTables(db: DatabaseSync): Set<string> {
   const tableRows = db
     .prepare(
       "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
     )
     .all() as readonly { readonly name?: unknown }[];
-  const tables = new Set(
+  return new Set(
     tableRows
       .map((row) => row.name)
       .filter((name): name is string => typeof name === "string"),
   );
+}
 
+function inspectOpenedNodeSqlite(
+  db: DatabaseSync,
+  dbPath: string,
+): SqliteProbeOutcome {
+  const tables = listUserTables(db);
   if (tables.size === 0) {
     return { status: "inconclusive" };
   }
@@ -178,11 +245,11 @@ function inspectOpenedNodeSqlite(
       .get() as { readonly value?: unknown } | undefined;
     const generation = typeof row?.value === "string" ? row.value : undefined;
     if (generation === STAR_STORAGE_GENERATION) {
-      return { status: "current_v2" };
+      return { status: "current_v3" };
     }
-    if (generation === undefined || generation === "1") {
+    if (generation === undefined || generation === "1" || generation === "2") {
       return {
-        status: "legacy_v1",
+        status: "legacy_unsupported",
         reason: `'${dbPath}' uses an unsupported legacy storage generation (${generation === undefined ? "missing" : `'${generation}'`}; expected '${STAR_STORAGE_GENERATION}')`,
       };
     }
@@ -195,7 +262,7 @@ function inspectOpenedNodeSqlite(
   for (const table of tables) {
     if (legacyNodeTableNames.has(table)) {
       return {
-        status: "legacy_v1",
+        status: "legacy_unsupported",
         reason: `'${dbPath}' uses an unsupported Star 0.2.0 storage format`,
       };
     }
@@ -204,6 +271,67 @@ function inspectOpenedNodeSqlite(
   return {
     status: "generation_mismatch",
     reason: `'${dbPath}' contains an unrecognized storage layout`,
+  };
+}
+
+function inspectOpenedTicketsSqlite(
+  db: DatabaseSync,
+  dbPath: string,
+): SqliteProbeOutcome {
+  const tables = listUserTables(db);
+  if (tables.size === 0) {
+    return { status: "inconclusive" };
+  }
+
+  if (tables.has("tickets_meta")) {
+    const rows = db
+      .prepare(
+        "SELECT key, value FROM tickets_meta WHERE key IN ('storage_generation', 'schema_version')",
+      )
+      .all() as readonly { readonly key?: unknown; readonly value?: unknown }[];
+    const meta = new Map<string, string>();
+    for (const row of rows) {
+      if (typeof row.key === "string" && typeof row.value === "string") {
+        meta.set(row.key, row.value);
+      }
+    }
+    const generation = meta.get("storage_generation");
+    const schemaVersion = meta.get("schema_version");
+    if (
+      generation === STAR_STORAGE_GENERATION &&
+      schemaVersion === CURRENT_TICKETS_SCHEMA_VERSION
+    ) {
+      return { status: "current_v3" };
+    }
+    if (
+      generation === undefined ||
+      generation === "1" ||
+      generation === "2" ||
+      (generation === STAR_STORAGE_GENERATION && schemaVersion === "1")
+    ) {
+      return {
+        status: "legacy_unsupported",
+        reason: `'${dbPath}' uses an unsupported legacy ticket history generation (storage_generation=${generation === undefined ? "missing" : `'${generation}'`}, schema_version=${schemaVersion === undefined ? "missing" : `'${schemaVersion}'`}; expected '${STAR_STORAGE_GENERATION}' / '${CURRENT_TICKETS_SCHEMA_VERSION}')`,
+      };
+    }
+    return {
+      status: "generation_mismatch",
+      reason: `'${dbPath}' uses an incompatible ticket history generation (storage_generation='${generation}', schema_version=${schemaVersion === undefined ? "missing" : `'${schemaVersion}'`}; expected '${STAR_STORAGE_GENERATION}' / '${CURRENT_TICKETS_SCHEMA_VERSION}')`,
+    };
+  }
+
+  for (const table of tables) {
+    if (legacyTicketsTableNames.has(table)) {
+      return {
+        status: "legacy_unsupported",
+        reason: `'${dbPath}' uses an unsupported legacy ticket history format`,
+      };
+    }
+  }
+
+  return {
+    status: "generation_mismatch",
+    reason: `'${dbPath}' contains an unrecognized ticket history layout`,
   };
 }
 
@@ -219,7 +347,11 @@ function getFileSizeIfRegular(filePath: string): number | undefined {
   }
 }
 
-function inspectNodeSqliteReadOnly(dbPath: string): SqliteProbeOutcome {
+function inspectSqliteReadOnly(
+  dbPath: string,
+  inspectOpened: (db: DatabaseSync, dbPath: string) => SqliteProbeOutcome,
+  options?: { readonly deferCorruptToOwner?: boolean },
+): SqliteProbeOutcome {
   let stat;
   try {
     stat = lstatSync(dbPath);
@@ -244,9 +376,12 @@ function inspectNodeSqliteReadOnly(dbPath: string): SqliteProbeOutcome {
   let immutableDb: DatabaseSync | undefined;
   try {
     immutableDb = new DatabaseSyncCtor(immutableUri, { readOnly: true });
-    immutableOutcome = inspectOpenedNodeSqlite(immutableDb, dbPath);
+    immutableOutcome = inspectOpened(immutableDb, dbPath);
   } catch (error) {
     if (walSize === 0) {
+      if (options?.deferCorruptToOwner === true) {
+        return { status: "unreadable_corrupt" };
+      }
       return {
         status: "generation_mismatch",
         reason: `'${dbPath}' could not be read as a supported Star SQLite database (${error instanceof Error ? error.message : String(error)})`,
@@ -271,11 +406,11 @@ function inspectNodeSqliteReadOnly(dbPath: string): SqliteProbeOutcome {
   let tempDb: DatabaseSync | undefined;
   try {
     probeDir = mkdtempSync(path.join(tmpdir(), "star-state-probe-"));
-    const tempDbPath = path.join(probeDir, "star.sqlite");
+    const tempDbPath = path.join(probeDir, path.basename(dbPath));
     copyFileSync(dbPath, tempDbPath);
     copyFileSync(`${dbPath}-wal`, `${tempDbPath}-wal`);
     tempDb = new DatabaseSyncCtor(tempDbPath, { readOnly: true });
-    const walOutcome = inspectOpenedNodeSqlite(tempDb, dbPath);
+    const walOutcome = inspectOpened(tempDb, dbPath);
     return walOutcome.status === "inconclusive"
       ? {
           status: "generation_mismatch",
@@ -283,6 +418,9 @@ function inspectNodeSqliteReadOnly(dbPath: string): SqliteProbeOutcome {
         }
       : walOutcome;
   } catch (error) {
+    if (options?.deferCorruptToOwner === true) {
+      return { status: "unreadable_corrupt" };
+    }
     return {
       status: "generation_mismatch",
       reason: `'${dbPath}' (with WAL) could not be read as a supported Star SQLite database (${error instanceof Error ? error.message : String(error)})`,
@@ -299,14 +437,14 @@ export function formatLegacyStateDirMessage(
   stateDirRealpath: string,
   reasons: readonly string[],
 ): string {
-  return `Refusing to use Star 0.2.0 state directory '${stateDirRealpath}': ${reasons.join("; ")}. Existing state, SQLite files, and worktrees were left untouched. ${UPGRADE_ORDER_HINT}`;
+  return `Refusing to use unsupported legacy state directory '${stateDirRealpath}': ${reasons.join("; ")}. Existing state, SQLite files, ticket history, and worktrees were left untouched. ${UPGRADE_ORDER_HINT}`;
 }
 
 export function formatStateDirGenerationMismatchMessage(
   stateDirRealpath: string,
   reasons: readonly string[],
 ): string {
-  return `Refusing to use state directory '${stateDirRealpath}' with unsupported storage generation: ${reasons.join("; ")}. Existing files were left untouched. Use a fresh STAR_STATE_DIR (default <xdgData>/star-v2).`;
+  return `Refusing to use state directory '${stateDirRealpath}' with unsupported storage generation: ${reasons.join("; ")}. Existing files were left untouched. Use a fresh STAR_STATE_DIR (default <xdgData>/star-v3).`;
 }
 
 /**
@@ -336,32 +474,73 @@ export function inspectStateDirGeneration(
 
   const legacyReasons: string[] = [];
   const mismatchReasons: string[] = [];
-  let sawCurrentV2 = false;
+  let sawCurrentV3 = false;
 
-  const identityPath = path.join(canonicalStateDir, "node-identity.json");
-  const identityVersion = readRegularJsonSchemaVersion(identityPath);
-  if (identityVersion === 1) {
-    legacyReasons.push("node-identity.json has schemaVersion 1 (Star 0.2.0)");
-  } else if (identityVersion === 2) {
-    sawCurrentV2 = true;
+  if (
+    classifyJsonSchemaMarker({
+      label: "node-identity.json",
+      probe: readRegularJsonVersionProbe(
+        path.join(canonicalStateDir, "node-identity.json"),
+      ),
+      legacyReasons,
+      mismatchReasons,
+    })
+  ) {
+    sawCurrentV3 = true;
   }
 
-  const configPath = path.join(canonicalStateDir, "config.json");
-  const configVersion = readRegularJsonSchemaVersion(configPath);
-  if (configVersion === 1) {
-    legacyReasons.push("config.json has schemaVersion 1 (Star 0.2.0)");
-  } else if (configVersion === 2) {
-    sawCurrentV2 = true;
+  if (
+    classifyJsonSchemaMarker({
+      label: "config.json",
+      probe: readRegularJsonVersionProbe(
+        path.join(canonicalStateDir, "config.json"),
+      ),
+      legacyReasons,
+      mismatchReasons,
+    })
+  ) {
+    sawCurrentV3 = true;
+  }
+
+  if (
+    classifyJsonSchemaMarker({
+      label: "last-diagnostics.json",
+      probe: readRegularJsonVersionProbe(
+        path.join(canonicalStateDir, "last-diagnostics.json"),
+      ),
+      legacyReasons,
+      mismatchReasons,
+      allowUnversionedLegacyDiagnostics: true,
+    })
+  ) {
+    sawCurrentV3 = true;
   }
 
   const dbPath = options?.dbPath ?? path.join(canonicalStateDir, "star.sqlite");
-  const dbOutcome = inspectNodeSqliteReadOnly(dbPath);
-  if (dbOutcome.status === "legacy_v1") {
+  const dbOutcome = inspectSqliteReadOnly(dbPath, inspectOpenedNodeSqlite);
+  if (dbOutcome.status === "legacy_unsupported") {
     legacyReasons.push(dbOutcome.reason);
   } else if (dbOutcome.status === "generation_mismatch") {
     mismatchReasons.push(dbOutcome.reason);
-  } else if (dbOutcome.status === "current_v2") {
-    sawCurrentV2 = true;
+  } else if (dbOutcome.status === "current_v3") {
+    sawCurrentV3 = true;
+  }
+
+  // Defer corrupt non-SQLite tickets.sqlite files to history-store so ticket
+  // writes still report TICKET_HISTORY_CORRUPT as historyGap instead of a false
+  // generation conflict, while legacy/mismatched SQLite generations block upfront.
+  const ticketsDbPath = path.join(canonicalStateDir, "tickets.sqlite");
+  const ticketsOutcome = inspectSqliteReadOnly(
+    ticketsDbPath,
+    inspectOpenedTicketsSqlite,
+    { deferCorruptToOwner: true },
+  );
+  if (ticketsOutcome.status === "legacy_unsupported") {
+    legacyReasons.push(ticketsOutcome.reason);
+  } else if (ticketsOutcome.status === "generation_mismatch") {
+    mismatchReasons.push(ticketsOutcome.reason);
+  } else if (ticketsOutcome.status === "current_v3") {
+    sawCurrentV3 = true;
   }
 
   const worktreeDirsToCheck = new Set<string>([
@@ -372,17 +551,21 @@ export function inspectStateDirGeneration(
   }
   for (const wtDir of worktreeDirsToCheck) {
     const markerPath = path.join(wtDir, ".star-worktree-owner.json");
-    const markerVersion = readRegularJsonSchemaVersion(markerPath);
-    if (markerVersion === 1) {
-      legacyReasons.push(`'${markerPath}' has schemaVersion 1 (Star 0.2.0)`);
-    } else if (markerVersion === 2) {
-      sawCurrentV2 = true;
+    if (
+      classifyJsonSchemaMarker({
+        label: `'${markerPath}'`,
+        probe: readRegularJsonVersionProbe(markerPath),
+        legacyReasons,
+        mismatchReasons,
+      })
+    ) {
+      sawCurrentV3 = true;
     }
   }
 
   if (legacyReasons.length > 0) {
     return {
-      status: "legacy_v1",
+      status: "legacy_unsupported",
       stateDirRealpath: canonicalStateDir,
       reasons: legacyReasons,
       message: formatLegacyStateDirMessage(canonicalStateDir, legacyReasons),
@@ -401,12 +584,12 @@ export function inspectStateDirGeneration(
     };
   }
 
-  return sawCurrentV2 ? { status: "current_v2" } : { status: "fresh" };
+  return sawCurrentV3 ? { status: "current_v3" } : { status: "fresh" };
 }
 
 /**
- * Throws `StateGenerationError` when `stateDirRealpath` belongs to Star 0.2.0
- * or an unsupported storage generation, leaving all files untouched.
+ * Throws `StateGenerationError` when `stateDirRealpath` belongs to Star 0.2.0,
+ * development v2, or an unsupported storage generation, leaving all files untouched.
  */
 export function assertSupportedStateDirGeneration(
   stateDirRealpath: string,
@@ -416,7 +599,7 @@ export function assertSupportedStateDirGeneration(
   },
 ): void {
   const inspection = inspectStateDirGeneration(stateDirRealpath, options);
-  if (inspection.status === "legacy_v1") {
+  if (inspection.status === "legacy_unsupported") {
     throw new StateGenerationError({
       code: LEGACY_STATE_DIR_UNSUPPORTED,
       message: inspection.message,
@@ -435,7 +618,7 @@ export function assertSupportedStateDirGeneration(
         stateDirRealpath: inspection.stateDirRealpath,
         reasons: inspection.reasons,
         recommendedAction:
-          "Use a fresh STAR_STATE_DIR (default <xdgData>/star-v2) and do not modify unknown database files.",
+          "Use a fresh STAR_STATE_DIR (default <xdgData>/star-v3) and do not modify unknown database files.",
       },
     });
   }

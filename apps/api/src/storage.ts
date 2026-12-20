@@ -719,7 +719,7 @@ export type HubStorageErrorCode =
   | "HUB_STORAGE_GENERATION_MISMATCH";
 
 const HUB_UPGRADE_ORDER_HINT =
-  "Upgrade order: (1) finish active turns, handle worktrees, and flush pending archive uploads with Star 0.2.0, then stop the old daemon and Hub; (2) deploy the new Hub with a fresh STAR_HUB_DB_PATH (default /data/hub-v2.sqlite); (3) start the new node with a fresh STAR_STATE_DIR (default <xdgData>/star-v2) and configure reporting; (4) switch readers to the new star-hub client.";
+  "Upgrade order: (1) finish active turns, handle worktrees, and flush pending archive uploads with your previous Star installation (0.2.0 or development v2), then stop the old daemon and Hub; (2) deploy the new Hub with a fresh STAR_HUB_DB_PATH (default /data/hub-v3.sqlite); (3) start the new node with a fresh STAR_STATE_DIR (default <xdgData>/star-v3) and configure reporting; (4) switch readers to the new star-hub client.";
 
 const legacyHubTableNames = new Set([
   "hub_blobs",
@@ -746,7 +746,7 @@ export class HubStorageError extends Error {
 
 export type HubStorageGenerationInspection =
   | { readonly status: "fresh" }
-  | { readonly status: "current_v2" };
+  | { readonly status: "current_v3" };
 
 function getFsErrnoCode(error: unknown): string | undefined {
   return typeof error === "object" &&
@@ -783,7 +783,7 @@ function getRegularFileSize(filePath: string): number | undefined {
 }
 
 type HubSqliteProbeResult =
-  | { readonly status: "current_v2" }
+  | { readonly status: "current_v3" }
   | { readonly status: "inconclusive" };
 
 function classifyOpenedHubSqlite(
@@ -816,7 +816,7 @@ function classifyOpenedHubSqlite(
     }
     throw new HubStorageError(
       "HUB_STORAGE_GENERATION_MISMATCH",
-      `Refusing to open Hub database '${dbPath}': database contains an unrecognized storage layout. Use a fresh STAR_HUB_DB_PATH (default /data/hub-v2.sqlite).`,
+      `Refusing to open Hub database '${dbPath}': database contains an unrecognized storage layout. Use a fresh STAR_HUB_DB_PATH (default /data/hub-v3.sqlite).`,
     );
   }
 
@@ -833,20 +833,31 @@ function classifyOpenedHubSqlite(
   }
   const storageGeneration = meta.get("storage_generation");
   const protocolVersion = meta.get("archive_protocol_version");
-  if (storageGeneration !== "2" || protocolVersion !== "2") {
+  if (storageGeneration === "3" && protocolVersion === "3") {
+    return { status: "current_v3" };
+  }
+  if (
+    storageGeneration === "1" ||
+    storageGeneration === "2" ||
+    ((storageGeneration === undefined || storageGeneration === "3") &&
+      (protocolVersion === "1" || protocolVersion === "2"))
+  ) {
     throw new HubStorageError(
-      "HUB_STORAGE_GENERATION_MISMATCH",
-      `Refusing to open Hub database '${dbPath}': incompatible Hub storage generation or archive protocol version (expected generation 2 and protocol 2; found generation ${storageGeneration === undefined ? "missing" : `'${storageGeneration}'`}, protocol ${protocolVersion === undefined ? "missing" : `'${protocolVersion}'`}). Existing files were left untouched.`,
+      "LEGACY_HUB_STORAGE_UNSUPPORTED",
+      `Refusing to open legacy Hub database '${dbPath}' (storage_generation=${storageGeneration === undefined ? "missing" : `'${storageGeneration}'`}, archive_protocol_version=${protocolVersion === undefined ? "missing" : `'${protocolVersion}'`}; expected generation '3' and protocol '3'). Star 0.2.0 and development v2 Hub databases are unsupported. The existing database, WAL, and inline attachments were left untouched. ${HUB_UPGRADE_ORDER_HINT}`,
     );
   }
-  return { status: "current_v2" };
+  throw new HubStorageError(
+    "HUB_STORAGE_GENERATION_MISMATCH",
+    `Refusing to open Hub database '${dbPath}': incompatible Hub storage generation or archive protocol version (expected generation 3 and protocol 3; found generation ${storageGeneration === undefined ? "missing" : `'${storageGeneration}'`}, protocol ${protocolVersion === undefined ? "missing" : `'${protocolVersion}'`}). Existing files were left untouched.`,
+  );
 }
 
 /**
  * Zero-write pre-open probe verifying whether `dbPath` is fresh or a supported
- * generation-2 Hub archive database, rejecting symlinks, non-regular files,
- * orphan WAL/SHM files, Star 0.2.0 databases, and mismatched generations without
- * creating directories or modifying/creating `-wal`/`-shm` files.
+ * generation-3 Hub archive database, rejecting symlinks, non-regular files,
+ * orphan WAL/SHM files, Star 0.2.0 / development v2 databases, and mismatched
+ * generations without creating directories or modifying/creating `-wal`/`-shm` files.
  */
 export function inspectHubStorageGeneration(
   dbPath: string,
@@ -918,8 +929,8 @@ export function inspectHubStorageGeneration(
     immutableDb?.close();
   }
 
-  if (probeResult.status === "current_v2") {
-    return { status: "current_v2" };
+  if (probeResult.status === "current_v3") {
+    return { status: "current_v3" };
   }
 
   if (walSize === 0) {
@@ -939,8 +950,8 @@ export function inspectHubStorageGeneration(
     copyFileSync(walPath, `${tempDbPath}-wal`);
     tempDb = new DatabaseSync(tempDbPath, { readOnly: true });
     const walResult = classifyOpenedHubSqlite(tempDb, dbPath);
-    if (walResult.status === "current_v2") {
-      return { status: "current_v2" };
+    if (walResult.status === "current_v3") {
+      return { status: "current_v3" };
     }
     throw new HubStorageError(
       "HUB_STORAGE_GENERATION_MISMATCH",
@@ -1478,10 +1489,10 @@ export class HubStorage {
       const insertMeta = this.#db.prepare(
         "INSERT OR IGNORE INTO hub_meta (key, value) VALUES (?, ?)",
       );
-      insertMeta.run("storage_generation", "2");
-      insertMeta.run("archive_protocol_version", "2");
+      insertMeta.run("storage_generation", "3");
+      insertMeta.run("archive_protocol_version", "3");
       insertMeta.run("initialized_at", new Date().toISOString());
-      this.#db.exec("PRAGMA user_version = 2;");
+      this.#db.exec("PRAGMA user_version = 3;");
     });
   }
 

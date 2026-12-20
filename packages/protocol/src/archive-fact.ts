@@ -36,7 +36,7 @@ import {
 export const HUB_ARCHIVE_PROTOCOL_HEADER = "x-star-archive-protocol" as const;
 
 /** Archive protocol generation served by Hub `/api/v2` endpoints. */
-export const HUB_ARCHIVE_PROTOCOL_VERSION = "2" as const;
+export const HUB_ARCHIVE_PROTOCOL_VERSION = "3" as const;
 
 export type HubProtocolVerificationResult =
   | {
@@ -73,7 +73,7 @@ function readProtocolHeaderValue(
 }
 
 /**
- * Verifies that a Hub HTTP response carries an exact `X-Star-Archive-Protocol: 2`
+ * Verifies that a Hub HTTP response carries an exact `X-Star-Archive-Protocol: 3`
  * header before callers parse receipts, streams, or error bodies. Distinguishes
  * missing/empty headers from unsupported or multi-valued versions.
  */
@@ -114,7 +114,7 @@ export const sha256HexSchema = z
 export type Sha256Hex = z.output<typeof sha256HexSchema>;
 
 /**
- * Active archive fact types currently emitted and persisted on Hub v2.
+ * Active archive fact types currently emitted and persisted on the current Hub archive protocol.
  * Future tickets extend this enum alongside `archiveFactSchema`.
  */
 export const archiveFactTypeValues = [

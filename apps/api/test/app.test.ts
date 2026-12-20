@@ -6506,7 +6506,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
     assert.equal(diagBody.storage.transcriptGapsCount, 1);
   });
 
-  void it("serves /api/v2 routes exclusively, removes /api/v1 and /diagnostics, and sends X-Star-Archive-Protocol: 2 on all responses", async (t) => {
+  void it("serves /api/v2 routes exclusively, removes /api/v1 and /diagnostics, and sends X-Star-Archive-Protocol: 3 on all responses", async (t) => {
     const dir = mkdtempSync(path.join(tmpdir(), "star-hub-v2-hdr-"));
     const storage = new HubStorage({ dbPath: path.join(dir, "hub.sqlite") });
     t.after(() => {
@@ -6528,7 +6528,7 @@ void describe("Hub HTTP API, dual-token auth, idempotency/conflict, out-of-order
       );
       assert.deepStrictEqual(verifyHubArchiveProtocolHeader(res.headers), {
         ok: true,
-        version: "2",
+        version: HUB_ARCHIVE_PROTOCOL_VERSION,
       });
     };
 

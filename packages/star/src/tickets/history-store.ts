@@ -56,8 +56,8 @@ function loadDatabaseSync(): typeof DatabaseSync {
 }
 
 export const TICKETS_DB_FILENAME = "tickets.sqlite";
-export const TICKETS_STORAGE_GENERATION = "2";
-export const TICKETS_SCHEMA_VERSION = "1";
+export const TICKETS_STORAGE_GENERATION = "3";
+export const TICKETS_SCHEMA_VERSION = "2";
 export const DEFAULT_TICKET_HISTORY_LIMIT = 50;
 export const MAX_TICKET_HISTORY_LIMIT = 200;
 
@@ -208,7 +208,7 @@ function wrapGenerationError(error: unknown): never {
   throw error;
 }
 
-function assertSupportedStateDir(stateDirRealpath: string): void {
+export function assertSupportedStateDir(stateDirRealpath: string): void {
   try {
     assertSupportedStateDirGeneration(stateDirRealpath);
   } catch (error) {
@@ -788,6 +788,7 @@ export function recordTicketObservation(
 
     initializeTicketsSchema(db);
     verifyTicketsMeta(db, dbPath);
+    db.exec("PRAGMA user_version = 3;");
 
     if (input.upsertGraph) {
       db.prepare(
