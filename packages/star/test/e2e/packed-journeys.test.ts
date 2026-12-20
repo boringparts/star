@@ -432,11 +432,16 @@ import {
   createTicketsClient,
   isStarTicketsError,
   StarTicketsError,
+  type CheckTicketGraphResult,
   type CreateTicketResult,
   type InitTicketGraphResult,
   type ListTicketsResult,
   type ShowTicketResult,
   type StarTicketsClient,
+  type TicketGraphIssue,
+  type TicketListFilter,
+  type UpdateTicketDepsResult,
+  type UpdateTicketStatusResult,
 } from "@boringparts/star/tickets";
 
 const client: StarClient = createStarClient({ cwd: "/tmp" });
@@ -681,6 +686,9 @@ async function exerciseTypes(): Promise<void> {
     completedStatuses: ["resolved"],
   });
   void initializedGraph.ticketGraphId;
+  const checkedGraph: CheckTicketGraphResult = await ticketsClient.checkGraph();
+  const checkedIssues: readonly TicketGraphIssue[] = checkedGraph.issues;
+  void checkedIssues;
   const createdTicket: CreateTicketResult = await ticketsClient.createTicket({
     id: "01",
     status: "open",
@@ -692,8 +700,25 @@ async function exerciseTypes(): Promise<void> {
     ticketId: "01",
   });
   void shownTicket.ticket.body;
-  const listedTickets: ListTicketsResult = await ticketsClient.listTickets();
+  void shownTicket.ticket.unfinishedDirectPrerequisites;
+  const ticketFilter: TicketListFilter = "unblocked";
+  const listedTickets: ListTicketsResult = await ticketsClient.listTickets({
+    filter: ticketFilter,
+    status: "open",
+  });
   void listedTickets.items.length;
+  const statusUpdated: UpdateTicketStatusResult =
+    await ticketsClient.updateTicketStatus({
+      ticketIds: ["01"],
+      status: "resolved",
+    });
+  void statusUpdated.items[0]?.completed;
+  const depsUpdated: UpdateTicketDepsResult =
+    await ticketsClient.updateTicketDeps({
+      ticketId: "01",
+      blockedBy: [],
+    });
+  void depsUpdated.afterBlockedBy;
   try {
     await ticketsClient.showTicket({ ticketId: "missing" });
   } catch (error) {
@@ -1151,6 +1176,10 @@ assert.equal(
   shownPackedTicket.data.ticket.body.includes("https://127.0.0.1:1/never"),
   true,
 );
+assert.deepStrictEqual(
+  shownPackedTicket.data.ticket.unfinishedDirectPrerequisites,
+  [],
+);
 const listedPackedTickets = JSON.parse(
   execFileSync(packedBin, ["tickets", "list"], {
     cwd: ticketProjectDir,
@@ -1162,7 +1191,47 @@ assert.deepStrictEqual(
   listedPackedTickets.data.items.map((item) => item.id),
   ["01", "1"],
 );
-assert.equal(readFileSync(sdkTicket.ticket.filePath, "utf8"), editedTicketText);
+const packedUnblocked = JSON.parse(
+  execFileSync(packedBin, ["tickets", "list", "--filter", "unblocked"], {
+    cwd: ticketProjectDir,
+    env: ticketEnv,
+    encoding: "utf8",
+  }),
+);
+assert.deepStrictEqual(
+  packedUnblocked.data.items.map((item) => item.id),
+  ["01"],
+);
+const packedCheck = JSON.parse(
+  execFileSync(packedBin, ["tickets", "check"], {
+    cwd: ticketProjectDir,
+    env: ticketEnv,
+    encoding: "utf8",
+  }),
+);
+assert.equal(packedCheck.data.ok, true);
+const packedStatusOut = JSON.parse(
+  execFileSync(
+    packedBin,
+    ["tickets", "status", "01", "--status", "resolved"],
+    { cwd: ticketProjectDir, env: ticketEnv, encoding: "utf8" },
+  ),
+);
+assert.equal(packedStatusOut.data.items[0].completed, true);
+const packedDepsOut = JSON.parse(
+  execFileSync(packedBin, ["tickets", "deps", "1", "--clear"], {
+    cwd: ticketProjectDir,
+    env: ticketEnv,
+    encoding: "utf8",
+  }),
+);
+assert.deepStrictEqual(packedDepsOut.data.afterBlockedBy, []);
+await ticketsSdk.updateTicketStatus({ ticketIds: ["01"], status: "open" });
+await ticketsSdk.updateTicketDeps({ ticketId: "1", blockedBy: ["01"] });
+assert.equal(
+  readFileSync(sdkTicket.ticket.filePath, "utf8"),
+  editedTicketText,
+);
 
 await assert.rejects(
   () =>
@@ -1181,9 +1250,12 @@ const ticketsHelpOut = execFileSync(packedBin, ["tickets", "--help"], {
   encoding: "utf8",
 });
 assert.equal(ticketsHelpOut.includes("init"), true);
+assert.equal(ticketsHelpOut.includes("check"), true);
 assert.equal(ticketsHelpOut.includes("create"), true);
 assert.equal(ticketsHelpOut.includes("show"), true);
 assert.equal(ticketsHelpOut.includes("list"), true);
+assert.equal(ticketsHelpOut.includes("status"), true);
+assert.equal(ticketsHelpOut.includes("deps"), true);
 assert.equal(existsSync(untouchedStateDir), false);
 assert.equal(existsSync(untouchedSocketPath), false);
 

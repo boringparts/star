@@ -116,11 +116,36 @@ export const ticketGraphConfigSchema = z.strictObject({
 });
 export type TicketGraphConfig = z.output<typeof ticketGraphConfigSchema>;
 
+export const ticketListFilterSchema = z.enum(["all", "unblocked", "blocked"]);
+export type TicketListFilter = z.output<typeof ticketListFilterSchema>;
+
+export const ticketGraphIssueCodeSchema = z.enum([
+  "TICKET_FILE_INVALID",
+  "UNSUPPORTED_LEGACY_TICKET_FORMAT",
+  "TICKET_STORAGE_ERROR",
+  "DUPLICATE_TICKET_ID",
+  "MISSING_PREREQUISITE",
+  "SELF_DEPENDENCY",
+  "DEPENDENCY_CYCLE",
+]);
+export type TicketGraphIssueCode = z.output<typeof ticketGraphIssueCodeSchema>;
+
+export const ticketGraphIssueSchema = z.object({
+  code: ticketGraphIssueCodeSchema,
+  message: z.string().min(1),
+  ticketId: ticketIdSchema.optional(),
+  filePath: z.string().min(1).optional(),
+  field: z.string().min(1).optional(),
+  cyclePath: z.array(ticketIdSchema).min(2).optional(),
+});
+export type TicketGraphIssue = z.output<typeof ticketGraphIssueSchema>;
+
 export const ticketSummarySchema = z.object({
   id: ticketIdSchema,
   status: ticketStatusSchema,
   completed: z.boolean(),
   blockedBy: z.array(ticketIdSchema),
+  unfinishedDirectPrerequisites: z.array(ticketIdSchema),
   filePath: z.string().min(1),
   title: z.string().min(1).optional(),
 });
@@ -139,6 +164,17 @@ export const initTicketGraphResultSchema = z.object({
 });
 export type InitTicketGraphResult = z.output<
   typeof initTicketGraphResultSchema
+>;
+
+export const checkTicketGraphResultSchema = z.object({
+  ok: z.boolean(),
+  ticketGraphId: ticketGraphIdSchema,
+  configPath: z.string().min(1),
+  ticketCount: z.number().int().nonnegative(),
+  issues: z.array(ticketGraphIssueSchema),
+});
+export type CheckTicketGraphResult = z.output<
+  typeof checkTicketGraphResultSchema
 >;
 
 export const createTicketResultSchema = z.object({
@@ -163,3 +199,38 @@ export const listTicketsResultSchema = z.object({
   items: z.array(ticketSummarySchema),
 });
 export type ListTicketsResult = z.output<typeof listTicketsResultSchema>;
+
+export const updateTicketStatusItemResultSchema = z.object({
+  ticketId: ticketIdSchema,
+  filePath: z.string().min(1),
+  beforeStatus: ticketStatusSchema,
+  afterStatus: ticketStatusSchema,
+  completed: z.boolean(),
+  fileWritten: z.boolean(),
+});
+export type UpdateTicketStatusItemResult = z.output<
+  typeof updateTicketStatusItemResultSchema
+>;
+
+export const updateTicketStatusResultSchema = z.object({
+  ticketGraphId: ticketGraphIdSchema,
+  configPath: z.string().min(1),
+  status: ticketStatusSchema,
+  items: z.array(updateTicketStatusItemResultSchema).min(1),
+});
+export type UpdateTicketStatusResult = z.output<
+  typeof updateTicketStatusResultSchema
+>;
+
+export const updateTicketDepsResultSchema = z.object({
+  ticketGraphId: ticketGraphIdSchema,
+  configPath: z.string().min(1),
+  ticketId: ticketIdSchema,
+  filePath: z.string().min(1),
+  beforeBlockedBy: z.array(ticketIdSchema),
+  afterBlockedBy: z.array(ticketIdSchema),
+  fileWritten: z.boolean(),
+});
+export type UpdateTicketDepsResult = z.output<
+  typeof updateTicketDepsResultSchema
+>;

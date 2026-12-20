@@ -1,6 +1,7 @@
 import { text } from "@boringparts/cli-contract";
 import {
   transcriptRecordSchema,
+  type CheckTicketGraphResult,
   type CreateTicketResult,
   type DoctorResponse,
   type InitTicketGraphResult,
@@ -21,6 +22,8 @@ import {
   type TranscriptRecord,
   type TranscriptToolCall,
   type TurnsPageResponse,
+  type UpdateTicketDepsResult,
+  type UpdateTicketStatusResult,
   type UsageLedgerEntry,
 } from "@star/protocol";
 
@@ -937,15 +940,53 @@ export function presentTicketsCreateText(payload: CreateTicketResult) {
   ]);
 }
 
+export function presentTicketsCheckText(payload: CheckTicketGraphResult) {
+  const lines: [string, ...string[]] = [
+    `TicketGraph: ${payload.ticketGraphId} ok=${String(payload.ok)} tickets=${String(payload.ticketCount)} issues=${String(payload.issues.length)}`,
+    `Config: ${toSingleSafeLine(payload.configPath, "star-tickets.json")}`,
+  ];
+  if (payload.issues.length === 0) {
+    lines.push("  No issues found.");
+  } else {
+    for (const issue of payload.issues) {
+      const locParts: string[] = [];
+      if (issue.ticketId !== undefined) {
+        locParts.push(`ticket=${toSingleSafeLine(issue.ticketId, "-")}`);
+      }
+      if (issue.field !== undefined) {
+        locParts.push(`field=${toSingleSafeLine(issue.field, "-")}`);
+      }
+      if (issue.cyclePath !== undefined && issue.cyclePath.length > 0) {
+        locParts.push(
+          `cycle=${toSingleSafeLine(issue.cyclePath.join(" -> "), "-")}`,
+        );
+      }
+      if (issue.filePath !== undefined) {
+        locParts.push(`file=${toSingleSafeLine(issue.filePath, "-")}`);
+      }
+      const loc = locParts.length > 0 ? ` (${locParts.join(" ")})` : "";
+      lines.push(
+        `  [${issue.code}]${loc} ${toSingleSafeLine(issue.message, "-")}`,
+      );
+    }
+  }
+  return text.lines(lines);
+}
+
 export function presentTicketsShowText(payload: ShowTicketResult) {
   const blocked =
     payload.ticket.blockedBy.length > 0
       ? payload.ticket.blockedBy.join(", ")
       : "none";
+  const unfinished =
+    payload.ticket.unfinishedDirectPrerequisites.length > 0
+      ? payload.ticket.unfinishedDirectPrerequisites.join(", ")
+      : "none";
   const lines: [string, ...string[]] = [
     `TicketGraph: ${payload.ticketGraphId}`,
     `Ticket: ${payload.ticket.id} status=${toSingleSafeLine(payload.ticket.status, "-")} completed=${String(payload.ticket.completed)}`,
     `BlockedBy: ${toSingleSafeLine(blocked, "none")}`,
+    `UnfinishedDirectPrerequisites: ${toSingleSafeLine(unfinished, "none")}`,
     `File: ${toSingleSafeLine(payload.ticket.filePath, "-")}`,
   ];
   if (payload.ticket.title !== undefined) {
@@ -970,14 +1011,48 @@ export function presentTicketsListText(payload: ListTicketsResult) {
     for (const item of payload.items) {
       const blocked =
         item.blockedBy.length > 0 ? item.blockedBy.join(",") : "none";
+      const unfinished =
+        item.unfinishedDirectPrerequisites.length > 0
+          ? item.unfinishedDirectPrerequisites.join(",")
+          : "none";
       const titlePart =
         item.title !== undefined
           ? `  title=${toSingleSafeLine(item.title, "-")}`
           : "";
       lines.push(
-        `  ${item.id}  status=${toSingleSafeLine(item.status, "-")}  completed=${String(item.completed)}  blockedBy=${toSingleSafeLine(blocked, "none")}${titlePart}  file=${toSingleSafeLine(item.filePath, "-")}`,
+        `  ${item.id}  status=${toSingleSafeLine(item.status, "-")}  completed=${String(item.completed)}  blockedBy=${toSingleSafeLine(blocked, "none")}  unfinishedDirectPrerequisites=${toSingleSafeLine(unfinished, "none")}${titlePart}  file=${toSingleSafeLine(item.filePath, "-")}`,
       );
     }
   }
   return text.lines(lines);
+}
+
+export function presentTicketsStatusText(payload: UpdateTicketStatusResult) {
+  const lines: [string, ...string[]] = [
+    `TicketGraph: ${payload.ticketGraphId} status=${toSingleSafeLine(payload.status, "-")} count=${String(payload.items.length)}`,
+  ];
+  for (const item of payload.items) {
+    lines.push(
+      `  ${item.ticketId}  ${toSingleSafeLine(item.beforeStatus, "-")} -> ${toSingleSafeLine(item.afterStatus, "-")}  completed=${String(item.completed)}  fileWritten=${String(item.fileWritten)}  file=${toSingleSafeLine(item.filePath, "-")}`,
+    );
+  }
+  return text.lines(lines);
+}
+
+export function presentTicketsDepsText(payload: UpdateTicketDepsResult) {
+  const before =
+    payload.beforeBlockedBy.length > 0
+      ? payload.beforeBlockedBy.join(", ")
+      : "none";
+  const after =
+    payload.afterBlockedBy.length > 0
+      ? payload.afterBlockedBy.join(", ")
+      : "none";
+  return text.lines([
+    `TicketGraph: ${payload.ticketGraphId}`,
+    `Ticket: ${payload.ticketId} fileWritten=${String(payload.fileWritten)}`,
+    `BeforeBlockedBy: ${toSingleSafeLine(before, "none")}`,
+    `AfterBlockedBy: ${toSingleSafeLine(after, "none")}`,
+    `File: ${toSingleSafeLine(payload.filePath, "-")}`,
+  ]);
 }
