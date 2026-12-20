@@ -367,6 +367,7 @@ void test(
         "nodes",
         "node",
         "models",
+        "quotas",
         "sessions",
         "turns",
         "session",
@@ -410,6 +411,15 @@ void test(
       assert.equal(schemaDoc.schemaVersion, "7");
       assert.equal(schemaDoc.kind, "directory");
       assert.ok(Array.isArray(schemaDoc.children));
+      assert.ok(
+        schemaDoc.children.some(
+          (c) =>
+            typeof c === "object" &&
+            c !== null &&
+            "command" in c &&
+            c.command === "quotas",
+        ),
+      );
       assert.ok(
         schemaDoc.children.some(
           (c) =>

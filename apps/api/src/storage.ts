@@ -46,6 +46,7 @@ import {
   replyDeliveryStatusSchema,
   sanitizeExtraRecordFields,
   sessionIdSchema,
+  snapshotIdSchema,
   targetDivergenceSchema,
   tokenUsageSchema,
   toolCallIdSchema,
@@ -87,6 +88,8 @@ import {
   type HubNodeSummary,
   type HubNodesQuery,
   type HubNodesResponse,
+  type HubQuotasQuery,
+  type HubQuotasResponse,
   type HubRecordCounts,
   type HubSessionDetailResponse,
   type HubSessionHistoryItem,
@@ -185,6 +188,12 @@ const modelsCursorSchema = z.strictObject({
   provider: z.string(),
   model: z.string().min(1),
   dupIndex: z.number().int().nonnegative(),
+});
+
+const quotasCursorSchema = z.strictObject({
+  kind: z.literal("quotas"),
+  observedAtMs: z.number().int(),
+  snapshotId: snapshotIdSchema,
 });
 
 const sessionsCursorSchema = z.strictObject({
@@ -981,6 +990,12 @@ export class HubStorage {
 
       CREATE INDEX IF NOT EXISTS idx_hub_quota_node_harness
         ON hub_quota_snapshots (node_id, harness, observed_at_ms DESC, snapshot_id DESC);
+
+      CREATE INDEX IF NOT EXISTS idx_hub_quota_node_observed_asc
+        ON hub_quota_snapshots (node_id, observed_at_ms ASC, snapshot_id ASC);
+
+      CREATE INDEX IF NOT EXISTS idx_hub_quota_observed_asc
+        ON hub_quota_snapshots (observed_at_ms ASC, snapshot_id ASC);
 
       CREATE TABLE IF NOT EXISTS hub_sessions (
         session_id TEXT PRIMARY KEY,
@@ -2228,7 +2243,7 @@ export class HubStorage {
         snap.nodeId,
         snap.harness,
         snap.observedAt,
-        Date.parse(snap.observedAt),
+        toEpochMs(snap.observedAt),
         snap.authError ?? null,
         snap.rateLimitError ?? null,
         JSON.stringify(snap.windows),
@@ -5367,6 +5382,85 @@ export class HubStorage {
       items: page.items.map((entry) => entry.item),
       totalCount: page.totalCount,
       ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
+    };
+  }
+
+  /**
+   * Lists archived quota snapshot history in `(observed_at_ms ASC, snapshot_id ASC)`
+   * order with optional node, harness, and closed `[from, to]` observation-time
+   * filters using SQL keyset pagination. Quota snapshots are advisory history only.
+   */
+  listQuotas(query: HubQuotasQuery = {}): HubQuotasResponse {
+    const effectiveLimit = Math.min(
+      query.limit ?? DEFAULT_PAGE_LIMIT,
+      MAX_PAGE_LIMIT,
+    );
+    const cursorKey =
+      query.cursor !== undefined
+        ? decodeCursor(query.cursor, quotasCursorSchema)
+        : undefined;
+
+    const clauses: string[] = [];
+    const params: SQLInputValue[] = [];
+    if (query.nodeId !== undefined) {
+      clauses.push("node_id = ?");
+      params.push(query.nodeId);
+    }
+    if (query.harness !== undefined) {
+      clauses.push("harness = ?");
+      params.push(query.harness);
+    }
+    if (query.from !== undefined) {
+      clauses.push("observed_at_ms >= ?");
+      params.push(toEpochMs(query.from));
+    }
+    if (query.to !== undefined) {
+      clauses.push("observed_at_ms <= ?");
+      params.push(toEpochMs(query.to));
+    }
+    if (cursorKey !== undefined) {
+      clauses.push(
+        "(observed_at_ms > ? OR (observed_at_ms = ? AND snapshot_id > ?))",
+      );
+      params.push(
+        cursorKey.observedAtMs,
+        cursorKey.observedAtMs,
+        cursorKey.snapshotId,
+      );
+    }
+    params.push(effectiveLimit + 1);
+
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.#db
+      .prepare(
+        `SELECT * FROM hub_quota_snapshots
+         ${whereSql}
+         ORDER BY observed_at_ms ASC, snapshot_id ASC
+         LIMIT ?`,
+      )
+      .all(...params)
+      .map(asPlainRow);
+
+    const hasMore = rows.length > effectiveLimit;
+    const pageRows = hasMore ? rows.slice(0, effectiveLimit) : rows;
+    const items = pageRows.map((row) => this.#projectQuotaSnapshotRow(row));
+
+    let nextCursor: string | undefined;
+    if (hasMore && pageRows.length > 0) {
+      const lastRow = pageRows.at(-1)!;
+      const lastSnap = items.at(-1)!;
+      const lastObservedAtMs =
+        optNum(lastRow, "observed_at_ms") ?? toEpochMs(lastSnap.observedAt);
+      nextCursor = encodeCursor({
+        kind: "quotas",
+        observedAtMs: lastObservedAtMs,
+        snapshotId: lastSnap.snapshotId,
+      });
+    }
+
+    return {
+      items,
+      ...(nextCursor !== undefined ? { nextCursor } : {}),
     };
   }
 

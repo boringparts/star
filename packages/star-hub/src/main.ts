@@ -27,6 +27,7 @@ import {
   executeModelsCommand,
   executeNodeCommand,
   executeNodesCommand,
+  executeQuotasCommand,
   executeSessionCommand,
   executeSessionHistoryCommand,
   executeSessionsCommand,
@@ -50,6 +51,7 @@ import {
   presentModelsText,
   presentNodeDetailText,
   presentNodesText,
+  presentQuotasText,
   presentSessionDetailText,
   presentSessionHistoryText,
   presentSessionsText,
@@ -82,6 +84,8 @@ import {
   nodesInputSchema,
   nodesOutputSchema,
   notFoundFailurePayloadSchema,
+  quotasInputSchema,
+  quotasOutputSchema,
   sessionDetailInputSchema,
   sessionDetailOutputSchema,
   sessionHistoryInputSchema,
@@ -467,6 +471,115 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
               text: execution.text({
                 description: "Human-readable English text",
                 success: { models: presentModelsText },
+                failures: { requestFailed: formatFailureLine },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("quotas")({
+        kind: "command",
+        parent: "starHub",
+        name: "quotas",
+        description:
+          "List archived historical quota snapshots ordered by observation time without implying dispatch permission.",
+        helpSupplement: text.lines([
+          "Returns all archived quota snapshots matching optional node, harness, and closed [from, to] observedAt filters ordered ascending by observedAt then snapshotId (server default limit=50, max 1000).",
+          "Preserves reported window scopes (including scope=unknown), limits, errors, and reset times while leaving unreported fields omitted; quota snapshots are advisory history only and do not imply dispatch permission.",
+          "Time filters --from and --to require an explicit timezone offset (Z or +-HH:MM) and require from <= to. Pass nextCursor via --cursor verbatim to continue.",
+        ]),
+        examples: [
+          {
+            input: {
+              node: "node-a",
+              harness: "codex",
+              from: "2026-12-01T00:00:00Z",
+              to: "2026-12-01T23:59:59+00:00",
+              limit: "50",
+            },
+          },
+          {
+            input: {
+              node: "node-a",
+            },
+            outputMode: "text",
+          },
+        ],
+        fields: {
+          node: {
+            kind: "valueOption",
+            longOption: "--node",
+            placeholder: "id",
+            description: "Filter by exact node identifier.",
+          },
+          harness: {
+            kind: "valueOption",
+            longOption: "--harness",
+            placeholder: "harness",
+            description: "Filter by exact harness name.",
+          },
+          from: {
+            kind: "valueOption",
+            longOption: "--from",
+            placeholder: "iso",
+            description:
+              "Inclusive start ISO-8601 timestamp with explicit offset (Z or +-HH:MM), matched on snapshot observedAt.",
+          },
+          to: {
+            kind: "valueOption",
+            longOption: "--to",
+            placeholder: "iso",
+            description:
+              "Inclusive end ISO-8601 timestamp with explicit offset (Z or +-HH:MM), matched on snapshot observedAt (requires from <= to).",
+          },
+          cursor: {
+            kind: "valueOption",
+            longOption: "--cursor",
+            placeholder: "nextCursor",
+            description:
+              "Opaque nextCursor string returned by a previous quotas call.",
+          },
+          limit: {
+            kind: "valueOption",
+            longOption: "--limit",
+            placeholder: "n",
+            description:
+              "Maximum number of quota snapshots per page (1-1000; server default: 50).",
+          },
+          ...connectionFields,
+        },
+        input: quotasInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                quotas: {
+                  description:
+                    "Paginated historical advisory quota snapshots ordered by observedAt ascending",
+                  exitCode: 0,
+                  schema: quotasOutputSchema,
+                },
+              },
+            },
+            failures: { requestFailed: requestFailedDef },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeQuotasCommand(dependencies, input);
+              return res.kind === "ok"
+                ? outcome.data.quotas(res.data)
+                : mapHubFailure(res, outcome);
+            },
+          });
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: { quotas: presentQuotasText },
                 failures: { requestFailed: formatFailureLine },
               }),
             },

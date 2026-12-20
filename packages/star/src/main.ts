@@ -3012,8 +3012,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
                       `RequestedTarget: ${formatRequestedTargetSummary(payload.session.executionTarget, payload.session.effortSelection)}`,
                       ...formatTargetObservationLines({
                         observedTarget:
-                          payload.latestTurn?.observedTarget ??
-                          payload.session.observedTarget,
+                          payload.latestTurn !== undefined
+                            ? payload.latestTurn.observedTarget
+                            : payload.session.observedTarget,
                         targetDivergence: payload.latestTurn?.targetDivergence,
                         showUnobservedWhenMissing: true,
                       }),

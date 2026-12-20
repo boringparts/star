@@ -864,6 +864,33 @@ export const hubModelsResponseSchema = z.object({
 });
 export type HubModelsResponse = z.output<typeof hubModelsResponseSchema>;
 
+export const hubQuotasQuerySchema = z
+  .object({
+    nodeId: nodeIdSchema.optional(),
+    harness: harnessSchema.optional(),
+    from: isoTimestampSchema.optional(),
+    to: isoTimestampSchema.optional(),
+    cursor: z.string().min(1).optional(),
+    limit: pageLimitQuerySchema,
+  })
+  .refine(
+    (query) =>
+      query.from === undefined ||
+      query.to === undefined ||
+      Date.parse(query.from) <= Date.parse(query.to),
+    {
+      message: "`from` timestamp must be earlier than or equal to `to`.",
+      path: ["from"],
+    },
+  );
+export type HubQuotasQuery = z.output<typeof hubQuotasQuerySchema>;
+
+export const hubQuotasResponseSchema = z.strictObject({
+  items: z.array(quotaSnapshotSchema),
+  nextCursor: z.string().min(1).optional(),
+});
+export type HubQuotasResponse = z.output<typeof hubQuotasResponseSchema>;
+
 export const hubSessionsQuerySchema = z.object({
   nodeId: nodeIdSchema.optional(),
   summaryStatus: agentSessionSummaryStatusSchema.optional(),

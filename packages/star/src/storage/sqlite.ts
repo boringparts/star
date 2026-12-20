@@ -2328,6 +2328,7 @@ export class StarStorage {
       deferred?.observationGaps,
       this.#getDeferredObservationGaps(turnId),
     );
+    const daemonVersion = optStr(row, "daemon_version");
 
     return {
       turnId,

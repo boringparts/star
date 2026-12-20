@@ -44,19 +44,20 @@ import { StarStorage } from "../storage/sqlite.ts";
 import { createDaemonApp } from "./app.ts";
 import { DaemonCoordinator } from "./coordinator.ts";
 
-function readDaemonPackageVersion(): string | undefined {
-  const require = createRequire(import.meta.url);
-  const manifest: unknown = require("../../package.json");
+const require = createRequire(import.meta.url);
+
+function readDaemonPackageVersion(): string {
+  const pkg: unknown = require("../../package.json");
   if (
-    typeof manifest === "object" &&
-    manifest !== null &&
-    "version" in manifest &&
-    typeof manifest.version === "string" &&
-    manifest.version.trim().length > 0
+    typeof pkg !== "object" ||
+    pkg === null ||
+    !("version" in pkg) ||
+    typeof pkg.version !== "string" ||
+    pkg.version.trim().length === 0
   ) {
-    return manifest.version.trim();
+    throw new Error("Invalid @boringparts/star package.json version.");
   }
-  return undefined;
+  return pkg.version.trim();
 }
 
 function parseMinFreeDiskBytes(
@@ -758,7 +759,7 @@ async function runDaemon(): Promise<void> {
       stateDir: realStateDir,
       nodeId: preferredNodeId,
       daemonInstanceId,
-      ...(daemonVersion !== undefined ? { daemonVersion } : {}),
+      daemonVersion,
       ...(minFreeDiskBytes !== undefined ? { minFreeDiskBytes } : {}),
     });
 

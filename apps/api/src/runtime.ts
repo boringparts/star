@@ -8,6 +8,7 @@ import {
   hubMilestonesQuerySchema,
   hubModelsQuerySchema,
   hubNodesQuerySchema,
+  hubQuotasQuerySchema,
   hubSessionsQuerySchema,
   nodeIdParamSchema,
   paginationQuerySchema,
@@ -183,6 +184,15 @@ export function createHubApp(options: HubAppOptions) {
       (context) => {
         const query = context.req.valid("query");
         return jsonWithCursorGuard(context, () => storage.listModels(query));
+      },
+    )
+    .get(
+      "/api/v2/quotas",
+      requireReadAuth,
+      zValidator("query", hubQuotasQuerySchema),
+      (context) => {
+        const query = context.req.valid("query");
+        return jsonWithCursorGuard(context, () => storage.listQuotas(query));
       },
     )
     .get(

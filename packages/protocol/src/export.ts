@@ -83,8 +83,9 @@ export function sanitizeExtraRecordFields(
 }
 
 /**
- * Merges session-level and turn-level `observedTarget` snapshots for portable
- * export records, giving turn-level observations precedence field by field.
+ * Merges two `observedTarget` observations of the same entity (for example,
+ * successive frames of the same turn), giving `turnObserved` precedence field
+ * by field. Do not use this to backfill a turn from session-level observations.
  */
 export function mergeObservedTargetsForExport(
   sessionObserved: ObservedTarget | undefined,
@@ -180,10 +181,10 @@ export function assembleExportRecord(
     entry.attachment !== undefined
       ? normalizeExportAttachmentRef(entry.attachment)
       : undefined;
-  const mergedObserved = mergeObservedTargetsForExport(
-    session.observedTarget,
-    turn?.observedTarget,
-  );
+  // Turn-scoped entries never inherit session-level observedTarget fields so
+  // later turns cannot backfill unknown fields on earlier turns.
+  const observedTarget =
+    entry.turnId !== undefined ? turn?.observedTarget : session.observedTarget;
 
   return {
     ...extras,
@@ -233,7 +234,7 @@ export function assembleExportRecord(
     sessionSummaryStatus: session.summaryStatus,
     executionTarget: turn?.requestedTarget ?? session.executionTarget,
     effortSelection: turn?.effortSelection ?? session.effortSelection,
-    ...(mergedObserved !== undefined ? { observedTarget: mergedObserved } : {}),
+    ...(observedTarget !== undefined ? { observedTarget } : {}),
     workspace: session.workspace,
     ...(turn !== undefined
       ? {
