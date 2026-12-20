@@ -3019,6 +3019,7 @@ void describe("local ticket graph SDK", () => {
       const origT2Raw = readFileSync(t2.ticket.filePath, "utf8");
       const origHistoryBefore = await clientA.listHistory({
         graphId: init.ticketGraphId,
+        copyRoot: copyA,
         includeContent: true,
       });
 
@@ -3122,6 +3123,7 @@ void describe("local ticket graph SDK", () => {
       );
       const origHistoryAfter = await clientA.listHistory({
         graphId: init.ticketGraphId,
+        copyRoot: copyA,
         includeContent: true,
       });
       assert.deepStrictEqual(origHistoryAfter, origHistoryBefore);
