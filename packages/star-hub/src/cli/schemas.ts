@@ -1,5 +1,6 @@
 import {
   agentSessionSummaryStatusSchema,
+  archiveExportOutputSchema,
   entryIdSchema,
   factIdSchema,
   harnessSchema,
@@ -315,6 +316,16 @@ export const ticketsObservationDetailInputSchema = z.object({
   ...connectionInputShape,
 });
 
+export const ticketsExportInputSchema = z.object({
+  out: z.string().trim().min(1),
+  node: nodeIdSchema.optional(),
+  graph: ticketGraphIdSchema.optional(),
+  from: isoTimestampSchema.optional(),
+  to: isoTimestampSchema.optional(),
+  strict: z.boolean().default(false),
+  ...connectionInputShape,
+});
+
 export const ticketsGraphsOutputSchema = hubTicketGraphsPageResponseSchema;
 export const ticketsListOutputSchema = hubGraphTicketsPageResponseSchema;
 export const ticketsHistoryOutputSchema = hubTicketHistoryPageResponseSchema;
@@ -322,6 +333,7 @@ export const ticketsObservationsOutputSchema =
   hubTicketObservationsPageResponseSchema;
 export const ticketsObservationDetailOutputSchema =
   hubTicketObservationDetailResponseSchema;
+export const ticketsExportOutputSchema = archiveExportOutputSchema;
 
 export const ticketChangesInputSchema = z.object({
   id: urlSafeIdSchema,

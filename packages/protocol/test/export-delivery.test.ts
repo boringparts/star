@@ -19,14 +19,21 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  archiveExportOutputSchema,
   assembleExportRecord,
   buildSafeAttachmentExportPath,
+  isTicketExportRecordIncomplete,
+  ticketChangeExportRecordSchema,
+  ticketExportRecordSchema,
+  ticketGraphObservationExportRecordSchema,
   type PortableExportRecord,
+  type TicketExportRecord,
 } from "@star/protocol";
 import {
   createNdjsonExportStream,
   deliverExportBundleToDirectory,
   deliverSingleAttachmentToFile,
+  deliverTicketArchiveExport,
   ExportDeliveryError,
   validateAttachmentOutputPath,
   validateExportDirectoryDestination,
@@ -1648,5 +1655,218 @@ void describe("@star/protocol/export-delivery", () => {
       await heldReader.cancel().catch(() => {});
       heldReader.releaseLock();
     }
+  });
+});
+
+void describe("deliverTicketArchiveExport and ticket export schemas", () => {
+  void it("validates ticket export records, writes archive.jsonl, rejects reserved names, handles empty and --strict exports, and rejects duplicate IDs", async (t) => {
+    const workDir = mkdtempSync(path.join(tmpdir(), "star-ticket-exp-deliv-"));
+    t.after(() => rmSync(workDir, { recursive: true, force: true }));
+
+    const obsRecord = ticketGraphObservationExportRecordSchema.parse({
+      schemaVersion: 2,
+      recordType: "ticket_graph_observation",
+      factId: "obs_111111111111111111111111",
+      observationId: "obs_111111111111111111111111",
+      nodeId: "node-a",
+      ticketGraphId: "tg_111111111111111111111111",
+      observedAt: "2026-12-20T04:00:00.000Z",
+      contentSha256: "a".repeat(64),
+      operation: "sync",
+      replica: { copyRoot: "/repo-a", configPath: "star-tickets.json" },
+      graphConfig: {
+        ticketGraphId: "tg_111111111111111111111111",
+        ticketsDir: "issues",
+        completedStatuses: ["resolved"],
+      },
+      completeness: "complete_manifest",
+      manifestTicketIds: ["07"],
+    });
+    const changeRecord = ticketChangeExportRecordSchema.parse({
+      schemaVersion: 2,
+      recordType: "ticket_change",
+      changeId: "tch_111111111111111111111111",
+      observationFactId: "obs_111111111111111111111111",
+      nodeId: "node-a",
+      ticketGraphId: "tg_111111111111111111111111",
+      ticketId: "07",
+      seq: 1,
+      observedAt: "2026-12-20T04:00:00.000Z",
+      replica: { copyRoot: "/repo-a", configPath: "star-tickets.json" },
+      operation: "sync",
+      filePath: "issues/07.md",
+      fileState: "observed",
+      historyState: "recorded",
+      statusAfter: "open",
+      blockedByAfter: [],
+      markdownText: "---\nid: '07'\nstatus: 'open'\n---\n\n# Ticket 07\n",
+    });
+
+    assert.equal(isTicketExportRecordIncomplete(obsRecord), false);
+    assert.equal(isTicketExportRecordIncomplete(changeRecord), false);
+
+    // manifestTicketIds must be absent when completeness !== complete_manifest.
+    assert.equal(
+      ticketExportRecordSchema.safeParse({
+        ...obsRecord,
+        completeness: "incomplete_gap",
+        manifestTicketIds: ["07"],
+      }).success,
+      false,
+    );
+    // graphConfig is required for sync/init.
+    assert.equal(
+      ticketExportRecordSchema.safeParse({
+        ...obsRecord,
+        graphConfig: undefined,
+      }).success,
+      false,
+    );
+
+    const outDir = path.join(workDir, "out-ok");
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(path.join(outDir, "notes.txt"), "keep me", "utf8");
+
+    const delivered = await deliverTicketArchiveExport({
+      stream: createNdjsonExportStream([obsRecord, changeRecord]),
+      outputDir: outDir,
+      cwd: workDir,
+      strict: true,
+    });
+    const parsedOut = archiveExportOutputSchema.parse(delivered);
+    assert.equal(parsedOut.exportKind, "ticket_window");
+    assert.equal(parsedOut.archivePath, path.join(outDir, "archive.jsonl"));
+    assert.equal(parsedOut.recordsCount, 2);
+    assert.deepStrictEqual(parsedOut.recordCountsByType, {
+      ticket_graph_observation: 1,
+      ticket_change: 1,
+    });
+    assert.equal(parsedOut.gapsCount, 0);
+    assert.equal(parsedOut.complete, true);
+    assert.equal(
+      readFileSync(path.join(outDir, "notes.txt"), "utf8"),
+      "keep me",
+    );
+
+    // All three reserved names (archive.jsonl, transcript.jsonl, attachments) block both export paths.
+    for (const reserved of [
+      "archive.jsonl",
+      "transcript.jsonl",
+      "attachments",
+    ]) {
+      const blockedDir = path.join(workDir, `blocked-${reserved}`);
+      mkdirSync(blockedDir, { recursive: true });
+      writeFileSync(path.join(blockedDir, "keep.txt"), "safe", "utf8");
+      if (reserved === "attachments") {
+        mkdirSync(path.join(blockedDir, reserved));
+      } else {
+        writeFileSync(path.join(blockedDir, reserved), "", "utf8");
+      }
+      assert.throws(
+        () => validateExportDirectoryDestination(blockedDir, workDir),
+        (err: unknown) =>
+          err instanceof ExportDeliveryError &&
+          err.code === "EXPORT_DESTINATION_EXISTS",
+      );
+      await assert.rejects(
+        () =>
+          deliverTicketArchiveExport({
+            stream: createNdjsonExportStream([]),
+            outputDir: blockedDir,
+            cwd: workDir,
+          }),
+        (err: unknown) =>
+          err instanceof ExportDeliveryError &&
+          err.code === "EXPORT_DESTINATION_EXISTS",
+      );
+      assert.equal(
+        readFileSync(path.join(blockedDir, "keep.txt"), "utf8"),
+        "safe",
+      );
+    }
+
+    // Zero-record export writes 0-byte archive.jsonl, then refuses re-export.
+    const emptyOut = path.join(workDir, "out-empty");
+    const emptyRes = await deliverTicketArchiveExport({
+      stream: createNdjsonExportStream([]),
+      outputDir: emptyOut,
+      cwd: workDir,
+      strict: true,
+    });
+    assert.equal(emptyRes.recordsCount, 0);
+    assert.deepStrictEqual(emptyRes.recordCountsByType, {});
+    assert.equal(
+      readFileSync(path.join(emptyOut, "archive.jsonl"), "utf8"),
+      "",
+    );
+    await assert.rejects(
+      () =>
+        deliverTicketArchiveExport({
+          stream: createNdjsonExportStream([]),
+          outputDir: emptyOut,
+          cwd: workDir,
+        }),
+      (err: unknown) =>
+        err instanceof ExportDeliveryError &&
+        err.code === "EXPORT_DESTINATION_EXISTS",
+    );
+
+    // --strict blocks incomplete_gap, non-empty gaps, and failed item states without creating outDir.
+    const { manifestTicketIds: _omittedManifest, ...obsWithoutManifest } =
+      obsRecord;
+    const gapObs: TicketExportRecord = {
+      ...obsWithoutManifest,
+      factId: "obs_222222222222222222222222",
+      observationId: "obs_222222222222222222222222",
+      completeness: "incomplete_gap",
+      gaps: [{ code: "TICKET_STORAGE_ERROR", message: "EACCES" }],
+    };
+    const strictGapOut = path.join(workDir, "out-strict-gap");
+    await assert.rejects(
+      () =>
+        deliverTicketArchiveExport({
+          stream: createNdjsonExportStream([gapObs]),
+          outputDir: strictGapOut,
+          cwd: workDir,
+          strict: true,
+        }),
+      (err: unknown) =>
+        err instanceof ExportDeliveryError && err.code === "EXPORT_INCOMPLETE",
+    );
+    assert.equal(existsSync(strictGapOut), false);
+
+    // Non-strict allows incomplete records and reports complete: false, gapsCount: 2.
+    const failedChange: TicketExportRecord = {
+      ...changeRecord,
+      changeId: "tch_222222222222222222222222",
+      fileState: "failed",
+      historyState: "recorded",
+      error: { code: "TICKET_STORAGE_ERROR", message: "disk full" },
+    };
+    assert.equal(isTicketExportRecordIncomplete(gapObs), true);
+    assert.equal(isTicketExportRecordIncomplete(failedChange), true);
+    const nonStrictOut = path.join(workDir, "out-non-strict");
+    const nonStrictRes = await deliverTicketArchiveExport({
+      stream: createNdjsonExportStream([gapObs, failedChange]),
+      outputDir: nonStrictOut,
+      cwd: workDir,
+    });
+    assert.equal(nonStrictRes.complete, false);
+    assert.equal(nonStrictRes.gapsCount, 2);
+
+    // Duplicate changeId is rejected during staging.
+    const dupOut = path.join(workDir, "out-dup");
+    await assert.rejects(
+      () =>
+        deliverTicketArchiveExport({
+          stream: createNdjsonExportStream([changeRecord, changeRecord]),
+          outputDir: dupOut,
+          cwd: workDir,
+        }),
+      (err: unknown) =>
+        err instanceof ExportDeliveryError &&
+        err.code === "INVALID_EXPORT_RECORD",
+    );
+    assert.equal(existsSync(dupOut), false);
   });
 });

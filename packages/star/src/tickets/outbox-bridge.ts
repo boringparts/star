@@ -14,6 +14,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  normalizeTicketRelativeDir,
   normalizeTicketRelativeFilePath,
   ticketGraphObservationFactPayloadSchema,
   type ArchivedTicketFileState,
@@ -65,6 +66,23 @@ function toReplicaRelativePosixPath(
   }
   const posix = rel.split(path.sep).join("/");
   return normalizeTicketRelativeFilePath(posix);
+}
+
+function toReplicaRelativeGapPath(
+  copyRoot: string,
+  targetPath: string | undefined,
+): string | undefined {
+  if (targetPath === undefined || targetPath.length === 0) {
+    return undefined;
+  }
+  const rel = path.relative(copyRoot, targetPath);
+  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    return undefined;
+  }
+  const posix = rel.length === 0 ? "." : rel.split(path.sep).join("/");
+  return (
+    normalizeTicketRelativeFilePath(posix) ?? normalizeTicketRelativeDir(posix)
+  );
 }
 
 function toReplicaConfigPath(copyRoot: string, configPath: string): string {
@@ -398,7 +416,7 @@ function buildObservationFactPayloadAndBlobs(
   const gaps: ArchivedTicketGap[] = [];
   if (obs.gaps !== undefined) {
     for (const gap of obs.gaps) {
-      const relGapPath = toReplicaRelativePosixPath(obs.copyRoot, gap.filePath);
+      const relGapPath = toReplicaRelativeGapPath(obs.copyRoot, gap.filePath);
       gaps.push({
         code: gap.code,
         ...(relGapPath !== undefined ? { filePath: relGapPath } : {}),
