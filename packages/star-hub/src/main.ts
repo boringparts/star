@@ -829,7 +829,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
           "Inspect an archived session overview, latest turn summary, record counts, and gap count without embedded history arrays.",
         helpSupplement: text.lines([
           "Returns only the archived session object, nodeLastHeartbeatAt, a compact latestTurn summary (omitted for empty sessions), turnsCount, and aggregate counts (toolCallsCount, transcriptEntriesCount, transcriptGapsCount, milestonesCount including session-level null-turnId milestones, usageLedgerCount).",
-          "Reflects acknowledged archive snapshots only and never infers live node execution state; never embeds turns, toolCalls, milestones, usageLedger, or transcriptEntries arrays.",
+          "Reflects acknowledged archive snapshots only and never infers live node execution state; never embeds turns, toolCalls, milestones, usageLedger, or transcriptEntries arrays. Workspace `baseCommit` and `reclamation` fields are historical boundary markers—inspect live working-tree edits or commits on the originating node with `git`.",
           "Drill down with returned IDs via `star-hub session-history <sessionId>`, `star-hub dispatched <sessionId>`, `star-hub turns <sessionId>`, `star-hub turn <turnId>`, `star-hub logs <sessionId>`, `star-hub ledger <sessionId>`, `star-hub tools <sessionId>`, `star-hub transcript <sessionId>`, and `star-hub ticket-changes <sessionId>`. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
         ]),
         examples: [
@@ -2136,7 +2136,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         description:
           "Stream filtered execution history into a portable v2 archive.jsonl bundle with verified inline attachments.",
         helpSupplement: text.lines([
-          "Time filters --from and --to require an explicit timezone offset (Z or +-HH:MM), require from <= to, and match each archive fact's original observedAt (inclusive closed range) rather than Hub receivedAt. Ticket-graph records are never included in execution exports.",
+          "Time filters --from and --to require an explicit timezone offset (Z or +-HH:MM), require from <= to, and match each archive fact's original observedAt (inclusive closed range) rather than Hub receivedAt. Ticket-graph records are never included in execution exports (use `star-hub tickets export` for ticket-only windows, or `star-hub tickets export-graph <ticketGraphId>` for a graph plus its deduplicated write-origin turns).",
           "Writes multi-record-type schemaVersion=2 records to archive.jsonl (one deduplicated context record per referenced session, turn, and tool_call, followed by matched execution facts and referenced quota snapshots; transcript_entry never embeds usageLedger, and turns never inherit session or catalog fields).",
           "Stages archive.jsonl and verified inline attachments before committing to a new directory or one without archive.jsonl, transcript.jsonl, or attachments/. Refuses with EXPORT_DESTINATION_EXISTS (without overwriting) if any of those three reserved names already exists under --out (including empty items or symlinks); keeps unrelated sibling files intact, rejects symlinks in --out or its ancestors, and leaves existing files untouched on failure or abort.",
           "Matching zero records into a non-conflicting directory is valid and succeeds with exit 0 (recordsCount: 0, empty archive.jsonl). external_reference attachments stay reference-only in archive.jsonl and are never fetched.",
@@ -2797,7 +2797,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
           "Stream filtered ticket_graph_observation and ticket_change records to an offline archive.jsonl directory.",
         helpSupplement: text.lines([
           "Time filters --from and --to require an explicit timezone offset (Z or +-HH:MM), require from <= to, and match each observation's original observedAt (inclusive closed range) rather than Hub receivedAt.",
-          "Writes <out>/archive.jsonl without mixing in execution records (sessions, turns, transcripts, tools, or ledger). Stages output before committing and refuses with EXPORT_DESTINATION_EXISTS if archive.jsonl, transcript.jsonl, or attachments already exists under --out (preserving unrelated sibling files and rejecting symlinks in --out or its ancestors).",
+          "Writes <out>/archive.jsonl without mixing in execution records (use `star-hub export` for execution windows, or `star-hub tickets export-graph <ticketGraphId>` to include deduplicated write-origin turns). Stages output before committing and refuses with EXPORT_DESTINATION_EXISTS if archive.jsonl, transcript.jsonl, or attachments already exists under --out (preserving unrelated sibling files and rejecting symlinks in --out or its ancestors).",
           "Matching zero records into a non-conflicting directory succeeds with exit 0 (recordsCount: 0, 0-byte archive.jsonl). --strict rejects incomplete_gap observations, non-empty gaps, or failed file/history states with EXPORT_INCOMPLETE before committing to --out.",
         ]),
         examples: [

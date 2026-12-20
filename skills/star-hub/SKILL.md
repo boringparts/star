@@ -1,52 +1,32 @@
 ---
 name: star-hub
-description: Query archived node snapshots, sessions, transcripts, usage, or export offline bundles from a Star Hub with `star-hub`.
+description: Query archived sessions, ticket graphs, provenance, or export offline `archive.jsonl` bundles from a Star Hub with `star-hub`.
 ---
 
 # Star Hub
 
-Standalone read-only Hub client requiring no local `star` daemon, node config, or coding harnesses. Under `STAR_MANAGED=1`, every command—including `--help` and `--schema`—rejects before option parsing with structured `managedForbidden` JSON (`exit 1`) on stderr; report back to the outer caller.
+## Managed-session gate and CLI discovery
 
-## Authentication, output, and `--schema` discovery
+- **Under `STAR_MANAGED=1`**, every `star-hub` invocation—including `--help` and `--schema`—exits `1` (`MANAGED_RECURSION_FORBIDDEN`) before option parsing; delegate Hub reads to an unmanaged outer caller.
+- **Standalone discovery**: `star-hub` runs without a local daemon, node config, or harnesses and never alters node reporting. Authenticate via `STAR_HUB_READ_URL` and read-only `STAR_HUB_READ_TOKEN` (node ingest tokens fail `403`), and run `star-hub --help`, `star-hub <cmd> --help`, `star-hub tickets --help`, and `--schema` to inspect commands, filters, cursors, and wire schemas.
 
-- Configure via `STAR_HUB_READ_URL` and `STAR_HUB_READ_TOKEN` (override per command with `--hub-url` and `--token`; explicit overrides never fall back on failure). Node ingest tokens (`STAR_HUB_INGEST_TOKEN`) are rejected with 403 `FORBIDDEN`.
-- Output defaults to `--output structured` JSON (only `structured` and `text` modes exist). Pass `--output text` for concise human output with `Next:` error hints. Invalid options/flags always write structured `usageFailure` JSON (`schemaVersion: "3"`) to stderr and exit `2` even with `--output text`; runtime errors follow `--output` (`exit 1`).
-- Discover exact contracts with `--schema`:
-  - `star-hub --schema`: root command directory
-  - `star-hub <cmd> --schema`: command summary and next selectors
-  - `--schema=input`, `--schema=success:structured`, `--schema=failures:structured`, `--schema=wire:structured`
-  - For streaming `star-hub logs`, `--schema=success:structured` returns stream delivery only; inspect milestone records with `--schema=records:structured` and full line-delimited JSON frames with `--schema=wire:structured`.
+## Archive model and interpretation
 
-## Inspect archived nodes, sessions, and details
+- **Acknowledged ceiling vs live node**: Hub reflects acknowledged uploads only—absent records may be `local_only` or still queued on the node, and `running` / `unknown` turns may already have settled locally. Check live turn progress, pending uploads, and live Git working-tree state on the originating node (`baseCommit` and `reclamation` are historical boundary markers).
+- **Slim projections vs observation timelines**: overview commands (`session`, `turn`, `tool`, `tickets list`) return current projections and counts without embedded arrays; drill into `*-history`, `execution-events`, `tickets observations`, `logs`, `transcript` / `entry`, `tools`, or `ledger` for append-only facts and payloads.
+- **Two distinct provenance graphs**: use `dispatched` to trace nested session/turn creation (`dispatchOrigin`) and `ticket-changes` to trace confirmed written ticket mutations (`ticketChangeOrigin`, `fileState: "written"`). Both require dual-end same-Hub reporting when the action occurs; ticket text inside prompts or tool transcripts archives verbatim with that session without creating `ticketChangeOrigin` links.
+- **Clock scopes and observational metrics**: separate `diagnostics.observedAt` (Hub query time), `lastHeartbeatAt` (node contact), `catalogObservedAt` / `diagnosticsObservedAt` (node snapshots), fact `observedAt` (matched by inclusive `--from` / `--to` filters even after delayed upload), and `session.updatedAt`. Treat sparse usage ledgers and quota snapshots as observational only—leave omitted fields unknown.
 
-- Discover nodes (`nodes [--node <id>] [--limit N] [--cursor <c>]`), inspect one node (`node <nodeId>`), browse models (`models [--node <id>] [--harness <h>] [--model <m>] [--cursor <c>]`), inspect Hub/node diagnostics (`diagnostics`), and list sessions (`sessions [--node <id>] [--harness <h>] [--status <s>] [--limit N] [--cursor <c>]`).
-- `session <sessionId>` and `turn <turnId>` return **slim overview records and counts** without bundled turn/tool/ledger/transcript arrays. Drill down explicitly with:
-  - `star-hub turns <sessionId> [--limit N] [--cursor <c>]` — paginated turn summaries
-  - `star-hub logs <id> [--tail N] [--after-seq N]` — archived milestone replay in ascending sequence order (no `--follow`)
-  - `star-hub ledger <id> [--limit N] [--cursor <c>]` — sparse usage ledger and linked quota snapshots
-  - `star-hub tools <id> [--limit N] [--cursor <c>]` and `star-hub tool <id> <toolCallId>` — tool call index and evidence-backed detail
-  - `star-hub transcript <id> [--limit N] [--cursor <c>]`, `star-hub entry <entryId>`, and `star-hub attachment <attachmentId> --out <file>` (inline bytes only; `external_reference` fails 422 `UNPROCESSABLE_ENTITY`)
-  - `star-hub session-history <sessionId> [--limit N] [--cursor <c>]`, `star-hub turn-history <turnId> [--limit N] [--cursor <c>]`, and `star-hub tool-history <sessionId> <toolCallId> [--limit N] [--cursor <c>]` — archived state-change observation histories distinct from projected current state
-  - `star-hub execution-events [--node <id>] [--session <id>] [--turn <id>] [--from <iso> --to <iso>] [--limit N] [--cursor <c>]` — paginated execution fact observations filtered by original `observedAt`
-  - `star-hub dispatched <id> [--limit N] [--cursor <c>]` — reverse lookup of nested dispatches originating from a session or turn via `dispatchOrigin`
-  - `star-hub quotas [--node <id>] [--harness <h>] [--from <iso> --to <iso>] [--limit N] [--cursor <c>]` — archived quota snapshot history
-  - `star-hub ticket-changes <turnId|sessionId> [--include-content] [--limit N] [--cursor <c>]` — reverse lookup of confirmed written ticket changes (`fileState: "written"`) linked via `ticketChangeOrigin` (distinct from `dispatchOrigin`, which records nested dispatch)
-  - `star-hub tickets graphs|list|history|observations|observation|export|export-graph` — read-only ticket graph queries and offline exports (preserving leading zeros verbatim and showing `ticketChangeOrigin` when both the originating turn/session and ticket write reported to this Hub at write time). Ticket text pasted into prompts or returned by harness tool output is archived verbatim inside that session's transcript under the session's archive destination; Star never rewrites transcript text or infers `ticketChangeOrigin` from it.
-- Pass each returned `nextCursor` (`NextCursor:` in text mode) verbatim to `--cursor`. Preserve missing usage/cost fields as unknown and treat quotas as advisory only.
+## Choosing an offline export scope
 
-## Freshness, Git boundaries, and Hub export
+Pick the export command matching your boundary (inspect `<cmd> --help` for filters, reserved destination names, and `--strict` checks):
 
-- Distinguish Hub timestamps carefully: `lastHeartbeatAt` (node heartbeat), `catalogObservedAt` and `diagnosticsObservedAt` (latest acknowledged catalog/diagnostics snapshots), item/query `observedAt`, and session `updatedAt`. `diagnostics.observedAt` dates the Hub query itself.
-- Hub queries reflect acknowledged archives only: missing sessions may be `local_only` or pending upload, and stale `running`/`unknown` turns may already have finished on the node. Verify live turn state, pending uploads, and live Git working-tree edits/commits directly with native `git` and `star` on the originating node (`baseCommit` and `reclamation` evidence are historical markers, not live Git state).
-- Export offline v2 bundles with `star-hub export --out <dir> [--node <id>] [--session <id>] [--turn <id>] [--from <iso> --to <iso>] [--strict]`, `star-hub tickets export --out <dir> [--node <id>] [--graph <id>] [--from <iso> --to <iso>] [--strict]`, and `star-hub tickets export-graph <ticketGraphId> --out <dir> [--strict]`:
-  - Streams multi-record-type `archive.jsonl` (v2 NDJSON) and materializes inline attachments only; never overwrites reserved names `archive.jsonl`, `transcript.jsonl`, or `attachments` (`EXPORT_DESTINATION_EXISTS`), even on 0-record exports, while keeping unrelated sibling files intact.
-  - `--from` and `--to` require explicit timezone offsets, are inclusive on original `observedAt`, and should be reported alongside `recordsCount` (`0` matches still succeed). `--strict` checks completeness of matching archived records (`transcriptGapsCount`, `completeness`, `omittedBytes`).
+- `star-hub export`: execution window only (excludes ticket-graph records).
+- `star-hub tickets export`: ticket-graph window only (excludes execution records).
+- `star-hub tickets export-graph <ticketGraphId>`: full graph history plus deduplicated write-origin turns, transcripts, inline attachments, and one `usage_ledger` per turn (excludes same-session read-only turns, `dispatchOrigin` relatives, and prompt mentions).
+
+Passing `--strict` validates completeness of the exported archived records only; it never proves nodes have zero `local_only` or unacknowledged work.
 
 ## Upgrading from Star 0.2.0
 
-New Hub deployments default to `/data/hub-v2.sqlite` and reject Star 0.2.0 Hub SQLite databases (`LEGACY_HUB_STORAGE_UNSUPPORTED`) without modifying existing data, WAL files, or inline attachments. Follow this order:
-
-1. Finish active turns, handle worktrees, and flush pending archive uploads with Star 0.2.0, then stop the old daemon and Hub.
-2. Deploy the new Hub with a fresh `STAR_HUB_DB_PATH` (default `/data/hub-v2.sqlite`).
-3. Start the new node with a fresh `STAR_STATE_DIR` (default `<xdgData>/star-v2`) and configure Hub reporting.
-4. Switch archive readers to the new `star-hub` client.
+Hub v2 defaults to `/data/hub-v2.sqlite`, requires `X-Star-Archive-Protocol: 2`, and refuses 0.2.0 SQLite databases zero-write (`LEGACY_HUB_STORAGE_UNSUPPORTED`). Drain and stop 0.2.0 nodes and Hub first, deploy Hub v2 on a fresh `STAR_HUB_DB_PATH`, point fresh v2 nodes at it, then query with `star-hub`.
