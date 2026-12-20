@@ -87,12 +87,20 @@ function toResponseHeaders(incomingHeaders: http.IncomingHttpHeaders): Headers {
   return headers;
 }
 
+export type IpcFetchOptions = {
+  /** Headers forced onto every outgoing IPC request (e.g. managed caller identity headers). */
+  readonly defaultHeaders?: Readonly<Record<string, string>> | undefined;
+};
+
 /**
  * Single `node:http` `socketPath` fetch adapter for `hc<DaemonApi>`.
  * Preserves HTTP method, path, query, headers, body, streaming response (SSE/JSON),
  * and `AbortSignal` cancellation without ever using TCP sockets.
  */
-export function createIpcFetch(socketPath: string): typeof fetch {
+export function createIpcFetch(
+  socketPath: string,
+  options?: IpcFetchOptions,
+): typeof fetch {
   return async (
     input: string | URL | Request,
     init?: RequestInit,
@@ -117,6 +125,11 @@ export function createIpcFetch(socketPath: string): typeof fetch {
       new Headers(init.headers).forEach((value, key) => {
         mergedHeaders.set(key, value);
       });
+    }
+    if (options?.defaultHeaders !== undefined) {
+      for (const [key, value] of Object.entries(options.defaultHeaders)) {
+        mergedHeaders.set(key, value);
+      }
     }
     const headers = normalizeHeaders(mergedHeaders, url.host || "star.local");
 

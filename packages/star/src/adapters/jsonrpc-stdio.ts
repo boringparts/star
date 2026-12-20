@@ -694,11 +694,14 @@ export type PooledWorker = {
   readonly workerId: string;
   readonly harness: string;
   readonly harnessVersion?: string;
+  readonly exclusiveSessionId?: string | undefined;
+  readonly onWorkerClosed?: ((workerId: string) => void) | undefined;
   readonly client: JsonRpcStdioClient;
   readonly openSessionIds: Set<string>;
   readonly nativeSessionIds: Map<string, string>;
   readonly activeTurnIds: Set<string>;
   draining: boolean;
+  closedNotified: boolean;
   idleSince: string | undefined;
 };
 
@@ -730,6 +733,13 @@ export class StdioWorkerPool {
       }
       other.nativeSessionIds.delete(sessionId);
       other.openSessionIds.delete(sessionId);
+    }
+  }
+
+  #notifyWorkerClosed(worker: PooledWorker): void {
+    if (!worker.closedNotified) {
+      worker.closedNotified = true;
+      worker.onWorkerClosed?.(worker.workerId);
     }
   }
 
@@ -818,9 +828,11 @@ export class StdioWorkerPool {
     readonly harness: string;
     readonly sessionId: string;
     readonly turnId: string;
+    readonly exclusiveSessionId?: string | undefined;
     readonly allowMultiplexIfSessionOwned?: boolean | undefined;
     readonly allowConcurrentSessions?: boolean | undefined;
-    readonly spawnWorker: () => Promise<{
+    readonly onWorkerClosed?: ((workerId: string) => void) | undefined;
+    readonly spawnWorker: (workerId: string) => Promise<{
       readonly client: JsonRpcStdioClient;
       readonly harnessVersion?: string;
     }>;
@@ -828,6 +840,11 @@ export class StdioWorkerPool {
     if (this.#shuttingDown) {
       throw new Error("Worker pool is shutting down.");
     }
+
+    const exclusiveSessionId = options.exclusiveSessionId;
+    const shareConcurrent =
+      options.allowConcurrentSessions === true &&
+      exclusiveSessionId === undefined;
 
     const findReusableWorker = (): PooledWorker | undefined => {
       const preferredWorkerId = this.#latestWorkerIdBySession.get(
@@ -839,10 +856,11 @@ export class StdioWorkerPool {
               (candidate) =>
                 candidate.workerId === preferredWorkerId &&
                 candidate.harness === options.harness &&
+                candidate.exclusiveSessionId === exclusiveSessionId &&
                 !candidate.draining &&
                 candidate.client.isAlive &&
                 (candidate.activeTurnIds.size === 0 ||
-                  options.allowConcurrentSessions === true ||
+                  shareConcurrent ||
                   (options.allowMultiplexIfSessionOwned === true &&
                     candidate.nativeSessionIds.has(options.sessionId))),
             )
@@ -852,10 +870,10 @@ export class StdioWorkerPool {
         this.#workers.find(
           (candidate) =>
             candidate.harness === options.harness &&
+            candidate.exclusiveSessionId === exclusiveSessionId &&
             !candidate.draining &&
             candidate.client.isAlive &&
-            (candidate.activeTurnIds.size === 0 ||
-              options.allowConcurrentSessions === true),
+            (candidate.activeTurnIds.size === 0 || shareConcurrent),
         )
       );
     };
@@ -881,7 +899,7 @@ export class StdioWorkerPool {
       return attachReuse(existing);
     }
 
-    if (options.allowConcurrentSessions === true) {
+    if (shareConcurrent) {
       const inflight = this.#inflightConcurrentSpawns.get(options.harness);
       if (inflight !== undefined) {
         try {
@@ -889,7 +907,8 @@ export class StdioWorkerPool {
           if (
             !this.#shuttingDown &&
             !spawned.draining &&
-            spawned.client.isAlive
+            spawned.client.isAlive &&
+            spawned.exclusiveSessionId === undefined
           ) {
             return attachReuse(spawned);
           }
@@ -908,26 +927,42 @@ export class StdioWorkerPool {
       options.harness,
       (this.#missesByHarness.get(options.harness) ?? 0) + 1,
     );
+    this.#workerSeq += 1;
+    const workerId = `wrk_${String(this.#workerSeq)}`;
     // Register the whole spawn+attach promise so shutdownAll awaits in-flight spawns and terminates any late child before returning.
     const spawnTask = (async (): Promise<PooledWorker> => {
-      const spawned = await options.spawnWorker();
+      let spawned: {
+        readonly client: JsonRpcStdioClient;
+        readonly harnessVersion?: string;
+      };
+      try {
+        spawned = await options.spawnWorker(workerId);
+      } catch (error) {
+        options.onWorkerClosed?.(workerId);
+        throw error;
+      }
       if (this.#shuttingDown) {
         await spawned.client.terminate();
+        options.onWorkerClosed?.(workerId);
         throw new Error("Worker pool is shutting down.");
       }
 
-      this.#workerSeq += 1;
       const worker: PooledWorker = {
-        workerId: `wrk_${String(this.#workerSeq)}`,
+        workerId,
         harness: options.harness,
         ...(spawned.harnessVersion !== undefined
           ? { harnessVersion: spawned.harnessVersion }
+          : {}),
+        ...(exclusiveSessionId !== undefined ? { exclusiveSessionId } : {}),
+        ...(options.onWorkerClosed !== undefined
+          ? { onWorkerClosed: options.onWorkerClosed }
           : {}),
         client: spawned.client,
         openSessionIds: new Set([options.sessionId]),
         nativeSessionIds: new Map(),
         activeTurnIds: new Set([options.turnId]),
         draining: false,
+        closedNotified: false,
         idleSince: undefined,
       };
       this.#workers.push(worker);
@@ -936,6 +971,7 @@ export class StdioWorkerPool {
 
       spawned.client.onExit(() => {
         this.#clearLatestWorkerReferences(worker.workerId);
+        this.#notifyWorkerClosed(worker);
         const idx = this.#workers.indexOf(worker);
         if (idx !== -1 && worker.activeTurnIds.size === 0) {
           this.#workers.splice(idx, 1);
@@ -945,7 +981,7 @@ export class StdioWorkerPool {
       return worker;
     })();
     this.#inflightSpawns.add(spawnTask);
-    if (options.allowConcurrentSessions === true) {
+    if (shareConcurrent) {
       this.#inflightConcurrentSpawns.set(options.harness, spawnTask);
     }
     try {
@@ -954,7 +990,7 @@ export class StdioWorkerPool {
     } finally {
       this.#inflightSpawns.delete(spawnTask);
       if (
-        options.allowConcurrentSessions === true &&
+        shareConcurrent &&
         this.#inflightConcurrentSpawns.get(options.harness) === spawnTask
       ) {
         this.#inflightConcurrentSpawns.delete(options.harness);
@@ -1016,6 +1052,7 @@ export class StdioWorkerPool {
     const pid = worker.client.pid;
     const pgid = worker.client.pgid;
     await worker.client.terminate();
+    this.#notifyWorkerClosed(worker);
 
     const deadline = Date.now() + 400;
     if (process.platform !== "win32" && pgid !== undefined && pgid > 0) {
@@ -1080,6 +1117,7 @@ export class StdioWorkerPool {
     }
     for (const worker of toTerminate) {
       await worker.client.terminate();
+      this.#notifyWorkerClosed(worker);
     }
   }
 
@@ -1149,6 +1187,7 @@ export class StdioWorkerPool {
       );
       evictedCount += 1;
       await worker.client.terminate();
+      this.#notifyWorkerClosed(worker);
     }
     return {
       evictedCount,
@@ -1169,7 +1208,12 @@ export class StdioWorkerPool {
       }
     }
     this.#workers.splice(0, this.#workers.length, ...remaining);
-    await Promise.all(target.map((worker) => worker.client.terminate()));
+    await Promise.all(
+      target.map(async (worker) => {
+        await worker.client.terminate();
+        this.#notifyWorkerClosed(worker);
+      }),
+    );
   }
 
   async shutdownAll(): Promise<void> {
@@ -1178,7 +1222,12 @@ export class StdioWorkerPool {
     while (this.#workers.length > 0 || this.#inflightSpawns.size > 0) {
       const all = this.#workers.splice(0, this.#workers.length);
       if (all.length > 0) {
-        await Promise.all(all.map((worker) => worker.client.terminate()));
+        await Promise.all(
+          all.map(async (worker) => {
+            await worker.client.terminate();
+            this.#notifyWorkerClosed(worker);
+          }),
+        );
       }
       if (this.#inflightSpawns.size > 0) {
         await Promise.allSettled(this.#inflightSpawns);

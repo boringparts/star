@@ -210,6 +210,7 @@ export async function executeCreateCommand(
     readonly effort?: string | undefined;
     readonly workspace: "worktree" | "inherit";
     readonly cwd?: string | undefined;
+    readonly allowNestedDispatch?: boolean | undefined;
     readonly requestId?: string | undefined;
   },
 ): Promise<CreateCommandResult> {
@@ -222,6 +223,9 @@ export async function executeCreateCommand(
         ...(input.effort !== undefined ? { effort: input.effort } : {}),
         workspace: input.workspace,
         ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+        ...(input.allowNestedDispatch !== undefined
+          ? { allowNestedDispatch: input.allowNestedDispatch }
+          : {}),
         ...(input.requestId !== undefined
           ? { requestId: input.requestId }
           : {}),
@@ -482,6 +486,7 @@ export async function executeInvokeCommand(
     readonly prompt?: string | undefined;
     readonly promptStdin?: boolean | undefined;
     readonly detach: boolean;
+    readonly allowNestedDispatch?: boolean | undefined;
     readonly requestId?: string | undefined;
   },
 ): Promise<InvokeCommandResult> {
@@ -496,6 +501,9 @@ export async function executeInvokeCommand(
     workspace: input.workspace,
     ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
     prompt: resolved.prompt,
+    ...(input.allowNestedDispatch !== undefined
+      ? { allowNestedDispatch: input.allowNestedDispatch }
+      : {}),
     ...(input.requestId !== undefined ? { requestId: input.requestId } : {}),
   };
   return await runDispatchCommand({
