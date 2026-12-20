@@ -5,6 +5,8 @@ import {
   archiveModeSchema,
   archiveNoticeSchema,
   attachmentIdSchema,
+  batchCreateTicketItemResultSchema,
+  batchCreateTicketsResultSchema,
   checkTicketGraphResultSchema,
   createTicketResultSchema,
   daemonStatusResultSchema,
@@ -43,6 +45,7 @@ import {
   sessionStatusResponseSchema,
   showTicketResultSchema,
   targetDivergenceSchema,
+  ticketBatchIssueSchema,
   ticketGraphIdSchema,
   ticketHistoryGapSchema,
   ticketIdSchema,
@@ -515,6 +518,14 @@ export const ticketsCreateInputSchema = z.object({
 
 export const ticketsCreateOutputSchema = createTicketResultSchema;
 
+export const ticketsBatchInputSchema = z.object({
+  config: z.string().min(1).optional(),
+  input: z.string().min(1).optional(),
+  inputStdin: z.boolean().default(false),
+});
+
+export const ticketsBatchOutputSchema = batchCreateTicketsResultSchema;
+
 export const ticketsShowInputSchema = z.object({
   ticketId: ticketIdSchema,
   config: z.string().min(1).optional(),
@@ -571,4 +582,21 @@ export const ticketFailurePayloadSchema = z.object({
   historyRecorded: z.boolean().optional(),
   historyGap: ticketHistoryGapSchema.optional(),
   items: z.array(updateTicketStatusItemResultSchema).optional(),
+});
+
+export const ticketBatchFailurePayloadSchema = z.object({
+  code: z.string().min(1),
+  message: z.string().min(1),
+  configPath: z.string().min(1).optional(),
+  ticketGraphId: z.string().min(1).optional(),
+  ticketId: z.string().min(1).optional(),
+  filePath: z.string().min(1).optional(),
+  field: z.string().min(1).optional(),
+  cyclePath: z.array(ticketIdSchema).min(2).optional(),
+  fileWritten: z.boolean().optional(),
+  historyRecorded: z.boolean().optional(),
+  historyGap: ticketHistoryGapSchema.optional(),
+  refToTicketId: z.record(z.string(), ticketIdSchema).optional(),
+  items: z.array(batchCreateTicketItemResultSchema).optional(),
+  issues: z.array(ticketBatchIssueSchema).optional(),
 });

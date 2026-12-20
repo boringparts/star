@@ -55,6 +55,7 @@ import {
   executeSendCommand,
   executeSetupCommand,
   executeStatusCommand,
+  executeTicketsBatchCommand,
   executeTicketsCheckCommand,
   executeTicketsCreateCommand,
   executeTicketsDepsCommand,
@@ -77,6 +78,7 @@ import {
   type TicketsCliFailure,
 } from "./cli/handlers.ts";
 import {
+  formatTicketFailureText,
   presentDoctorText,
   presentLocalAttachmentFailureText,
   presentLocalAttachmentText,
@@ -90,6 +92,7 @@ import {
   presentMilestoneLine,
   presentModelsText,
   presentQuotaText,
+  presentTicketsBatchText,
   presentTicketsCheckText,
   presentTicketsCreateText,
   presentTicketsDepsText,
@@ -147,7 +150,10 @@ import {
   setupInputSchema,
   setupOutputSchema,
   statusInputSchema,
+  ticketBatchFailurePayloadSchema,
   ticketFailurePayloadSchema,
+  ticketsBatchInputSchema,
+  ticketsBatchOutputSchema,
   ticketsCheckInputSchema,
   ticketsCheckOutputSchema,
   ticketsCreateInputSchema,
@@ -643,12 +649,27 @@ function formatFailureTextString(payload: {
   );
 }
 
+function toStringRecord(value: unknown): Record<string, string> | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return undefined;
+  }
+  const result: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (typeof entry !== "string") {
+      return undefined;
+    }
+    result[key] = entry;
+  }
+  return result;
+}
+
 function buildTicketFailurePayload(failure: {
   readonly code: string;
   readonly message: string;
   readonly details?: Readonly<Record<string, unknown>>;
 }) {
   const details = failure.details ?? {};
+  const refToTicketId = toStringRecord(details.refToTicketId);
   return {
     code: failure.code,
     message: failure.message,
@@ -689,7 +710,9 @@ function buildTicketFailurePayload(failure: {
           },
         }
       : {}),
+    ...(refToTicketId !== undefined ? { refToTicketId } : {}),
     ...(Array.isArray(details.items) ? { items: details.items } : {}),
+    ...(Array.isArray(details.issues) ? { issues: details.issues } : {}),
   };
 }
 
@@ -746,6 +769,13 @@ function mapTicketCommandFailure<
     case "invalid_argument":
       return outcome.failure.rejected(payload);
   }
+}
+
+function formatTicketFailurePayloadText(
+  payload: Parameters<typeof formatFailureTextString>[0] &
+    Parameters<typeof formatTicketFailureText>[1],
+) {
+  return formatTicketFailureText(formatFailureTextString(payload), payload);
 }
 
 function formatFailureTextLine(payload: {
@@ -6208,6 +6238,155 @@ function createStarCliContract(identity: CliCommandIdentity) {
         },
       }),
 
+      ...define.command("ticketsBatch")({
+        kind: "command",
+        parent: "tickets",
+        name: "batch",
+        description:
+          "Create or backfill multiple tickets in one pre-checked batch with temporary refs.",
+        helpSupplement: text.lines([
+          "Reads a JSON object `{ tickets: [{ ref?, id?, status, blockedBy?, body, filename? }] }` from `--input <file>` or `--input-stdin` (mutually exclusive, exactly one required).",
+          "Pre-checks the entire batch against existing tickets (duplicates, ID/file conflicts, invalid fields, missing prerequisites, self-dependencies, and cycles) before writing any file or history record.",
+          "If a filesystem write fails mid-batch, already-written files are kept, subsequent entries are marked `not_attempted`, `refToTicketId` and per-item `fileState`/`historyState` are reported, and callers only need to retry unfinished entries.",
+        ]),
+        fields: {
+          config: {
+            kind: "valueOption",
+            longOption: "--config",
+            placeholder: "path",
+            description:
+              "Path to the ticket graph config file (default: star-tickets.json in cwd).",
+          },
+          input: {
+            kind: "valueOption",
+            longOption: "--input",
+            placeholder: "file",
+            description:
+              "Path to a JSON file containing `{ tickets: [...] }` (mutually exclusive with --input-stdin).",
+          },
+          inputStdin: {
+            kind: "flag",
+            longOption: "--input-stdin",
+            description:
+              "Read JSON batch input `{ tickets: [...] }` from piped or redirected stdin (mutually exclusive with --input).",
+          },
+        },
+        usageConstraints: [
+          {
+            kind: "count",
+            fields: ["input", "inputStdin"],
+            min: 1,
+            max: 1,
+          },
+        ],
+        examples: [
+          {
+            input: {
+              input: "batch-tickets.json",
+            },
+          },
+          {
+            input: {
+              inputStdin: true,
+            },
+          },
+        ],
+        input: ticketsBatchInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                created: {
+                  description: "Batch ticket files created",
+                  exitCode: 0,
+                  schema: ticketsBatchOutputSchema,
+                },
+              },
+            },
+            failures: {
+              managedForbidden: {
+                description: "Caller is forbidden from running this command",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              notFound: {
+                description:
+                  "Ticket graph configuration, input file, or referenced prerequisite was not found",
+                exitCode: 1,
+                schema: ticketBatchFailurePayloadSchema,
+              },
+              unsupportedFormat: {
+                description:
+                  "Legacy Tickets 2.0 configuration or ticket file is unsupported",
+                exitCode: 1,
+                schema: ticketBatchFailurePayloadSchema,
+              },
+              conflict: {
+                description:
+                  "Duplicate ref/ID, existing ID/file conflict, self-dependency, or dependency cycle",
+                exitCode: 1,
+                schema: ticketBatchFailurePayloadSchema,
+              },
+              storageError: {
+                description:
+                  "Filesystem read or write failed (check items for partial progress)",
+                exitCode: 1,
+                schema: ticketBatchFailurePayloadSchema,
+              },
+              aborted: {
+                description: "Reading batch JSON from stdin was aborted",
+                exitCode: 1,
+                schema: ticketBatchFailurePayloadSchema,
+              },
+              rejected: {
+                description:
+                  "Invalid batch JSON input, ticket fields, or graph configuration",
+                exitCode: 1,
+                schema: ticketBatchFailurePayloadSchema,
+              },
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTicketsBatchCommand(dependencies, input);
+              if (res.kind === "aborted") {
+                return outcome.failure.aborted({
+                  code: res.code,
+                  message: res.message,
+                });
+              }
+              if (res.kind === "failure") {
+                return mapTicketCommandFailure(res, outcome);
+              }
+              return outcome.data.created(res.data);
+            },
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  created: presentTicketsBatchText,
+                },
+                failures: {
+                  managedForbidden: formatFailureTextLine,
+                  notFound: formatTicketFailurePayloadText,
+                  unsupportedFormat: formatTicketFailurePayloadText,
+                  conflict: formatTicketFailurePayloadText,
+                  storageError: formatTicketFailurePayloadText,
+                  aborted: formatFailureTextLine,
+                  rejected: formatTicketFailurePayloadText,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
       ...define.command("ticketsShow")({
         kind: "command",
         parent: "tickets",
@@ -6574,11 +6753,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 },
                 failures: {
                   managedForbidden: formatFailureTextLine,
-                  notFound: formatFailureTextLine,
-                  unsupportedFormat: formatFailureTextLine,
-                  conflict: formatFailureTextLine,
-                  storageError: formatFailureTextLine,
-                  rejected: formatFailureTextLine,
+                  notFound: formatTicketFailurePayloadText,
+                  unsupportedFormat: formatTicketFailurePayloadText,
+                  conflict: formatTicketFailurePayloadText,
+                  storageError: formatTicketFailurePayloadText,
+                  rejected: formatTicketFailurePayloadText,
                 },
               }),
             },
