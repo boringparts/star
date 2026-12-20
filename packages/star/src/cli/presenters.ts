@@ -889,7 +889,7 @@ export function presentLocalExportText(payload: ExportSessionResult) {
 /** Formats a paginated turn summary list without prompt/result bodies. */
 export function presentLocalTurnsText(payload: TurnsPageResponse) {
   const lines: [string, ...string[]] = [
-    `Turns: session=${payload.sessionId} count=${String(payload.items.length)}${payload.archiveSync !== undefined ? ` archiveSync=${payload.archiveSync.state}(pending=${String(payload.archiveSync.pendingCount)})` : ""}`,
+    `Turns: session=${payload.sessionId} count=${String(payload.items.length)}`,
   ];
   if (payload.items.length === 0) {
     lines.push("  No turns recorded for this session.");

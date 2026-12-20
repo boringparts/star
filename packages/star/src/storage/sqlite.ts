@@ -4131,6 +4131,56 @@ export class StarStorage {
    * preserving `dispatch_state = 'uncertain'` if dispatch was not yet confirmed
    * and avoiding duplicate gaps/milestones on repeated calls.
    */
+  #recordHistoryGapsInTx(options: {
+    readonly savepointName: string;
+    readonly sessionId: string;
+    readonly turnId: string;
+    readonly observedAt: string;
+    readonly historyGaps: readonly ObservationGap[];
+  }): void {
+    if (options.historyGaps.length === 0) {
+      return;
+    }
+    this.#db.exec(`SAVEPOINT ${options.savepointName}`);
+    try {
+      const existingRaw = this.#db
+        .prepare("SELECT observation_gaps_json FROM turns WHERE turn_id = ?")
+        .get(options.turnId);
+      const prevGaps =
+        existingRaw !== undefined
+          ? parseObservationGapsJson(
+              optStr(asPlainRow(existingRaw), "observation_gaps_json"),
+            )
+          : undefined;
+      const nextGaps = mergeObservationGaps(prevGaps, options.historyGaps);
+      this.#db
+        .prepare(
+          "UPDATE turns SET has_transcript_gap = 1, observation_gaps_json = ? WHERE turn_id = ?",
+        )
+        .run(
+          nextGaps !== undefined ? JSON.stringify(nextGaps) : null,
+          options.turnId,
+        );
+      this.#db.exec(`RELEASE ${options.savepointName}`);
+    } catch (gapErr) {
+      if (!isDiskFullError(gapErr) || !this.#db.isTransaction) {
+        throw gapErr;
+      }
+      this.#db.exec(`ROLLBACK TO ${options.savepointName}`);
+      this.#db.exec(`RELEASE ${options.savepointName}`);
+      for (const gap of options.historyGaps) {
+        this.#pendingDeferredGaps.push({
+          sessionId: options.sessionId,
+          turnId: options.turnId,
+          observedAt: options.observedAt,
+          summary: gap.message,
+          observationGap: gap,
+        });
+      }
+      this.#deferredGapTurnIds.add(options.turnId);
+    }
+  }
+
   markTurnDispatchUncertain(options: {
     readonly turnId: string;
     readonly unknownReason: TurnUnknownReason;
@@ -4231,6 +4281,7 @@ export class StarStorage {
         }
       }
 
+      const historyGaps: ObservationGap[] = [];
       let milestone: MilestoneEvent | undefined;
       this.#db.exec("SAVEPOINT sp_uncertain_milestone");
       try {
@@ -4250,6 +4301,11 @@ export class StarStorage {
         }
         this.#db.exec("ROLLBACK TO sp_uncertain_milestone");
         this.#db.exec("RELEASE sp_uncertain_milestone");
+        historyGaps.push({
+          scope: "history",
+          code: "milestone_write_failed",
+          message: `Turn ${String(turnSeq)} unknown status milestone could not be saved due to a disk write failure (${formatDiskErrorReason(milestoneErr)}).`,
+        });
       }
 
       this.#db.exec("SAVEPOINT sp_uncertain_outbox");
@@ -4264,7 +4320,20 @@ export class StarStorage {
         this.#db.exec("ROLLBACK TO sp_uncertain_outbox");
         this.#db.exec("RELEASE sp_uncertain_outbox");
         this.#deferredOutboxTurnIds.add(options.turnId);
+        historyGaps.push({
+          scope: "history",
+          code: "outbox_enqueue_deferred",
+          message: `Turn ${String(turnSeq)} archive outbox enqueue deferred due to a disk write failure (${formatDiskErrorReason(outboxErr)}).`,
+        });
       }
+
+      this.#recordHistoryGapsInTx({
+        savepointName: "sp_uncertain_history_gaps",
+        sessionId,
+        turnId: options.turnId,
+        observedAt,
+        historyGaps,
+      });
 
       const reloadedTurn = asPlainRow(
         this.#db
@@ -5456,6 +5525,8 @@ export class StarStorage {
               sessionId,
             );
 
+          const historyGaps: ObservationGap[] = [];
+          const turnSeq = reqNum(existing, "turn_seq");
           let milestone: MilestoneEvent | undefined;
           this.#db.exec("SAVEPOINT sp_settle_milestone");
           try {
@@ -5471,8 +5542,8 @@ export class StarStorage {
                 : {}),
               summary:
                 input.error !== undefined
-                  ? `Turn ${String(reqNum(existing, "turn_seq"))} ${input.status}: ${input.error.message}`
-                  : `Turn ${String(reqNum(existing, "turn_seq"))} ${input.status}`,
+                  ? `Turn ${String(turnSeq)} ${input.status}: ${input.error.message}`
+                  : `Turn ${String(turnSeq)} ${input.status}`,
             });
             this.#db.exec("RELEASE sp_settle_milestone");
           } catch (milestoneErr) {
@@ -5481,6 +5552,11 @@ export class StarStorage {
             }
             this.#db.exec("ROLLBACK TO sp_settle_milestone");
             this.#db.exec("RELEASE sp_settle_milestone");
+            historyGaps.push({
+              scope: "history",
+              code: "milestone_write_failed",
+              message: `Turn ${String(turnSeq)} ${input.status} milestone could not be saved due to a disk write failure (${formatDiskErrorReason(milestoneErr)}).`,
+            });
           }
 
           this.#db.exec("SAVEPOINT sp_settle_outbox");
@@ -5495,7 +5571,20 @@ export class StarStorage {
             this.#db.exec("ROLLBACK TO sp_settle_outbox");
             this.#db.exec("RELEASE sp_settle_outbox");
             this.#deferredOutboxTurnIds.add(input.turnId);
+            historyGaps.push({
+              scope: "history",
+              code: "outbox_enqueue_deferred",
+              message: `Turn ${String(turnSeq)} archive outbox enqueue deferred due to a disk write failure (${formatDiskErrorReason(outboxErr)}).`,
+            });
           }
+
+          this.#recordHistoryGapsInTx({
+            savepointName: "sp_settle_history_gaps",
+            sessionId,
+            turnId: input.turnId,
+            observedAt: endedAt,
+            historyGaps,
+          });
 
           const updatedTurn = asPlainRow(
             this.#db

@@ -134,7 +134,6 @@ import type {
   SendTurnAndWaitResult,
   SendTurnInput,
   SendTurnResult,
-  SessionArchiveSyncStatus,
   SessionStatusResponse,
   StarClient,
   StarClientOptions,
@@ -1501,9 +1500,6 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       session: data.session,
       turn: data.turn,
       reused: data.reused ?? data.idempotentReplay,
-      ...(data.archiveSync !== undefined
-        ? { archiveSync: data.archiveSync }
-        : {}),
     };
   };
 
@@ -1564,9 +1560,6 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       session: data.session,
       turn: data.turn,
       reused: data.reused ?? data.idempotentReplay,
-      ...(data.archiveSync !== undefined
-        ? { archiveSync: data.archiveSync }
-        : {}),
       ...(data.archiveNotice !== undefined
         ? { archiveNotice: data.archiveNotice }
         : {}),
@@ -1649,31 +1642,23 @@ export function createStarClient(options?: StarClientOptions): StarClient {
   const refreshSessionAfterSettle = async (
     session: AgentSession,
     settleSignal?: AbortSignal,
-  ): Promise<{
-    readonly session: AgentSession;
-    readonly archiveSync?: SessionArchiveSyncStatus;
-  }> => {
+  ): Promise<AgentSession> => {
     const refreshSignal = combineSignals(
       settleSignal,
       AbortSignal.timeout(1000),
     );
     if (refreshSignal !== undefined && refreshSignal.aborted) {
-      return { session };
+      return session;
     }
     try {
       const status = await getSessionStatus(
         { sessionId: session.sessionId },
         refreshSignal !== undefined ? { signal: refreshSignal } : undefined,
       );
-      return {
-        session: status.session,
-        ...(status.archiveSync !== undefined
-          ? { archiveSync: status.archiveSync }
-          : {}),
-      };
+      return status.session;
     } catch (error) {
       if (isStarClientError(error) && error.category === "aborted") {
-        return { session };
+        return session;
       }
       throw error;
     }
@@ -1689,7 +1674,6 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       readonly session: AgentSession;
       readonly turn: Turn;
       readonly reused: boolean;
-      readonly archiveSync?: SessionArchiveSyncStatus;
       readonly archiveNotice?: import("@star/protocol").ArchiveNotice;
     }>,
     callOptions?: DispatchAndWaitCallOptions,
@@ -1698,7 +1682,6 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     readonly turn: Turn;
     readonly reused: boolean;
     readonly wait: WaitResponse;
-    readonly archiveSync?: SessionArchiveSyncStatus;
     readonly archiveNotice?: import("@star/protocol").ArchiveNotice;
   }> => {
     assertManagedCallerRoutable(resolveEffectiveEnv());
@@ -1863,20 +1846,18 @@ export function createStarClient(options?: StarClientOptions): StarClient {
             ...accepted.turn,
             status: interruptReceipt.status,
           };
-          const refreshed = await refreshSessionAfterSettle(
+          const refreshedSession = await refreshSessionAfterSettle(
             accepted.session,
             callOptions?.settleSignal,
           );
-          const archiveSync = refreshed.archiveSync ?? accepted.archiveSync;
           return {
-            session: refreshed.session,
+            session: refreshedSession,
             turn: settledTurn,
             reused: accepted.reused,
             ...(accepted.archiveNotice !== undefined
               ? { archiveNotice: accepted.archiveNotice }
               : {}),
             wait: settleWait,
-            ...(archiveSync !== undefined ? { archiveSync } : {}),
           };
         }
 
@@ -1896,39 +1877,28 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     }
 
     const finalTurn = waitResult.turns[0] ?? accepted.turn;
-    const refreshed =
+    const refreshedSession =
       input.interruptOnAbort === true
         ? await refreshSessionAfterSettle(
             accepted.session,
             callOptions?.settleSignal,
           )
-        : await (async () => {
-            const status = await getSessionStatus(
+        : (
+            await getSessionStatus(
               { sessionId: accepted.session.sessionId },
               callOptions?.signal !== undefined
                 ? { signal: callOptions.signal }
                 : undefined,
-            );
-            return {
-              session: status.session,
-              ...(status.archiveSync !== undefined
-                ? { archiveSync: status.archiveSync }
-                : {}),
-            };
-          })();
-    const archiveSync =
-      refreshed.archiveSync ??
-      waitResult.archiveSyncBySessionId?.[accepted.session.sessionId] ??
-      accepted.archiveSync;
+            )
+          ).session;
     return {
-      session: refreshed.session,
+      session: refreshedSession,
       turn: finalTurn,
       reused: accepted.reused,
       ...(accepted.archiveNotice !== undefined
         ? { archiveNotice: accepted.archiveNotice }
         : {}),
       wait: waitResult,
-      ...(archiveSync !== undefined ? { archiveSync } : {}),
     };
   };
 

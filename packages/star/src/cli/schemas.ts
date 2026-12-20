@@ -148,7 +148,6 @@ export const invokeAcceptedOutputSchema = z.object({
   targetDivergence: targetDivergenceSchema.optional(),
   archiveMode: archiveModeSchema,
   archiveHubUrl: z.string().min(1).optional(),
-  archiveSync: sessionArchiveSyncStatusSchema.optional(),
   archiveNotice: archiveNoticeSchema.optional(),
   allowNestedDispatch: z.boolean(),
   dispatchOrigin: dispatchOriginSchema.optional(),
@@ -172,7 +171,6 @@ export const invokeCompletedOutputSchema = z.object({
   resultText: z.string().optional(),
   archiveMode: archiveModeSchema,
   archiveHubUrl: z.string().min(1).optional(),
-  archiveSync: sessionArchiveSyncStatusSchema.optional(),
   archiveNotice: archiveNoticeSchema.optional(),
   allowNestedDispatch: z.boolean(),
   dispatchOrigin: dispatchOriginSchema.optional(),
@@ -214,9 +212,6 @@ export const waitOutputSchema = z.object({
   pendingTurnIds: z.array(turnIdSchema),
   blockedByUnknown: z.boolean(),
   timedOut: z.boolean(),
-  archiveSyncBySessionId: z
-    .record(sessionIdSchema, sessionArchiveSyncStatusSchema)
-    .optional(),
 });
 
 export const statusInputSchema = z.object({
@@ -361,7 +356,6 @@ export const cliFailurePayloadSchema = z.object({
   replyDeliveryDetail: z.string().min(1).optional(),
   hasTranscriptGap: z.boolean().optional(),
   observationGaps: z.array(observationGapSchema).optional(),
-  archiveSync: sessionArchiveSyncStatusSchema.optional(),
   observedTarget: observedTargetSchema.optional(),
   targetDivergence: targetDivergenceSchema.optional(),
   archiveNotice: archiveNoticeSchema.optional(),

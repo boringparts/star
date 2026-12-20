@@ -204,4 +204,206 @@ void describe("StarStorage reply delivery status and observation gaps", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  void it("records scope='history' observation gaps immediately on SQLITE_FULL milestone/outbox degradation in settleTurn and markTurnDispatchUncertain", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "star-history-gaps-unit-"));
+    const dbPath = path.join(dir, "star.sqlite");
+    const hubUrl = "http://127.0.0.1:19999";
+
+    const storage = new StarStorage({
+      dbPath,
+      stateDir: dir,
+      nodeId: "node-history-gaps",
+    });
+
+    const setTriggers = (enabled: boolean) => {
+      const raw = new DatabaseSync(dbPath);
+      try {
+        raw.exec("DROP TRIGGER IF EXISTS tr_full_milestone_ins;");
+        raw.exec("DROP TRIGGER IF EXISTS tr_full_outbox_ins;");
+        if (enabled) {
+          raw.exec(
+            "CREATE TRIGGER tr_full_milestone_ins BEFORE INSERT ON milestones BEGIN SELECT RAISE(ABORT, 'SQLITE_FULL: database or disk is full'); END;",
+          );
+          raw.exec(
+            "CREATE TRIGGER tr_full_outbox_ins BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'SQLITE_FULL: database or disk is full'); END;",
+          );
+        }
+      } finally {
+        raw.close();
+      }
+    };
+
+    try {
+      // 1. settleTurn with milestone + outbox SQLITE_FULL preserves reply body and records both history gaps.
+      const invSettle = storage.acceptInvoke({
+        sessionId: "ses_hist_settle",
+        requestHash: "req_hist_settle",
+        requestedTarget: { harness: "mcode", model: "acme/shared-model" },
+        effortSelection: "harness_default",
+        workspace: makeWorkspace(dir),
+        prompt: "preserve reply while history fails",
+        archiveMode: "hub",
+        archiveHubUrl: hubUrl,
+      });
+      assert.equal(invSettle.kind, "accepted");
+
+      setTriggers(true);
+      const settled = storage.settleTurn({
+        turnId: invSettle.turn.turnId,
+        status: "completed",
+        resultText: "Preserved review reply.",
+        nativeContextRecoverable: true,
+      });
+      assert.equal(settled.turn.status, "completed");
+      assert.equal(settled.turn.replyDeliveryStatus, "delivered");
+      assert.equal(settled.turn.resultText, "Preserved review reply.");
+      assert.equal(settled.turn.hasTranscriptGap, true);
+      assert.ok(
+        settled.turn.observationGaps?.some(
+          (g) => g.scope === "history" && g.code === "milestone_write_failed",
+        ),
+        `Expected milestone_write_failed gap, got ${JSON.stringify(settled.turn.observationGaps)}`,
+      );
+      assert.ok(
+        settled.turn.observationGaps?.some(
+          (g) => g.scope === "history" && g.code === "outbox_enqueue_deferred",
+        ),
+        `Expected outbox_enqueue_deferred gap, got ${JSON.stringify(settled.turn.observationGaps)}`,
+      );
+      const countTurnOutboxFacts = (sessionId: string, turnId: string) => {
+        const raw = new DatabaseSync(dbPath, { readOnly: true });
+        try {
+          const rows = raw
+            .prepare(
+              "SELECT payload_json FROM outbox WHERE session_id = ? AND fact_kind = 'turn_observation' AND object_id = ?",
+            )
+            .all(sessionId, turnId) as { readonly payload_json: string }[];
+          return rows.map((r) => {
+            const parsed = JSON.parse(r.payload_json) as {
+              readonly status?: string;
+              readonly payload?: { readonly status?: string };
+            };
+            return { status: parsed.payload?.status ?? parsed.status };
+          });
+        } finally {
+          raw.close();
+        }
+      };
+
+      assert.equal(
+        storage.getSessionArchiveSyncStatus("ses_hist_settle").state,
+        "pending",
+      );
+      assert.equal(
+        countTurnOutboxFacts("ses_hist_settle", invSettle.turn.turnId).some(
+          (p) => p.status === "completed",
+        ),
+        false,
+      );
+
+      // Persisted immediately on subsequent read-back without waiting for flush.
+      const readBackSettled = storage.getTurn(invSettle.turn.turnId);
+      assert.ok(
+        readBackSettled?.observationGaps?.some(
+          (g) => g.scope === "history" && g.code === "milestone_write_failed",
+        ),
+      );
+      assert.ok(
+        readBackSettled?.observationGaps?.some(
+          (g) => g.scope === "history" && g.code === "outbox_enqueue_deferred",
+        ),
+      );
+
+      // 2. markTurnDispatchUncertain with milestone + outbox SQLITE_FULL records both history gaps immediately.
+      setTriggers(false);
+      const invUncertain = storage.acceptInvoke({
+        sessionId: "ses_hist_uncertain",
+        requestHash: "req_hist_uncertain",
+        requestedTarget: { harness: "mcode", model: "acme/shared-model" },
+        effortSelection: "harness_default",
+        workspace: makeWorkspace(dir),
+        prompt: "become unknown while history fails",
+        archiveMode: "hub",
+        archiveHubUrl: hubUrl,
+      });
+      assert.equal(invUncertain.kind, "accepted");
+
+      setTriggers(true);
+      const marked = storage.markTurnDispatchUncertain({
+        turnId: invUncertain.turn.turnId,
+        unknownReason: "daemon_restarted",
+        unknownDetail: "Simulated restart during disk pressure.",
+      });
+      assert.ok(marked !== undefined);
+      assert.equal(marked.changed, true);
+      assert.equal(marked.turn.status, "unknown");
+      assert.equal(marked.turn.hasTranscriptGap, true);
+      assert.ok(
+        marked.turn.observationGaps?.some(
+          (g) => g.scope === "history" && g.code === "milestone_write_failed",
+        ),
+        `Expected milestone_write_failed gap, got ${JSON.stringify(marked.turn.observationGaps)}`,
+      );
+      assert.ok(
+        marked.turn.observationGaps?.some(
+          (g) => g.scope === "history" && g.code === "outbox_enqueue_deferred",
+        ),
+        `Expected outbox_enqueue_deferred gap, got ${JSON.stringify(marked.turn.observationGaps)}`,
+      );
+      assert.equal(
+        storage.getSessionArchiveSyncStatus("ses_hist_uncertain").state,
+        "pending",
+      );
+      assert.equal(
+        countTurnOutboxFacts(
+          "ses_hist_uncertain",
+          invUncertain.turn.turnId,
+        ).some((p) => p.status === "unknown"),
+        false,
+      );
+
+      // Dropping triggers and flushing replays deferred outbox cleanly while keeping gap evidence.
+      setTriggers(false);
+      storage.flushDeferredGapsIfSpaceAvailable();
+      assert.equal(
+        countTurnOutboxFacts("ses_hist_settle", invSettle.turn.turnId).some(
+          (p) => p.status === "completed",
+        ),
+        true,
+      );
+      assert.equal(
+        countTurnOutboxFacts(
+          "ses_hist_uncertain",
+          invUncertain.turn.turnId,
+        ).some((p) => p.status === "unknown"),
+        true,
+      );
+      const afterFlushSettled = storage.getTurn(invSettle.turn.turnId);
+      assert.ok(
+        afterFlushSettled?.observationGaps?.some(
+          (g) => g.scope === "history" && g.code === "milestone_write_failed",
+        ),
+      );
+      assert.ok(
+        afterFlushSettled?.observationGaps?.some(
+          (g) => g.scope === "history" && g.code === "outbox_enqueue_deferred",
+        ),
+      );
+      const afterFlushUncertain = storage.getTurn(invUncertain.turn.turnId);
+      assert.ok(
+        afterFlushUncertain?.observationGaps?.some(
+          (g) => g.scope === "history" && g.code === "milestone_write_failed",
+        ),
+      );
+      assert.ok(
+        afterFlushUncertain?.observationGaps?.some(
+          (g) => g.scope === "history" && g.code === "outbox_enqueue_deferred",
+        ),
+      );
+    } finally {
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
