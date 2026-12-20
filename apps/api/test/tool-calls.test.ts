@@ -17,6 +17,7 @@ import {
 
 import { createHubApp } from "../src/runtime.ts";
 import { HubStorage } from "../src/storage.ts";
+import { buildTestBatch, type TestBatchInput } from "./support/archive-facts.ts";
 
 const INGEST_TOKEN = "ingest-secret-token";
 const READ_TOKEN = "read-secret-token";
@@ -69,22 +70,13 @@ function makeTurn(
 }
 
 function makeBatch(
-  overrides: Partial<HubIngestBatchRequest>,
+  overrides: Partial<TestBatchInput>,
 ): HubIngestBatchRequest {
-  return {
+  return buildTestBatch({
     nodeId: "node-tools-test",
     sentAt: "2026-12-16T00:00:00.000Z",
-    blobs: [],
-    attachments: [],
-    sessions: [],
-    turns: [],
-    transcriptEntries: [],
-    toolCalls: [],
-    milestones: [],
-    usageLedger: [],
-    quotaSnapshots: [],
     ...overrides,
-  };
+  });
 }
 
 function makeTempHub() {

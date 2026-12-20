@@ -33,6 +33,7 @@ import { z } from "zod";
 import { cliCommandIdentity } from "../../src/cli-command-identity.ts";
 import { runCli, type CliRuntime } from "../../src/main.ts";
 import {
+  buildTestBatch,
   sha256Hex,
   startBuiltHubServer,
   startExternalTrapServer,
@@ -584,7 +585,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
               return `T${String(h).padStart(2, "0")}:${m}:00`;
             },
           );
-        const batch: HubIngestBatchRequest = {
+        const batch: HubIngestBatchRequest = buildTestBatch({
           nodeId,
           sentAt: t0,
           blobs: [],
@@ -636,7 +637,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
               },
             ],
           },
-        };
+        });
         const ack = await client.api.v2.ingest.batch.$post(
           { json: batch },
           { headers: ingestHeaders },
@@ -670,7 +671,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       });
       const richAck = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-page-01",
             sentAt: "2026-12-13T12:00:01.000Z",
             blobs: [
@@ -786,7 +787,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
               },
             ],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: ingestHeaders },
       );
@@ -1055,7 +1056,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       const oldSnapshotAt = "2026-12-13T09:00:00.000Z";
       const ack = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-filter",
             sentAt: oldSnapshotAt,
             blobs: [],
@@ -1184,7 +1185,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
               ],
               transcriptGapsCount: 0,
             },
-          },
+          }),
         },
         { headers: ingestHeaders },
       );
@@ -1293,7 +1294,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       const ingestHeaders = { authorization: `Bearer ${hub.ingestToken}` };
       const ack = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-provider-precedence",
             sentAt: "2026-12-14T10:00:00.000Z",
             blobs: [],
@@ -1425,7 +1426,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: ingestHeaders },
       );
@@ -1571,7 +1572,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       const client = hc<HubApi>(hub.baseUrl);
       const ack = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-exp",
             sentAt: "2026-12-13T12:00:00.000Z",
             blobs: [
@@ -1756,7 +1757,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: { authorization: `Bearer ${hub.ingestToken}` } },
       );

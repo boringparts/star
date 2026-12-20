@@ -7,10 +7,12 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 
 import {
+  computeArchiveFactContentSha256,
   hubIngestBatchAckSchema,
   hubSessionDetailResponseSchema,
   transcriptPageResponseSchema,
   transcriptRecordSchema,
+  type ArchiveFact,
   type HubIngestBatchRequest,
 } from "@star/protocol";
 
@@ -200,6 +202,83 @@ void describe("Standalone Hub Compose deployment", () => {
       const replyBytes = Buffer.from(replyText, "utf8");
       const replyHash = sha256Hex(replyBytes);
 
+      const sesPayload = {
+        sessionId,
+        nodeId,
+        lifecycle: "closed" as const,
+        summaryStatus: "closed" as const,
+        executionTarget: {
+          harness: "mcode" as const,
+          model: FAKE_ACP_MODEL,
+        },
+        effortSelection: "harness_default" as const,
+        workspace: {
+          mode: "inherit" as const,
+          requestedCwd: "/tmp/deployer-cwd",
+          effectiveCwd: "/tmp/deployer-cwd",
+          keepWorktree: false,
+          worktreeRetained: false,
+        },
+        archiveMode: "hub" as const,
+        archiveHubUrl: primaryHub.baseUrl,
+        nativeContextRecoverable: true,
+        turnCount: 1,
+        latestTurnId: turnId,
+        latestTurnStatus: "completed" as const,
+        createdAt: observedAt,
+        updatedAt: observedAt,
+        closedAt: observedAt,
+      };
+      const turnPayload = {
+        turnId,
+        sessionId,
+        turnSeq: 1,
+        status: "completed" as const,
+        requestedTarget: {
+          harness: "mcode" as const,
+          model: FAKE_ACP_MODEL,
+        },
+        effortSelection: "harness_default" as const,
+        promptText: "Verify standalone Compose persistence",
+        resultText: replyText,
+        hasTranscriptGap: false,
+        startedAt: observedAt,
+        endedAt: observedAt,
+      };
+      const entryPayload = {
+        entryId,
+        sessionId,
+        sequence: 1,
+        turnId,
+        observedAt,
+        source: "harness" as const,
+        harness: "mcode" as const,
+        kind: "assistant_message" as const,
+        role: "final" as const,
+        contentBlobHash: replyHash,
+        byteLength: replyBytes.byteLength,
+        completeness: "complete" as const,
+      };
+      const makeFact = (
+        fact:
+          | Omit<
+              Extract<ArchiveFact, { factType: "session_state" }>,
+              "contentSha256"
+            >
+          | Omit<
+              Extract<ArchiveFact, { factType: "turn_observation" }>,
+              "contentSha256"
+            >
+          | Omit<
+              Extract<ArchiveFact, { factType: "transcript_entry" }>,
+              "contentSha256"
+            >,
+      ): ArchiveFact =>
+        ({
+          ...fact,
+          contentSha256: computeArchiveFactContentSha256(fact),
+        }) as ArchiveFact;
+
       const batch: HubIngestBatchRequest = {
         nodeId,
         sentAt: observedAt,
@@ -211,83 +290,32 @@ void describe("Standalone Hub Compose deployment", () => {
             contentBase64: replyBytes.toString("base64"),
           },
         ],
-        attachments: [],
-        sessions: [
-          {
-            factHash: sha256Hex(sessionId),
-            session: {
-              sessionId,
-              nodeId,
-              lifecycle: "closed",
-              summaryStatus: "closed",
-              executionTarget: {
-                harness: "mcode",
-                model: FAKE_ACP_MODEL,
-              },
-              effortSelection: "harness_default",
-              workspace: {
-                mode: "inherit",
-                requestedCwd: "/tmp/deployer-cwd",
-                effectiveCwd: "/tmp/deployer-cwd",
-                keepWorktree: false,
-                worktreeRetained: false,
-              },
-              archiveMode: "hub",
-              archiveHubUrl: primaryHub.baseUrl,
-              nativeContextRecoverable: true,
-              turnCount: 1,
-              latestTurnId: turnId,
-              latestTurnStatus: "completed",
-              createdAt: observedAt,
-              updatedAt: observedAt,
-              closedAt: observedAt,
-            },
-          },
+        facts: [
+          makeFact({
+            factId: `fct_${sha256Hex(`ses:${sessionId}`).slice(0, 24)}`,
+            factType: "session_state",
+            nodeId,
+            observedAt,
+            subject: { sessionId },
+            payload: sesPayload,
+          }),
+          makeFact({
+            factId: `fct_${sha256Hex(`trn:${turnId}`).slice(0, 24)}`,
+            factType: "turn_observation",
+            nodeId,
+            observedAt,
+            subject: { sessionId, turnId },
+            payload: turnPayload,
+          }),
+          makeFact({
+            factId: `fct_${sha256Hex(`ent:${entryId}`).slice(0, 24)}`,
+            factType: "transcript_entry",
+            nodeId,
+            observedAt,
+            subject: { sessionId, turnId, entryId },
+            payload: entryPayload,
+          }),
         ],
-        turns: [
-          {
-            factHash: sha256Hex(turnId),
-            turn: {
-              turnId,
-              sessionId,
-              turnSeq: 1,
-              status: "completed",
-              requestedTarget: {
-                harness: "mcode",
-                model: FAKE_ACP_MODEL,
-              },
-              effortSelection: "harness_default",
-              promptText: "Verify standalone Compose persistence",
-              resultText: replyText,
-              hasTranscriptGap: false,
-              startedAt: observedAt,
-              endedAt: observedAt,
-            },
-          },
-        ],
-        transcriptEntries: [
-          {
-            factHash: sha256Hex(entryId),
-            entry: {
-              entryId,
-              sessionId,
-              sequence: 1,
-              turnId,
-              observedAt,
-              source: "harness",
-              harness: "mcode",
-              kind: "assistant_message",
-              role: "final",
-              contentBlobHash: replyHash,
-              byteLength: replyBytes.byteLength,
-              completeness: "complete",
-            },
-          },
-        ],
-        toolCalls: [],
-        milestones: [],
-        usageLedger: [],
-        quotaSnapshots: [],
       };
 
       const ingestRes = await fetch(
@@ -303,10 +331,11 @@ void describe("Standalone Hub Compose deployment", () => {
       );
       assert.equal(ingestRes.status, 200);
       const ack = hubIngestBatchAckSchema.parse(await ingestRes.json());
-      assert.equal(ack.acked.length, 4);
+      assert.equal(ack.ackedBlobs.length, 1);
+      assert.equal(ack.acked.length, 3);
       assert.deepStrictEqual(
-        ack.acked.map((item) => item.factKind).toSorted(),
-        ["blob", "session", "transcript_entry", "turn"],
+        ack.acked.map((item) => item.factType).toSorted(),
+        ["session_state", "transcript_entry", "turn_observation"],
       );
       assert.equal(ack.unconfirmed.length, 0);
       assert.equal(ack.conflicts.length, 0);

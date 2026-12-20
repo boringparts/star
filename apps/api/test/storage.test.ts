@@ -6,9 +6,8 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 
-import type { HubIngestBatchRequest } from "@star/protocol";
-
 import { HubStorage } from "../src/storage.ts";
+import { buildTestBatch, type TestBatchInput } from "./support/archive-facts.ts";
 
 function sha256Hex(input: string | Uint8Array): string {
   return createHash("sha256").update(input).digest("hex");
@@ -39,7 +38,7 @@ void describe("HubStorage SQLite archive engine", () => {
         const attHash = sha256Hex(attBytes);
 
         // 1. Index-only batch without blobs must leave entries unconfirmed.
-        const missingBatch: HubIngestBatchRequest = {
+        const missingBatch: TestBatchInput = {
           nodeId: "node-1",
           sentAt: now,
           blobs: [],
@@ -110,56 +109,68 @@ void describe("HubStorage SQLite archive engine", () => {
           quotaSnapshots: [],
         };
 
-        const missingOutcome = storage.ingestBatch(missingBatch);
+        const missingOutcome = storage.ingestBatch(
+          buildTestBatch(missingBatch),
+        );
         if (!missingOutcome.ok) {
           assert.fail(missingOutcome.message);
         }
         assert.equal(missingOutcome.ack.acked.length, 0);
         assert.equal(missingOutcome.ack.conflicts.length, 0);
-        assert.deepStrictEqual(missingOutcome.ack.unconfirmed, [
-          {
-            factKind: "attachment",
-            factId: "att_1",
-            reason: "MISSING_BLOB_OR_ATTACHMENT",
-          },
-          {
-            factKind: "transcript_entry",
-            factId: "ent_text_1",
-            reason: "MISSING_BLOB_OR_ATTACHMENT",
-          },
-          {
-            factKind: "transcript_entry",
-            factId: "ent_att_1",
-            reason: "MISSING_BLOB_OR_ATTACHMENT",
-          },
-        ]);
+        assert.deepStrictEqual(
+          missingOutcome.ack.unconfirmed.map((u) => ({
+            factType: u.factType,
+            reason: u.reason,
+            missingId: u.missingId,
+          })),
+          [
+            {
+              factType: "attachment",
+              reason: "MISSING_BLOB",
+              missingId: attHash,
+            },
+            {
+              factType: "transcript_entry",
+              reason: "MISSING_BLOB",
+              missingId: largeHash,
+            },
+            {
+              factType: "transcript_entry",
+              reason: "MISSING_BLOB",
+              missingId: attHash,
+            },
+          ],
+        );
         assert.equal(storage.getTranscriptRecord("ent_text_1"), undefined);
         assert.equal(storage.getAttachmentContent("att_1"), undefined);
 
         // 2. Retry with blobs delivered -> confirms all and compresses large payloads.
-        const fullOutcome = storage.ingestBatch({
-          ...missingBatch,
-          blobs: [
-            {
-              blobHash: largeHash,
-              byteLength: largeBuf.byteLength,
-              encoding: "base64",
-              contentBase64: largeBuf.toString("base64"),
-            },
-            {
-              blobHash: attHash,
-              byteLength: attBytes.byteLength,
-              encoding: "base64",
-              contentBase64: attBytes.toString("base64"),
-            },
-          ],
-        });
+        const fullOutcome = storage.ingestBatch(
+          buildTestBatch({
+            ...missingBatch,
+            blobs: [
+              {
+                blobHash: largeHash,
+                byteLength: largeBuf.byteLength,
+                encoding: "base64",
+                contentBase64: largeBuf.toString("base64"),
+              },
+              {
+                blobHash: attHash,
+                byteLength: attBytes.byteLength,
+                encoding: "base64",
+                contentBase64: attBytes.toString("base64"),
+              },
+            ],
+          }),
+        );
         if (!fullOutcome.ok) {
           assert.fail(fullOutcome.message);
         }
         assert.equal(fullOutcome.ack.unconfirmed.length, 0);
         assert.equal(fullOutcome.ack.conflicts.length, 0);
-        assert.equal(fullOutcome.ack.acked.length, 5);
+        assert.equal(fullOutcome.ack.ackedBlobs.length, 2);
+        assert.equal(fullOutcome.ack.acked.length, 3);
 
         const rec = storage.getTranscriptRecord("ent_text_1");
         assert.equal(rec?.contentText, largeText);
@@ -178,18 +189,20 @@ void describe("HubStorage SQLite archive engine", () => {
           "Expected gzip compression to shrink stored blob bytes",
         );
 
-        // 3. Idempotent replay with same factHash succeeds.
-        const replayOutcome = storage.ingestBatch({
-          ...missingBatch,
-          blobs: [
-            {
-              blobHash: largeHash,
-              byteLength: largeBuf.byteLength,
-              encoding: "base64",
-              contentBase64: largeBuf.toString("base64"),
-            },
-          ],
-        });
+        // 3. Idempotent replay with same factId/contentSha256 succeeds.
+        const replayOutcome = storage.ingestBatch(
+          buildTestBatch({
+            ...missingBatch,
+            blobs: [
+              {
+                blobHash: largeHash,
+                byteLength: largeBuf.byteLength,
+                encoding: "base64",
+                contentBase64: largeBuf.toString("base64"),
+              },
+            ],
+          }),
+        );
         if (!replayOutcome.ok) {
           assert.fail(replayOutcome.message);
         }
@@ -197,7 +210,7 @@ void describe("HubStorage SQLite archive engine", () => {
         assert.equal(replayOutcome.ack.unconfirmed.length, 0);
 
         // 4. Conflicting immutable transcript_entry returns conflict and keeps original intact.
-        const conflictOutcome = storage.ingestBatch({
+        const conflictOutcome = storage.ingestBatch(buildTestBatch({
           ...missingBatch,
           blobs: [],
           attachments: [],
@@ -205,17 +218,24 @@ void describe("HubStorage SQLite archive engine", () => {
             {
               factHash: sha256Hex("tampered"),
               entry: {
-                ...missingBatch.transcriptEntries[0]!.entry,
+                ...missingBatch.transcriptEntries![0]!.entry,
                 summary: "tampered summary",
               },
             },
           ],
-        });
+        }));
         if (!conflictOutcome.ok) {
           assert.fail(conflictOutcome.message);
         }
         assert.equal(conflictOutcome.ack.conflicts.length, 1);
-        assert.equal(conflictOutcome.ack.conflicts[0]?.factId, "ent_text_1");
+        assert.equal(
+          conflictOutcome.ack.conflicts[0]?.factType,
+          "transcript_entry",
+        );
+        assert.equal(
+          conflictOutcome.ack.conflicts[0]?.reason,
+          "OBJECT_INVARIANT_CONFLICT",
+        );
         assert.equal(
           storage.getTranscriptRecord("ent_text_1")?.summary,
           undefined,
@@ -228,7 +248,7 @@ void describe("HubStorage SQLite archive engine", () => {
   );
 
   void it(
-    "detects forged factHash tampering on immutable facts, accepts replayed merged terminal turns/toolCalls, and rolls back 409 batches atomically",
+    "detects tampered immutable facts under distinct factIds, accepts replayed merged terminal turns/toolCalls, and isolates conflicts per fact via SAVEPOINT",
     { timeout: 15_000 },
     () => {
       const { dir, dbPath } = makeTempDbPath();
@@ -246,7 +266,7 @@ void describe("HubStorage SQLite archive engine", () => {
         };
 
         // 1. Forged identical client factHash on tampered immutable entries must still conflict (409).
-        const initialImmutable = storage.ingestBatch({
+        const initialImmutable = storage.ingestBatch(buildTestBatch({
           nodeId: "node-1",
           sentAt: t0,
           blobs: [],
@@ -355,14 +375,14 @@ void describe("HubStorage SQLite archive engine", () => {
             },
           ],
           quotaSnapshots: [],
-        });
+        }));
         assert.equal(initialImmutable.ok, true);
         if (initialImmutable.ok) {
           assert.equal(initialImmutable.ack.conflicts.length, 0);
         }
 
         // Replaying identical immutable entries with a different client factHash succeeds.
-        const replayDiffHash = storage.ingestBatch({
+        const replayDiffHash = storage.ingestBatch(buildTestBatch({
           nodeId: "node-1",
           sentAt: t0,
           blobs: [],
@@ -418,15 +438,15 @@ void describe("HubStorage SQLite archive engine", () => {
             },
           ],
           quotaSnapshots: [],
-        });
+        }));
         assert.equal(replayDiffHash.ok, true);
         if (replayDiffHash.ok) {
           assert.equal(replayDiffHash.ack.conflicts.length, 0);
           assert.equal(replayDiffHash.ack.acked.length, 3);
         }
 
-        // Tampering immutable facts while reusing the original client factHash must conflict and roll back!
-        const forgedConflict = storage.ingestBatch({
+        // Tampering immutable facts while valid sibling session is in the same batch isolates conflicts per fact!
+        const forgedConflict = storage.ingestBatch(buildTestBatch({
           nodeId: "node-1",
           sentAt: t1,
           blobs: [],
@@ -504,10 +524,15 @@ void describe("HubStorage SQLite archive engine", () => {
             },
           ],
           quotaSnapshots: [],
-        });
+        }));
         assert.equal(forgedConflict.ok, true);
         if (forgedConflict.ok) {
-          assert.equal(forgedConflict.ack.acked.length, 0);
+          // Valid sibling session commits independently while the 3 conflicting facts are rejected.
+          assert.equal(forgedConflict.ack.acked.length, 1);
+          assert.equal(
+            forgedConflict.ack.acked[0]?.factType,
+            "session_state",
+          );
           assert.equal(forgedConflict.ack.unconfirmed.length, 0);
           assert.equal(forgedConflict.ack.conflicts.length, 3);
         }
@@ -515,14 +540,11 @@ void describe("HubStorage SQLite archive engine", () => {
           storage.getTranscriptRecord("ent_c1")?.contentText,
           "Original prompt",
         );
-        assert.equal(
-          storage.getSessionDetail("ses_should_rollback"),
-          undefined,
-        );
-        assert.equal(storage.getNodeDetail("node-1")?.lastHeartbeatAt, t0);
+        assert.ok(storage.getSessionDetail("ses_should_rollback") !== undefined);
+        assert.equal(storage.getNodeDetail("node-1")?.lastHeartbeatAt, t1);
 
         // 2. Settle turn and toolCall via delta, then replay full-row terminal snapshot with a new factHash.
-        const settleDelta = storage.ingestBatch({
+        const settleDelta = storage.ingestBatch(buildTestBatch({
           nodeId: "node-1",
           sentAt: t1,
           blobs: [],
@@ -565,7 +587,7 @@ void describe("HubStorage SQLite archive engine", () => {
           milestones: [],
           usageLedger: [],
           quotaSnapshots: [],
-        });
+        }));
         assert.equal(settleDelta.ok, true);
         if (settleDelta.ok) {
           assert.equal(settleDelta.ack.conflicts.length, 0);
@@ -584,7 +606,7 @@ void describe("HubStorage SQLite archive engine", () => {
         assert.equal(projectedTurn.observedTarget?.nativeSessionId, "thr_1");
         assert.equal(projectedToolCall.inputEntryId, "ent_c1");
 
-        const fullSnapshotReplay = storage.ingestBatch({
+        const fullSnapshotReplay = storage.ingestBatch(buildTestBatch({
           nodeId: "node-1",
           sentAt: t1,
           blobs: [],
@@ -606,7 +628,7 @@ void describe("HubStorage SQLite archive engine", () => {
           milestones: [],
           usageLedger: [],
           quotaSnapshots: [],
-        });
+        }));
         assert.equal(fullSnapshotReplay.ok, true);
         if (fullSnapshotReplay.ok) {
           assert.equal(fullSnapshotReplay.ack.conflicts.length, 0);
@@ -614,7 +636,7 @@ void describe("HubStorage SQLite archive engine", () => {
         }
 
         // 3. Duplicate (session_id, turn_seq) with different turnId conflicts and rolls back.
-        const dupSeqOutcome = storage.ingestBatch({
+        const dupSeqOutcome = storage.ingestBatch(buildTestBatch({
           nodeId: "node-1",
           sentAt: t1,
           blobs: [],
@@ -640,17 +662,24 @@ void describe("HubStorage SQLite archive engine", () => {
           milestones: [],
           usageLedger: [],
           quotaSnapshots: [],
-        });
+        }));
         assert.equal(dupSeqOutcome.ok, true);
         if (dupSeqOutcome.ok) {
           assert.equal(dupSeqOutcome.ack.conflicts.length, 1);
-          assert.equal(dupSeqOutcome.ack.conflicts[0]?.factId, "trn_dup_seq");
+          assert.equal(
+            dupSeqOutcome.ack.conflicts[0]?.factType,
+            "turn_observation",
+          );
+          assert.equal(
+            dupSeqOutcome.ack.conflicts[0]?.reason,
+            "OBJECT_INVARIANT_CONFLICT",
+          );
           assert.equal(dupSeqOutcome.ack.acked.length, 0);
         }
         assert.equal(storage.getTurnDetail("trn_dup_seq"), undefined);
 
         // 4. Cross-node ownership conflict with child record returns 409 conflict (not ok: false / 400).
-        const crossNodeOutcome = storage.ingestBatch({
+        const crossNodeOutcome = storage.ingestBatch(buildTestBatch({
           nodeId: "node-other",
           sentAt: t1,
           blobs: [],
@@ -694,13 +723,13 @@ void describe("HubStorage SQLite archive engine", () => {
           milestones: [],
           usageLedger: [],
           quotaSnapshots: [],
-        });
+        }));
         assert.equal(crossNodeOutcome.ok, true);
         if (crossNodeOutcome.ok) {
           assert.ok(crossNodeOutcome.ack.conflicts.length >= 1);
           assert.equal(crossNodeOutcome.ack.acked.length, 0);
         }
-        assert.equal(storage.getNodeDetail("node-other"), undefined);
+        assert.equal(storage.getNodeDetail("node-other")?.sessionsCount, 0);
         assert.equal(storage.getTurnDetail("trn_cross_pollute"), undefined);
       } finally {
         storage.close();
@@ -755,7 +784,7 @@ void describe("HubStorage SQLite archive engine", () => {
           };
         });
 
-        const ingest = storage.ingestBatch({
+        const ingest = storage.ingestBatch(buildTestBatch({
           nodeId: "node-skip",
           sentAt: tIn,
           blobs: [
@@ -834,7 +863,7 @@ void describe("HubStorage SQLite archive engine", () => {
           milestones: [],
           usageLedger: [],
           quotaSnapshots: [],
-        });
+        }));
         assert.equal(ingest.ok, true);
         storage.close();
 
@@ -886,7 +915,7 @@ void describe("HubStorage SQLite archive engine", () => {
           worktreeRetained: false,
         };
 
-        const activeStep = storage.ingestBatch({
+        const activeStep = storage.ingestBatch(buildTestBatch({
           nodeId: "node-tc",
           sentAt: t0,
           blobs: [],
@@ -945,13 +974,13 @@ void describe("HubStorage SQLite archive engine", () => {
           milestones: [],
           usageLedger: [],
           quotaSnapshots: [],
-        });
+        }));
         assert.equal(activeStep.ok, true);
         if (activeStep.ok) {
           assert.equal(activeStep.ack.conflicts.length, 0);
         }
 
-        const settleStep = storage.ingestBatch({
+        const settleStep = storage.ingestBatch(buildTestBatch({
           nodeId: "node-tc",
           sentAt: t1,
           blobs: [],
@@ -980,13 +1009,13 @@ void describe("HubStorage SQLite archive engine", () => {
           milestones: [],
           usageLedger: [],
           quotaSnapshots: [],
-        });
+        }));
         assert.equal(settleStep.ok, true);
         if (settleStep.ok) {
           assert.equal(settleStep.ack.conflicts.length, 0);
         }
 
-        const parentBackfill = storage.ingestBatch({
+        const parentBackfill = storage.ingestBatch(buildTestBatch({
           nodeId: "node-tc",
           sentAt: t1,
           blobs: [],
@@ -1016,7 +1045,7 @@ void describe("HubStorage SQLite archive engine", () => {
           milestones: [],
           usageLedger: [],
           quotaSnapshots: [],
-        });
+        }));
         assert.equal(parentBackfill.ok, true);
         if (parentBackfill.ok) {
           assert.equal(parentBackfill.ack.conflicts.length, 0);
@@ -1034,7 +1063,7 @@ void describe("HubStorage SQLite archive engine", () => {
         assert.equal(refined.parentToolCallId, "tc_parent");
 
         // Post-terminal mutation of toolName/outputEntryId must conflict cleanly.
-        const postTerminalTamper = storage.ingestBatch({
+        const postTerminalTamper = storage.ingestBatch(buildTestBatch({
           nodeId: "node-tc",
           sentAt: t1,
           blobs: [],
@@ -1064,13 +1093,17 @@ void describe("HubStorage SQLite archive engine", () => {
           milestones: [],
           usageLedger: [],
           quotaSnapshots: [],
-        });
+        }));
         assert.equal(postTerminalTamper.ok, true);
         if (postTerminalTamper.ok) {
           assert.equal(postTerminalTamper.ack.conflicts.length, 1);
           assert.equal(
-            postTerminalTamper.ack.conflicts[0]?.factId,
-            "tc_refine",
+            postTerminalTamper.ack.conflicts[0]?.factType,
+            "tool_call_observation",
+          );
+          assert.equal(
+            postTerminalTamper.ack.conflicts[0]?.reason,
+            "OBJECT_INVARIANT_CONFLICT",
           );
         }
       } finally {
@@ -1106,7 +1139,7 @@ void describe("HubStorage SQLite archive engine", () => {
 
       // Batch 1: turn 1 with promptText = payloadB creates hashB with encoding='utf8' in hub_blobs,
       // plus binary attachment with payloadA creates hashA with encoding='binary' in hub_blobs.
-      const batch1 = storage.ingestBatch({
+      const batch1 = storage.ingestBatch(buildTestBatch({
         nodeId: "node-col",
         sentAt: t0,
         blobs: [
@@ -1214,7 +1247,7 @@ void describe("HubStorage SQLite archive engine", () => {
         milestones: [],
         usageLedger: [],
         quotaSnapshots: [],
-      });
+      }));
       assert.equal(batch1.ok, true);
       if (batch1.ok) {
         assert.equal(batch1.ack.unconfirmed.length, 0);
@@ -1224,7 +1257,7 @@ void describe("HubStorage SQLite archive engine", () => {
       // Batch 2: hashB already exists in hub_blobs with encoding='utf8' from turn.promptText!
       // Both modern (no contentBlobHash) and legacy (contentBlobHash: hashB, no contentText)
       // attachments must NOT fabricate contentText; attachments WITH explicit contentText must keep it.
-      const batch2 = storage.ingestBatch({
+      const batch2 = storage.ingestBatch(buildTestBatch({
         nodeId: "node-col",
         sentAt: t1,
         blobs: [
@@ -1388,7 +1421,7 @@ void describe("HubStorage SQLite archive engine", () => {
         milestones: [],
         usageLedger: [],
         quotaSnapshots: [],
-      });
+      }));
       assert.equal(batch2.ok, true);
       if (batch2.ok) {
         assert.equal(batch2.ack.unconfirmed.length, 0);
@@ -1444,7 +1477,7 @@ void describe("HubStorage SQLite archive engine", () => {
     const storage = new HubStorage({ dbPath });
     try {
       const t0 = "2026-12-16T00:00:00.000Z";
-      const milestones: HubIngestBatchRequest["milestones"][number][] = [
+      const milestones: NonNullable<TestBatchInput["milestones"]>[number][] = [
         {
           factHash: sha256Hex("mil_s_created"),
           milestone: {
@@ -1484,7 +1517,7 @@ void describe("HubStorage SQLite archive engine", () => {
         },
       });
 
-      const ingested = storage.ingestBatch({
+      const ingested = storage.ingestBatch(buildTestBatch({
         nodeId: "node-mil-1",
         sentAt: t0,
         blobs: [],
@@ -1577,7 +1610,7 @@ void describe("HubStorage SQLite archive engine", () => {
         milestones,
         usageLedger: [],
         quotaSnapshots: [],
-      });
+      }));
       assert.equal(ingested.ok, true);
 
       assert.equal(storage.getSessionMilestones("ses_missing", {}), undefined);

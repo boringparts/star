@@ -50,7 +50,9 @@ import { hc } from "hono/client";
 import { cliCommandIdentity } from "../../src/cli-command-identity.ts";
 import { runCli, type CliRuntime } from "../../src/main.ts";
 import {
+  buildTestBatch,
   LARGE_SECRET_BODY,
+  type TestBatchInput,
   MULTI_SLASH_MODEL,
   TEST_READ_TOKEN,
   seedPrimaryHubDataset,
@@ -454,7 +456,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       const hubAClient = hc<HubApi>(hubA.baseUrl);
       const readOnIngestRes = await hubAClient.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-alpha",
             sentAt: "2026-12-13T12:00:00.000Z",
             blobs: [],
@@ -466,7 +468,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: { authorization: `Bearer ${hubA.readToken}` } },
       );
@@ -1263,7 +1265,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       const tgt = { harness: "codex", model: "gpt-5-codex" };
       const ingestRes = await hubClient.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-e2e-att",
             sentAt: t0,
             blobs: [
@@ -1424,7 +1426,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: { authorization: `Bearer ${hub.ingestToken}` } },
       );
@@ -2373,7 +2375,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
 
       const b1 = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-diag-cli",
             sentAt: t1,
             blobs: [],
@@ -2483,7 +2485,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
               ],
               transcriptGapsCount: 0,
             },
-          },
+          }),
         },
         { headers: { authorization: `Bearer ${hub.ingestToken}` } },
       );
@@ -2492,7 +2494,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       // Out-of-order lost snapshot for ses_cli_tz_2 (turn 2 lost before turn 2 row arrives).
       const b2 = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-diag-cli",
             sentAt: t2,
             blobs: [],
@@ -2524,7 +2526,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: { authorization: `Bearer ${hub.ingestToken}` } },
       );
@@ -2615,7 +2617,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
 
       const ingestRes = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-parity",
             sentAt: tNewerUtc,
             blobs: [],
@@ -2688,7 +2690,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
               ],
               transcriptGapsCount: 0,
             },
-          },
+          }),
         },
         { headers: { authorization: `Bearer ${hub.ingestToken}` } },
       );
@@ -2697,7 +2699,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       // Single-source catalog-only node to verify API + CLI parity when diagnostics is absent.
       const ingestCatalogOnlyRes = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-catalog-only",
             sentAt: tNewerUtc,
             blobs: [],
@@ -2727,7 +2729,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
               ],
               models: [],
             },
-          },
+          }),
         },
         { headers: { authorization: `Bearer ${hub.ingestToken}` } },
       );
@@ -2860,7 +2862,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
 
       const ingestRes = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-thoughts",
             sentAt: t0,
             blobs: [
@@ -3011,7 +3013,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: { authorization: `Bearer ${hub.ingestToken}` } },
       );
@@ -3796,7 +3798,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       const secretBuf = Buffer.from(secretBody, "utf8");
       const secretHash = sha256Hex(secretBuf);
 
-      const milestones: HubIngestBatchRequest["milestones"][number][] = [
+      const milestones: NonNullable<TestBatchInput["milestones"]>[number][] = [
         {
           factHash: sha256Hex("hub_log_1"),
           milestone: {
@@ -3839,7 +3841,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       const hubApi = hc<HubApi>(hub.baseUrl);
       const ingestRes = await hubApi.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-hub-logs",
             sentAt: t0,
             blobs: [
@@ -4023,7 +4025,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
               },
             ],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: { authorization: `Bearer ${hub.ingestToken}` } },
       );
@@ -4306,7 +4308,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       const client = hc<HubApi>(server.baseUrl);
       const ingestRes = await client.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-reclaimed-hub",
             sentAt: t1,
             blobs: [
@@ -4401,7 +4403,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: { authorization: `Bearer ${server.ingestToken}` } },
       );
@@ -4616,7 +4618,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
 
       const ingest = await api.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-offline-turns",
             sentAt: "2026-12-16T01:00:00.000Z",
             blobs: [],
@@ -4631,7 +4633,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
             milestones: [],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: { authorization: `Bearer ${hub.ingestToken}` } },
       );
@@ -4926,7 +4928,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       };
       const emptyIngest = await api.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-offline-1",
             sentAt: t0,
             blobs: [],
@@ -4942,7 +4944,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
             ],
             usageLedger: [],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: { authorization: `Bearer ${hub.ingestToken}` } },
       );
@@ -5078,7 +5080,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
 
       const seedT1 = await api.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-offline-1",
             sentAt: t0,
             blobs: [
@@ -5124,7 +5126,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
             ],
             usageLedger: [{ factHash: canonicalSha256(ldg1), entry: ldg1 }],
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: { authorization: `Bearer ${hub.ingestToken}` } },
       );
@@ -5148,12 +5150,12 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       const blobs = new Map<string, Buffer>([
         [largeFillerHash, largeFillerBuf],
       ]);
-      const extraTurns: HubIngestBatchRequest["turns"][number][] = [];
-      const extraEntries: HubIngestBatchRequest["transcriptEntries"][number][] =
+      const extraTurns: NonNullable<TestBatchInput["turns"]>[number][] = [];
+      const extraEntries: NonNullable<TestBatchInput["transcriptEntries"]>[number][] =
         [];
-      const extraTools: HubIngestBatchRequest["toolCalls"][number][] = [];
-      const extraMilestones: HubIngestBatchRequest["milestones"][number][] = [];
-      const extraLedger: HubIngestBatchRequest["usageLedger"][number][] = [];
+      const extraTools: NonNullable<TestBatchInput["toolCalls"]>[number][] = [];
+      const extraMilestones: NonNullable<TestBatchInput["milestones"]>[number][] = [];
+      const extraLedger: NonNullable<TestBatchInput["usageLedger"]>[number][] = [];
       let txSeq = 3;
       let milSeq = 3;
 
@@ -5280,7 +5282,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
       };
       const appendRes = await api.api.v2.ingest.batch.$post(
         {
-          json: {
+          json: buildTestBatch({
             nodeId: "node-offline-1",
             sentAt: t1,
             blobs: [...blobs.entries()].map(([blobHash, buf]) => ({
@@ -5299,7 +5301,7 @@ void describe("star-hub CLI contract, queries, auth, error handling, and streami
             milestones: extraMilestones,
             usageLedger: extraLedger,
             quotaSnapshots: [],
-          },
+          }),
         },
         { headers: { authorization: `Bearer ${hub.ingestToken}` } },
       );

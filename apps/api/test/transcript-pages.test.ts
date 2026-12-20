@@ -19,6 +19,7 @@ import {
 
 import { createHubApp } from "../src/runtime.ts";
 import { HubStorage } from "../src/storage.ts";
+import { buildTestBatch, type TestBatchInput } from "./support/archive-facts.ts";
 
 function sha256Hex(input: string | Uint8Array): string {
   return createHash("sha256").update(input).digest("hex");
@@ -75,22 +76,13 @@ function makeTurn(
 }
 
 function makeBatch(
-  overrides: Partial<HubIngestBatchRequest>,
+  overrides: Partial<TestBatchInput>,
 ): HubIngestBatchRequest {
-  return {
+  return buildTestBatch({
     nodeId: "node-tx-test",
     sentAt: "2026-12-16T00:00:00.000Z",
-    blobs: [],
-    attachments: [],
-    sessions: [],
-    turns: [],
-    transcriptEntries: [],
-    toolCalls: [],
-    milestones: [],
-    usageLedger: [],
-    quotaSnapshots: [],
     ...overrides,
-  };
+  });
 }
 
 function makeTempHub() {

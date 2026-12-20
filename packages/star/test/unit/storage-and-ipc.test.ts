@@ -1965,14 +1965,14 @@ void describe("IPC endpoint and SQLite storage", () => {
         (row) => row.factKind === "quota_snapshot",
       );
       assert.equal(
-        outboxQuotaRows.find((r) => r.factId === codexValidSnap.snapshotId)
-          ?.factHash,
+        outboxQuotaRows.find((r) => r.objectId === codexValidSnap.snapshotId)
+          ?.objectHash,
         canonicalSha256(codexValidSnap),
       );
       assert.equal(
         outboxQuotaRows.find(
-          (r) => r.factId === codexArchiveTurnSnap.snapshotId,
-        )?.factHash,
+          (r) => r.objectId === codexArchiveTurnSnap.snapshotId,
+        )?.objectHash,
         canonicalSha256(codexArchiveTurnSnap),
       );
 
@@ -2150,7 +2150,7 @@ void describe("IPC endpoint and SQLite storage", () => {
       assert.ok(pending !== undefined);
       const queuedIds = pending.sentRows
         .filter((row) => row.factKind === "quota_snapshot")
-        .map((row) => row.factId);
+        .map((row) => row.objectId);
       assert.deepStrictEqual(queuedIds, [
         probeSnap.snapshotId,
         archiveableTurnSnap.snapshotId,

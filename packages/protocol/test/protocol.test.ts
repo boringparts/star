@@ -9,6 +9,9 @@ import * as protocolExports from "@star/protocol";
 import {
   agentSessionSchema,
   assembleExportRecord,
+  archiveFactSchema,
+  archiveFactTypeSchema,
+  archiveFactTypeValues,
   buildSafeAttachmentExportPath,
   buildToolCallDetail,
   canonicalJsonEqual,
@@ -18,6 +21,7 @@ import {
   callerArchiveIntentSchema,
   closeReceiptSchema,
   closeRequestSchema,
+  computeArchiveFactContentSha256,
   configApplyRequestSchema,
   configApplyResponseSchema,
   createSessionRequestSchema,
@@ -39,6 +43,7 @@ import {
   ignoredLegacyUnknownTurnSchema,
   deriveAgentSessionSummary,
   executionTargetSchema,
+  factIdSchema,
   formatManagedSubagentCliFailure,
   gcRequestSchema,
   gcResponseSchema,
@@ -92,6 +97,7 @@ import {
   reclaimedWorktreeEntrySchema,
   sendTurnRequestSchema,
   sendTurnResponseSchema,
+  sha256HexSchema,
   sessionIdSchema,
   toolCallDetailResponseSchema,
   toolDetailQuerySchema,
@@ -1015,6 +1021,125 @@ void describe("@star/protocol domain contracts", () => {
       startedAt: now,
       endedAt: now,
     };
+    const attachmentPayload = {
+      attachmentId: "att_ext_1",
+      sessionId: "ses_hub_1",
+      turnId: "trn_hub_1",
+      delivery: "external_reference" as const,
+      mediaType: "image/png",
+      originalName: "diagram.png",
+      externalUri: "https://example.invalid/diagram.png",
+    };
+    const entryPayload = {
+      entryId: "ent_1",
+      sessionId: "ses_hub_1",
+      sequence: 1,
+      turnId: "trn_hub_1",
+      observedAt: now,
+      source: "harness" as const,
+      harness: "opencode",
+      harnessVersion: "2.4.5",
+      kind: "assistant_message" as const,
+      role: "final" as const,
+      contentBlobHash: blobHash,
+      byteLength: blobContent.byteLength,
+      completeness: "complete" as const,
+      vendorField: { nested: "kept" },
+    };
+    const makeFact = <
+      T extends {
+        readonly factId: string;
+        readonly factType:
+          | "session_state"
+          | "turn_observation"
+          | "milestone"
+          | "transcript_entry"
+          | "tool_call_observation"
+          | "attachment"
+          | "usage_ledger"
+          | "quota_snapshot";
+        readonly nodeId: string;
+        readonly observedAt: string;
+        readonly subject: Record<string, unknown>;
+        readonly payload: Record<string, unknown>;
+      },
+    >(
+      fact: T,
+    ): T & { readonly contentSha256: string } => ({
+      ...fact,
+      contentSha256: computeArchiveFactContentSha256(fact),
+    });
+
+    assert.equal(factIdSchema.safeParse("fct_0123456789abcdef01234567").success, true);
+    assert.equal(factIdSchema.safeParse("..").success, false);
+    assert.equal(sha256HexSchema.safeParse(blobHash).success, true);
+    assert.equal(sha256HexSchema.safeParse(blobHash.toUpperCase()).success, false);
+    assert.deepStrictEqual(archiveFactTypeValues, [
+      "session_state",
+      "turn_observation",
+      "milestone",
+      "transcript_entry",
+      "tool_call_observation",
+      "attachment",
+      "usage_ledger",
+      "quota_snapshot",
+    ]);
+    assert.equal(archiveFactTypeSchema.safeParse("turn_observation").success, true);
+    assert.equal(archiveFactTypeSchema.safeParse("turn").success, false);
+
+    const sesFact = makeFact({
+      factId: "fct_000000000000000000000001",
+      factType: "session_state" as const,
+      nodeId: "node-alpha",
+      observedAt: now,
+      subject: { sessionId: "ses_hub_1" },
+      payload: session,
+    });
+    const turnFact = makeFact({
+      factId: "fct_000000000000000000000002",
+      factType: "turn_observation" as const,
+      nodeId: "node-alpha",
+      observedAt: now,
+      subject: { sessionId: "ses_hub_1", turnId: "trn_hub_1" },
+      payload: turn,
+    });
+    const attFact = makeFact({
+      factId: "fct_000000000000000000000003",
+      factType: "attachment" as const,
+      nodeId: "node-alpha",
+      observedAt: now,
+      subject: {
+        sessionId: "ses_hub_1",
+        turnId: "trn_hub_1",
+        attachmentId: "att_ext_1",
+      },
+      payload: attachmentPayload,
+    });
+    const entryFact = makeFact({
+      factId: "fct_000000000000000000000004",
+      factType: "transcript_entry" as const,
+      nodeId: "node-alpha",
+      observedAt: now,
+      subject: {
+        sessionId: "ses_hub_1",
+        turnId: "trn_hub_1",
+        entryId: "ent_1",
+      },
+      payload: entryPayload,
+    });
+    assert.equal(archiveFactSchema.safeParse(entryFact).success, true);
+    assert.equal(
+      computeArchiveFactContentSha256({
+        factId: sesFact.factId,
+        factType: sesFact.factType,
+        nodeId: sesFact.nodeId,
+        observedAt: sesFact.observedAt,
+        subject: sesFact.subject,
+        payload: { ...sesFact.payload },
+      }),
+      sesFact.contentSha256,
+    );
+
     const batch = hubIngestBatchRequestSchema.parse({
       nodeId: "node-alpha",
       sentAt: now,
@@ -1026,67 +1151,76 @@ void describe("@star/protocol domain contracts", () => {
           contentBase64: blobContent.toString("base64"),
         },
       ],
-      attachments: [
-        {
-          attachmentId: "att_ext_1",
-          sessionId: "ses_hub_1",
-          turnId: "trn_hub_1",
-          delivery: "external_reference",
-          mediaType: "image/png",
-          originalName: "diagram.png",
-          externalUri: "https://example.invalid/diagram.png",
-        },
-      ],
-      sessions: [{ factHash: sha256("s1"), session }],
-      turns: [{ factHash: sha256("t1"), turn }],
-      transcriptEntries: [
-        {
-          factHash: sha256("e1"),
-          entry: {
-            entryId: "ent_1",
-            sessionId: "ses_hub_1",
-            sequence: 1,
-            turnId: "trn_hub_1",
-            observedAt: now,
-            source: "harness",
-            harness: "opencode",
-            harnessVersion: "2.4.5",
-            kind: "assistant_message",
-            role: "final",
-            contentBlobHash: blobHash,
-            byteLength: blobContent.byteLength,
-            completeness: "complete",
-            vendorField: { nested: "kept" },
-          },
-        },
-      ],
-      toolCalls: [],
-      milestones: [],
-      usageLedger: [],
-      quotaSnapshots: [],
-      catalog: multiProviderCatalog,
+      facts: [attFact, sesFact, turnFact, entryFact],
+      telemetry: {
+        sentAt: now,
+        catalog: multiProviderCatalog,
+      },
     });
-    assert.equal(batch.transcriptEntries.length, 1);
+    assert.equal(batch.facts.length, 4);
+    assert.equal(
+      hubIngestBatchRequestSchema.safeParse({
+        nodeId: "node-alpha",
+        sentAt: now,
+        blobs: [],
+        attachments: [],
+        sessions: [],
+        turns: [],
+        transcriptEntries: [],
+        toolCalls: [],
+        milestones: [],
+        usageLedger: [],
+        quotaSnapshots: [],
+      }).success,
+      false,
+    );
 
     const ack = hubIngestBatchAckSchema.parse({
-      acked: [{ factKind: "blob", factId: blobHash, factHash: blobHash }],
+      ackedBlobs: [{ blobHash, disposition: "stored" }],
+      acked: [
+        {
+          factId: sesFact.factId,
+          factType: "session_state",
+          contentSha256: sesFact.contentSha256,
+          disposition: "stored",
+        },
+      ],
       unconfirmed: [
         {
-          factKind: "transcript_entry",
-          factId: "ent_missing",
-          reason: "MISSING_BLOB_OR_ATTACHMENT",
+          factId: "fct_000000000000000000000005",
+          factType: "transcript_entry",
+          reason: "MISSING_BLOB",
+          missingId: blobHash,
         },
       ],
       conflicts: [
         {
-          factKind: "transcript_entry",
-          factId: "ent_1",
-          existingFactHash: "hash_old",
-          incomingFactHash: "hash_new",
+          factId: entryFact.factId,
+          factType: "transcript_entry",
+          reason: "FACT_ID_CONTENT_CONFLICT",
+          existingFactId: entryFact.factId,
+          existingContentSha256: sha256("hash_old"),
+          incomingContentSha256: sha256("hash_new"),
+          message: "Conflicting content for factId.",
         },
       ],
     });
-    assert.equal(ack.unconfirmed[0]?.reason, "MISSING_BLOB_OR_ATTACHMENT");
+    assert.equal(ack.unconfirmed[0]?.reason, "MISSING_BLOB");
+    assert.equal(ack.acked[0]?.disposition, "stored");
+    assert.equal(
+      hubIngestBatchAckSchema.safeParse({
+        acked: [
+          {
+            factKind: "blob",
+            factId: blobHash,
+            factHash: blobHash,
+          },
+        ],
+        unconfirmed: [],
+        conflicts: [],
+      }).success,
+      false,
+    );
 
     const diag = hubDiagnosticsSchema.parse({
       observedAt: now,

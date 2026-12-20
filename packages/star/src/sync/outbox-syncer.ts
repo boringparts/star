@@ -527,23 +527,6 @@ export class OutboxSyncer {
         return;
       }
 
-      if (outcome.kind === "conflict") {
-        const marked = this.#storage.recordHubBatchConflicts({
-          targetHubUrl,
-          sentRows: batch.sentRows,
-          conflicts: outcome.ack.conflicts,
-          errorMessage: outcome.message,
-          syncedAt: new Date().toISOString(),
-        });
-        if (marked === 0) {
-          this.#recordFailure(targetHubUrl, outcome.message, "ok");
-          return;
-        }
-        // Continue immediately to isolate remaining non-conflicting rows.
-        continue;
-      }
-
-      // 200 OK with valid HubIngestBatchAck
       const syncedAt = new Date().toISOString();
       if (hadTelemetryInBatch) {
         this.#telemetryDirty = false;
@@ -551,6 +534,34 @@ export class OutboxSyncer {
         pendingTelemetry = undefined;
       }
 
+      if (outcome.kind === "conflict") {
+        const applied = this.#storage.applyHubBatchAck({
+          targetHubUrl,
+          sentRows: batch.sentRows,
+          ack: outcome.ack,
+          syncedAt,
+          hadTelemetry: hadTelemetryInBatch,
+          conflictErrorMessage: outcome.message,
+        });
+        if (applied.deletedCount > 0) {
+          this.#onBatchSynced?.({
+            targetHubUrl,
+            ackedCount: applied.deletedCount,
+          });
+        }
+        if (applied.conflictsMarkedCount === 0 && applied.deletedCount === 0) {
+          this.#recordFailure(targetHubUrl, outcome.message, "ok");
+          return;
+        }
+        if (applied.conflictsMarkedCount > 0) {
+          // Continue immediately to isolate and deliver remaining non-conflicting rows.
+          continue;
+        }
+        this.#recordBackoffOnly(targetHubUrl, outcome.message);
+        return;
+      }
+
+      // 200 OK with valid HubIngestBatchAck
       this.#clearBackoff(targetHubUrl);
 
       if (batch.sentRows.length === 0) {
@@ -574,13 +585,19 @@ export class OutboxSyncer {
       }
 
       // Stop spinning if nothing progressed or repeated unconfirmed stalls occur.
-      if (applied.deletedCount === 0 && applied.requeuedCount === 0) {
-        if (outcome.ack.unconfirmed.length > 0) {
-          this.#recordBackoffOnly(targetHubUrl);
-        }
+      if (
+        applied.deletedCount === 0 &&
+        applied.requeuedCount === 0 &&
+        applied.conflictsMarkedCount === 0
+      ) {
+        this.#recordBackoffOnly(targetHubUrl);
         return;
       }
-      if (applied.deletedCount === 0) {
+      if (
+        applied.deletedCount === 0 ||
+        (applied.unconfirmedCount > 0 &&
+          applied.deletedCount <= applied.requeuedCount)
+      ) {
         consecutiveStalls += 1;
         if (consecutiveStalls >= 2) {
           this.#recordBackoffOnly(targetHubUrl);
@@ -688,7 +705,7 @@ export class OutboxSyncer {
           ackParsed.data.conflicts
             .map(
               (c) =>
-                `${c.factKind}:${c.factId} (existing=${c.existingFactHash}, incoming=${c.incomingFactHash})`,
+                `${c.factType}:${c.factId} (${c.reason}${c.existingContentSha256 !== undefined ? `, existing=${c.existingContentSha256}` : ""}, incoming=${c.incomingContentSha256})`,
             )
             .join("; "),
           ingestToken,

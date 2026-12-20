@@ -9,12 +9,266 @@ import { fileURLToPath } from "node:url";
 
 import type { HubApi } from "@star/api/rpc";
 import {
+  archiveFactSchema,
   buildSafeAttachmentExportPath,
+  canonicalSha256,
+  canonicalizeValue,
+  computeArchiveFactContentSha256,
+  type AgentSession,
+  type ArchiveFact,
+  type ArchiveFactType,
+  type DaemonDiagnostics,
+  type HubIngestAttachment,
   type HubIngestBatchRequest,
+  type HubIngestBlob,
+  type MilestoneEvent,
+  type ObservedTarget,
+  type QuotaSnapshot,
   type RawCatalog,
+  type ToolCall,
   type TranscriptRecord,
+  type Turn,
+  type UsageLedgerEntry,
 } from "@star/protocol";
 import { hc } from "hono/client";
+
+export type TestBatchInput = {
+  readonly nodeId: string;
+  readonly sentAt: string;
+  readonly blobs?: readonly HubIngestBlob[];
+  readonly attachments?: readonly HubIngestAttachment[];
+  readonly sessions?: readonly {
+    readonly factId?: string;
+    readonly factHash?: string;
+    readonly observedAt?: string;
+    readonly session: AgentSession;
+  }[];
+  readonly turns?: readonly {
+    readonly factId?: string;
+    readonly factHash?: string;
+    readonly observedAt?: string;
+    readonly turn: Turn;
+    readonly observedTarget?: ObservedTarget;
+  }[];
+  readonly transcriptEntries?: readonly {
+    readonly factId?: string;
+    readonly factHash?: string;
+    readonly observedAt?: string;
+    readonly entry: TranscriptRecord;
+  }[];
+  readonly toolCalls?: readonly {
+    readonly factId?: string;
+    readonly factHash?: string;
+    readonly observedAt?: string;
+    readonly toolCall: ToolCall;
+  }[];
+  readonly milestones?: readonly {
+    readonly factId?: string;
+    readonly factHash?: string;
+    readonly observedAt?: string;
+    readonly milestone: MilestoneEvent;
+  }[];
+  readonly usageLedger?: readonly {
+    readonly factId?: string;
+    readonly factHash?: string;
+    readonly observedAt?: string;
+    readonly entry: UsageLedgerEntry;
+  }[];
+  readonly quotaSnapshots?: readonly QuotaSnapshot[];
+  readonly catalog?: RawCatalog;
+  readonly diagnostics?: DaemonDiagnostics;
+};
+
+function makeFact(options: {
+  readonly factId?: string | undefined;
+  readonly factType: ArchiveFactType;
+  readonly nodeId: string;
+  readonly observedAt: string;
+  readonly subject: Record<string, unknown>;
+  readonly payload: Record<string, unknown>;
+}): ArchiveFact {
+  const subject = canonicalizeValue(options.subject) as Record<string, unknown>;
+  const payload = canonicalizeValue(options.payload) as Record<string, unknown>;
+  const factId =
+    options.factId ??
+    `fct_${canonicalSha256({
+      factType: options.factType,
+      nodeId: options.nodeId,
+      observedAt: options.observedAt,
+      subject,
+      payload,
+    }).slice(0, 24)}`;
+  const contentSha256 = computeArchiveFactContentSha256({
+    factId,
+    factType: options.factType,
+    nodeId: options.nodeId,
+    observedAt: options.observedAt,
+    subject,
+    payload,
+  });
+  return archiveFactSchema.parse({
+    factId,
+    factType: options.factType,
+    nodeId: options.nodeId,
+    observedAt: options.observedAt,
+    contentSha256,
+    subject,
+    payload,
+  });
+}
+
+export function buildTestBatch(input: TestBatchInput): HubIngestBatchRequest {
+  const facts: ArchiveFact[] = [];
+  for (const att of input.attachments ?? []) {
+    facts.push(
+      makeFact({
+        factType: "attachment",
+        nodeId: input.nodeId,
+        observedAt: input.sentAt,
+        subject: {
+          sessionId: att.sessionId,
+          ...(att.turnId !== undefined ? { turnId: att.turnId } : {}),
+          attachmentId: att.attachmentId,
+        },
+        payload: att as unknown as Record<string, unknown>,
+      }),
+    );
+  }
+  for (const item of input.sessions ?? []) {
+    facts.push(
+      makeFact({
+        factId: item.factId,
+        factType: "session_state",
+        nodeId: input.nodeId,
+        observedAt: item.observedAt ?? item.session.updatedAt,
+        subject: { sessionId: item.session.sessionId },
+        payload: item.session as unknown as Record<string, unknown>,
+      }),
+    );
+  }
+  for (const item of input.turns ?? []) {
+    const turn: Turn =
+      item.observedTarget !== undefined
+        ? {
+            ...item.turn,
+            observedTarget: {
+              ...item.turn.observedTarget,
+              ...item.observedTarget,
+            },
+          }
+        : item.turn;
+    facts.push(
+      makeFact({
+        factId: item.factId,
+        factType: "turn_observation",
+        nodeId: input.nodeId,
+        observedAt: item.observedAt ?? turn.endedAt ?? turn.startedAt,
+        subject: { sessionId: turn.sessionId, turnId: turn.turnId },
+        payload: turn as unknown as Record<string, unknown>,
+      }),
+    );
+  }
+  for (const item of input.toolCalls ?? []) {
+    facts.push(
+      makeFact({
+        factId: item.factId,
+        factType: "tool_call_observation",
+        nodeId: input.nodeId,
+        observedAt:
+          item.observedAt ?? item.toolCall.endedAt ?? item.toolCall.startedAt,
+        subject: {
+          sessionId: item.toolCall.sessionId,
+          turnId: item.toolCall.turnId,
+          toolCallId: item.toolCall.toolCallId,
+        },
+        payload: item.toolCall as unknown as Record<string, unknown>,
+      }),
+    );
+  }
+  for (const item of input.transcriptEntries ?? []) {
+    facts.push(
+      makeFact({
+        factId: item.factId,
+        factType: "transcript_entry",
+        nodeId: input.nodeId,
+        observedAt: item.observedAt ?? item.entry.observedAt,
+        subject: {
+          sessionId: item.entry.sessionId,
+          ...(item.entry.turnId !== undefined
+            ? { turnId: item.entry.turnId }
+            : {}),
+          entryId: item.entry.entryId,
+        },
+        payload: item.entry as unknown as Record<string, unknown>,
+      }),
+    );
+  }
+  for (const item of input.milestones ?? []) {
+    facts.push(
+      makeFact({
+        factId: item.factId,
+        factType: "milestone",
+        nodeId: input.nodeId,
+        observedAt: item.observedAt ?? item.milestone.observedAt,
+        subject: {
+          sessionId: item.milestone.sessionId,
+          ...(item.milestone.turnId !== undefined
+            ? { turnId: item.milestone.turnId }
+            : {}),
+          milestoneId: item.milestone.milestoneId,
+        },
+        payload: item.milestone as unknown as Record<string, unknown>,
+      }),
+    );
+  }
+  for (const item of input.usageLedger ?? []) {
+    facts.push(
+      makeFact({
+        factId: item.factId,
+        factType: "usage_ledger",
+        nodeId: input.nodeId,
+        observedAt: item.observedAt ?? item.entry.observedAt,
+        subject: {
+          sessionId: item.entry.sessionId,
+          turnId: item.entry.turnId,
+          ledgerId: item.entry.ledgerId,
+        },
+        payload: item.entry as unknown as Record<string, unknown>,
+      }),
+    );
+  }
+  for (const snap of input.quotaSnapshots ?? []) {
+    facts.push(
+      makeFact({
+        factType: "quota_snapshot",
+        nodeId: input.nodeId,
+        observedAt: snap.observedAt,
+        subject: {
+          snapshotId: snap.snapshotId,
+          harness: snap.harness,
+        },
+        payload: snap as unknown as Record<string, unknown>,
+      }),
+    );
+  }
+  return {
+    nodeId: input.nodeId,
+    sentAt: input.sentAt,
+    blobs: [...(input.blobs ?? [])],
+    facts,
+    ...(input.catalog !== undefined || input.diagnostics !== undefined
+      ? {
+          telemetry: {
+            sentAt: input.sentAt,
+            ...(input.catalog !== undefined ? { catalog: input.catalog } : {}),
+            ...(input.diagnostics !== undefined
+              ? { diagnostics: input.diagnostics }
+              : {}),
+          },
+        }
+      : {}),
+  };
+}
 
 export const TEST_INGEST_TOKEN = "star-hub-test-ingest-token";
 export const TEST_READ_TOKEN = "star-hub-test-read-token";
@@ -351,7 +605,7 @@ export async function seedPrimaryHubDataset(options: {
     });
   }
 
-  const batchAlpha: HubIngestBatchRequest = {
+  const batchAlpha: HubIngestBatchRequest = buildTestBatch({
     nodeId: "node-alpha",
     sentAt: t4,
     blobs: [
@@ -980,9 +1234,9 @@ export async function seedPrimaryHubDataset(options: {
       harnesses: catalogAlpha.harnesses,
       transcriptGapsCount: 1,
     },
-  };
+  });
 
-  const batchBeta: HubIngestBatchRequest = {
+  const batchBeta: HubIngestBatchRequest = buildTestBatch({
     nodeId: "node-beta",
     sentAt: t5,
     blobs: [],
@@ -1115,7 +1369,7 @@ export async function seedPrimaryHubDataset(options: {
       ],
       transcriptGapsCount: 0,
     },
-  };
+  });
 
   for (const batch of [batchAlpha, batchBeta]) {
     const res = await client.api.v2.ingest.batch.$post(
@@ -1154,7 +1408,7 @@ export async function seedSecondaryHubDataset(options: {
 }): Promise<void> {
   const client = hc<HubApi>(options.baseUrl);
   const t0 = "2026-12-13T11:00:00.000Z";
-  const batch: HubIngestBatchRequest = {
+  const batch: HubIngestBatchRequest = buildTestBatch({
     nodeId: "node-hub-b",
     sentAt: t0,
     blobs: [],
@@ -1211,7 +1465,7 @@ export async function seedSecondaryHubDataset(options: {
         },
       ],
     },
-  };
+  });
 
   const res = await client.api.v2.ingest.batch.$post(
     { json: batch },

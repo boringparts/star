@@ -44,20 +44,14 @@ export function verifyHubRpcCompileContract(baseUrl: string): void {
     sentAt: "2026-01-01T00:00:00.000Z",
     blobs: [
       {
-        blobHash: "abc123",
+        blobHash:
+          "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         byteLength: 2,
         encoding: "base64",
         contentBase64: "aGk=",
       },
     ],
-    attachments: [],
-    sessions: [],
-    turns: [],
-    transcriptEntries: [],
-    toolCalls: [],
-    milestones: [],
-    usageLedger: [],
-    quotaSnapshots: [],
+    facts: [],
   };
   void client.api.v2.ingest.batch.$post({ json: validPayload });
 
@@ -79,6 +73,50 @@ export function verifyHubRpcCompileContract(baseUrl: string): void {
 
   // @ts-expect-error -- /api/v1 routes were removed in Hub archive protocol v2
   void client.api.v1.ingest.batch.$post({ json: validPayload });
+}
+
+function makeFullAck(payload: HubIngestBatchRequest): HubIngestBatchAck {
+  return {
+    ackedBlobs: payload.blobs.map((b) => ({
+      blobHash: b.blobHash,
+      disposition: "stored",
+    })),
+    acked: payload.facts.map((f) => ({
+      factId: f.factId,
+      factType: f.factType,
+      contentSha256: f.contentSha256,
+      disposition: "stored",
+    })),
+    unconfirmed: [],
+    conflicts: [],
+  };
+}
+
+function makeAckFromSentRows(
+  sentRows: readonly {
+    readonly factKind: string;
+    readonly factId: string;
+    readonly factHash: string;
+  }[],
+): HubIngestBatchAck {
+  return hubIngestBatchAckSchema.parse({
+    ackedBlobs: sentRows
+      .filter((r) => r.factKind === "blob")
+      .map((r) => ({
+        blobHash: r.factId,
+        disposition: "stored",
+      })),
+    acked: sentRows
+      .filter((r) => r.factKind !== "blob")
+      .map((r) => ({
+        factId: r.factId,
+        factType: r.factKind,
+        contentSha256: r.factHash,
+        disposition: "stored",
+      })),
+    unconfirmed: [],
+    conflicts: [],
+  });
 }
 
 function createTempStorage(nodeId = "node-outbox-test"): {
@@ -390,52 +428,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
             authHeader: headers.get("authorization"),
             payload,
           });
-          const ack: HubIngestBatchAck = {
-            acked: [
-              ...payload.blobs.map((b) => ({
-                factKind: "blob" as const,
-                factId: b.blobHash,
-                factHash: b.blobHash,
-              })),
-              ...payload.attachments.map((a) => ({
-                factKind: "attachment" as const,
-                factId: a.attachmentId,
-                factHash: "att_hash",
-              })),
-              ...payload.sessions.map((s) => ({
-                factKind: "session" as const,
-                factId: s.session.sessionId,
-                factHash: s.factHash,
-              })),
-              ...payload.turns.map((t) => ({
-                factKind: "turn" as const,
-                factId: t.turn.turnId,
-                factHash: t.factHash,
-              })),
-              ...payload.toolCalls.map((tc) => ({
-                factKind: "tool_call" as const,
-                factId: tc.toolCall.toolCallId,
-                factHash: tc.factHash,
-              })),
-              ...payload.transcriptEntries.map((e) => ({
-                factKind: "transcript_entry" as const,
-                factId: e.entry.entryId,
-                factHash: e.factHash,
-              })),
-              ...payload.milestones.map((m) => ({
-                factKind: "milestone" as const,
-                factId: m.milestone.milestoneId,
-                factHash: m.factHash,
-              })),
-              ...payload.usageLedger.map((u) => ({
-                factKind: "usage_ledger" as const,
-                factId: u.entry.ledgerId,
-                factHash: u.factHash,
-              })),
-            ],
-            unconfirmed: [],
-            conflicts: [],
-          };
+          const ack = makeFullAck(payload);
           return new Response(JSON.stringify(ack), {
             status: 200,
             headers: {
@@ -450,9 +443,12 @@ void describe("Outbox storage and OutboxSyncer", () => {
       assert.equal(batches.length, 1);
       assert.equal(batches[0]!.authHeader, "Bearer secret-ingest-token");
       assert.equal(batches[0]!.payload.blobs.length, 3);
-      assert.equal(batches[0]!.payload.attachments.length, 1);
+      const attachmentFacts = batches[0]!.payload.facts.filter(
+        (f) => f.factType === "attachment",
+      );
+      assert.equal(attachmentFacts.length, 1);
       assert.ok(
-        batches[0]!.payload.attachments[0]!.relativeExportPath?.startsWith(
+        attachmentFacts[0]!.payload.relativeExportPath?.startsWith(
           "attachments/",
         ),
       );
@@ -484,10 +480,12 @@ void describe("Outbox storage and OutboxSyncer", () => {
       await syncer.flushOnce();
       assert.equal(batches.length, 2);
       assert.equal(batches[1]!.payload.blobs.length, 0);
-      assert.equal(batches[1]!.payload.transcriptEntries.length, 1);
+      const eqTranscriptFacts = batches[1]!.payload.facts.filter(
+        (f) => f.factType === "transcript_entry",
+      );
+      assert.equal(eqTranscriptFacts.length, 1);
       assert.deepEqual(
-        batches[1]!.payload.transcriptEntries[0]!.entry
-          .replacesEquivalentEntryIds,
+        eqTranscriptFacts[0]!.payload.replacesEquivalentEntryIds,
         [delta.entryId],
       );
 
@@ -621,46 +619,13 @@ void describe("Outbox storage and OutboxSyncer", () => {
           if (url.startsWith(hubNew)) {
             hubNewRequests += 1;
             // New hub always accepts immediately, even while old hub is failing.
-            return new Response(
-              JSON.stringify({
-                acked: [
-                  ...payload.blobs.map((b) => ({
-                    factKind: "blob" as const,
-                    factId: b.blobHash,
-                    factHash: b.blobHash,
-                  })),
-                  ...payload.sessions.map((s) => ({
-                    factKind: "session" as const,
-                    factId: s.session.sessionId,
-                    factHash: s.factHash,
-                  })),
-                  ...payload.turns.map((t) => ({
-                    factKind: "turn" as const,
-                    factId: t.turn.turnId,
-                    factHash: t.factHash,
-                  })),
-                  ...payload.transcriptEntries.map((e) => ({
-                    factKind: "transcript_entry" as const,
-                    factId: e.entry.entryId,
-                    factHash: e.factHash,
-                  })),
-                  ...payload.milestones.map((m) => ({
-                    factKind: "milestone" as const,
-                    factId: m.milestone.milestoneId,
-                    factHash: m.factHash,
-                  })),
-                ],
-                unconfirmed: [],
-                conflicts: [],
-              } satisfies HubIngestBatchAck),
-              {
-                status: 200,
-                headers: {
-                  "content-type": "application/json",
-                  [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
-                },
+            return new Response(JSON.stringify(makeFullAck(payload)), {
+              status: 200,
+              headers: {
+                "content-type": "application/json",
+                [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
               },
-            );
+            });
           }
 
           assert.equal(url, `${hubOld}/api/v2/ingest/batch`);
@@ -699,26 +664,35 @@ void describe("Outbox storage and OutboxSyncer", () => {
             throw new Error("ECONNRESET");
           }
           if (mode === "unconfirmed_then_ack") {
-            // Confirm everything EXCEPT transcript_entry (simulate missing blob race), then drop?
             return new Response(
               JSON.stringify({
-                acked: [
-                  ...payload.sessions.map((s) => ({
-                    factKind: "session" as const,
-                    factId: s.session.sessionId,
-                    factHash: s.factHash,
-                  })),
-                  ...payload.turns.map((t) => ({
-                    factKind: "turn" as const,
-                    factId: t.turn.turnId,
-                    factHash: t.factHash,
-                  })),
-                ],
-                unconfirmed: payload.transcriptEntries.map((e) => ({
-                  factKind: "transcript_entry" as const,
-                  factId: e.entry.entryId,
-                  reason: "MISSING_BLOB_OR_ATTACHMENT" as const,
+                ackedBlobs: payload.blobs.map((b) => ({
+                  blobHash: b.blobHash,
+                  disposition: "stored" as const,
                 })),
+                acked: payload.facts
+                  .filter(
+                    (f) =>
+                      f.factType === "session_state" ||
+                      f.factType === "turn_observation",
+                  )
+                  .map((f) => ({
+                    factId: f.factId,
+                    factType: f.factType,
+                    contentSha256: f.contentSha256,
+                    disposition: "stored" as const,
+                  })),
+                unconfirmed: payload.facts
+                  .filter((f) => f.factType === "transcript_entry")
+                  .map((f) => ({
+                    factId: f.factId,
+                    factType: f.factType,
+                    reason: "MISSING_BLOB" as const,
+                    missingId:
+                      f.factType === "transcript_entry"
+                        ? (f.payload.contentBlobHash ?? f.payload.entryId)
+                        : f.factId,
+                  })),
                 conflicts: [],
               } satisfies HubIngestBatchAck),
               {
@@ -732,20 +706,37 @@ void describe("Outbox storage and OutboxSyncer", () => {
           }
 
           // mode === "conflict_entry": reject entryGood with 409 if present, ack everything else
-          const bad = payload.transcriptEntries.find(
-            (e) => e.entry.entryId === entryGood.entryId,
+          const bad = payload.facts.find(
+            (f) =>
+              f.factType === "transcript_entry" &&
+              f.payload.entryId === entryGood.entryId,
           );
           if (bad !== undefined) {
             return new Response(
               JSON.stringify({
-                acked: [],
+                ackedBlobs: payload.blobs.map((b) => ({
+                  blobHash: b.blobHash,
+                  disposition: "stored" as const,
+                })),
+                acked: payload.facts
+                  .filter((f) => f.factId !== bad.factId)
+                  .map((f) => ({
+                    factId: f.factId,
+                    factType: f.factType,
+                    contentSha256: f.contentSha256,
+                    disposition: "stored" as const,
+                  })),
                 unconfirmed: [],
                 conflicts: [
                   {
-                    factKind: "transcript_entry",
-                    factId: bad.entry.entryId,
-                    existingFactHash: "hub_existing_hash",
-                    incomingFactHash: bad.factHash,
+                    factId: bad.factId,
+                    factType: bad.factType,
+                    reason: "FACT_ID_CONTENT_CONFLICT",
+                    existingFactId: bad.factId,
+                    existingContentSha256:
+                      "0000000000000000000000000000000000000000000000000000000000000000",
+                    incomingContentSha256: bad.contentSha256,
+                    message: "hub existing content mismatch",
                   },
                 ],
               } satisfies HubIngestBatchAck),
@@ -758,46 +749,13 @@ void describe("Outbox storage and OutboxSyncer", () => {
               },
             );
           }
-          return new Response(
-            JSON.stringify({
-              acked: [
-                ...payload.blobs.map((b) => ({
-                  factKind: "blob" as const,
-                  factId: b.blobHash,
-                  factHash: b.blobHash,
-                })),
-                ...payload.sessions.map((s) => ({
-                  factKind: "session" as const,
-                  factId: s.session.sessionId,
-                  factHash: s.factHash,
-                })),
-                ...payload.turns.map((t) => ({
-                  factKind: "turn" as const,
-                  factId: t.turn.turnId,
-                  factHash: t.factHash,
-                })),
-                ...payload.transcriptEntries.map((e) => ({
-                  factKind: "transcript_entry" as const,
-                  factId: e.entry.entryId,
-                  factHash: e.factHash,
-                })),
-                ...payload.milestones.map((m) => ({
-                  factKind: "milestone" as const,
-                  factId: m.milestone.milestoneId,
-                  factHash: m.factHash,
-                })),
-              ],
-              unconfirmed: [],
-              conflicts: [],
-            } satisfies HubIngestBatchAck),
-            {
-              status: 200,
-              headers: {
-                "content-type": "application/json",
-                [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
-              },
+          return new Response(JSON.stringify(makeFullAck(payload)), {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
             },
-          );
+          });
         },
       });
 
@@ -943,75 +901,81 @@ void describe("Outbox storage and OutboxSyncer", () => {
             hubBlobs.set(blob.blobHash, blob);
           }
 
-          const acked: HubIngestBatchAck["acked"][number][] = [
-            ...payload.blobs.map((b) => ({
-              factKind: "blob" as const,
-              factId: b.blobHash,
-              factHash: b.blobHash,
-            })),
-            ...payload.sessions.map((s) => ({
-              factKind: "session" as const,
-              factId: s.session.sessionId,
-              factHash: s.factHash,
-            })),
-            ...payload.turns.map((t) => ({
-              factKind: "turn" as const,
-              factId: t.turn.turnId,
-              factHash: t.factHash,
-            })),
-            ...payload.milestones.map((m) => ({
-              factKind: "milestone" as const,
-              factId: m.milestone.milestoneId,
-              factHash: m.factHash,
-            })),
-          ];
+          const ackedBlobs: HubIngestBatchAck["ackedBlobs"][number][] =
+            payload.blobs.map((b) => ({
+              blobHash: b.blobHash,
+              disposition: "stored",
+            }));
+          const acked: HubIngestBatchAck["acked"][number][] = [];
           const unconfirmed: HubIngestBatchAck["unconfirmed"][number][] = [];
 
-          for (const att of payload.attachments) {
-            if (
-              att.delivery === "inline_bytes" &&
-              (att.blobHash === undefined || !hubBlobs.has(att.blobHash))
-            ) {
-              unconfirmed.push({
-                factKind: "attachment",
-                factId: att.attachmentId,
-                reason: "MISSING_BLOB_OR_ATTACHMENT",
-              });
-            } else {
-              hubAttachments.add(att.attachmentId);
-              acked.push({
-                factKind: "attachment",
-                factId: att.attachmentId,
-                factHash: `att_${att.attachmentId}`,
-              });
+          for (const fact of payload.facts) {
+            if (fact.factType === "attachment") {
+              const att = fact.payload;
+              if (
+                att.delivery === "inline_bytes" &&
+                (att.blobHash === undefined || !hubBlobs.has(att.blobHash))
+              ) {
+                unconfirmed.push({
+                  factId: fact.factId,
+                  factType: fact.factType,
+                  reason: "MISSING_BLOB",
+                  missingId: att.blobHash ?? att.attachmentId,
+                });
+              } else {
+                hubAttachments.add(att.attachmentId);
+                acked.push({
+                  factId: fact.factId,
+                  factType: fact.factType,
+                  contentSha256: fact.contentSha256,
+                  disposition: "stored",
+                });
+              }
+              continue;
             }
-          }
-
-          for (const item of payload.transcriptEntries) {
-            const entry = item.entry;
-            const missingBlob =
-              entry.contentBlobHash !== undefined &&
-              !hubBlobs.has(entry.contentBlobHash);
-            const missingAtt =
-              entry.attachment !== undefined &&
-              !hubAttachments.has(entry.attachment.attachmentId);
-            if (missingBlob || missingAtt) {
-              unconfirmed.push({
-                factKind: "transcript_entry",
-                factId: entry.entryId,
-                reason: "MISSING_BLOB_OR_ATTACHMENT",
-              });
-            } else {
-              acked.push({
-                factKind: "transcript_entry",
-                factId: entry.entryId,
-                factHash: item.factHash,
-              });
+            if (fact.factType === "transcript_entry") {
+              const entry = fact.payload;
+              const missingBlob =
+                entry.contentBlobHash !== undefined &&
+                !hubBlobs.has(entry.contentBlobHash);
+              const missingAtt =
+                entry.attachment !== undefined &&
+                !hubAttachments.has(entry.attachment.attachmentId);
+              if (missingBlob) {
+                unconfirmed.push({
+                  factId: fact.factId,
+                  factType: fact.factType,
+                  reason: "MISSING_BLOB",
+                  missingId: entry.contentBlobHash!,
+                });
+              } else if (missingAtt) {
+                unconfirmed.push({
+                  factId: fact.factId,
+                  factType: fact.factType,
+                  reason: "MISSING_ATTACHMENT",
+                  missingId: entry.attachment!.attachmentId,
+                });
+              } else {
+                acked.push({
+                  factId: fact.factId,
+                  factType: fact.factType,
+                  contentSha256: fact.contentSha256,
+                  disposition: "stored",
+                });
+              }
+              continue;
             }
+            acked.push({
+              factId: fact.factId,
+              factType: fact.factType,
+              contentSha256: fact.contentSha256,
+              disposition: "stored",
+            });
           }
 
           return new Response(
             JSON.stringify({
+              ackedBlobs,
               acked,
               unconfirmed,
               conflicts: [],
@@ -1111,34 +1075,37 @@ void describe("Outbox storage and OutboxSyncer", () => {
           for (const blob of payload.blobs) {
             hubBlobs.set(blob.blobHash, blob);
           }
-          const acked: HubIngestBatchAck["acked"][number][] = payload.blobs.map(
-            (b) => ({
-              factKind: "blob" as const,
-              factId: b.blobHash,
-              factHash: b.blobHash,
-            }),
-          );
+          const ackedBlobs: HubIngestBatchAck["ackedBlobs"][number][] =
+            payload.blobs.map((b) => ({
+              blobHash: b.blobHash,
+              disposition: "stored",
+            }));
+          const acked: HubIngestBatchAck["acked"][number][] = [];
           const unconfirmed: HubIngestBatchAck["unconfirmed"][number][] = [];
-          for (const item of payload.transcriptEntries) {
+          for (const fact of payload.facts) {
             if (
-              item.entry.contentBlobHash !== undefined &&
-              !hubBlobs.has(item.entry.contentBlobHash)
+              fact.factType === "transcript_entry" &&
+              fact.payload.contentBlobHash !== undefined &&
+              !hubBlobs.has(fact.payload.contentBlobHash)
             ) {
               unconfirmed.push({
-                factKind: "transcript_entry",
-                factId: item.entry.entryId,
-                reason: "MISSING_BLOB_OR_ATTACHMENT",
+                factId: fact.factId,
+                factType: fact.factType,
+                reason: "MISSING_BLOB",
+                missingId: fact.payload.contentBlobHash,
               });
             } else {
               acked.push({
-                factKind: "transcript_entry",
-                factId: item.entry.entryId,
-                factHash: item.factHash,
+                factId: fact.factId,
+                factType: fact.factType,
+                contentSha256: fact.contentSha256,
+                disposition: "stored",
               });
             }
           }
           return new Response(
             JSON.stringify({
+              ackedBlobs,
               acked,
               unconfirmed,
               conflicts: [],
@@ -1272,6 +1239,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
           if (mode === "empty_conflicts_409") {
             return new Response(
               JSON.stringify({
+                ackedBlobs: [],
                 acked: [],
                 unconfirmed: [],
                 conflicts: [],
@@ -1289,46 +1257,13 @@ void describe("Outbox storage and OutboxSyncer", () => {
           const payload = hubIngestBatchRequestSchema.parse(
             JSON.parse(typeof init?.body === "string" ? init.body : ""),
           );
-          return new Response(
-            JSON.stringify({
-              acked: [
-                ...payload.blobs.map((b) => ({
-                  factKind: "blob" as const,
-                  factId: b.blobHash,
-                  factHash: b.blobHash,
-                })),
-                ...payload.sessions.map((s) => ({
-                  factKind: "session" as const,
-                  factId: s.session.sessionId,
-                  factHash: s.factHash,
-                })),
-                ...payload.turns.map((t) => ({
-                  factKind: "turn" as const,
-                  factId: t.turn.turnId,
-                  factHash: t.factHash,
-                })),
-                ...payload.transcriptEntries.map((e) => ({
-                  factKind: "transcript_entry" as const,
-                  factId: e.entry.entryId,
-                  factHash: e.factHash,
-                })),
-                ...payload.milestones.map((m) => ({
-                  factKind: "milestone" as const,
-                  factId: m.milestone.milestoneId,
-                  factHash: m.factHash,
-                })),
-              ],
-              unconfirmed: [],
-              conflicts: [],
-            } satisfies HubIngestBatchAck),
-            {
-              status: 200,
-              headers: {
-                "content-type": "application/json",
-                [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
-              },
+          return new Response(JSON.stringify(makeFullAck(payload)), {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
             },
-          );
+          });
         },
       });
 
@@ -1379,8 +1314,13 @@ void describe("Outbox storage and OutboxSyncer", () => {
       });
       assert.equal(invoked.kind, "accepted");
 
-      const deliveredToolCalls: HubIngestBatchRequest["toolCalls"][number][] =
-        [];
+      const deliveredToolCalls: {
+        readonly factHash: string;
+        readonly toolCall: Extract<
+          HubIngestBatchRequest["facts"][number],
+          { factType: "tool_call_observation" }
+        >["payload"];
+      }[] = [];
       const syncer = new OutboxSyncer({
         storage,
         getArchiveConfig: () => ({
@@ -1393,43 +1333,12 @@ void describe("Outbox storage and OutboxSyncer", () => {
           const payload = hubIngestBatchRequestSchema.parse(
             JSON.parse(typeof init?.body === "string" ? init.body : ""),
           );
-          deliveredToolCalls.push(...payload.toolCalls);
-          const ack: HubIngestBatchAck = {
-            acked: [
-              ...payload.blobs.map((b) => ({
-                factKind: "blob" as const,
-                factId: b.blobHash,
-                factHash: b.blobHash,
-              })),
-              ...payload.sessions.map((s) => ({
-                factKind: "session" as const,
-                factId: s.session.sessionId,
-                factHash: s.factHash,
-              })),
-              ...payload.turns.map((t) => ({
-                factKind: "turn" as const,
-                factId: t.turn.turnId,
-                factHash: t.factHash,
-              })),
-              ...payload.toolCalls.map((tc) => ({
-                factKind: "tool_call" as const,
-                factId: tc.toolCall.toolCallId,
-                factHash: tc.factHash,
-              })),
-              ...payload.transcriptEntries.map((e) => ({
-                factKind: "transcript_entry" as const,
-                factId: e.entry.entryId,
-                factHash: e.factHash,
-              })),
-              ...payload.milestones.map((m) => ({
-                factKind: "milestone" as const,
-                factId: m.milestone.milestoneId,
-                factHash: m.factHash,
-              })),
-            ],
-            unconfirmed: [],
-            conflicts: [],
-          };
+          deliveredToolCalls.push(
+            ...payload.facts
+              .filter((f) => f.factType === "tool_call_observation")
+              .map((f) => ({ factHash: f.contentSha256, toolCall: f.payload })),
+          );
+          const ack = makeFullAck(payload);
           return new Response(JSON.stringify(ack), {
             status: 200,
             headers: {
@@ -1654,17 +1563,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
         storage.applyHubBatchAck({
           targetHubUrl: hubB,
           sentRows: quotaRows,
-          ack: {
-            acked: [
-              {
-                factKind: "quota_snapshot",
-                factId: savedQuota.snapshotId,
-                factHash: quotaRows[0]!.factHash,
-              },
-            ],
-            unconfirmed: [],
-            conflicts: [],
-          },
+          ack: makeAckFromSentRows(quotaRows),
           syncedAt: "2026-12-14T01:00:45.000Z",
           hadTelemetry: false,
         });
@@ -1689,14 +1588,16 @@ void describe("Outbox storage and OutboxSyncer", () => {
           targetHubUrl: hubB,
           sentRows: batchBeforeAck.sentRows,
           ack: {
+            ackedBlobs: [],
             acked: [],
-            unconfirmed: [
-              {
-                factKind: "turn",
-                factId: invokedB.turn.turnId,
-                reason: "UNCONFIRMED",
-              },
-            ],
+            unconfirmed: batchBeforeAck.sentRows
+              .filter((r) => r.factKind === "turn_observation")
+              .map((r) => ({
+                factId: r.factId,
+                factType: "turn_observation" as const,
+                reason: "MISSING_BLOB" as const,
+                missingId: invokedB.turn.turnId,
+              })),
             conflicts: [],
           },
           syncedAt: "2026-12-14T01:01:00.000Z",
@@ -1725,15 +1626,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
         storage.applyHubBatchAck({
           targetHubUrl: hubB,
           sentRows: batchAck.sentRows,
-          ack: {
-            acked: batchAck.sentRows.map((r) => ({
-              factKind: r.factKind,
-              factId: r.factId,
-              factHash: r.factHash,
-            })),
-            unconfirmed: [],
-            conflicts: [],
-          },
+          ack: makeAckFromSentRows(batchAck.sentRows),
           syncedAt: factAckAt,
           hadTelemetry: false,
         });
@@ -1883,8 +1776,8 @@ void describe("Outbox storage and OutboxSyncer", () => {
             JSON.parse(typeof init?.body === "string" ? init.body : ""),
           );
           if (
-            payload.catalog !== undefined ||
-            payload.diagnostics !== undefined
+            payload.telemetry?.catalog !== undefined ||
+            payload.telemetry?.diagnostics !== undefined
           ) {
             telemetryUrls.push(base);
           }
@@ -1917,46 +1810,13 @@ void describe("Outbox storage and OutboxSyncer", () => {
             );
           }
 
-          return new Response(
-            JSON.stringify({
-              acked: [
-                ...payload.blobs.map((b) => ({
-                  factKind: "blob" as const,
-                  factId: b.blobHash,
-                  factHash: b.blobHash,
-                })),
-                ...payload.sessions.map((s) => ({
-                  factKind: "session" as const,
-                  factId: s.session.sessionId,
-                  factHash: s.factHash,
-                })),
-                ...payload.turns.map((t) => ({
-                  factKind: "turn" as const,
-                  factId: t.turn.turnId,
-                  factHash: t.factHash,
-                })),
-                ...payload.transcriptEntries.map((e) => ({
-                  factKind: "transcript_entry" as const,
-                  factId: e.entry.entryId,
-                  factHash: e.factHash,
-                })),
-                ...payload.milestones.map((m) => ({
-                  factKind: "milestone" as const,
-                  factId: m.milestone.milestoneId,
-                  factHash: m.factHash,
-                })),
-              ],
-              unconfirmed: [],
-              conflicts: [],
-            } satisfies HubIngestBatchAck),
-            {
-              status: 200,
-              headers: {
-                "content-type": "application/json",
-                [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
-              },
+          return new Response(JSON.stringify(makeFullAck(payload)), {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
             },
-          );
+          });
         },
       });
 
@@ -2190,37 +2050,42 @@ void describe("Outbox storage and OutboxSyncer", () => {
       assert.equal(batch.targetHubUrl, canonicalHub);
       assert.ok(batch.sentRows.length > 0);
 
-      const sessionRow = batch.sentRows.find((r) => r.factKind === "session");
+      const sessionRow = batch.sentRows.find(
+        (r) => r.factKind === "session_state",
+      );
       assert.ok(sessionRow !== undefined);
-      const conflictsMarked = storage.recordHubBatchConflicts({
+      const conflictResult = storage.applyHubBatchAck({
         targetHubUrl: unnormalizedHubA,
         sentRows: [sessionRow],
-        conflicts: [
-          {
-            factKind: "session",
-            factId: sessionRow.factId,
-            existingFactHash: "other_hash",
-            incomingFactHash: sessionRow.factHash,
-          },
-        ],
-        errorMessage: "409 conflict on session",
+        ack: {
+          ackedBlobs: [],
+          acked: [],
+          unconfirmed: [],
+          conflicts: [
+            {
+              factId: sessionRow.factId,
+              factType: "session_state",
+              reason: "FACT_ID_CONTENT_CONFLICT",
+              existingFactId: sessionRow.factId,
+              existingContentSha256:
+                "0000000000000000000000000000000000000000000000000000000000000000",
+              incomingContentSha256: sessionRow.factHash,
+              message: "409 conflict on session",
+            },
+          ],
+        },
+        conflictErrorMessage: "409 conflict on session",
         syncedAt: "2026-12-14T00:00:02.000Z",
       });
-      assert.equal(conflictsMarked, 1);
+      assert.equal(conflictResult.conflictsMarkedCount, 1);
 
-      const remaining = batch.sentRows.filter((r) => r.factKind !== "session");
+      const remaining = batch.sentRows.filter(
+        (r) => r.factKind !== "session_state",
+      );
       const acked = storage.applyHubBatchAck({
         targetHubUrl: unnormalizedHubA,
         sentRows: remaining,
-        ack: {
-          acked: remaining.map((r) => ({
-            factKind: r.factKind,
-            factId: r.factId,
-            factHash: r.factHash,
-          })),
-          unconfirmed: [],
-          conflicts: [],
-        },
+        ack: makeAckFromSentRows(remaining),
         syncedAt: "2026-12-14T00:00:03.000Z",
       });
       assert.equal(acked.deletedCount, remaining.length);
@@ -2279,15 +2144,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
         storage1.applyHubBatchAck({
           targetHubUrl: hubA,
           sentRows: batch.sentRows,
-          ack: {
-            acked: batch.sentRows.map((r) => ({
-              factKind: r.factKind,
-              factId: r.factId,
-              factHash: r.factHash,
-            })),
-            unconfirmed: [],
-            conflicts: [],
-          },
+          ack: makeAckFromSentRows(batch.sentRows),
           syncedAt: "2026-12-14T02:00:00.000Z",
         });
         assert.equal(storage1.listPendingHubUrls().length, 0);
@@ -2430,15 +2287,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
       storageOpen.applyHubBatchAck({
         targetHubUrl: hubA,
         sentRows: openBatch.sentRows,
-        ack: {
-          acked: openBatch.sentRows.map((r) => ({
-            factKind: r.factKind,
-            factId: r.factId,
-            factHash: r.factHash,
-          })),
-          unconfirmed: [],
-          conflicts: [],
-        },
+        ack: makeAckFromSentRows(openBatch.sentRows),
         syncedAt: "2026-12-14T02:01:00.000Z",
       });
       assert.equal(storageOpen.listPendingHubUrls().length, 0);
@@ -2530,15 +2379,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
         storage1.applyHubBatchAck({
           targetHubUrl: hubA,
           sentRows: batch.sentRows,
-          ack: {
-            acked: batch.sentRows.map((r) => ({
-              factKind: r.factKind,
-              factId: r.factId,
-              factHash: r.factHash,
-            })),
-            unconfirmed: [],
-            conflicts: [],
-          },
+          ack: makeAckFromSentRows(batch.sentRows),
           syncedAt: "2026-12-14T02:10:00.000Z",
         });
 
@@ -2725,18 +2566,30 @@ void describe("Outbox storage and OutboxSyncer", () => {
           conflictBatch !== undefined && conflictBatch.sentRows.length > 0,
         );
         const targetRow = conflictBatch.sentRows[0]!;
-        storage3.recordHubBatchConflicts({
+        storage3.applyHubBatchAck({
           targetHubUrl: hubA,
           sentRows: [targetRow],
-          conflicts: [
-            {
-              factKind: targetRow.factKind,
-              factId: targetRow.factId,
-              existingFactHash: "other_hash",
-              incomingFactHash: targetRow.factHash,
-            },
-          ],
-          errorMessage: "409 conflict message",
+          ack: {
+            ackedBlobs: [],
+            acked: [],
+            unconfirmed: [],
+            conflicts: [
+              {
+                factId: targetRow.factId,
+                factType:
+                  targetRow.factKind === "blob"
+                    ? "session_state"
+                    : targetRow.factKind,
+                reason: "FACT_ID_CONTENT_CONFLICT",
+                existingFactId: targetRow.factId,
+                existingContentSha256:
+                  "0000000000000000000000000000000000000000000000000000000000000000",
+                incomingContentSha256: targetRow.factHash,
+                message: "409 conflict message",
+              },
+            ],
+          },
+          conflictErrorMessage: "409 conflict message",
           syncedAt: "2026-12-14T02:11:00.000Z",
         });
         storage3.recordHubSyncError(
@@ -2870,15 +2723,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
       storage.applyHubBatchAck({
         targetHubUrl: hubA,
         sentRows: batch.sentRows,
-        ack: {
-          acked: batch.sentRows.map((r) => ({
-            factKind: r.factKind,
-            factId: r.factId,
-            factHash: r.factHash,
-          })),
-          unconfirmed: [],
-          conflicts: [],
-        },
+        ack: makeAckFromSentRows(batch.sentRows),
         syncedAt: "2026-12-14T02:20:00.000Z",
       });
       assert.equal(storage.listPendingHubUrls().length, 0);
@@ -2973,15 +2818,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
       storage.applyHubBatchAck({
         targetHubUrl: hubA,
         sentRows: batch1.sentRows,
-        ack: {
-          acked: batch1.sentRows.map((r) => ({
-            factKind: r.factKind,
-            factId: r.factId,
-            factHash: r.factHash,
-          })),
-          unconfirmed: [],
-          conflicts: [],
-        },
+        ack: makeAckFromSentRows(batch1.sentRows),
         syncedAt: "2026-12-14T03:00:00.000Z",
       });
 
@@ -3115,57 +2952,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
             const body = hubIngestBatchRequestSchema.parse(
               JSON.parse(Buffer.concat(chunks).toString("utf8")),
             );
-            const ack = hubIngestBatchAckSchema.parse({
-              acked: [
-                ...body.blobs.map((b) => ({
-                  factKind: "blob" as const,
-                  factId: b.blobHash,
-                  factHash: b.blobHash,
-                })),
-                ...body.attachments.map((a) => ({
-                  factKind: "attachment" as const,
-                  factId: a.attachmentId,
-                  factHash: a.sha256 ?? a.attachmentId,
-                })),
-                ...body.sessions.map((s) => ({
-                  factKind: "session" as const,
-                  factId: s.session.sessionId,
-                  factHash: s.factHash,
-                })),
-                ...body.turns.map((t) => ({
-                  factKind: "turn" as const,
-                  factId: t.turn.turnId,
-                  factHash: t.factHash,
-                })),
-                ...body.transcriptEntries.map((e) => ({
-                  factKind: "transcript_entry" as const,
-                  factId: e.entry.entryId,
-                  factHash: e.factHash,
-                })),
-                ...body.toolCalls.map((tc) => ({
-                  factKind: "tool_call" as const,
-                  factId: tc.toolCall.toolCallId,
-                  factHash: tc.factHash,
-                })),
-                ...body.milestones.map((m) => ({
-                  factKind: "milestone" as const,
-                  factId: m.milestone.milestoneId,
-                  factHash: m.factHash,
-                })),
-                ...body.usageLedger.map((u) => ({
-                  factKind: "usage_ledger" as const,
-                  factId: u.entry.ledgerId,
-                  factHash: u.factHash,
-                })),
-                ...body.quotaSnapshots.map((q) => ({
-                  factKind: "quota_snapshot" as const,
-                  factId: q.snapshotId,
-                  factHash: q.snapshotId,
-                })),
-              ],
-              unconfirmed: [],
-              conflicts: [],
-            });
+            const ack = makeFullAck(body);
             res.writeHead(200, {
               "content-type": "application/json",
               [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
@@ -3521,25 +3308,10 @@ void describe("Outbox storage and OutboxSyncer", () => {
             const body = hubIngestBatchRequestSchema.parse(
               JSON.parse(Buffer.concat(chunks).toString("utf8")),
             );
-            if (body.sessions.length > 0) {
+            if (body.facts.some((f) => f.factType === "session_state")) {
               serverState.ackedSession = true;
             }
-            const ack = hubIngestBatchAckSchema.parse({
-              acked: [
-                ...body.sessions.map((s) => ({
-                  factKind: "session" as const,
-                  factId: s.session.sessionId,
-                  factHash: s.factHash,
-                })),
-                ...body.quotaSnapshots.map((q) => ({
-                  factKind: "quota_snapshot" as const,
-                  factId: q.snapshotId,
-                  factHash: q.snapshotId,
-                })),
-              ],
-              unconfirmed: [],
-              conflicts: [],
-            });
+            const ack = makeFullAck(body);
             res.writeHead(200, {
               "content-type": "application/json",
               [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
@@ -3931,46 +3703,13 @@ void describe("Outbox storage and OutboxSyncer", () => {
             const body = hubIngestBatchRequestSchema.parse(
               JSON.parse(typeof init?.body === "string" ? init.body : ""),
             );
-            return new Response(
-              JSON.stringify({
-                acked: [
-                  ...body.blobs.map((b) => ({
-                    factKind: "blob" as const,
-                    factId: b.blobHash,
-                    factHash: b.blobHash,
-                  })),
-                  ...body.sessions.map((s) => ({
-                    factKind: "session" as const,
-                    factId: s.session.sessionId,
-                    factHash: s.factHash,
-                  })),
-                  ...body.turns.map((t) => ({
-                    factKind: "turn" as const,
-                    factId: t.turn.turnId,
-                    factHash: t.factHash,
-                  })),
-                  ...body.transcriptEntries.map((e) => ({
-                    factKind: "transcript_entry" as const,
-                    factId: e.entry.entryId,
-                    factHash: e.factHash,
-                  })),
-                  ...body.milestones.map((m) => ({
-                    factKind: "milestone" as const,
-                    factId: m.milestone.milestoneId,
-                    factHash: m.factHash,
-                  })),
-                ],
-                unconfirmed: [],
-                conflicts: [],
-              } satisfies HubIngestBatchAck),
-              {
-                status: 200,
-                headers: {
-                  "content-type": "application/json",
-                  [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
-                },
+            return new Response(JSON.stringify(makeFullAck(body)), {
+              status: 200,
+              headers: {
+                "content-type": "application/json",
+                [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
               },
-            );
+            });
           },
         });
 
@@ -4034,42 +3773,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
             const body = hubIngestBatchRequestSchema.parse(
               JSON.parse(Buffer.concat(chunks).toString("utf8")),
             );
-            const ack = hubIngestBatchAckSchema.parse({
-              acked: [
-                ...body.blobs.map((b) => ({
-                  factKind: "blob" as const,
-                  factId: b.blobHash,
-                  factHash: b.blobHash,
-                })),
-                ...body.sessions.map((s) => ({
-                  factKind: "session" as const,
-                  factId: s.session.sessionId,
-                  factHash: s.factHash,
-                })),
-                ...body.turns.map((t) => ({
-                  factKind: "turn" as const,
-                  factId: t.turn.turnId,
-                  factHash: t.factHash,
-                })),
-                ...body.transcriptEntries.map((e) => ({
-                  factKind: "transcript_entry" as const,
-                  factId: e.entry.entryId,
-                  factHash: e.factHash,
-                })),
-                ...body.milestones.map((m) => ({
-                  factKind: "milestone" as const,
-                  factId: m.milestone.milestoneId,
-                  factHash: m.factHash,
-                })),
-                ...body.quotaSnapshots.map((q) => ({
-                  factKind: "quota_snapshot" as const,
-                  factId: q.snapshotId,
-                  factHash: q.snapshotId,
-                })),
-              ],
-              unconfirmed: [],
-              conflicts: [],
-            });
+            const ack = makeFullAck(body);
             res.writeHead(200, {
               "content-type": "application/json",
               [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
@@ -4401,59 +4105,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
       const requestedUrls: string[] = [];
       let cancelledBodies = 0;
 
-      const buildFullAck = (
-        body: HubIngestBatchRequest,
-      ): HubIngestBatchAck => ({
-        acked: [
-          ...body.blobs.map((b) => ({
-            factKind: "blob" as const,
-            factId: b.blobHash,
-            factHash: b.blobHash,
-          })),
-          ...body.attachments.map((a) => ({
-            factKind: "attachment" as const,
-            factId: a.attachmentId,
-            factHash: "att_hash",
-          })),
-          ...body.sessions.map((s) => ({
-            factKind: "session" as const,
-            factId: s.session.sessionId,
-            factHash: s.factHash,
-          })),
-          ...body.turns.map((t) => ({
-            factKind: "turn" as const,
-            factId: t.turn.turnId,
-            factHash: t.factHash,
-          })),
-          ...body.toolCalls.map((tc) => ({
-            factKind: "tool_call" as const,
-            factId: tc.toolCall.toolCallId,
-            factHash: tc.factHash,
-          })),
-          ...body.transcriptEntries.map((e) => ({
-            factKind: "transcript_entry" as const,
-            factId: e.entry.entryId,
-            factHash: e.factHash,
-          })),
-          ...body.milestones.map((m) => ({
-            factKind: "milestone" as const,
-            factId: m.milestone.milestoneId,
-            factHash: m.factHash,
-          })),
-          ...body.usageLedger.map((u) => ({
-            factKind: "usage_ledger" as const,
-            factId: u.entry.ledgerId,
-            factHash: u.factHash,
-          })),
-          ...body.quotaSnapshots.map((q) => ({
-            factKind: "quota_snapshot" as const,
-            factId: q.snapshotId,
-            factHash: q.snapshotId,
-          })),
-        ],
-        unconfirmed: [],
-        conflicts: [],
-      });
+      const buildFullAck = makeFullAck;
 
       const makeTrackedStream = (
         payload: string,

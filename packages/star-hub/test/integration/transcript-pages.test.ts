@@ -23,6 +23,7 @@ import { hc } from "hono/client";
 import { cliCommandIdentity } from "../../src/cli-command-identity.ts";
 import { runCli, type CliRuntime } from "../../src/main.ts";
 import {
+  buildTestBatch,
   startBuiltHubServer,
   TEST_INGEST_TOKEN,
   TEST_READ_TOKEN,
@@ -272,7 +273,7 @@ void describe("star-hub transcript pagination command", () => {
           completeness: "complete",
         };
 
-        const batch: HubIngestBatchRequest = {
+        const batch: HubIngestBatchRequest = buildTestBatch({
           nodeId: "node-hub-tx",
           sentAt: now,
           blobs: [...blobsByHash.entries()].map(([blobHash, buf]) => ({
@@ -310,7 +311,7 @@ void describe("star-hub transcript pagination command", () => {
           milestones: [],
           usageLedger: [],
           quotaSnapshots: [],
-        };
+        });
 
         const ingestClient = hc<HubApi>(hub.baseUrl, {
           headers: { authorization: `Bearer ${TEST_INGEST_TOKEN}` },

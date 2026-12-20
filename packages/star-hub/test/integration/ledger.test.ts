@@ -18,6 +18,7 @@ import {
 import { cliCommandIdentity } from "../../src/cli-command-identity.ts";
 import { runCli, type CliRuntime } from "../../src/main.ts";
 import {
+  buildTestBatch,
   startBuiltHubServer,
   TEST_INGEST_TOKEN,
   TEST_READ_TOKEN,
@@ -272,7 +273,7 @@ void describe("star-hub ledger command", () => {
           tokens: { inputTokens: 11 },
         };
 
-        const batch: HubIngestBatchRequest = {
+        const batch: HubIngestBatchRequest = buildTestBatch({
           nodeId: "node-hub-ledger",
           sentAt: now,
           blobs: [],
@@ -316,7 +317,7 @@ void describe("star-hub ledger command", () => {
               entry: nonPrefixedTurnEntry,
             },
           ],
-        };
+        });
 
         const ingestRes = await fetch(`${hub.baseUrl}/api/v2/ingest/batch`, {
           method: "POST",
