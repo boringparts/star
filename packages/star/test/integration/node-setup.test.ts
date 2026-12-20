@@ -683,10 +683,6 @@ void describe("Node setup SDK and configuration lifecycle", () => {
       { category: "invalid_argument", code: "MISSING_HUB_AUTH_PAIR" },
     );
     await expectStarError(
-      client.configureNode({ authOnly: true, nodeName: "alpha" }),
-      { category: "invalid_argument", code: "INVALID_AUTH_ONLY_USAGE" },
-    );
-    await expectStarError(
       client.configureNode({
         hubUrl: "https://user:pass_secret@hub.example.test/api?x=1",
         ingestToken: "tok_valid",
@@ -798,13 +794,12 @@ void describe("Node setup SDK and configuration lifecycle", () => {
     writeNodeConfigAtomic(realpathSync(sb.stateDir), {
       schemaVersion: 2,
       nodeId: started.nodeId,
-      defaultHubUrl: hubC,
-      hubs: {
-        [hubC]: {
-          ingestToken: "tok_manual_c",
-          updatedAt: new Date().toISOString(),
-        },
+      hub: {
+        url: hubC,
+        ingestToken: "tok_manual_c",
+        updatedAt: new Date().toISOString(),
       },
+      paused: false,
       updatedAt: new Date().toISOString(),
     });
     const beforeApply = await client.getDaemonStatus();
@@ -841,8 +836,8 @@ void describe("Node setup SDK and configuration lifecycle", () => {
     writeNodeConfigAtomic(realpathSync(sb.stateDir), {
       schemaVersion: 2,
       nodeId: started.nodeId,
-      defaultHubUrl: null,
-      hubs: {},
+      hub: null,
+      paused: true,
       updatedAt: new Date().toISOString(),
     });
     await stopPidIfAlive(originalPid);
@@ -868,18 +863,24 @@ void describe("Node setup SDK and configuration lifecycle", () => {
     assert.equal(helpRes.exitCode, 0);
     assert.equal(helpRes.stdout.includes("--token-stdin"), true);
     assert.equal(helpRes.stdout.includes("--no-hub"), true);
-    assert.equal(helpRes.stdout.includes("--auth-only"), true);
+    assert.equal(helpRes.stdout.includes("--auth-only"), false);
     assert.equal(helpRes.stdout.includes("--apply"), true);
     assert.equal(helpRes.stdout.includes("--from-env"), false);
 
-    // Usage constraint violations must exit with code 2.
+    // Usage constraint violations (including removed --auth-only) must exit with code 2.
     const usageInvalidCases: readonly (readonly string[])[] = [
       ["setup"],
       ["setup", "--from-env"],
       ["setup", "--token", "bad"],
       ["setup", "--hub-url", "http://127.0.0.1:4310"],
       ["setup", "--token-stdin"],
-      ["setup", "--auth-only", "--node-name", "alpha"],
+      [
+        "setup",
+        "--auth-only",
+        "--hub-url",
+        "http://127.0.0.1:4310",
+        "--token-stdin",
+      ],
       [
         "setup",
         "--no-hub",
@@ -1154,32 +1155,39 @@ void describe("Node setup SDK and configuration lifecycle", () => {
         port: hubA.port,
       });
 
+      // Under single-hub reporting, Hub A backlog stays queued while Hub B is active.
+      // Switching back to Hub A drains Session A to Hub A with strict cross-Hub isolation.
+      assert.deepStrictEqual(await listHubSessionIds(hubA.baseUrl, readA), []);
+      assert.deepStrictEqual(await listHubSessionIds(hubB.baseUrl, readB), [
+        s2Invoke.session.sessionId,
+      ]);
+
+      await client1.configureNode({
+        hubUrl: hubA.baseUrl,
+        ingestToken: tokA,
+      });
+
       await waitFor(
         async () => {
           const idsA = await listHubSessionIds(hubA.baseUrl, readA);
           return idsA.includes(s1Created.session.sessionId) ? idsA : undefined;
         },
         10_000,
-        "Session A backlog recovery to Hub A",
+        "Session A backlog recovery after restoring Hub A",
       );
 
-      // Verify strict cross-Hub isolation & post-drain pruning of Hub A credential.
+      // Verify strict cross-Hub isolation.
       const finalHubAIds = await listHubSessionIds(hubA.baseUrl, readA);
       const finalHubBIds = await listHubSessionIds(hubB.baseUrl, readB);
       assert.deepStrictEqual(finalHubAIds, [s1Created.session.sessionId]);
       assert.deepStrictEqual(finalHubBIds, [s2Invoke.session.sessionId]);
 
-      await waitFor(
-        async () => {
-          const disk = readNodeConfig(realpathSync(sb.stateDir));
-          return disk.kind === "ok" &&
-            disk.config.hubs[hubA.baseUrl] === undefined
-            ? true
-            : undefined;
-        },
-        10_000,
-        "post-drain reclamation of retired Hub A credential",
-      );
+      const disk = readNodeConfig(realpathSync(sb.stateDir));
+      assert.equal(disk.kind, "ok");
+      if (disk.kind === "ok") {
+        assert.equal(disk.config.hub?.url, hubA.baseUrl);
+        assert.equal(disk.config.paused, false);
+      }
 
       // Verify managed harness subprocess never receives Hub credentials or URLs.
       const diag = await runSourceCliCommand({
@@ -1209,10 +1217,10 @@ void describe("Node setup SDK and configuration lifecycle", () => {
   );
 
   void it(
-    "recovers paused ephemeral backlog via --auth-only without changing default Hub and supports --no-hub without breaking existing Hub sessions",
+    "pauses outbox delivery on --no-hub without changing existing session destinations and resumes delivery when re-enabled for the original Hub",
     { timeout: 60_000 },
     async () => {
-      const sb = createSetupSandbox("auth-nohub");
+      const sb = createSetupSandbox("pause-resume");
       const repo1 = initTempGitRepo(path.join(sb.rootDir, "repo1"));
       installMockOpencodeForSetupTests({
         binDir: sb.binDir,
@@ -1221,19 +1229,10 @@ void describe("Node setup SDK and configuration lifecycle", () => {
 
       const tokA = "ephem_tok_hub_a_333";
       const readA = "ephem_read_hub_a_333";
-      const tokB = "persisted_tok_hub_b_444";
-      const readB = "persisted_read_hub_b_444";
 
       const hubADb = path.join(sb.rootDir, "hub-a.sqlite");
-      const hubBDb = path.join(sb.rootDir, "hub-b.sqlite");
       const hubAOfflinePort = await reserveEphemeralPort();
       const hubAUrl = `http://127.0.0.1:${String(hubAOfflinePort)}`;
-      const hubB = await startBuiltHubServer({
-        dbPath: hubBDb,
-        ingestToken: tokB,
-        readToken: readB,
-      });
-      activeCleanups.push(() => hubB.stop());
 
       // 1. Start daemon with ephemeral STAR_HUB_INGEST_URL/STAR_HUB_INGEST_TOKEN while Hub A is offline, create S_ephem, and verify env secret is NEVER saved to config.json.
       const ephemEnv = {
@@ -1263,111 +1262,15 @@ void describe("Node setup SDK and configuration lifecycle", () => {
         sessionId: ephemSession.session.sessionId,
       });
 
-      const diskBeforeStop = readNodeConfig(realpathSync(sb.stateDir));
-      assert.equal(diskBeforeStop.kind, "ok");
-      if (diskBeforeStop.kind === "ok") {
-        assert.equal(diskBeforeStop.config.defaultHubUrl, null);
-        assert.deepStrictEqual(diskBeforeStop.config.hubs, {});
+      const diskBeforePause = readNodeConfig(realpathSync(sb.stateDir));
+      assert.equal(diskBeforePause.kind, "ok");
+      if (diskBeforePause.kind === "ok") {
+        assert.equal(diskBeforePause.config.hub, null);
+        assert.equal(diskBeforePause.config.paused, false);
       }
-      const statusBeforeStop = await ephemClient.getDaemonStatus();
-      await stopPidIfAlive(statusBeforeStop.pid);
 
-      // 2. Configure Hub B cleanly and restart WITHOUT ephemeral Hub A env -> Hub A enters missing_token while Hub B syncs cleanly.
+      // 2. Pause via --no-hub -> new sessions stay local_only, queued Hub A backlog stays retained and un-sent.
       const cleanClient = createStarClient({ cwd: repo1, env: sb.env });
-      await cleanClient.configureNode({
-        hubUrl: hubB.baseUrl,
-        ingestToken: tokB,
-      });
-      const restarted = await cleanClient.startDaemon();
-      assert.equal(restarted.running, true);
-      assert.equal(restarted.config.archiveHubUrl, hubB.baseUrl);
-
-      const sB1 = await cleanClient.invoke({
-        harness: "opencode",
-        model: "acme/shared-model",
-        effort: "high",
-        workspace: "inherit",
-        prompt: "hub-b-session-1",
-      });
-      await waitFor(
-        async () => {
-          const ids = await listHubSessionIds(hubB.baseUrl, readB);
-          return ids.includes(sB1.session.sessionId) ? ids : undefined;
-        },
-        10_000,
-        "Hub B initial session sync",
-      );
-
-      const docPaused = parseSetupCliEnvelope(
-        (
-          await runSourceCliCommand({
-            args: ["doctor"],
-            cwd: repo1,
-            env: sb.env,
-          })
-        ).stdout,
-      );
-      const diagnosticsObj = docPaused.data.diagnostics;
-      assert.ok(
-        typeof diagnosticsObj === "object" &&
-          diagnosticsObj !== null &&
-          "outbox" in diagnosticsObj,
-      );
-      const outboxObj = diagnosticsObj.outbox;
-      assert.ok(
-        typeof outboxObj === "object" &&
-          outboxObj !== null &&
-          "hubs" in outboxObj &&
-          Array.isArray(outboxObj.hubs),
-      );
-      const pausedA = outboxObj.hubs.find(
-        (h): h is { readonly hubUrl: string; readonly authState?: string } =>
-          typeof h === "object" &&
-          h !== null &&
-          "hubUrl" in h &&
-          h.hubUrl === hubAUrl,
-      );
-      assert.equal(pausedA?.authState, "missing_token");
-
-      // 3. Start Hub A, run --auth-only -> recovers Hub A backlog WITHOUT changing defaultHubUrl (= Hub B).
-      const hubA = await startBuiltHubServer({
-        dbPath: hubADb,
-        ingestToken: tokA,
-        readToken: readA,
-        port: hubAOfflinePort,
-      });
-      activeCleanups.push(() => hubA.stop());
-
-      const authOnlyRes = await runSourceCliCommand({
-        args: ["setup", "--hub-url", hubAUrl, "--token-stdin", "--auth-only"],
-        cwd: repo1,
-        env: sb.env,
-        stdin: `${tokA}\n`,
-      });
-      assert.equal(authOnlyRes.exitCode, 0, authOnlyRes.stderr);
-      assert.equal(authOnlyRes.stdout.includes(tokA), false);
-      const authOnlyEnv = parseSetupCliEnvelope(authOnlyRes.stdout);
-      assert.equal(authOnlyEnv.data.appliedToDaemon, true);
-      assert.equal(authOnlyEnv.data.archiveHubUrl, hubB.baseUrl);
-
-      await waitFor(
-        async () => {
-          const ids = await listHubSessionIds(hubA.baseUrl, readA);
-          return ids.includes(ephemSession.session.sessionId) ? ids : undefined;
-        },
-        10_000,
-        "ephemeral backlog recovery via --auth-only",
-      );
-
-      await cleanClient.closeSession({ sessionId: sB1.session.sessionId });
-
-      // 4. Open session on B, run --no-hub -> new sessions stay local_only, while open Hub B session still completes & archives to B.
-      const sOpenB = await cleanClient.createSession({
-        harness: "opencode",
-        model: "acme/shared-model",
-        effort: "high",
-        workspace: "inherit",
-      });
       const noHubRes = await runSourceCliCommand({
         args: ["setup", "--no-hub"],
         cwd: repo1,
@@ -1378,26 +1281,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
       assert.equal(noHubEnv.data.archiveMode, "local_only");
       assert.equal(noHubEnv.data.archiveHubUrl, undefined);
       assert.equal(noHubEnv.data.effectiveSource, "none");
-      assert.ok(
-        Array.isArray(noHubEnv.data.configuredHubUrls) &&
-          noHubEnv.data.configuredHubUrls.includes(hubB.baseUrl),
-      );
-
-      const bFollowup = await cleanClient.sendTurn({
-        sessionId: sOpenB.session.sessionId,
-        prompt: "open-session-after-no-hub",
-      });
-      await waitFor(
-        async () => {
-          const st = await cleanClient.getTurnStatus({
-            turnId: bFollowup.turn.turnId,
-          });
-          return st.turn.status === "completed" ? st : undefined;
-        },
-        10_000,
-        "sOpenB follow-up completion",
-      );
-      await cleanClient.closeSession({ sessionId: sOpenB.session.sessionId });
+      assert.equal(noHubEnv.data.paused, true);
 
       const sLocal = await cleanClient.invoke({
         harness: "opencode",
@@ -1419,21 +1303,37 @@ void describe("Node setup SDK and configuration lifecycle", () => {
       assert.equal(sLocal.session.archiveMode, "local_only");
       await cleanClient.closeSession({ sessionId: sLocal.session.sessionId });
 
+      // Start Hub A while node is still paused -> nothing must be sent yet.
+      const hubA = await startBuiltHubServer({
+        dbPath: hubADb,
+        ingestToken: tokA,
+        readToken: readA,
+        port: hubAOfflinePort,
+      });
+      activeCleanups.push(() => hubA.stop());
+      await new Promise((r) => setTimeout(r, 300));
+      assert.deepStrictEqual(await listHubSessionIds(hubA.baseUrl, readA), []);
+
+      // 3. Resume reporting to Hub A -> queued Hub A session delivers; local_only session never backfills.
+      const resumeRes = await runSourceCliCommand({
+        args: ["setup", "--hub-url", hubAUrl, "--token-stdin"],
+        cwd: repo1,
+        env: sb.env,
+        stdin: `${tokA}\n`,
+      });
+      assert.equal(resumeRes.exitCode, 0, resumeRes.stderr);
+      assert.equal(resumeRes.stdout.includes(tokA), false);
+
       await waitFor(
         async () => {
-          const idsB = await listHubSessionIds(hubB.baseUrl, readB);
-          return idsB.includes(sOpenB.session.sessionId) ? idsB : undefined;
+          const ids = await listHubSessionIds(hubA.baseUrl, readA);
+          return ids.includes(ephemSession.session.sessionId) ? ids : undefined;
         },
         10_000,
-        "open Hub B session completion archived to B after --no-hub",
+        "ephemeral backlog recovery after resuming Hub A",
       );
-
       const finalHubAIds = await listHubSessionIds(hubA.baseUrl, readA);
-      const finalHubBIds = await listHubSessionIds(hubB.baseUrl, readB);
       assert.deepStrictEqual(finalHubAIds, [ephemSession.session.sessionId]);
-      assert.equal(finalHubBIds.includes(sB1.session.sessionId), true);
-      assert.equal(finalHubBIds.includes(sOpenB.session.sessionId), true);
-      assert.equal(finalHubBIds.includes(sLocal.session.sessionId), false);
     },
   );
 
@@ -1447,13 +1347,12 @@ void describe("Node setup SDK and configuration lifecycle", () => {
     const externalTarget = path.join(sb.rootDir, "external-target.json");
     const externalBody = JSON.stringify({
       schemaVersion: 2,
-      defaultHubUrl: "http://127.0.0.1:4399",
-      hubs: {
-        "http://127.0.0.1:4399": {
-          ingestToken: "tok_external_untouched",
-          updatedAt: "2026-01-01T00:00:00.000Z",
-        },
+      hub: {
+        url: "http://127.0.0.1:4399",
+        ingestToken: "tok_external_untouched",
+        updatedAt: "2026-01-01T00:00:00.000Z",
       },
+      paused: false,
       updatedAt: "2026-01-01T00:00:00.000Z",
     });
     writeFileSync(externalTarget, externalBody, "utf8");
@@ -1656,29 +1555,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
     });
     assert.equal(readFileSync(configPath, "utf8"), "{ broken while running");
 
-    // 4a. --auth-only repair preserves in-memory defaultHubUrl (Hub A) and Hub A token while adding Hub C.
-    const hubC = "http://127.0.0.1:4333";
-    const tokC = "tok_recover_auth_only_c";
-    const authOnlyRecover = await client.configureNode({
-      authOnly: true,
-      hubUrl: hubC,
-      ingestToken: tokC,
-    });
-    assert.equal(authOnlyRecover.appliedToDaemon, true);
-    assert.equal(authOnlyRecover.archiveHubUrl, hubA);
-    assert.equal(authOnlyRecover.configuredHubUrls.includes(hubA), true);
-    assert.equal(authOnlyRecover.configuredHubUrls.includes(hubC), true);
-    const diskAfterAuthOnly = readNodeConfig(stateReal, {
-      expectedNodeId: "recover-node-1",
-    });
-    assert.equal(diskAfterAuthOnly.kind, "ok");
-    if (diskAfterAuthOnly.kind === "ok") {
-      assert.equal(diskAfterAuthOnly.config.defaultHubUrl, hubA);
-      assert.equal(diskAfterAuthOnly.config.hubs[hubA]?.ingestToken, tokA);
-      assert.equal(diskAfterAuthOnly.config.hubs[hubC]?.ingestToken, tokC);
-    }
-
-    // 4b. Corrupt again and switch to Hub B via CLI -> repairs config and retains referenced Hub A token on disk.
+    // 4a. Corrupt again and switch to Hub B via CLI -> repairs config cleanly.
     writeFileSync(configPath, "{ broken before switch", "utf8");
     const hubB = "http://127.0.0.1:4332";
     const tokB = "tok_recover_switch_b";
@@ -1691,38 +1568,34 @@ void describe("Node setup SDK and configuration lifecycle", () => {
     assert.equal(switchRecover.exitCode, 0, switchRecover.stderr);
     const switchPayload = parseSetupCliEnvelope(switchRecover.stdout);
     assert.equal(switchPayload.data.archiveHubUrl, hubB);
-    assert.ok(
-      Array.isArray(switchPayload.data.configuredHubUrls) &&
-        switchPayload.data.configuredHubUrls.includes(hubA) &&
-        switchPayload.data.configuredHubUrls.includes(hubB),
-    );
+    assert.equal(switchPayload.data.paused, false);
     const diskAfterSwitch = readNodeConfig(stateReal, {
       expectedNodeId: "recover-node-1",
     });
     assert.equal(diskAfterSwitch.kind, "ok");
     if (diskAfterSwitch.kind === "ok") {
-      assert.equal(diskAfterSwitch.config.defaultHubUrl, hubB);
-      assert.equal(diskAfterSwitch.config.hubs[hubA]?.ingestToken, tokA);
-      assert.equal(diskAfterSwitch.config.hubs[hubB]?.ingestToken, tokB);
+      assert.equal(diskAfterSwitch.config.hub?.url, hubB);
+      assert.equal(diskAfterSwitch.config.hub?.ingestToken, tokB);
+      assert.equal(diskAfterSwitch.config.paused, false);
     }
 
-    // 4c. Corrupt again and run --no-hub while Hub A still has open session -> preserves Hub A, clears default.
+    // 4b. Corrupt again and run --no-hub -> repairs config and enters paused local_only mode.
     writeFileSync(configPath, "{ broken before no-hub", "utf8");
     const noHubRecover = await client.configureNode({ noHub: true });
     assert.equal(noHubRecover.archiveMode, "local_only");
-    assert.equal(noHubRecover.configuredHubUrls.includes(hubA), true);
+    assert.equal(noHubRecover.paused, true);
     const diskAfterNoHub = readNodeConfig(stateReal, {
       expectedNodeId: "recover-node-1",
     });
     assert.equal(diskAfterNoHub.kind, "ok");
     if (diskAfterNoHub.kind === "ok") {
-      assert.equal(diskAfterNoHub.config.defaultHubUrl, null);
-      assert.equal(diskAfterNoHub.config.hubs[hubA]?.ingestToken, tokA);
+      assert.equal(diskAfterNoHub.config.hub, null);
+      assert.equal(diskAfterNoHub.config.paused, true);
     }
   });
 
   void it(
-    "keeps retired hub credentials while closed sessions retain worktrees until gc reclaims them and Hub confirms updateSessionWorkspace, and prunes unreferenced retired hubs at startup",
+    "reclaims retained worktrees safely via gc without altering existing session archive destinations",
     { timeout: 60_000 },
     async () => {
       const sb = createSetupSandbox("wt-retain-hub");
@@ -1734,21 +1607,12 @@ void describe("Node setup SDK and configuration lifecycle", () => {
 
       const tokA = "tok_wt_hub_a";
       const readA = "read_wt_hub_a";
-      const tokB = "tok_wt_hub_b";
-      const readB = "read_wt_hub_b";
-
       const hubA = await startBuiltHubServer({
         dbPath: path.join(sb.rootDir, "hub-a.sqlite"),
         ingestToken: tokA,
         readToken: readA,
       });
       activeCleanups.push(() => hubA.stop());
-      const hubB = await startBuiltHubServer({
-        dbPath: path.join(sb.rootDir, "hub-b.sqlite"),
-        ingestToken: tokB,
-        readToken: readB,
-      });
-      activeCleanups.push(() => hubB.stop());
 
       const client = createStarClient({ cwd: repo, env: sb.env });
       await client.configureNode({
@@ -1759,7 +1623,6 @@ void describe("Node setup SDK and configuration lifecycle", () => {
       const started = await client.startDaemon();
       assert.equal(started.running, true);
 
-      // Create worktree session archived to Hub A, dirty the worktree so close retains it.
       const inv = await client.invoke({
         harness: "opencode",
         model: "acme/shared-model",
@@ -1820,7 +1683,6 @@ void describe("Node setup SDK and configuration lifecycle", () => {
         };
       };
 
-      // Wait for Hub A to receive the closed session with worktreeRetained: true (outbox drained).
       await waitFor(
         async () => {
           const detail = await fetchHubSession(hubA.baseUrl, readA);
@@ -1833,59 +1695,6 @@ void describe("Node setup SDK and configuration lifecycle", () => {
         "Hub A close sync with retained worktree",
       );
 
-      // Switch default Hub A -> B while Session A is closed and outbox is empty, but worktree_retained = 1!
-      const switched = await client.configureNode({
-        hubUrl: hubB.baseUrl,
-        ingestToken: tokB,
-      });
-      assert.equal(switched.archiveHubUrl, hubB.baseUrl);
-      assert.equal(
-        switched.configuredHubUrls.includes(hubA.baseUrl),
-        true,
-        "Retired Hub A credential must be retained while closed session still retains worktree",
-      );
-
-      // Restart daemon with an additional unreferenced stale hub in config.json:
-      // startup prune must remove the stale unreferenced hub while preserving Hub A (worktree_retained = 1).
-      await stopPidIfAlive(started.pid);
-      const stateReal = realpathSync(sb.stateDir);
-      const currentDisk = readNodeConfig(stateReal, {
-        expectedNodeId: "wt-prune-node",
-      });
-      assert.equal(currentDisk.kind, "ok");
-      const staleUnreferencedHub = "http://127.0.0.1:4998";
-      if (currentDisk.kind === "ok") {
-        writeNodeConfigAtomic(stateReal, {
-          ...currentDisk.config,
-          hubs: {
-            ...currentDisk.config.hubs,
-            [staleUnreferencedHub]: {
-              ingestToken: "tok_stale_unreferenced",
-              updatedAt: new Date().toISOString(),
-            },
-          },
-        });
-      }
-      const restarted = await client.startDaemon();
-      assert.equal(restarted.running, true);
-      const diskAfterRestart = readNodeConfig(stateReal, {
-        expectedNodeId: "wt-prune-node",
-      });
-      assert.equal(diskAfterRestart.kind, "ok");
-      if (diskAfterRestart.kind === "ok") {
-        assert.equal(
-          diskAfterRestart.config.hubs[staleUnreferencedHub],
-          undefined,
-          "Unreferenced retired hub should be pruned on daemon startup",
-        );
-        assert.ok(
-          diskAfterRestart.config.hubs[hubA.baseUrl] !== undefined,
-          "Hub A credential must survive startup prune while worktree_retained = 1",
-        );
-      }
-
-      // Now remove the dirty file and run gc -> updates session workspace (worktreeRetained=false)
-      // and syncs to Hub A using retained hubs[A], then prunes hubs[A] only after Hub A acks!
       rmSync(dirtyFile, { force: true });
       const gcRes = await client.gc();
       assert.equal(gcRes.removedWorktreePaths.includes(wtPath), true);
@@ -1899,20 +1708,6 @@ void describe("Node setup SDK and configuration lifecycle", () => {
         },
         10_000,
         "Hub A sync of worktreeRetained=false after gc",
-      );
-
-      await waitFor(
-        async () => {
-          const disk = readNodeConfig(stateReal, {
-            expectedNodeId: "wt-prune-node",
-          });
-          return disk.kind === "ok" &&
-            disk.config.hubs[hubA.baseUrl] === undefined
-            ? true
-            : undefined;
-        },
-        10_000,
-        "post-gc post-ack pruning of retired Hub A credential",
       );
     },
   );
@@ -1972,31 +1767,13 @@ void describe("Node setup SDK and configuration lifecycle", () => {
         sessionId: sEphem.session.sessionId,
       });
 
-      // --auth-only must keep clearEphemeralDefault: false (preserving ephemeral_env default).
-      const authOnlyRes = await runSourceCliCommand({
-        args: [
-          "setup",
-          "--auth-only",
-          "--hub-url",
-          "http://127.0.0.1:4391",
-          "--token-stdin",
-        ],
-        cwd: repo,
-        env: ephemEnv,
-        stdin: "tok_other_hub_4391\n",
-      });
-      assert.equal(authOnlyRes.exitCode, 0, authOnlyRes.stderr);
-      const authOnlyPayload = parseSetupCliEnvelope(authOnlyRes.stdout);
-      assert.equal(authOnlyPayload.data.effectiveSource, "ephemeral_env");
-      assert.equal(authOnlyPayload.data.archiveHubUrl, hubA.baseUrl);
-
-      // Manually edit config.json with defaultHubUrl: null and run star setup --apply -> must clear ephemeral default.
+      // Manually edit config.json with hub: null, paused: true and run star setup --apply -> must clear ephemeral default and pause syncer.
       const stateReal = realpathSync(sb.stateDir);
       writeNodeConfigAtomic(stateReal, {
         schemaVersion: 2,
         nodeId: started.nodeId,
-        defaultHubUrl: null,
-        hubs: {},
+        hub: null,
+        paused: true,
         updatedAt: new Date().toISOString(),
       });
       const applyRes = await runSourceCliCommand({
@@ -2009,26 +1786,28 @@ void describe("Node setup SDK and configuration lifecycle", () => {
       assert.equal(applyPayload.data.archiveMode, "local_only");
       assert.equal(applyPayload.data.effectiveSource, "none");
       assert.equal(applyPayload.data.archiveHubUrl, undefined);
+      assert.equal(applyPayload.data.paused, true);
 
       const statusAfterApply = await ephemClient.getDaemonStatus();
       assert.equal(statusAfterApply.config.archiveMode, "local_only");
       assert.equal(statusAfterApply.config.effectiveSource, "none");
       assert.equal(statusAfterApply.config.archiveHubUrl, undefined);
+      assert.equal(statusAfterApply.config.paused, true);
 
-      // Stale Hub env vars in caller must be refused rather than silently downgraded;
-      // clean callers or explicit `--local-only` create local_only sessions, while
-      // Hub A backlog still syncs using retained #ephemeralHubTokens.
-      await assert.rejects(
-        () =>
-          ephemClient.invoke({
-            harness: "opencode",
-            model: "acme/shared-model",
-            workspace: "inherit",
-            prompt: "ephem-conflict-after-apply-null",
-          }),
-        (err: unknown) =>
-          isStarClientError(err) && err.code === "ARCHIVE_DESTINATION_CONFLICT",
+      // Stale Hub env vars in caller degrade to local_only with archiveNotice (`queued: false`);
+      // clean callers create local_only sessions without notice; paused backlog waits until Hub A resumes.
+      const degradedAfterPause = await ephemClient.invoke({
+        harness: "opencode",
+        model: "acme/shared-model",
+        workspace: "inherit",
+        prompt: "ephem-conflict-after-apply-null",
+      });
+      assert.equal(degradedAfterPause.session.archiveMode, "local_only");
+      assert.equal(
+        degradedAfterPause.archiveNotice?.code,
+        "ARCHIVE_DESTINATION_CONFLICT",
       );
+      assert.equal(degradedAfterPause.archiveNotice?.queued, false);
       const cleanClient = createStarClient({ cwd: repo, env: sb.env });
       const sLocal = await cleanClient.invoke({
         harness: "opencode",
@@ -2037,6 +1816,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
         prompt: "local-after-apply-null",
       });
       assert.equal(sLocal.session.archiveMode, "local_only");
+      assert.equal(sLocal.archiveNotice, undefined);
       await waitFor(
         async () => {
           const st = await cleanClient.getTurnStatus({
@@ -2055,13 +1835,21 @@ void describe("Node setup SDK and configuration lifecycle", () => {
         readToken: readA,
         port: hubA.port,
       });
+      await new Promise((r) => setTimeout(r, 300));
+      assert.deepStrictEqual(await listHubSessionIds(hubA.baseUrl, readA), []);
+
+      // Resume Hub A reporting -> queued sEphem delivers; degraded & local sessions never backfill.
+      await cleanClient.configureNode({
+        hubUrl: hubA.baseUrl,
+        ingestToken: tokA,
+      });
       await waitFor(
         async () => {
           const idsA = await listHubSessionIds(hubA.baseUrl, readA);
           return idsA.includes(sEphem.session.sessionId) ? idsA : undefined;
         },
         10_000,
-        "ephemeral backlog sync after --apply cleared ephemeral default",
+        "ephemeral backlog sync after resuming Hub A",
       );
       const finalHubAIds = await listHubSessionIds(hubA.baseUrl, readA);
       assert.deepStrictEqual(finalHubAIds, [sEphem.session.sessionId]);
@@ -2081,13 +1869,12 @@ void describe("Node setup SDK and configuration lifecycle", () => {
     const savedAnchorCfg = writeNodeConfigAtomic(stateAnchor, {
       schemaVersion: 2,
       nodeId: "anchored-cold-node",
-      defaultHubUrl: "http://127.0.0.1:4351",
-      hubs: {
-        "http://127.0.0.1:4351": {
-          ingestToken: "tok_anchor_keep",
-          updatedAt: "2026-01-01T00:00:00.000Z",
-        },
+      hub: {
+        url: "http://127.0.0.1:4351",
+        ingestToken: "tok_anchor_keep",
+        updatedAt: "2026-01-01T00:00:00.000Z",
       },
+      paused: false,
       updatedAt: "2026-01-01T00:00:00.000Z",
     });
     const rawAnchorCfgBefore = readFileSync(savedAnchorCfg.configPath, "utf8");
@@ -2120,13 +1907,12 @@ void describe("Node setup SDK and configuration lifecycle", () => {
     storage.close();
     const savedSqliteCfg = writeNodeConfigAtomic(stateSqlite, {
       schemaVersion: 2,
-      defaultHubUrl: "http://127.0.0.1:4352",
-      hubs: {
-        "http://127.0.0.1:4352": {
-          ingestToken: "tok_sqlite_keep",
-          updatedAt: "2026-01-01T00:00:00.000Z",
-        },
+      hub: {
+        url: "http://127.0.0.1:4352",
+        ingestToken: "tok_sqlite_keep",
+        updatedAt: "2026-01-01T00:00:00.000Z",
       },
+      paused: false,
       updatedAt: "2026-01-01T00:00:00.000Z",
     });
     const rawSqliteCfgBefore = readFileSync(savedSqliteCfg.configPath, "utf8");
@@ -2203,7 +1989,6 @@ void describe("Node setup SDK and configuration lifecycle", () => {
         hubUrl: "http://127.0.0.1:4360",
         tokenStdin: true,
         noHub: false,
-        authOnly: false,
         apply: false,
       },
     );
@@ -2246,7 +2031,6 @@ void describe("Node setup SDK and configuration lifecycle", () => {
         hubUrl: "http://127.0.0.1:4360",
         tokenStdin: true,
         noHub: false,
-        authOnly: false,
         apply: false,
       },
     );
@@ -2274,7 +2058,6 @@ void describe("Node setup SDK and configuration lifecycle", () => {
         hubUrl: "http://127.0.0.1:4360",
         tokenStdin: true,
         noHub: false,
-        authOnly: false,
         apply: false,
       },
     );

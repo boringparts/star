@@ -680,7 +680,7 @@ void describe("IPC endpoint and SQLite storage", () => {
       const bareSyntaxSecret = "TOP_SECRET_BARE_SYNTAX_4411";
       writeFileSync(
         path.join(realTarget, "config.json"),
-        `{"schemaVersion":2,"defaultHubUrl":null,"hubs":{"http://127.0.0.1:4310":{"ingestToken":${bareSyntaxSecret},"updatedAt":"2026-01-01T00:00:00.000Z"}},"updatedAt":"2026-01-01T00:00:00.000Z"}`,
+        `{"schemaVersion":2,"hub":{"url":"http://127.0.0.1:4310","ingestToken":${bareSyntaxSecret},"updatedAt":"2026-01-01T00:00:00.000Z"},"paused":false,"updatedAt":"2026-01-01T00:00:00.000Z"}`,
         "utf8",
       );
       const bareSyntaxCorrupt = readNodeConfig(realTarget);
@@ -692,7 +692,7 @@ void describe("IPC endpoint and SQLite storage", () => {
         assert.equal(bareSyntaxCorrupt.error.includes('"estToken"'), false);
       }
 
-      // Invalid hubs URL keys with embedded credentials or query tokens must be redacted in schema paths and errors.
+      // Invalid hub URLs with embedded credentials or query tokens must not leak secrets in schema paths or errors.
       const embeddedPass = "EMBEDDED_SECRET_7766";
       const querySecret = "QUERY_SECRET_8899";
       const badHubInputs = [
@@ -715,23 +715,16 @@ void describe("IPC endpoint and SQLite storage", () => {
       for (const badCase of badHubInputs) {
         const candidateCfg = {
           schemaVersion: 2,
-          defaultHubUrl: null,
-          hubs: {
-            [badCase.url]: {
-              ingestToken: badCase.ingestToken,
-              updatedAt: "2026-01-01T00:00:00.000Z",
-            },
+          hub: {
+            url: badCase.url,
+            ingestToken: badCase.ingestToken,
+            updatedAt: "2026-01-01T00:00:00.000Z",
           },
+          paused: false,
           updatedAt: "2026-01-01T00:00:00.000Z",
         };
         const schemaCheck = persistedNodeConfigSchema.safeParse(candidateCfg);
         assert.equal(schemaCheck.success, false);
-        if (!schemaCheck.success && badCase.ingestToken.length > 0) {
-          assert.equal(
-            schemaCheck.error.issues.some((i) => i.path.includes(badCase.url)),
-            false,
-          );
-        }
         writeFileSync(
           path.join(realTarget, "config.json"),
           JSON.stringify(candidateCfg, null, 2),
@@ -741,7 +734,7 @@ void describe("IPC endpoint and SQLite storage", () => {
         assert.equal(badHubCorrupt.kind, "corrupt");
         if (badHubCorrupt.kind === "corrupt") {
           assert.equal(badHubCorrupt.corruptReason, "invalid_schema");
-          assert.match(badHubCorrupt.error, /hubs\[<invalid-url>\]/u);
+          assert.match(badHubCorrupt.error, /hub\.url:/u);
           assert.equal(badHubCorrupt.error.includes(badCase.secret), false);
           assert.equal(badHubCorrupt.error.includes(badCase.url), false);
         }
@@ -1786,13 +1779,12 @@ void describe("IPC endpoint and SQLite storage", () => {
       chmodSync(stateDir, 0o755);
       const saved = writeNodeConfigAtomic(stateDir, {
         schemaVersion: 2,
-        defaultHubUrl: "http://127.0.0.1:4310",
-        hubs: {
-          "http://127.0.0.1:4310": {
-            ingestToken: "tok_secret_1",
-            updatedAt: new Date().toISOString(),
-          },
+        hub: {
+          url: "http://127.0.0.1:4310",
+          ingestToken: "tok_secret_1",
+          updatedAt: new Date().toISOString(),
         },
+        paused: false,
         updatedAt: new Date().toISOString(),
       });
       assert.equal(statSync(stateDir).mode & 0o077, 0);
@@ -1804,8 +1796,8 @@ void describe("IPC endpoint and SQLite storage", () => {
       const extConfig = path.join(dir, "ext-config.json");
       const extBody = JSON.stringify({
         schemaVersion: 2,
-        defaultHubUrl: null,
-        hubs: {},
+        hub: null,
+        paused: false,
         updatedAt: new Date().toISOString(),
       });
       writeFileSync(extConfig, extBody, "utf8");
@@ -1815,8 +1807,8 @@ void describe("IPC endpoint and SQLite storage", () => {
       assert.throws(() =>
         writeNodeConfigAtomic(symDir, {
           schemaVersion: 2,
-          defaultHubUrl: null,
-          hubs: {},
+          hub: null,
+          paused: false,
           updatedAt: new Date().toISOString(),
         }),
       );
@@ -1830,8 +1822,8 @@ void describe("IPC endpoint and SQLite storage", () => {
       assert.throws(() =>
         writeNodeConfigAtomic(symDir, {
           schemaVersion: 2,
-          defaultHubUrl: null,
-          hubs: {},
+          hub: null,
+          paused: false,
           updatedAt: new Date().toISOString(),
         }),
       );
@@ -1853,8 +1845,8 @@ void describe("IPC endpoint and SQLite storage", () => {
         assert.throws(() =>
           writeNodeConfigAtomic(roDir, {
             schemaVersion: 2,
-            defaultHubUrl: null,
-            hubs: {},
+            hub: null,
+            paused: false,
             updatedAt: new Date().toISOString(),
           }),
         );

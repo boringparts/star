@@ -1745,20 +1745,21 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
               "new session synced to Hub B",
             );
 
-            // Doctor and status must report missing_token for Hub A while Hub B is ok,
-            // and Hub A must receive ZERO requests during the Hub B phase.
+            // Under single-hub reporting, Hub B is now the sole active sync destination.
+            // Doctor and status report Hub B as ok and Hub A receives ZERO requests while Hub B is active.
             const diagDuringB = parseStructuredData<{
               readonly diagnostics: {
                 readonly outbox: {
                   readonly configuredHubUrl?: string;
-                  readonly hubs?: readonly {
+                  readonly paused?: boolean;
+                  readonly pendingCount: number;
+                  readonly sync?: {
                     readonly hubUrl: string;
-                    readonly isDefault?: boolean;
                     readonly authState: string;
                     readonly authAvailable?: boolean;
                     readonly pendingCount: number;
                     readonly lastSyncError?: string;
-                  }[];
+                  };
                 };
               };
             }>(
@@ -1771,23 +1772,15 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
               ).stdout,
             ).data.diagnostics;
             assert.equal(diagDuringB.outbox.configuredHubUrl, proxyB.proxyUrl);
-            const hubBDiag = diagDuringB.outbox.hubs?.find(
-              (h) => h.hubUrl === proxyB.proxyUrl,
-            );
-            const hubADiag = diagDuringB.outbox.hubs?.find(
-              (h) => h.hubUrl === proxyA.proxyUrl,
-            );
-            assert.equal(hubBDiag?.isDefault, true);
-            assert.equal(hubBDiag?.authState, "ok");
-            assert.equal(hubBDiag?.authAvailable, true);
-            assert.equal(hubADiag?.isDefault, false);
-            assert.equal(hubADiag?.authState, "missing_token");
-            assert.equal(hubADiag?.authAvailable, false);
-            assert.ok((hubADiag?.pendingCount ?? 0) > 0);
+            assert.equal(diagDuringB.outbox.paused, false);
+            assert.equal(diagDuringB.outbox.sync?.hubUrl, proxyB.proxyUrl);
+            assert.equal(diagDuringB.outbox.sync?.authState, "ok");
+            assert.equal(diagDuringB.outbox.sync?.authAvailable, true);
+            assert.ok(diagDuringB.outbox.pendingCount > 0);
             assert.equal(
               proxyA.getBatchRequestCount(),
               proxyACountBeforeHubB,
-              "Hub A must receive zero requests while Hub A token is absent",
+              "Hub A must receive zero requests while Hub B is the sole active Hub",
             );
 
             const codexStatusMissing = parseStructuredData<{
@@ -1819,12 +1812,8 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             assert.equal(diagTextDuringB.exitCode, 0, diagTextDuringB.stderr);
             assert.equal(
               diagTextDuringB.stdout.includes(
-                `OutboxHub: url=${proxyA.proxyUrl}`,
+                `OutboxSync: url=${proxyB.proxyUrl}`,
               ),
-              true,
-            );
-            assert.equal(
-              diagTextDuringB.stdout.includes("auth=missing_token"),
               true,
             );
             assert.equal(
@@ -1953,7 +1942,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
 
             // Wait for Hub A outbox backlog to finish draining completely (pendingCount === 0),
             // then switch back to Hub B WITHOUT INGEST_TOKEN_A:
-            // retired Hub A and its closed/confirmed sessions must report authState="ok" without missing_token errors.
+            // doctor reports single-hub sync for Hub B only and confirmed Hub A sessions stay ok.
             await waitFor(
               async () => {
                 const doc = await runSourceCliCommand({
@@ -1964,17 +1953,17 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
                 const d = parseStructuredData<{
                   readonly diagnostics: {
                     readonly outbox: {
-                      readonly hubs?: readonly {
+                      readonly sync?: {
                         readonly hubUrl: string;
                         readonly pendingCount: number;
-                      }[];
+                      };
                     };
                   };
                 }>(doc.stdout).data.diagnostics;
-                const hA = d.outbox.hubs?.find(
-                  (h) => h.hubUrl === proxyA.proxyUrl,
-                );
-                return hA?.pendingCount === 0 ? true : undefined;
+                return d.outbox.sync?.hubUrl === proxyA.proxyUrl &&
+                  d.outbox.sync.pendingCount === 0
+                  ? true
+                  : undefined;
               },
               10_000,
               "Hub A pendingCount reaches 0 before retiring",
@@ -1990,15 +1979,14 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             const retiredDoctor = parseStructuredData<{
               readonly diagnostics: {
                 readonly outbox: {
-                  readonly hubs?: readonly {
+                  readonly configuredHubUrl?: string;
+                  readonly pendingCount: number;
+                  readonly sync?: {
                     readonly hubUrl: string;
-                    readonly isDefault?: boolean;
                     readonly authState: string;
-                    readonly authAvailable?: boolean;
-                    readonly authSource?: string;
                     readonly pendingCount: number;
                     readonly lastSyncError?: string;
-                  }[];
+                  };
                 };
               };
             }>(
@@ -2010,15 +1998,10 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
                 })
               ).stdout,
             ).data.diagnostics;
-            const retiredHubADiag = retiredDoctor.outbox.hubs?.find(
-              (h) => h.hubUrl === proxyA.proxyUrl,
-            );
-            assert.equal(retiredHubADiag?.isDefault, false);
-            assert.equal(retiredHubADiag?.authAvailable, false);
-            assert.equal(retiredHubADiag?.authSource, "none");
-            assert.equal(retiredHubADiag?.authState, "ok");
-            assert.equal(retiredHubADiag?.pendingCount, 0);
-            assert.equal(retiredHubADiag?.lastSyncError, undefined);
+            assert.equal(retiredDoctor.outbox.configuredHubUrl, proxyB.proxyUrl);
+            assert.equal(retiredDoctor.outbox.sync?.hubUrl, proxyB.proxyUrl);
+            assert.equal(retiredDoctor.outbox.sync?.authState, "ok");
+            assert.equal(retiredDoctor.outbox.pendingCount, 0);
 
             const retiredCodexStatus = parseStructuredData<{
               readonly archiveSync?: {
@@ -2044,7 +2027,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
               undefined,
             );
 
-            // Confirm telemetry uploaded to Hub B also reflects Hub A as authState="ok" without missing_token.
+            // Confirm telemetry uploaded to Hub B also reflects single-hub sync for Hub B.
             const hubBNodeAfterRetire = await waitFor(
               async () => {
                 const res = await hubBRead.api.v1.nodes[":nodeId"].$get({
@@ -2052,16 +2035,15 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
                 });
                 if (res.status !== 200) return undefined;
                 const payload = (await res.json()) as HubNodeDetailResponse;
-                const hubAEntry = payload.diagnostics?.outbox.hubs?.find(
-                  (h) => h.hubUrl === proxyA.proxyUrl,
-                );
-                return hubAEntry?.pendingCount === 0 &&
-                  hubAEntry.authState === "ok"
-                  ? hubAEntry
+                const syncEntry = payload.diagnostics?.outbox.sync;
+                return syncEntry?.hubUrl === proxyB.proxyUrl &&
+                  syncEntry.pendingCount === 0 &&
+                  syncEntry.authState === "ok"
+                  ? syncEntry
                   : undefined;
               },
               10_000,
-              "Hub B telemetry records retired Hub A with authState=ok",
+              "Hub B telemetry records single-hub sync with authState=ok",
             );
             assert.equal(hubBNodeAfterRetire.lastSyncError, undefined);
 
@@ -2223,9 +2205,10 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
                     cwd: envCtx.repoDir,
                     refreshHarnesses: false,
                   });
-                  const stateA = diag.outbox.hubs?.find(
-                    (h) => h.hubUrl === proxyA.proxyUrl,
-                  );
+                  const stateA =
+                    diag.outbox.sync?.hubUrl === proxyA.proxyUrl
+                      ? diag.outbox.sync
+                      : undefined;
                   return stateA?.lastHeartbeatAt !== undefined
                     ? stateA
                     : undefined;
@@ -2289,8 +2272,8 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
               );
 
               // 3. Bring Hub A back up -> Turn 1 confirms cleanly; then reject Hub A (401/403) during Turn 2,
-              //    register Hub B with INGEST_TOKEN_B simultaneously, and verify Turn 1 stays confirmed,
-              //    Turn 2 stays pending (rejected), and Hub B session syncs unblocked!
+              //    and verify Hub A stays configured, Turn 1 remains confirmed, Turn 2 stays pending (rejected),
+              //    and Hub B receives zero concurrent traffic under single-hub sync.
               proxyA.setMode("normal");
               await waitFor(
                 async () => {
@@ -2320,9 +2303,10 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
                     cwd: envCtx.repoDir,
                     refreshHarnesses: false,
                   });
-                  const stateA = diag.outbox.hubs?.find(
-                    (h) => h.hubUrl === proxyA.proxyUrl,
-                  );
+                  const stateA =
+                    diag.outbox.sync?.hubUrl === proxyA.proxyUrl
+                      ? diag.outbox.sync
+                      : undefined;
                   return stateA?.authState === "rejected" ? stateA : undefined;
                 },
                 8000,
@@ -2371,8 +2355,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
               assert.equal(turn2Status.archiveSync?.state, "pending");
               assert.equal(turn2Status.archiveSync?.authState, "rejected");
 
-              // Create a Hub B session directly in storage with Hub B's ephemeral token registered in coordinator
-              // while Hub A continues returning 401/403 -> Hub B syncs cleanly!
+              // Even if a Hub B row exists in SQLite outbox, single-hub syncer MUST NOT concurrently retry Hub B.
               coordinator.setEphemeralHubToken(proxyB.proxyUrl, INGEST_TOKEN_B);
               const acceptedB = storage.acceptInvoke({
                 sessionId: "ses_concurrent_hub_b",
@@ -2395,19 +2378,9 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
                 archiveHubUrl: proxyB.proxyUrl,
               });
               assert.equal(acceptedB.kind, "accepted");
+              const proxyBBeforeRecover = proxyB.getBatchRequestCount();
 
-              await waitFor(
-                async () => {
-                  const r = await hubBRead.api.v1.sessions[":sessionId"].$get({
-                    param: { sessionId: "ses_concurrent_hub_b" },
-                  });
-                  return r.status === 200 ? true : undefined;
-                },
-                8000,
-                "Hub B synced while Hub A returned 403",
-              );
-
-              // Recover Hub A -> Turn 2 drains and Hub A export includes both turns while Hub B export only has Hub B session.
+              // Recover Hub A -> Turn 2 drains and Hub A export includes both turns while Hub B receives zero concurrent requests.
               proxyA.setMode("normal");
               await waitFor(
                 async () => {
@@ -2421,6 +2394,11 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
                 8000,
                 "Hub A Turn 2 synced after 403 recovery",
               );
+              assert.equal(
+                proxyB.getBatchRequestCount(),
+                proxyBBeforeRecover,
+                "Hub B must not receive concurrent retries while Hub A is the sole active Hub",
+              );
 
               const exportARes = await hubARead.api.v1.export.jsonl.$get({
                 query: {},
@@ -2429,24 +2407,16 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
               const exportAText = await exportARes.text();
               assert.equal(exportAText.includes(invAData.sessionId), true);
               assert.equal(exportAText.includes("ses_concurrent_hub_b"), false);
-
-              const exportBRes = await hubBRead.api.v1.export.jsonl.$get({
-                query: {},
+              const hubBSessionRes = await hubBRead.api.v1.sessions[
+                ":sessionId"
+              ].$get({
+                param: { sessionId: "ses_concurrent_hub_b" },
               });
-              assert.equal(exportBRes.status, 200);
-              const exportBText = await exportBRes.text();
-              assert.equal(exportBText.includes("ses_concurrent_hub_b"), true);
-              assert.equal(exportBText.includes(invAData.sessionId), false);
+              assert.equal(hubBSessionRes.status, 404);
               assert.equal(
                 proxyA
                   .getSeenAuthorizationHeaders()
                   .includes(`Bearer ${INGEST_TOKEN_B}`),
-                false,
-              );
-              assert.equal(
-                proxyB
-                  .getSeenAuthorizationHeaders()
-                  .includes(`Bearer ${INGEST_TOKEN_A}`),
                 false,
               );
             } finally {

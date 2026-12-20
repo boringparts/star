@@ -3,6 +3,7 @@ import type {
   AgentSessionLifecycle,
   AgentSessionSummaryStatus,
   ArchiveMode,
+  ArchiveNotice,
   CatalogModel,
   CloseReceipt,
   DaemonConfigState,
@@ -16,7 +17,6 @@ import type {
   DoctorArchiveSummary,
   DoctorCallerEnvSummary,
   DoctorConfigReport,
-  DoctorConfiguredHubEntry,
   DoctorEffectiveConfigSummary,
   DoctorHarnessesSummary,
   DoctorNodeSummary,
@@ -97,6 +97,7 @@ export type {
   AgentSessionLifecycle,
   AgentSessionSummaryStatus,
   ArchiveMode,
+  ArchiveNotice,
   CatalogModel,
   CloseReceipt,
   DaemonConfigState,
@@ -110,7 +111,6 @@ export type {
   DoctorArchiveSummary,
   DoctorCallerEnvSummary,
   DoctorConfigReport,
-  DoctorConfiguredHubEntry,
   DoctorEffectiveConfigSummary,
   DoctorHarnessesSummary,
   DoctorNodeSummary,
@@ -393,14 +393,13 @@ export type CreateSessionInput = {
   readonly workspace: WorkspaceMode;
   readonly cwd?: string;
   readonly requestId?: string;
-  /** Keep this session strictly local on the node instead of archiving to a Hub. */
-  readonly localOnly?: boolean;
 };
 
 /** Receipt returned immediately after durable session creation or idempotent replay. */
 export type CreateSessionResult = {
   readonly session: AgentSession;
   readonly reused: boolean;
+  readonly archiveNotice?: ArchiveNotice;
 };
 
 /** Input for dispatching a prompt turn to an existing open agent session. */
@@ -437,7 +436,7 @@ export type SendTurnAndWaitResult = {
   readonly wait: WaitResponse;
 };
 
-/** Input for atomically creating a session and dispatching its first turn. */
+/** Input for creating a session and dispatching its first turn. */
 export type InvokeInput = {
   readonly harness: HarnessId;
   readonly model: string;
@@ -446,8 +445,6 @@ export type InvokeInput = {
   readonly cwd?: string;
   readonly prompt: string;
   readonly requestId?: string;
-  /** Keep this session strictly local on the node instead of archiving to a Hub. */
-  readonly localOnly?: boolean;
 };
 
 /** Receipt returned immediately after atomic session and first-turn acceptance or idempotent replay. */
@@ -455,6 +452,7 @@ export type InvokeResult = {
   readonly session: AgentSession;
   readonly turn: Turn;
   readonly reused: boolean;
+  readonly archiveNotice?: ArchiveNotice;
 };
 
 /** Input for creating a session, dispatching its first turn, and waiting for settlement. */
@@ -475,6 +473,7 @@ export type InvokeAndWaitResult = {
   readonly turn: Turn;
   readonly reused: boolean;
   readonly wait: WaitResponse;
+  readonly archiveNotice?: ArchiveNotice;
 };
 
 /** Target scope for `StarClient.subscribeMilestones`. */
@@ -550,10 +549,8 @@ export type NodeSetupInput = {
   readonly hubUrl?: string | undefined;
   /** Ingest bearer token for `hubUrl` (must pair with `hubUrl`; never persisted from process env). */
   readonly ingestToken?: string | undefined;
-  /** Clears `defaultHubUrl` (`local_only` default) while retaining credentials needed for existing open sessions or pending outbox delivery. */
+  /** Pauses node reporting so new sessions stay `local_only` while queued outbox entries remain retained until resumed. */
   readonly noHub?: boolean | undefined;
-  /** Adds or updates credentials for `hubUrl` in `hubs` without changing `defaultHubUrl`. */
-  readonly authOnly?: boolean | undefined;
   /** Validates existing `${stateDir}/config.json` on disk and hot-applies it if the daemon is running. */
   readonly applyOnly?: boolean | undefined;
 };

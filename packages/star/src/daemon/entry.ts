@@ -808,14 +808,18 @@ async function runDaemon(): Promise<void> {
 
     const dbInitMs = Number((performance.now() - dbStart).toFixed(2));
 
-    let persistedDefaultHubUrl: string | null = null;
-    const persistedHubTokens: Record<string, string> = {};
+    let persistedHub: { readonly url: string; readonly ingestToken: string } | null =
+      null;
+    let persistedPaused = false;
     let loadedConfigDigest: string | undefined;
     if (configAfterSync.kind === "ok") {
-      persistedDefaultHubUrl = configAfterSync.config.defaultHubUrl;
       loadedConfigDigest = configAfterSync.digest;
-      for (const [url, cred] of Object.entries(configAfterSync.config.hubs)) {
-        persistedHubTokens[url] = cred.ingestToken;
+      persistedPaused = configAfterSync.config.paused;
+      if (configAfterSync.config.hub !== null) {
+        persistedHub = {
+          url: configAfterSync.config.hub.url,
+          ingestToken: configAfterSync.config.hub.ingestToken,
+        };
       }
     }
 
@@ -829,8 +833,8 @@ async function runDaemon(): Promise<void> {
         ? { configError: configAfterSync.error }
         : {}),
       ...(loadedConfigDigest !== undefined ? { loadedConfigDigest } : {}),
-      persistedDefaultHubUrl,
-      persistedHubTokens,
+      persistedHub,
+      persistedPaused,
       enableBackgroundTelemetry: true,
     });
     app = createDaemonApp(coordinator, {

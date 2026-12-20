@@ -59,6 +59,7 @@ export const daemonConfigSummarySchema = z.object({
   configError: z.string().optional(),
   archiveMode: archiveModeSchema,
   archiveHubUrl: z.string().min(1).optional(),
+  paused: z.boolean().optional(),
   archiveConfigError: z.string().optional(),
   effectiveSource: effectiveArchiveSourceSchema,
   hasPendingConfigChanges: z.boolean().default(false),
@@ -188,7 +189,6 @@ export type HubOutboxAuthSource = z.output<typeof hubOutboxAuthSourceSchema>;
 
 export const hubOutboxSyncStatusSchema = z.object({
   hubUrl: z.string().min(1),
-  isDefault: z.boolean().optional(),
   authState: hubOutboxAuthStateSchema,
   authAvailable: z.boolean().optional(),
   authSource: hubOutboxAuthSourceSchema.optional(),
@@ -226,6 +226,7 @@ export const daemonDiagnosticsSchema = z.object({
   }),
   outbox: z.object({
     configuredHubUrl: z.string().min(1).optional(),
+    paused: z.boolean().optional(),
     pendingCount: z.number().int().nonnegative(),
     pendingBytes: z.number().int().nonnegative(),
     ackedCount: z.number().int().nonnegative(),
@@ -233,7 +234,7 @@ export const daemonDiagnosticsSchema = z.object({
     lastHeartbeatAt: isoTimestampSchema.optional(),
     lastSyncAt: isoTimestampSchema.optional(),
     lastSyncError: z.string().optional(),
-    hubs: z.array(hubOutboxSyncStatusSchema).optional(),
+    sync: hubOutboxSyncStatusSchema.optional(),
   }),
   harnesses: z.array(harnessHealthSchema),
   transcriptGapsCount: z.number().int().nonnegative(),
@@ -340,15 +341,6 @@ export const doctorStorageSummarySchema = z.object({
 });
 export type DoctorStorageSummary = z.output<typeof doctorStorageSummarySchema>;
 
-export const doctorConfiguredHubEntrySchema = z.object({
-  hubUrl: z.string().min(1),
-  isDefault: z.boolean(),
-  hasIngestToken: z.boolean(),
-});
-export type DoctorConfiguredHubEntry = z.output<
-  typeof doctorConfiguredHubEntrySchema
->;
-
 export const doctorCallerEnvSummarySchema = z.object({
   archiveMode: archiveModeSchema,
   hubUrl: z.string().min(1).optional(),
@@ -368,9 +360,9 @@ export const doctorPersistedConfigSummarySchema = z.object({
   state: daemonConfigStateSchema,
   error: z.string().min(1).optional(),
   archiveMode: archiveModeSchema,
-  defaultHubUrl: z.string().min(1).optional(),
-  configuredHubUrls: z.array(z.string().min(1)),
-  configuredHubs: z.array(doctorConfiguredHubEntrySchema),
+  hubUrl: z.string().min(1).optional(),
+  hasIngestToken: z.boolean().optional(),
+  paused: z.boolean().optional(),
   nodeId: nodeIdSchema.optional(),
   digest: z.string().min(1).optional(),
 });
@@ -382,7 +374,7 @@ export const doctorEffectiveConfigSummarySchema = z.object({
   source: effectiveArchiveSourceSchema,
   archiveMode: archiveModeSchema,
   archiveHubUrl: z.string().min(1).optional(),
-  configuredHubUrls: z.array(z.string().min(1)),
+  paused: z.boolean().optional(),
   digest: z.string().min(1).nullable().optional(),
 });
 export type DoctorEffectiveConfigSummary = z.output<
@@ -400,8 +392,9 @@ export const doctorConfigReportSchema = z.object({
 export type DoctorConfigReport = z.output<typeof doctorConfigReportSchema>;
 
 export const doctorArchiveSummarySchema = z.object({
-  defaultHubUrl: z.string().min(1).optional(),
-  hubs: z.array(hubOutboxSyncStatusSchema),
+  hubUrl: z.string().min(1).optional(),
+  paused: z.boolean().optional(),
+  sync: hubOutboxSyncStatusSchema.optional(),
   scopeNote: z.string().min(1).optional(),
 });
 export type DoctorArchiveSummary = z.output<typeof doctorArchiveSummarySchema>;
