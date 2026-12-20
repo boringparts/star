@@ -75,8 +75,13 @@ export async function verifyStarHubRpcContracts(
     assert.equal(badEntries, undefined);
   }
 
-  await client.api.v2.export.jsonl.$get(
-    { query: { nodeId: "node-a", sessionId: "ses_1" } },
+  await client.api.v2["execution-events"].$get(
+    { query: { nodeId: "node-a", sessionId: "ses_1", turnId: "trn_1" } },
+    { headers },
+  );
+
+  await client.api.v2.export.execution.$get(
+    { query: { nodeId: "node-a", sessionId: "ses_1", turnId: "trn_1" } },
     { headers },
   );
 
@@ -207,7 +212,7 @@ export async function verifyStarHubRpcContracts(
     query: { summaryStatus: "invalid_status" },
   });
 
-  await client.api.v2.export.jsonl.$get({
+  await client.api.v2.export.execution.$get({
     // @ts-expect-error misspelled query parameter `startTime` instead of `from`
     query: { startTime: "2026-12-13T00:00:00Z" },
   });

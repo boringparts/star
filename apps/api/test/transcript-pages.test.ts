@@ -7,7 +7,7 @@ import { describe, it } from "node:test";
 
 import {
   canonicalSha256,
-  hubExportRecordSchema,
+  archiveExportRecordSchema,
   transcriptPageResponseSchema,
   transcriptRecordSchema,
   type AgentSession,
@@ -529,14 +529,16 @@ void describe("Hub API transcript pagination routes", () => {
 
       // Export JSONL parity check: paged entries match exported transcript entries 1:1.
       const exportRes = await hub.app.request(
-        "/api/v2/export/jsonl?sessionId=ses_tx_page_1",
+        "/api/v2/export/execution?sessionId=ses_tx_page_1",
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(exportRes.status, 200);
       const exportedRecords = (await exportRes.text())
         .trim()
         .split("\n")
-        .map((line) => hubExportRecordSchema.parse(JSON.parse(line)));
+        .map((line) => archiveExportRecordSchema.parse(JSON.parse(line)))
+        .filter((r) => r.recordType === "transcript_entry")
+        .toSorted((left, right) => left.sequence - right.sequence);
       assert.deepStrictEqual(
         exportedRecords.map((r) => ({
           entryId: r.entryId,

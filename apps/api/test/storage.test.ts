@@ -761,7 +761,7 @@ void describe("HubStorage SQLite archive engine", () => {
   );
 
   void it(
-    "skips blob decompression for out-of-window rows while advancing batch keyset sequence in iterateExportRecords",
+    "skips blob decompression for out-of-window rows while advancing batch keyset sequence in iterateExecutionExportRecords",
     { timeout: 15_000 },
     () => {
       const { dir, dbPath } = makeTempDbPath();
@@ -905,8 +905,8 @@ void describe("HubStorage SQLite archive engine", () => {
         const reopened = new HubStorage({ dbPath });
         try {
           const exported = [
-            ...reopened.iterateExportRecords({ from: tIn, to: tIn }),
-          ];
+            ...reopened.iterateExecutionExportRecords({ from: tIn, to: tIn }),
+          ].filter((r) => r.recordType === "transcript_entry");
           assert.deepStrictEqual(
             exported.map((r) => r.entryId),
             ["ent_keep_in_window"],
@@ -1493,8 +1493,8 @@ void describe("HubStorage SQLite archive engine", () => {
       );
 
       const exported = [
-        ...storage.iterateExportRecords({ sessionId: "ses_hub_col" }),
-      ];
+        ...storage.iterateExecutionExportRecords({ sessionId: "ses_hub_col" }),
+      ].filter((r) => r.recordType === "transcript_entry");
       const byId = new Map(exported.map((r) => [r.entryId, r]));
       assert.equal(byId.get("ent_hub_att_a")?.contentText, undefined);
       assert.equal(byId.get("ent_hub_text_a")?.contentText, payloadA);

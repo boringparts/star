@@ -23,6 +23,7 @@ import {
   executeDiagnosticsCommand,
   executeDispatchedCommand,
   executeEntryCommand,
+  executeExecutionEventsCommand,
   executeExportCommand,
   executeLedgerCommand,
   executeModelsCommand,
@@ -54,6 +55,7 @@ import {
   presentDiagnosticsText,
   presentDispatchedText,
   presentEntryDetailText,
+  presentExecutionEventsText,
   presentExportText,
   presentLedgerText,
   presentMilestoneLine,
@@ -88,6 +90,8 @@ import {
   dispatchedOutputSchema,
   entryDetailInputSchema,
   entryDetailOutputSchema,
+  executionEventsInputSchema,
+  executionEventsOutputSchema,
   exportInputSchema,
   exportOutputSchema,
   hubFailurePayloadSchema,
@@ -2004,17 +2008,136 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         },
       }),
 
+      ...define.command("executionEvents")({
+        kind: "command",
+        parent: "starHub",
+        name: "execution-events",
+        description:
+          "List archived execution-side facts ordered by original observation time without ticket-graph records.",
+        helpSupplement: text.lines([
+          "Returns execution archive facts (session_state, worktree_reclamation, turn_observation, milestone, tool_call_observation, transcript_entry, usage_ledger, quota_snapshot) ordered ascending by original observedAt then factId (server default limit=50, max 1000). Never includes ticket_graph_observation or attachment records.",
+          "Time filters --from and --to require an explicit timezone offset (Z or +-HH:MM), require from <= to, and match original observedAt rather than Hub receivedAt so delayed offline uploads remain in their original window.",
+          "When a window covers only part of a turn, inspect the full turn with 'star-hub turn <turnId>' or 'star-hub turn-history <turnId>'. Pass nextCursor via --cursor verbatim to continue.",
+        ]),
+        examples: [
+          {
+            input: {
+              node: "node-a",
+              from: "2026-12-01T00:00:00Z",
+              to: "2026-12-01T23:59:59+00:00",
+              limit: "50",
+            },
+          },
+          {
+            input: {
+              session: "ses_1",
+              turn: "trn_1",
+            },
+            outputMode: "text",
+          },
+        ],
+        fields: {
+          node: {
+            kind: "valueOption",
+            longOption: "--node",
+            placeholder: "id",
+            description: "Filter by exact node identifier.",
+          },
+          session: {
+            kind: "valueOption",
+            longOption: "--session",
+            placeholder: "sessionId",
+            description: "Filter by exact session identifier.",
+          },
+          turn: {
+            kind: "valueOption",
+            longOption: "--turn",
+            placeholder: "turnId",
+            description: "Filter by exact turn identifier.",
+          },
+          from: {
+            kind: "valueOption",
+            longOption: "--from",
+            placeholder: "iso",
+            description:
+              "Inclusive start ISO-8601 timestamp with explicit offset (Z or +-HH:MM), matched on original observedAt.",
+          },
+          to: {
+            kind: "valueOption",
+            longOption: "--to",
+            placeholder: "iso",
+            description:
+              "Inclusive end ISO-8601 timestamp with explicit offset (Z or +-HH:MM), matched on original observedAt (requires from <= to).",
+          },
+          cursor: {
+            kind: "valueOption",
+            longOption: "--cursor",
+            placeholder: "nextCursor",
+            description:
+              "Opaque nextCursor string returned by a previous execution-events call.",
+          },
+          limit: {
+            kind: "valueOption",
+            longOption: "--limit",
+            placeholder: "n",
+            description:
+              "Maximum number of execution events per page (1-1000; server default: 50).",
+          },
+          ...connectionFields,
+        },
+        input: executionEventsInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                events: {
+                  description:
+                    "Paginated execution archive facts ordered by original observedAt ascending",
+                  exitCode: 0,
+                  schema: executionEventsOutputSchema,
+                },
+              },
+            },
+            failures: { requestFailed: requestFailedDef },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeExecutionEventsCommand(
+                dependencies,
+                input,
+              );
+              return res.kind === "ok"
+                ? outcome.data.events(res.data)
+                : mapHubFailure(res, outcome);
+            },
+          });
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: { events: presentExecutionEventsText },
+                failures: { requestFailed: formatFailureLine },
+              }),
+            },
+          };
+        },
+      }),
+
       ...define.command("export")({
         kind: "command",
         parent: "starHub",
         name: "export",
         description:
-          "Stream filtered JSONL transcripts and inline attachments to a portable offline directory.",
+          "Stream filtered execution history into a portable v2 archive.jsonl bundle with verified inline attachments.",
         helpSupplement: text.lines([
-          "Time filters --from and --to require an explicit timezone offset (Z or +-HH:MM), require from <= to, and match each transcript entry's observedAt (inclusive closed range) rather than session createdAt or turn startedAt.",
-          "Stages transcript.jsonl and verified inline attachments before committing to a new directory or one without transcript.jsonl or attachments/. Refuses with EXPORT_DESTINATION_EXISTS (without overwriting) if transcript.jsonl or attachments already exists under --out (including empty items or symlinks); keeps unrelated sibling files intact, rejects symlinks in --out or its ancestors, and leaves existing files untouched on failure or abort.",
-          "Matching zero records into a non-conflicting directory is valid and succeeds with exit 0 (recordsCount: 0, empty transcript.jsonl). external_reference attachments stay reference-only in transcript.jsonl and are never fetched.",
-          "--strict inspects only records actually exported from this Hub under active filters (and their associated turns, tool calls, and sessions) for gaps, truncation, interruption, or lost/unknown state; passing --strict (including 0 records) does not prove nodes have no local_only sessions, pending archive uploads not yet acknowledged by this Hub, or excluded entries.",
+          "Time filters --from and --to require an explicit timezone offset (Z or +-HH:MM), require from <= to, and match each archive fact's original observedAt (inclusive closed range) rather than Hub receivedAt. Ticket-graph records are never included in execution exports.",
+          "Writes multi-record-type schemaVersion=2 records to archive.jsonl (one deduplicated context record per referenced session, turn, and tool_call, followed by matched execution facts and referenced quota snapshots; transcript_entry never embeds usageLedger, and turns never inherit session or catalog fields).",
+          "Stages archive.jsonl and verified inline attachments before committing to a new directory or one without archive.jsonl, transcript.jsonl, or attachments/. Refuses with EXPORT_DESTINATION_EXISTS (without overwriting) if any of those three reserved names already exists under --out (including empty items or symlinks); keeps unrelated sibling files intact, rejects symlinks in --out or its ancestors, and leaves existing files untouched on failure or abort.",
+          "Matching zero records into a non-conflicting directory is valid and succeeds with exit 0 (recordsCount: 0, empty archive.jsonl). external_reference attachments stay reference-only in archive.jsonl and are never fetched.",
+          "--strict rejects incomplete transcript entries, turns, turn observations, tool calls, or tool call observations (gaps, truncation, interruption, delivery_failed, lost, or unknown status) in staging with EXPORT_INCOMPLETE before committing any files; passing --strict (including 0 records) does not prove nodes have no local_only sessions, pending archive uploads not yet acknowledged by this Hub, or excluded records.",
         ]),
         examples: [
           {
@@ -2029,7 +2152,8 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
           {
             input: {
               session: "ses_1",
-              out: "./session-export",
+              turn: "trn_1",
+              out: "./turn-export",
             },
           },
         ],
@@ -2039,7 +2163,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
             longOption: "--out",
             placeholder: "dir",
             description:
-              "Output directory where transcript.jsonl and attachments/ are written (refuses existing transcript.jsonl or attachments without overwriting; keeps unrelated sibling files; rejects symlinks).",
+              "Output directory where archive.jsonl and attachments/ are written (refuses existing archive.jsonl, transcript.jsonl, or attachments without overwriting; keeps unrelated sibling files; rejects symlinks).",
           },
           node: {
             kind: "valueOption",
@@ -2053,25 +2177,31 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
             placeholder: "sessionId",
             description: "Filter exported records by exact session identifier.",
           },
+          turn: {
+            kind: "valueOption",
+            longOption: "--turn",
+            placeholder: "turnId",
+            description: "Filter exported records by exact turn identifier.",
+          },
           from: {
             kind: "valueOption",
             longOption: "--from",
             placeholder: "iso",
             description:
-              "Inclusive start ISO-8601 timestamp with explicit offset (Z or +-HH:MM), matched on entry observedAt.",
+              "Inclusive start ISO-8601 timestamp with explicit offset (Z or +-HH:MM), matched on original observedAt.",
           },
           to: {
             kind: "valueOption",
             longOption: "--to",
             placeholder: "iso",
             description:
-              "Inclusive end ISO-8601 timestamp with explicit offset (Z or +-HH:MM), matched on entry observedAt (requires from <= to).",
+              "Inclusive end ISO-8601 timestamp with explicit offset (Z or +-HH:MM), matched on original observedAt (requires from <= to).",
           },
           strict: {
             kind: "flag",
             longOption: "--strict",
             description:
-              "Fail (EXPORT_INCOMPLETE) if any exported record (or associated turn, tool call, or session) indicates a transcript gap, truncation, interruption, or lost/unknown state.",
+              "Fail (EXPORT_INCOMPLETE) if any exported transcript entry, turn, turn observation, tool call, or tool call observation indicates a gap, truncation, interruption, delivery_failed, lost, or unknown state.",
           },
           ...connectionFields,
         },
@@ -2083,7 +2213,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
               variants: {
                 exported: {
                   description:
-                    "Verified offline export bundle summary (recordsCount may be 0 when no entries match)",
+                    "Verified offline v2 archive export bundle summary (recordsCount may be 0 when no facts match)",
                   exitCode: 0,
                   schema: exportOutputSchema,
                 },

@@ -28,10 +28,6 @@ import {
   ignoredLegacyUnknownTurnSchema,
 } from "./diagnostics.ts";
 import {
-  portableExportRecordSchema,
-  type PortableExportRecord,
-} from "./export.ts";
-import {
   attachmentIdSchema,
   entryIdSchema,
   isoTimestampSchema,
@@ -973,10 +969,28 @@ export type HubExportTicketsQuery = z.output<
   typeof hubExportTicketsQuerySchema
 >;
 
-export const hubExportJsonlQuerySchema = z
+export const hubExecutionEventFactTypeValues = [
+  "session_state",
+  "worktree_reclamation",
+  "turn_observation",
+  "milestone",
+  "tool_call_observation",
+  "transcript_entry",
+  "usage_ledger",
+  "quota_snapshot",
+] as const;
+export const hubExecutionEventFactTypeSchema = z.enum(
+  hubExecutionEventFactTypeValues,
+);
+export type HubExecutionEventFactType = z.output<
+  typeof hubExecutionEventFactTypeSchema
+>;
+
+export const hubExportExecutionQuerySchema = z
   .object({
     nodeId: nodeIdSchema.optional(),
     sessionId: sessionIdSchema.optional(),
+    turnId: turnIdSchema.optional(),
     from: isoTimestampSchema.optional(),
     to: isoTimestampSchema.optional(),
   })
@@ -990,10 +1004,57 @@ export const hubExportJsonlQuerySchema = z
       path: ["from"],
     },
   );
-export type HubExportJsonlQuery = z.output<typeof hubExportJsonlQuerySchema>;
+export type HubExportExecutionQuery = z.output<
+  typeof hubExportExecutionQuerySchema
+>;
 
-export const hubExportRecordSchema = portableExportRecordSchema;
-export type HubExportRecord = PortableExportRecord;
+export const hubExecutionWindowQuerySchema = z
+  .object({
+    nodeId: nodeIdSchema.optional(),
+    sessionId: sessionIdSchema.optional(),
+    turnId: turnIdSchema.optional(),
+    from: isoTimestampSchema.optional(),
+    to: isoTimestampSchema.optional(),
+    cursor: z.string().min(1).optional(),
+    limit: pageLimitQuerySchema,
+  })
+  .refine(
+    (query) =>
+      query.from === undefined ||
+      query.to === undefined ||
+      Date.parse(query.from) <= Date.parse(query.to),
+    {
+      message: "`from` timestamp must be earlier than or equal to `to`.",
+      path: ["from"],
+    },
+  );
+export type HubExecutionWindowQuery = z.output<
+  typeof hubExecutionWindowQuerySchema
+>;
+
+export const hubExecutionEventItemSchema = z.strictObject({
+  factId: factIdSchema,
+  factType: hubExecutionEventFactTypeSchema,
+  nodeId: nodeIdSchema,
+  sessionId: sessionIdSchema.optional(),
+  turnId: turnIdSchema.optional(),
+  observedAt: isoTimestampSchema,
+  receivedAt: isoTimestampSchema,
+  contentSha256: sha256HexSchema,
+  subject: z.record(z.string(), z.unknown()),
+  payload: z.record(z.string(), z.unknown()),
+});
+export type HubExecutionEventItem = z.output<
+  typeof hubExecutionEventItemSchema
+>;
+
+export const hubExecutionEventsPageResponseSchema = z.strictObject({
+  items: z.array(hubExecutionEventItemSchema),
+  nextCursor: z.string().min(1).optional(),
+});
+export type HubExecutionEventsPageResponse = z.output<
+  typeof hubExecutionEventsPageResponseSchema
+>;
 
 export const hubWorkSummarySchema = z.strictObject({
   hubUrl: z.string().min(1),

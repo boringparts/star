@@ -226,7 +226,8 @@ void describe("Hub v2 ArchiveFact per-fact receipts and isolation", () => {
         "/api/v2/turns/trn_r1",
         "/api/v2/sessions/ses_r1",
         "/api/v2/diagnostics",
-        "/api/v2/export/jsonl",
+        "/api/v2/execution-events",
+        "/api/v2/export/execution",
       ]) {
         const forbiddenRead = await app.request(readPath, {
           headers: { authorization: `Bearer ${ingestToken}` },

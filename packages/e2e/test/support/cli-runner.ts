@@ -176,9 +176,12 @@ export type StarHubAttachmentDownloadData = {
 
 export type StarHubExportSummaryData = {
   readonly outDir: string;
-  readonly transcriptPath: string;
+  readonly archivePath: string;
+  readonly exportKind: string;
   readonly recordsCount: number;
+  readonly recordCountsByType: Readonly<Record<string, number>>;
   readonly gapsCount: number;
+  readonly complete: boolean;
   readonly inlineAttachmentsDownloaded: number;
   readonly externalReferencesCount: number;
   readonly totalAttachmentBytes: number;
@@ -769,14 +772,25 @@ export function parseExportSummaryOutput(
       obj.attachmentPaths,
       `${label}.attachmentPaths`,
     );
+    const countsObj = expectRecord(
+      obj.recordCountsByType,
+      `${label}.recordCountsByType`,
+    );
+    const recordCountsByType: Record<string, number> = {};
+    for (const [k, v] of Object.entries(countsObj)) {
+      recordCountsByType[k] = expectNumber(
+        v,
+        `${label}.recordCountsByType.${k}`,
+      );
+    }
     return {
       outDir: expectString(obj.outDir, `${label}.outDir`),
-      transcriptPath: expectString(
-        obj.transcriptPath,
-        `${label}.transcriptPath`,
-      ),
+      archivePath: expectString(obj.archivePath, `${label}.archivePath`),
+      exportKind: expectString(obj.exportKind, `${label}.exportKind`),
       recordsCount: expectNumber(obj.recordsCount, `${label}.recordsCount`),
+      recordCountsByType,
       gapsCount: expectNumber(obj.gapsCount, `${label}.gapsCount`),
+      complete: Boolean(obj.complete),
       inlineAttachmentsDownloaded: expectNumber(
         obj.inlineAttachmentsDownloaded,
         `${label}.inlineAttachmentsDownloaded`,

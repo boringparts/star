@@ -26,11 +26,13 @@ import {
   ticketChangeExportRecordSchema,
   ticketExportRecordSchema,
   ticketGraphObservationExportRecordSchema,
+  type ArchiveExportRecord,
   type PortableExportRecord,
   type TicketExportRecord,
 } from "@star/protocol";
 import {
   createNdjsonExportStream,
+  deliverArchiveExportBundleToDirectory,
   deliverExportBundleToDirectory,
   deliverSingleAttachmentToFile,
   deliverTicketArchiveExport,
@@ -1655,6 +1657,247 @@ void describe("@star/protocol/export-delivery", () => {
       await heldReader.cancel().catch(() => {});
       heldReader.releaseLock();
     }
+  });
+
+  void it("delivers v2 archive.jsonl bundles, enforces all three reserved names, skips external refs, and enforces strict mode", async (t) => {
+    const workDir = mkdtempSync(path.join(tmpdir(), "star-archive-delivery-"));
+    t.after(() => rmSync(workDir, { recursive: true, force: true }));
+
+    const attBytes = Buffer.from("archive-inline-bytes", "utf8");
+    const attSha = sha256Hex(attBytes);
+    const attRelPath = buildSafeAttachmentExportPath("att_arch_1", "note.txt");
+    const now = "2026-12-13T10:00:00.000Z";
+
+    const records: ArchiveExportRecord[] = [
+      {
+        schemaVersion: 2,
+        recordType: "turn",
+        turnId: "trn_arch_1",
+        sessionId: "ses_arch_1",
+        nodeId: "node-a",
+        turnSeq: 1,
+        status: "completed",
+        replyDeliveryStatus: "delivered",
+        requestedTarget: { harness: "codex", model: "gpt-5" },
+        effortSelection: "harness_default",
+        hasTranscriptGap: false,
+        startedAt: now,
+        endedAt: now,
+      },
+      {
+        schemaVersion: 2,
+        recordType: "transcript_entry",
+        factId: "fct_arch_att",
+        nodeId: "node-a",
+        entryId: "ent_arch_att",
+        sessionId: "ses_arch_1",
+        turnId: "trn_arch_1",
+        sequence: 1,
+        observedAt: now,
+        source: "harness",
+        kind: "attachment",
+        role: "standalone",
+        byteLength: attBytes.byteLength,
+        completeness: "complete",
+        attachment: {
+          attachmentId: "att_arch_1",
+          delivery: "inline_bytes",
+          originalName: "note.txt",
+          byteLength: attBytes.byteLength,
+          sha256: attSha,
+          relativeExportPath: attRelPath,
+        },
+      },
+      {
+        schemaVersion: 2,
+        recordType: "transcript_entry",
+        factId: "fct_arch_ext",
+        nodeId: "node-a",
+        entryId: "ent_arch_ext",
+        sessionId: "ses_arch_1",
+        turnId: "trn_arch_1",
+        sequence: 2,
+        observedAt: now,
+        source: "harness",
+        kind: "attachment",
+        role: "standalone",
+        byteLength: 0,
+        completeness: "complete",
+        attachment: {
+          attachmentId: "att_arch_ext",
+          delivery: "external_reference",
+          externalUri: "https://127.0.0.1:9/never-fetch",
+        },
+      },
+    ];
+
+    // Empty stream produces 0-byte archive.jsonl and succeeds into a fresh directory.
+    const emptyDir = path.join(workDir, "empty-archive");
+    const emptyRes = await deliverArchiveExportBundleToDirectory({
+      stream: createNdjsonExportStream<ArchiveExportRecord>([]),
+      outputDir: emptyDir,
+      exportKind: "execution_window",
+      cwd: workDir,
+      strict: true,
+      fetchAttachment: async () => {
+        throw new Error("should not fetch");
+      },
+    });
+    assert.equal(emptyRes.recordsCount, 0);
+    assert.deepStrictEqual(emptyRes.recordCountsByType, {});
+    assert.equal(emptyRes.complete, true);
+    assert.equal(readFileSync(emptyRes.archivePath, "utf8"), "");
+
+    // Re-exporting over an existing empty archive.jsonl fails with EXPORT_DESTINATION_EXISTS.
+    await assert.rejects(
+      () =>
+        deliverArchiveExportBundleToDirectory({
+          stream: createNdjsonExportStream<ArchiveExportRecord>([]),
+          outputDir: emptyDir,
+          exportKind: "execution_window",
+          cwd: workDir,
+          fetchAttachment: async () => {
+            throw new Error("should not fetch");
+          },
+        }),
+      (err: unknown) =>
+        err instanceof ExportDeliveryError &&
+        err.code === "EXPORT_DESTINATION_EXISTS",
+    );
+
+    // Local transcript.jsonl export also refuses directories containing archive.jsonl.
+    await assert.rejects(
+      () =>
+        deliverExportBundleToDirectory({
+          stream: createNdjsonExportStream<PortableExportRecord>([]),
+          outputDir: emptyDir,
+          cwd: workDir,
+          fetchAttachment: async () => {
+            throw new Error("should not fetch");
+          },
+        }),
+      (err: unknown) =>
+        err instanceof ExportDeliveryError &&
+        err.code === "EXPORT_DESTINATION_EXISTS",
+    );
+
+    // Archive export refuses directories containing transcript.jsonl or dangling attachments symlink.
+    const hasTranscriptDir = path.join(workDir, "has-transcript");
+    mkdirSync(hasTranscriptDir);
+    writeFileSync(path.join(hasTranscriptDir, "transcript.jsonl"), "", "utf8");
+    writeFileSync(path.join(hasTranscriptDir, "notes.txt"), "keep", "utf8");
+    assert.throws(
+      () => validateExportDirectoryDestination(hasTranscriptDir, workDir),
+      (err: unknown) =>
+        err instanceof ExportDeliveryError &&
+        err.code === "EXPORT_DESTINATION_EXISTS",
+    );
+    assert.equal(
+      readFileSync(path.join(hasTranscriptDir, "notes.txt"), "utf8"),
+      "keep",
+    );
+
+    const hasDanglingAttDir = path.join(workDir, "has-dangling-att");
+    mkdirSync(hasDanglingAttDir);
+    symlinkSync(
+      path.join(workDir, "nonexistent-target"),
+      path.join(hasDanglingAttDir, "attachments"),
+    );
+    assert.throws(
+      () => validateExportDirectoryDestination(hasDanglingAttDir, workDir),
+      (err: unknown) =>
+        err instanceof ExportDeliveryError &&
+        err.code === "EXPORT_DESTINATION_EXISTS",
+    );
+
+    // Populated bundle downloads only inline attachments and records exact counts by type.
+    const outDir = path.join(workDir, "populated-archive");
+    mkdirSync(outDir);
+    writeFileSync(path.join(outDir, "notes.txt"), "keep-me", "utf8");
+    const fetchedIds: string[] = [];
+    const res = await deliverArchiveExportBundleToDirectory({
+      stream: createNdjsonExportStream(records),
+      outputDir: outDir,
+      exportKind: "execution_window",
+      cwd: workDir,
+      strict: true,
+      fetchAttachment: async (att) => {
+        fetchedIds.push(att.attachmentId);
+        return {
+          bytes: attBytes,
+          byteLength: attBytes.byteLength,
+          sha256: attSha,
+        };
+      },
+    });
+    assert.deepStrictEqual(fetchedIds, ["att_arch_1"]);
+    assert.equal(res.recordsCount, 3);
+    assert.deepStrictEqual(res.recordCountsByType, {
+      transcript_entry: 2,
+      turn: 1,
+    });
+    assert.equal(res.inlineAttachmentsDownloaded, 1);
+    assert.equal(res.externalReferencesCount, 1);
+    assert.equal(res.totalAttachmentBytes, attBytes.byteLength);
+    assert.equal(
+      Buffer.compare(readFileSync(path.join(outDir, attRelPath)), attBytes),
+      0,
+    );
+    assert.equal(
+      readFileSync(path.join(outDir, "notes.txt"), "utf8"),
+      "keep-me",
+    );
+
+    // Embedded usageLedger on transcript_entry is rejected by schema validation.
+    const badTxDir = path.join(workDir, "bad-tx-dir");
+    await assert.rejects(
+      () =>
+        deliverArchiveExportBundleToDirectory({
+          stream: ndjsonStreamFromLines([
+            `${JSON.stringify({ ...records[1]!, usageLedger: [] })}\n`,
+          ]),
+          outputDir: badTxDir,
+          exportKind: "execution_window",
+          cwd: workDir,
+          fetchAttachment: async () => ({ bytes: attBytes }),
+        }),
+      (err: unknown) =>
+        err instanceof ExportDeliveryError &&
+        err.code === "INVALID_EXPORT_RECORD",
+    );
+    assert.equal(existsSync(badTxDir), false);
+
+    // Strict mode rejects incomplete turn_observation without creating outputDir.
+    const strictDir = path.join(workDir, "strict-reject-dir");
+    await assert.rejects(
+      () =>
+        deliverArchiveExportBundleToDirectory({
+          stream: createNdjsonExportStream<ArchiveExportRecord>([
+            {
+              schemaVersion: 2,
+              recordType: "turn_observation",
+              factId: "fct_turn_lost",
+              nodeId: "node-a",
+              sessionId: "ses_arch_1",
+              turnId: "trn_arch_1",
+              observedAt: now,
+              contentSha256: "d".repeat(64),
+              turnSeq: 1,
+              status: "lost",
+              replyDeliveryStatus: "unknown",
+              hasTranscriptGap: false,
+            },
+          ]),
+          outputDir: strictDir,
+          exportKind: "execution_window",
+          cwd: workDir,
+          strict: true,
+          fetchAttachment: async () => ({ bytes: attBytes }),
+        }),
+      (err: unknown) =>
+        err instanceof ExportDeliveryError && err.code === "EXPORT_INCOMPLETE",
+    );
+    assert.equal(existsSync(strictDir), false);
   });
 });
 

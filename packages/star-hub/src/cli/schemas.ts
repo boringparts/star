@@ -6,6 +6,7 @@ import {
   harnessSchema,
   hubDiagnosticsSchema,
   hubDispatchedPageResponseSchema,
+  hubExecutionEventsPageResponseSchema,
   hubGraphTicketsPageResponseSchema,
   hubModelsResponseSchema,
   hubNodeDetailResponseSchema,
@@ -219,10 +220,22 @@ export const diagnosticsInputSchema = z.object({
   ...connectionInputShape,
 });
 
+export const executionEventsInputSchema = z.object({
+  node: nodeIdSchema.optional(),
+  session: sessionIdSchema.optional(),
+  turn: turnIdSchema.optional(),
+  from: isoTimestampSchema.optional(),
+  to: isoTimestampSchema.optional(),
+  cursor: z.string().min(1).optional(),
+  limit: positiveIntStringSchema.optional(),
+  ...connectionInputShape,
+});
+
 export const exportInputSchema = z.object({
   out: z.string().trim().min(1),
   node: nodeIdSchema.optional(),
   session: sessionIdSchema.optional(),
+  turn: turnIdSchema.optional(),
   from: isoTimestampSchema.optional(),
   to: isoTimestampSchema.optional(),
   strict: z.boolean().default(false),
@@ -255,16 +268,8 @@ export const attachmentDownloadOutputSchema = z.object({
   sha256: z.string().min(1),
 });
 
-export const exportOutputSchema = z.object({
-  outDir: z.string().min(1),
-  transcriptPath: z.string().min(1),
-  recordsCount: z.number().int().nonnegative(),
-  gapsCount: z.number().int().nonnegative(),
-  inlineAttachmentsDownloaded: z.number().int().nonnegative(),
-  externalReferencesCount: z.number().int().nonnegative(),
-  totalAttachmentBytes: z.number().int().nonnegative(),
-  attachmentPaths: z.array(z.string().min(1)),
-});
+export const executionEventsOutputSchema = hubExecutionEventsPageResponseSchema;
+export const exportOutputSchema = archiveExportOutputSchema;
 
 export const hubFailurePayloadSchema = z.object({
   code: z.string().min(1),

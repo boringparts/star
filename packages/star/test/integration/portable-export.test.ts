@@ -22,11 +22,13 @@ import { fileURLToPath } from "node:url";
 import { createStarClient, isStarClientError } from "@boringparts/star/client";
 import type { HubApi } from "@star/api/rpc";
 import {
+  archiveExportRecordSchema,
   LOCAL_IPC_PROTOCOL_VERSION,
   portableExportRecordSchema,
+  type ArchiveExportRecord,
   type PortableExportRecord,
 } from "@star/protocol";
-import { deliverExportBundleToDirectory } from "@star/protocol/export-delivery";
+import { deliverArchiveExportBundleToDirectory } from "@star/protocol/export-delivery";
 import { hc } from "hono/client";
 
 import { resolveStarPaths } from "../../src/shared/paths.ts";
@@ -62,6 +64,60 @@ function readJsonlRecords(transcriptPath: string): PortableExportRecord[] {
     .trimEnd()
     .split("\n")
     .map((line) => portableExportRecordSchema.parse(JSON.parse(line)));
+}
+
+function readArchiveTranscriptRecords(
+  archivePath: string,
+): Extract<ArchiveExportRecord, { readonly recordType: "transcript_entry" }>[] {
+  const raw = readFileSync(archivePath, "utf8");
+  if (raw.length === 0) {
+    return [];
+  }
+  return raw
+    .trimEnd()
+    .split("\n")
+    .map((line) => archiveExportRecordSchema.parse(JSON.parse(line)))
+    .filter(
+      (
+        record,
+      ): record is Extract<
+        ArchiveExportRecord,
+        { readonly recordType: "transcript_entry" }
+      > => record.recordType === "transcript_entry",
+    )
+    .toSorted((left, right) => left.sequence - right.sequence);
+}
+
+function projectCommonTranscriptShape(
+  record:
+    | PortableExportRecord
+    | Extract<ArchiveExportRecord, { readonly recordType: "transcript_entry" }>,
+): Record<string, unknown> {
+  return {
+    entryId: record.entryId,
+    sessionId: record.sessionId,
+    sequence: record.sequence,
+    turnId: record.turnId,
+    observedAt: record.observedAt,
+    source: record.source,
+    harness: record.harness,
+    harnessVersion: record.harnessVersion,
+    kind: record.kind,
+    nativeType: record.nativeType,
+    nativeItemId: record.nativeItemId,
+    toolCallId: record.toolCallId,
+    parentToolCallId: record.parentToolCallId,
+    role: record.role,
+    contentBlobHash: record.contentBlobHash,
+    replacesEquivalentEntryIds: record.replacesEquivalentEntryIds,
+    byteLength: record.byteLength,
+    completeness: record.completeness,
+    omittedBytes: record.omittedBytes,
+    summary: record.summary,
+    attachment: record.attachment,
+    contentText: record.contentText,
+    nativePayload: record.nativePayload,
+  };
 }
 
 async function startTempHubServer(t: {
@@ -216,16 +272,17 @@ async function exportFromHubViaSharedDelivery(options: {
 }) {
   const client = hc<HubApi>(options.hubUrl);
   const headers = { authorization: `Bearer ${TEST_HUB_READ_TOKEN}` };
-  const exportRes = await client.api.v2.export.jsonl.$get(
+  const exportRes = await client.api.v2.export.execution.$get(
     { query: { sessionId: options.sessionId } },
     { headers },
   );
   assert.equal(exportRes.status, 200);
   assert.ok(exportRes.body !== null);
 
-  return await deliverExportBundleToDirectory({
+  return await deliverArchiveExportBundleToDirectory({
     stream: exportRes.body,
     outputDir: options.outputDir,
+    exportKind: "execution_window",
     cwd: options.cwd,
     ...(options.strict !== undefined ? { strict: options.strict } : {}),
     fetchAttachment: async (att, signal) => {
@@ -841,16 +898,19 @@ void describe("Unified portable offline export across local daemon and Hub", () 
           const localSdkLines = readFileSync(sdkRes.transcriptPath, "utf8")
             .trimEnd()
             .split("\n");
-          const hubLines = readFileSync(hubRes.transcriptPath, "utf8")
-            .trimEnd()
-            .split("\n");
+          const hubTxRecords = readArchiveTranscriptRecords(hubRes.archivePath);
           assert.equal(localCliLines.length, expectedSyncedEntries);
           assert.deepStrictEqual(localCliLines, localSdkLines);
+          assert.equal(hubTxRecords.length, localCliLines.length);
+          for (const tx of hubTxRecords) {
+            assert.equal("usageLedger" in tx, false);
+          }
           assert.deepStrictEqual(
-            readJsonlRecords(cliData.transcriptPath),
-            readJsonlRecords(hubRes.transcriptPath),
+            readJsonlRecords(cliData.transcriptPath).map(
+              projectCommonTranscriptShape,
+            ),
+            hubTxRecords.map(projectCommonTranscriptShape),
           );
-          assert.equal(hubLines.length, localCliLines.length);
           for (const relPath of hubRes.attachmentPaths) {
             assert.deepStrictEqual(
               readFileSync(path.join(localCliDir, relPath)),
@@ -2156,11 +2216,14 @@ void describe("Unified portable offline export across local daemon and Hub", () 
           const localRecords = readJsonlRecords(
             path.join(localDir, "transcript.jsonl"),
           );
-          const hubRecords = readJsonlRecords(hubRes.transcriptPath);
+          const hubRecords = readArchiveTranscriptRecords(hubRes.archivePath);
 
           assert.equal(localRecords.length, expectedEntries);
           assert.deepStrictEqual(localRecords, localIteratedRecords);
-          assert.deepStrictEqual(localRecords, hubRecords);
+          assert.deepStrictEqual(
+            localRecords.map(projectCommonTranscriptShape),
+            hubRecords.map(projectCommonTranscriptShape),
+          );
 
           const byId = new Map(localRecords.map((r) => [r.entryId, r]));
           assert.equal(byId.get(attAEntryId)?.contentText, undefined);

@@ -374,6 +374,7 @@ void test(
         "session-history",
         "turn",
         "turn-history",
+        "execution-events",
         "dispatched",
         "ledger",
         "logs",
@@ -486,6 +487,17 @@ void test(
             c.command === "toolHistory" &&
             "name" in c &&
             c.name === "tool-history",
+        ),
+      );
+      assert.ok(
+        schemaDoc.children.some(
+          (c) =>
+            typeof c === "object" &&
+            c !== null &&
+            "command" in c &&
+            c.command === "executionEvents" &&
+            "name" in c &&
+            c.name === "execution-events",
         ),
       );
       assert.ok(
@@ -785,7 +797,10 @@ void test(
           );
           return;
         }
-        if (compatMode === "v1_export" && reqPath === "/api/v2/export/jsonl") {
+        if (
+          compatMode === "v1_export" &&
+          reqPath === "/api/v2/export/execution"
+        ) {
           res.writeHead(200, {
             "content-type": "application/x-ndjson",
             "x-star-archive-protocol": "1",

@@ -50,13 +50,19 @@ import {
   gcResponseSchema,
   HUB_ARCHIVE_PROTOCOL_HEADER,
   HUB_ARCHIVE_PROTOCOL_VERSION,
+  archiveExportOutputSchema,
+  archiveExportRecordSchema,
   hubDiagnosticsSchema,
   hubDispatchedItemSchema,
   hubDispatchedPageResponseSchema,
   hubErrorBodySchema,
-  hubExportJsonlQuerySchema,
-  hubExportRecordSchema,
+  hubExecutionEventItemSchema,
+  hubExecutionEventsPageResponseSchema,
+  hubExecutionWindowQuerySchema,
+  hubExportExecutionQuerySchema,
   hubHealthzResponseSchema,
+  isArchiveExportRecordGap,
+  isArchiveExportRecordIncomplete,
   hubIngestBatchAckSchema,
   hubIngestBatchRequestSchema,
   hubMilestonesListResponseSchema,
@@ -1618,25 +1624,64 @@ void describe("@star/protocol domain contracts", () => {
     );
 
     assert.equal(
-      hubExportJsonlQuerySchema.safeParse({
+      hubExportExecutionQuerySchema.safeParse({
         from: "2026-12-13T10:00:00Z",
         to: "2026-12-13T09:00:00Z",
       }).success,
       false,
     );
+    assert.equal(
+      hubExportExecutionQuerySchema.safeParse({
+        from: "2026-12-13T10:00:00",
+      }).success,
+      false,
+    );
     assert.deepStrictEqual(
-      hubExportJsonlQuerySchema.parse({
+      hubExportExecutionQuerySchema.parse({
         nodeId: "node-a",
         sessionId: "ses_1",
+        turnId: "trn_1",
         from: "2026-12-13T09:00:00Z",
-        to: "2026-12-13T10:00:00Z",
+        to: "2026-12-13T10:00:00+00:00",
       }),
       {
         nodeId: "node-a",
         sessionId: "ses_1",
+        turnId: "trn_1",
         from: "2026-12-13T09:00:00Z",
-        to: "2026-12-13T10:00:00Z",
+        to: "2026-12-13T10:00:00+00:00",
       },
+    );
+    assert.equal(
+      hubExecutionWindowQuerySchema.safeParse({
+        from: "2026-12-13T10:00:00Z",
+        to: "2026-12-13T09:00:00Z",
+      }).success,
+      false,
+    );
+    const execEvent = hubExecutionEventItemSchema.parse({
+      factId: "fct_1",
+      factType: "turn_observation",
+      nodeId: "node-a",
+      sessionId: "ses_1",
+      turnId: "trn_1",
+      observedAt: "2026-12-13T09:30:00Z",
+      receivedAt: "2026-12-13T09:40:00Z",
+      contentSha256: "a".repeat(64),
+      subject: { sessionId: "ses_1", turnId: "trn_1" },
+      payload: { status: "running" },
+    });
+    assert.equal(
+      hubExecutionEventsPageResponseSchema.parse({ items: [execEvent] }).items
+        .length,
+      1,
+    );
+    assert.equal(
+      hubExecutionEventItemSchema.safeParse({
+        ...execEvent,
+        factType: "ticket_graph_observation",
+      }).success,
+      false,
     );
 
     const now = "2026-12-13T03:00:00Z";
@@ -1703,7 +1748,7 @@ void describe("@star/protocol domain contracts", () => {
     });
     assert.equal(sessionsRes.items[0]?.transcriptGapsCount, 0);
 
-    const exportRec = hubExportRecordSchema.parse({
+    const exportRec = portableExportRecordSchema.parse({
       entryId: "ent_1",
       sessionId: "ses_1",
       sequence: 1,
@@ -1740,6 +1785,124 @@ void describe("@star/protocol domain contracts", () => {
       (exportRec as Record<string, unknown>).vendorUnknownField,
       "kept",
     );
+
+    // v2 archive.jsonl multi-record-type schema checks.
+    const txArchiveRec = archiveExportRecordSchema.parse({
+      schemaVersion: 2,
+      recordType: "transcript_entry",
+      factId: "fct_tx_1",
+      nodeId: "node-a",
+      entryId: "ent_1",
+      sessionId: "ses_1",
+      sequence: 1,
+      turnId: "trn_1",
+      observedAt: now,
+      source: "harness",
+      kind: "assistant_message",
+      role: "final",
+      byteLength: 2,
+      completeness: "complete",
+      contentText: "ok",
+      vendorExtra: { preserved: true },
+    });
+    assert.deepStrictEqual(
+      (txArchiveRec as Record<string, unknown>).vendorExtra,
+      { preserved: true },
+    );
+    assert.equal(
+      archiveExportRecordSchema.safeParse({
+        ...txArchiveRec,
+        usageLedger: [],
+      }).success,
+      false,
+    );
+
+    const turnIncomplete = archiveExportRecordSchema.parse({
+      schemaVersion: 2,
+      recordType: "turn",
+      turnId: "trn_1",
+      sessionId: "ses_1",
+      nodeId: "node-a",
+      turnSeq: 1,
+      status: "completed",
+      replyDeliveryStatus: "delivery_failed",
+      requestedTarget: { harness: "codex", model: "gpt-5" },
+      effortSelection: "harness_default",
+      hasTranscriptGap: false,
+      startedAt: now,
+    });
+    assert.equal(isArchiveExportRecordIncomplete(turnIncomplete), true);
+    assert.equal(isArchiveExportRecordGap(turnIncomplete), false);
+
+    const turnObsGap = archiveExportRecordSchema.parse({
+      schemaVersion: 2,
+      recordType: "turn_observation",
+      factId: "fct_to_1",
+      nodeId: "node-a",
+      sessionId: "ses_1",
+      turnId: "trn_1",
+      observedAt: now,
+      contentSha256: "b".repeat(64),
+      turnSeq: 1,
+      status: "completed",
+      replyDeliveryStatus: "delivered",
+      hasTranscriptGap: false,
+      observationGaps: [
+        { scope: "history", code: "capture_failed", message: "missing" },
+      ],
+    });
+    assert.equal(isArchiveExportRecordIncomplete(turnObsGap), true);
+
+    const toolUnknown = archiveExportRecordSchema.parse({
+      schemaVersion: 2,
+      recordType: "tool_call_observation",
+      factId: "fct_tc_1",
+      nodeId: "node-a",
+      sessionId: "ses_1",
+      turnId: "trn_1",
+      toolCallId: "call_1",
+      observedAt: now,
+      contentSha256: "c".repeat(64),
+      toolCall: {
+        toolCallId: "call_1",
+        sessionId: "ses_1",
+        turnId: "trn_1",
+        toolName: "shell",
+        status: "unknown",
+        startedAt: now,
+        completeness: "complete",
+      },
+    });
+    assert.equal(isArchiveExportRecordIncomplete(toolUnknown), true);
+
+    const txOmitted = archiveExportRecordSchema.parse({
+      ...txArchiveRec,
+      omittedBytes: 12,
+    });
+    assert.equal(isArchiveExportRecordGap(txOmitted), true);
+    assert.equal(isArchiveExportRecordIncomplete(txOmitted), true);
+
+    const txPartial = archiveExportRecordSchema.parse({
+      ...txArchiveRec,
+      completeness: "partial_interrupted",
+    });
+    assert.equal(isArchiveExportRecordGap(txPartial), false);
+    assert.equal(isArchiveExportRecordIncomplete(txPartial), true);
+
+    const outMeta = archiveExportOutputSchema.parse({
+      outDir: "/tmp/out",
+      archivePath: "/tmp/out/archive.jsonl",
+      exportKind: "execution_window",
+      recordsCount: 0,
+      recordCountsByType: {},
+      gapsCount: 0,
+      complete: true,
+      inlineAttachmentsDownloaded: 0,
+      externalReferencesCount: 0,
+      totalAttachmentBytes: 0,
+      attachmentPaths: [],
+    });
+    assert.equal(outMeta.exportKind, "execution_window");
   });
 
   void it("supports target_diverged milestones, targetDivergence turn metadata, canonical JSON hashing, and manifest completeness", () => {
@@ -2354,8 +2517,6 @@ void describe("@star/protocol domain contracts", () => {
   });
 
   void it("assembles portable export records, normalizes attachments, merges observed targets, detects gaps, and streams NDJSON", async () => {
-    assert.equal(portableExportRecordSchema, hubExportRecordSchema);
-
     const merged = mergeObservedTargetsForExport(
       {
         harnessVersion: "0.177.0",

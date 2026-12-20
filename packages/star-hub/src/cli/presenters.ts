@@ -6,6 +6,7 @@ import {
   type HarnessHealth,
   type HubDiagnostics,
   type HubDispatchedPageResponse,
+  type HubExecutionEventsPageResponse,
   type HubGraphTicketsPageResponse,
   type HubModelsResponse,
   type HubNodeDetailResponse,
@@ -39,7 +40,6 @@ import {
   type Workspace,
 } from "@star/protocol";
 
-import type { ExportCommandData } from "./handlers.ts";
 import { toSafeTextLines, toSingleSafeLine } from "./text-helpers.ts";
 
 const KNOWN_TRANSCRIPT_KEYS = new Set<string>(
@@ -1141,10 +1141,37 @@ export function presentDiagnosticsText(payload: HubDiagnostics) {
   return text.lines(lines);
 }
 
-export function presentExportText(payload: ExportCommandData) {
+/** Formats paginated execution-side archive facts ordered by original observation time. */
+export function presentExecutionEventsText(
+  payload: HubExecutionEventsPageResponse,
+) {
   const lines: [string, ...string[]] = [
-    `Export completed: outDir=${toSingleSafeLine(payload.outDir, ".")}`,
-    `Transcript: ${toSingleSafeLine(payload.transcriptPath, "transcript.jsonl")} records=${String(payload.recordsCount)} gaps=${String(payload.gapsCount)}`,
+    `ExecutionEvents: count=${String(payload.items.length)}`,
+  ];
+  if (payload.items.length === 0) {
+    lines.push("  No matching execution events found.");
+  } else {
+    for (const item of payload.items) {
+      lines.push(
+        `  [${item.factType}] ${item.factId} node=${item.nodeId} session=${item.sessionId ?? "-"} turn=${item.turnId ?? "-"} observedAt=${item.observedAt} receivedAt=${item.receivedAt} sha256=${item.contentSha256}`,
+      );
+    }
+  }
+  if (payload.nextCursor !== undefined) {
+    lines.push(`NextCursor: ${payload.nextCursor}`);
+  }
+  return text.lines(lines);
+}
+
+export function presentExportText(payload: ArchiveExportOutput) {
+  const countsEntries = Object.entries(payload.recordCountsByType)
+    .toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([key, count]) => `${key}=${String(count)}`)
+    .join(" ");
+  const lines: [string, ...string[]] = [
+    `Export completed: kind=${payload.exportKind} outDir=${toSingleSafeLine(payload.outDir, ".")}`,
+    `Archive: ${toSingleSafeLine(payload.archivePath, "archive.jsonl")} records=${String(payload.recordsCount)} gaps=${String(payload.gapsCount)} complete=${String(payload.complete)}`,
+    ...(countsEntries.length > 0 ? [`RecordCounts: ${countsEntries}`] : []),
     `Attachments: downloaded=${String(payload.inlineAttachmentsDownloaded)} externalReferences=${String(payload.externalReferencesCount)} totalBytes=${String(payload.totalAttachmentBytes)}`,
   ];
   for (const relPath of payload.attachmentPaths) {

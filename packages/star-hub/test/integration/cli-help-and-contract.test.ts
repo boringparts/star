@@ -16,9 +16,9 @@ import { describe, it } from "node:test";
 
 import type { HubApi } from "@star/api/rpc";
 import {
+  archiveExportRecordSchema,
   buildSafeAttachmentExportPath,
   hubDiagnosticsSchema,
-  hubExportRecordSchema,
   hubModelsResponseSchema,
   hubNodesResponseSchema,
   hubSessionDetailResponseSchema,
@@ -1575,7 +1575,8 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       assert.match(strictField?.description ?? "", /EXPORT_INCOMPLETE/u);
       assert.match(strictField?.description ?? "", /truncation/u);
       assert.match(strictField?.description ?? "", /tool call/iu);
-      assert.match(strictField?.description ?? "", /session/iu);
+      assert.match(strictField?.description ?? "", /turn observation/iu);
+      assert.match(strictField?.description ?? "", /delivery_failed/u);
       assert.equal(
         exportInput.input.inputSchema.properties.strict?.default,
         false,
@@ -1583,6 +1584,10 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       assert.match(
         exportInput.fields.find((f) => f.key === "from")?.description ?? "",
         /observedAt/u,
+      );
+      assert.match(
+        exportInput.fields.find((f) => f.key === "out")?.description ?? "",
+        /archive\.jsonl/u,
       );
       assert.match(
         exportInput.fields.find((f) => f.key === "out")?.description ?? "",
@@ -1959,7 +1964,12 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       });
       assert.equal(await runCli(strictWindowed.runtime), 0);
       const exportSummaryOutputSchema = z.object({
+        exportKind: z.literal("execution_window"),
         recordsCount: z.number().int().nonnegative(),
+        recordCountsByType: z.record(
+          z.string(),
+          z.number().int().nonnegative(),
+        ),
         inlineAttachmentsDownloaded: z.number().int().nonnegative(),
         externalReferencesCount: z.number().int().nonnegative(),
       });
@@ -1967,17 +1977,19 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
         strictWindowed.stdout(),
         exportSummaryOutputSchema,
       );
-      assert.equal(winSummary.recordsCount, 2);
+      assert.equal(winSummary.recordCountsByType.transcript_entry, 2);
       assert.equal(winSummary.inlineAttachmentsDownloaded, 1);
       assert.equal(winSummary.externalReferencesCount, 1);
       assert.equal(existsSync(path.join(outDir, relPath)), true);
       const exportedRecords = readFileSync(
-        path.join(outDir, "transcript.jsonl"),
+        path.join(outDir, "archive.jsonl"),
         "utf8",
       )
         .trim()
         .split("\n")
-        .map((line) => hubExportRecordSchema.parse(parseJsonUnknown(line)));
+        .map((line) => archiveExportRecordSchema.parse(parseJsonUnknown(line)))
+        .filter((r) => r.recordType === "transcript_entry")
+        .toSorted((a, b) => a.sequence - b.sequence);
       assert.deepStrictEqual(
         exportedRecords.map((r) => r.entryId),
         ["ent_in_att", "ent_ext_att"],
@@ -1987,7 +1999,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
         "sibling-file",
       );
 
-      // Re-exporting into populated outDir refuses with EXPORT_DESTINATION_EXISTS and preserves transcript.jsonl, attachments/, and keep-me.txt.
+      // Re-exporting into populated outDir refuses with EXPORT_DESTINATION_EXISTS and preserves archive.jsonl, attachments/, and keep-me.txt.
       const conflictReExport = testRuntime({
         args: [
           "export",
@@ -2042,7 +2054,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
         "EXPORT_INCOMPLETE",
       );
       assert.equal(
-        existsSync(path.join(unfilteredStrictDir, "transcript.jsonl")),
+        existsSync(path.join(unfilteredStrictDir, "archive.jsonl")),
         false,
       );
       assert.equal(
@@ -2050,7 +2062,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
         "strict-sibling",
       );
 
-      // Zero-record export into non-conflicting directory succeeds (recordsCount: 0, passes --strict), writes empty transcript.jsonl, and keeps unrelated sibling files.
+      // Zero-record export into non-conflicting directory succeeds (recordsCount: 0, passes --strict), writes empty archive.jsonl, and keeps unrelated sibling files.
       const emptyStrictDir = path.join(workDir, "export-empty-strict");
       mkdirSync(emptyStrictDir, { recursive: true });
       writeFileSync(
@@ -2081,7 +2093,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       assert.equal(emptySummary.recordsCount, 0);
       assert.equal(emptySummary.inlineAttachmentsDownloaded, 0);
       assert.equal(
-        readFileSync(path.join(emptyStrictDir, "transcript.jsonl"), "utf8"),
+        readFileSync(path.join(emptyStrictDir, "archive.jsonl"), "utf8"),
         "",
       );
       assert.equal(existsSync(path.join(emptyStrictDir, "attachments")), false);
@@ -2090,7 +2102,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
         "empty-sibling",
       );
 
-      // Subsequent 0-record export into emptyStrictDir (which now contains 0-byte transcript.jsonl) rejects with EXPORT_DESTINATION_EXISTS.
+      // Subsequent 0-record export into emptyStrictDir (which now contains 0-byte archive.jsonl) rejects with EXPORT_DESTINATION_EXISTS.
       const emptyConflictAgain = testRuntime({
         args: [
           "export",
@@ -2112,7 +2124,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
         "EXPORT_DESTINATION_EXISTS",
       );
       assert.equal(
-        readFileSync(path.join(emptyStrictDir, "transcript.jsonl"), "utf8"),
+        readFileSync(path.join(emptyStrictDir, "archive.jsonl"), "utf8"),
         "",
       );
       assert.equal(
