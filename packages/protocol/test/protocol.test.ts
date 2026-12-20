@@ -4411,4 +4411,45 @@ void describe("@star/protocol domain contracts", () => {
       true,
     );
   });
+
+  void it("requires fileState written or unchanged on updateTicketDepsResultSchema while retaining fileWritten", () => {
+    const base = {
+      ticketGraphId: "tg_0123456789abcdef01234567",
+      configPath: "/repo/star-tickets.json",
+      ticketId: "02",
+      filePath: "/repo/issues/02.md",
+      beforeBlockedBy: ["01"],
+      afterBlockedBy: ["01", "03"],
+      fileWritten: true,
+      historyRecorded: true,
+    };
+
+    assert.equal(
+      protocolExports.updateTicketDepsResultSchema.safeParse({
+        ...base,
+        fileState: "written",
+      }).success,
+      true,
+    );
+    assert.equal(
+      protocolExports.updateTicketDepsResultSchema.safeParse({
+        ...base,
+        afterBlockedBy: ["01"],
+        fileWritten: false,
+        fileState: "unchanged",
+      }).success,
+      true,
+    );
+    assert.equal(
+      protocolExports.updateTicketDepsResultSchema.safeParse(base).success,
+      false,
+    );
+    assert.equal(
+      protocolExports.updateTicketDepsResultSchema.safeParse({
+        ...base,
+        fileState: "failed",
+      }).success,
+      false,
+    );
+  });
 });

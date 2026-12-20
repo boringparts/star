@@ -1031,6 +1031,7 @@ void describe("local ticket graph SDK", () => {
         beforeBlockedBy: ["14"],
         afterBlockedBy: ["16"],
         fileWritten: true,
+        fileState: "written",
         historyRecorded: true,
       });
       assert.equal(
@@ -1099,6 +1100,7 @@ void describe("local ticket graph SDK", () => {
         blockedBy: [],
       });
       assert.equal(clear15.fileWritten, true);
+      assert.equal(clear15.fileState, "written");
       assert.equal(
         readFileSync(path15, "utf8"),
         original15.replace(
@@ -1111,6 +1113,7 @@ void describe("local ticket graph SDK", () => {
         blockedBy: [],
       });
       assert.equal(clear15Noop.fileWritten, false);
+      assert.equal(clear15Noop.fileState, "unchanged");
 
       const path14 = path.join(issuesDir, "14.md");
       writeFileSync(
@@ -2571,6 +2574,11 @@ void describe("local ticket graph SDK", () => {
         ticketsDir: "issues",
         completedStatuses: ["resolved"],
       });
+      const t0 = await client.createTicket({
+        id: "00",
+        status: "resolved",
+        body: "# 00\n",
+      });
       const t1 = await client.createTicket({
         id: "01",
         status: "open",
@@ -2599,7 +2607,7 @@ void describe("local ticket graph SDK", () => {
           `import { createTicketsClient, isStarTicketsError } from ${JSON.stringify(TICKETS_SDK_ENTRY)};`,
           `const client = createTicketsClient({ cwd: ${JSON.stringify(root)}, stateDir: ${JSON.stringify(stateDir)} });`,
           "try {",
-          '  await client.updateTicketStatus({ ticketIds: ["01", "02", "03"], status: "resolved" });',
+          '  await client.updateTicketStatus({ ticketIds: ["00", "01", "02", "03"], status: "resolved" });',
           "  process.stdout.write(JSON.stringify({ ok: true }));",
           "} catch (error) {",
           "  if (isStarTicketsError(error)) {",
@@ -2640,6 +2648,7 @@ void describe("local ticket graph SDK", () => {
         chmodSync(stateDir, 0o755);
         chmodSync(t2.ticket.filePath, 0o444);
         if (isRoot) {
+          chownSync(t0.ticket.filePath, 65534, 65534);
           chownSync(t1.ticket.filePath, 65534, 65534);
           chownSync(t3.ticket.filePath, 65534, 65534);
           chownSync(stateDir, 65534, 65534);
@@ -2658,6 +2667,8 @@ void describe("local ticket graph SDK", () => {
         assert.equal(outcome.error?.details?.fileWritten, undefined);
         const items = outcome.error?.details?.items as ReadonlyArray<{
           readonly ticketId: string;
+          readonly beforeStatus: string;
+          readonly afterStatus: string;
           readonly fileWritten: boolean;
           readonly fileState: string;
           readonly historyState: string;
@@ -2666,6 +2677,8 @@ void describe("local ticket graph SDK", () => {
         assert.deepStrictEqual(
           items.map((item) => ({
             ticketId: item.ticketId,
+            beforeStatus: item.beforeStatus,
+            afterStatus: item.afterStatus,
             fileWritten: item.fileWritten,
             fileState: item.fileState,
             historyState: item.historyState,
@@ -2673,7 +2686,18 @@ void describe("local ticket graph SDK", () => {
           })),
           [
             {
+              ticketId: "00",
+              beforeStatus: "resolved",
+              afterStatus: "resolved",
+              fileWritten: false,
+              fileState: "unchanged",
+              historyState: "recorded",
+              hasError: false,
+            },
+            {
               ticketId: "01",
+              beforeStatus: "open",
+              afterStatus: "resolved",
               fileWritten: true,
               fileState: "written",
               historyState: "recorded",
@@ -2681,6 +2705,8 @@ void describe("local ticket graph SDK", () => {
             },
             {
               ticketId: "02",
+              beforeStatus: "open",
+              afterStatus: "resolved",
               fileWritten: false,
               fileState: "failed",
               historyState: "recorded",
@@ -2688,6 +2714,8 @@ void describe("local ticket graph SDK", () => {
             },
             {
               ticketId: "03",
+              beforeStatus: "open",
+              afterStatus: "resolved",
               fileWritten: false,
               fileState: "not_attempted",
               historyState: "not_attempted",
@@ -2698,6 +2726,7 @@ void describe("local ticket graph SDK", () => {
       } finally {
         chmodSync(t2.ticket.filePath, originalMode || 0o644);
         if (isRoot) {
+          chownSync(t0.ticket.filePath, 0, 0);
           chownSync(t1.ticket.filePath, 0, 0);
           chownSync(t3.ticket.filePath, 0, 0);
           chownSync(stateDir, 0, 0);
@@ -2706,6 +2735,10 @@ void describe("local ticket graph SDK", () => {
       }
 
       // Verify on-disk states and recorded history observation.
+      assert.equal(
+        (await client.showTicket({ ticketId: "00" })).ticket.status,
+        "resolved",
+      );
       assert.equal(
         (await client.showTicket({ ticketId: "01" })).ticket.status,
         "resolved",
@@ -2729,6 +2762,12 @@ void describe("local ticket graph SDK", () => {
           hasError: item.error !== undefined,
         })),
         [
+          {
+            ticketId: "00",
+            fileState: "unchanged",
+            historyState: "recorded",
+            hasError: false,
+          },
           {
             ticketId: "01",
             fileState: "written",

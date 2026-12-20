@@ -2953,6 +2953,7 @@ export function updateTicketDeps(
     beforeBlockedBy: [...target.blockedBy],
     afterBlockedBy: [...nextBlockedBy],
     fileWritten: !unchanged,
+    fileState: unchanged ? "unchanged" : "written",
     historyRecorded: recorded.historyRecorded,
     ...(recorded.historyGap !== undefined
       ? { historyGap: recorded.historyGap }
