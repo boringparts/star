@@ -20,8 +20,11 @@ import { fileURLToPath } from "node:url";
 
 import {
   archiveExportOutputSchema,
+  archiveExportRecordSchema,
   assembleExportRecord,
   buildSafeAttachmentExportPath,
+  isArchiveExportRecordGap,
+  isArchiveExportRecordIncomplete,
   isTicketExportRecordIncomplete,
   ticketChangeExportRecordSchema,
   ticketExportRecordSchema,
@@ -2111,5 +2114,429 @@ void describe("deliverTicketArchiveExport and ticket export schemas", () => {
         err.code === "INVALID_EXPORT_RECORD",
     );
     assert.equal(existsSync(dupOut), false);
+  });
+});
+
+void describe("deliverArchiveExportBundleToDirectory ticket_graph unification", () => {
+  void it("accepts unified ticket and execution records, downloads inline attachments, preserves byte-identical distinct records and cross-session toolCallIds, rejects duplicates, and guards missing write turns", async (t) => {
+    const workDir = mkdtempSync(path.join(tmpdir(), "star-graph-exp-deliv-"));
+    t.after(() => rmSync(workDir, { recursive: true, force: true }));
+
+    const now = "2026-12-20T05:00:00.000Z";
+    const graphId = "tg_aaaaaaaaaaaaaaaaaaaaaaaa";
+    const attBytes = Buffer.from("graph-inline-attachment", "utf8");
+    const attSha = sha256Hex(attBytes);
+    const attRelPath = buildSafeAttachmentExportPath("att_g_1", "proof.txt");
+
+    const obsRecord = ticketGraphObservationExportRecordSchema.parse({
+      schemaVersion: 2,
+      recordType: "ticket_graph_observation",
+      factId: "obs_g_1",
+      observationId: "obs_g_1",
+      nodeId: "node-a",
+      ticketGraphId: graphId,
+      observedAt: now,
+      contentSha256: "a".repeat(64),
+      operation: "create",
+      replica: { copyRoot: "/repo", configPath: "star-tickets.json" },
+      graphConfig: {
+        ticketGraphId: graphId,
+        ticketsDir: "issues",
+        completedStatuses: ["done"],
+      },
+      completeness: "partial_write",
+      ticketChangeOrigin: { sessionId: "ses_g_1", turnId: "trn_g_1" },
+    });
+    const writtenChange = ticketChangeExportRecordSchema.parse({
+      schemaVersion: 2,
+      recordType: "ticket_change",
+      changeId: "tch_g_1",
+      observationFactId: "obs_g_1",
+      nodeId: "node-a",
+      ticketGraphId: graphId,
+      ticketId: "01",
+      seq: 1,
+      observedAt: now,
+      replica: { copyRoot: "/repo", configPath: "star-tickets.json" },
+      operation: "create",
+      filePath: "issues/01.md",
+      fileState: "written",
+      historyState: "recorded",
+      statusAfter: "open",
+      blockedByAfter: [],
+      markdownText: "same body",
+      ticketChangeOrigin: { sessionId: "ses_g_1", turnId: "trn_g_1" },
+    });
+    const writtenChangeSameBody = ticketChangeExportRecordSchema.parse({
+      ...writtenChange,
+      changeId: "tch_g_2",
+      seq: 2,
+      ticketId: "02",
+      filePath: "issues/02.md",
+    });
+
+    assert.equal(
+      archiveExportRecordSchema.parse(obsRecord).recordType,
+      "ticket_graph_observation",
+    );
+    assert.equal(
+      archiveExportRecordSchema.parse(writtenChange).recordType,
+      "ticket_change",
+    );
+    assert.equal(isArchiveExportRecordIncomplete(obsRecord), false);
+    assert.equal(isArchiveExportRecordGap(obsRecord), false);
+    assert.equal(isArchiveExportRecordIncomplete(writtenChange), false);
+    assert.equal(isArchiveExportRecordGap(writtenChange), false);
+
+    const { ...gapObsBase } = obsRecord;
+    const gapObs = archiveExportRecordSchema.parse({
+      ...gapObsBase,
+      factId: "obs_g_gap",
+      observationId: "obs_g_gap",
+      completeness: "incomplete_gap",
+      gaps: [{ code: "READ_ERR", message: "boom" }],
+    });
+    assert.equal(isArchiveExportRecordIncomplete(gapObs), true);
+    assert.equal(isArchiveExportRecordGap(gapObs), true);
+
+    const failedChange = archiveExportRecordSchema.parse({
+      ...writtenChange,
+      changeId: "tch_g_failed",
+      fileState: "failed",
+      error: { code: "EACCES", message: "denied" },
+    });
+    assert.equal(isArchiveExportRecordIncomplete(failedChange), true);
+    assert.equal(isArchiveExportRecordGap(failedChange), true);
+
+    const turnRec: ArchiveExportRecord = {
+      schemaVersion: 2,
+      recordType: "turn",
+      turnId: "trn_g_1",
+      sessionId: "ses_g_1",
+      nodeId: "node-a",
+      turnSeq: 1,
+      status: "completed",
+      replyDeliveryStatus: "delivered",
+      requestedTarget: { harness: "codex", model: "gpt-5" },
+      effortSelection: "harness_default",
+      hasTranscriptGap: false,
+      startedAt: now,
+      endedAt: now,
+    };
+    const txInline: ArchiveExportRecord = {
+      schemaVersion: 2,
+      recordType: "transcript_entry",
+      factId: "fct_g_tx_1",
+      nodeId: "node-a",
+      entryId: "ent_g_1",
+      sessionId: "ses_g_1",
+      turnId: "trn_g_1",
+      sequence: 1,
+      observedAt: now,
+      source: "harness",
+      kind: "attachment",
+      role: "standalone",
+      byteLength: attBytes.byteLength,
+      completeness: "complete",
+      attachment: {
+        attachmentId: "att_g_1",
+        delivery: "inline_bytes",
+        mediaType: "text/plain",
+        originalName: "proof.txt",
+        byteLength: attBytes.byteLength,
+        sha256: attSha,
+        relativeExportPath: attRelPath,
+      },
+    };
+    const txExternal: ArchiveExportRecord = {
+      schemaVersion: 2,
+      recordType: "transcript_entry",
+      factId: "fct_g_tx_2",
+      nodeId: "node-a",
+      entryId: "ent_g_2",
+      sessionId: "ses_g_1",
+      turnId: "trn_g_1",
+      sequence: 2,
+      observedAt: now,
+      source: "harness",
+      kind: "attachment",
+      role: "standalone",
+      byteLength: 10,
+      completeness: "complete",
+      attachment: {
+        attachmentId: "att_g_ext",
+        delivery: "external_reference",
+        externalUri: "https://example.invalid/never-fetch",
+      },
+    };
+    const txSameText1: ArchiveExportRecord = {
+      schemaVersion: 2,
+      recordType: "transcript_entry",
+      factId: "fct_g_tx_3",
+      nodeId: "node-a",
+      entryId: "ent_g_3",
+      sessionId: "ses_g_1",
+      turnId: "trn_g_1",
+      sequence: 3,
+      observedAt: now,
+      source: "harness",
+      kind: "assistant_message",
+      role: "final",
+      byteLength: 4,
+      completeness: "complete",
+      contentText: "same",
+    };
+    const txSameText2: ArchiveExportRecord = {
+      ...txSameText1,
+      factId: "fct_g_tx_4",
+      entryId: "ent_g_4",
+      sequence: 4,
+    };
+    const ledger1: ArchiveExportRecord = {
+      schemaVersion: 2,
+      recordType: "usage_ledger",
+      factId: "fct_g_led_1",
+      ledgerId: "led_g_1",
+      nodeId: "node-a",
+      sessionId: "ses_g_1",
+      turnId: "trn_g_1",
+      harness: "codex",
+      observedAt: now,
+    };
+    const toolSes1: ArchiveExportRecord = {
+      schemaVersion: 2,
+      recordType: "tool_call",
+      toolCallId: "shared_call",
+      sessionId: "ses_g_1",
+      turnId: "trn_g_1",
+      childToolCallIds: [],
+      toolName: "shell",
+      status: "completed",
+      startedAt: now,
+      completeness: "complete",
+    };
+    const toolSes2: ArchiveExportRecord = {
+      ...toolSes1,
+      sessionId: "ses_g_2",
+      turnId: "trn_g_2",
+    };
+
+    const fetchedIds: string[] = [];
+    const okDir = path.join(workDir, "graph-ok");
+    const okRes = await deliverArchiveExportBundleToDirectory({
+      stream: createNdjsonExportStream<ArchiveExportRecord>([
+        obsRecord,
+        writtenChange,
+        writtenChangeSameBody,
+        turnRec,
+        txInline,
+        txExternal,
+        txSameText1,
+        txSameText2,
+        ledger1,
+        toolSes1,
+        toolSes2,
+      ]),
+      outputDir: okDir,
+      exportKind: "ticket_graph",
+      cwd: workDir,
+      strict: true,
+      fetchAttachment: async (att) => {
+        fetchedIds.push(att.attachmentId);
+        return {
+          bytes: attBytes,
+          byteLength: attBytes.byteLength,
+          sha256: attSha,
+        };
+      },
+    });
+    assert.equal(okRes.exportKind, "ticket_graph");
+    assert.equal(okRes.recordsCount, 11);
+    assert.equal(okRes.complete, true);
+    assert.equal(okRes.gapsCount, 0);
+    assert.deepStrictEqual(fetchedIds, ["att_g_1"]);
+    assert.equal(okRes.inlineAttachmentsDownloaded, 1);
+    assert.equal(okRes.externalReferencesCount, 1);
+    assert.equal(
+      Buffer.compare(readFileSync(path.join(okDir, attRelPath)), attBytes),
+      0,
+    );
+
+    // Duplicate IDs must fail with INVALID_EXPORT_RECORD without writing outDir.
+    const dupCases: ReadonlyArray<
+      readonly [string, readonly ArchiveExportRecord[]]
+    > = [
+      ["factId", [obsRecord, obsRecord]],
+      ["changeId", [writtenChange, writtenChange]],
+      ["entryId", [txSameText1, { ...txSameText1, factId: "fct_g_tx_dup" }]],
+      ["ledgerId", [ledger1, { ...ledger1, factId: "fct_g_led_dup" }]],
+      [
+        "snapshotId",
+        [
+          {
+            schemaVersion: 2,
+            recordType: "quota_snapshot",
+            factId: "fct_q_1",
+            snapshotId: "qsn_1",
+            nodeId: "node-a",
+            harness: "codex",
+            observedAt: now,
+            windows: [],
+          },
+          {
+            schemaVersion: 2,
+            recordType: "quota_snapshot",
+            factId: "fct_q_2",
+            snapshotId: "qsn_1",
+            nodeId: "node-a",
+            harness: "codex",
+            observedAt: now,
+            windows: [],
+          },
+        ],
+      ],
+      [
+        "sessionId",
+        [
+          {
+            schemaVersion: 2,
+            recordType: "session",
+            sessionId: "ses_g_1",
+            nodeId: "node-a",
+            lifecycle: "open",
+            summaryStatus: "created",
+            executionTarget: { harness: "codex", model: "gpt-5" },
+            effortSelection: "harness_default",
+            allowNestedDispatch: false,
+            workspace: {
+              mode: "inherit",
+              requestedCwd: "/repo",
+              effectiveCwd: "/repo",
+              keepWorktree: false,
+              worktreeRetained: false,
+            },
+            createdAt: now,
+            updatedAt: now,
+          },
+          {
+            schemaVersion: 2,
+            recordType: "session",
+            sessionId: "ses_g_1",
+            nodeId: "node-a",
+            lifecycle: "open",
+            summaryStatus: "created",
+            executionTarget: { harness: "codex", model: "gpt-5" },
+            effortSelection: "harness_default",
+            allowNestedDispatch: false,
+            workspace: {
+              mode: "inherit",
+              requestedCwd: "/repo",
+              effectiveCwd: "/repo",
+              keepWorktree: false,
+              worktreeRetained: false,
+            },
+            createdAt: now,
+            updatedAt: now,
+          },
+        ],
+      ],
+      ["turnId", [turnRec, turnRec]],
+      ["same-session toolCallId", [toolSes1, toolSes1]],
+    ];
+    for (const [label, dupRecords] of dupCases) {
+      const dupDir = path.join(
+        workDir,
+        `dup-${label.replaceAll(/\s+/gu, "-")}`,
+      );
+      await assert.rejects(
+        () =>
+          deliverArchiveExportBundleToDirectory({
+            stream: createNdjsonExportStream(dupRecords),
+            outputDir: dupDir,
+            exportKind: "ticket_graph",
+            cwd: workDir,
+            fetchAttachment: async () => ({ bytes: attBytes }),
+          }),
+        (err: unknown) =>
+          err instanceof ExportDeliveryError &&
+          err.code === "INVALID_EXPORT_RECORD",
+        `Expected duplicate ${label} rejection`,
+      );
+      assert.equal(existsSync(dupDir), false);
+    }
+
+    // Missing write turn referenced by written ticket_change: non-strict succeeds with gap, --strict rejects before fetching attachments or creating outDir.
+    const missingTurnNonStrictDir = path.join(
+      workDir,
+      "missing-turn-nonstrict",
+    );
+    const nonStrictRes = await deliverArchiveExportBundleToDirectory({
+      stream: createNdjsonExportStream<ArchiveExportRecord>([
+        obsRecord,
+        writtenChange,
+        writtenChangeSameBody,
+      ]),
+      outputDir: missingTurnNonStrictDir,
+      exportKind: "ticket_graph",
+      cwd: workDir,
+      fetchAttachment: async () => {
+        throw new Error("should not fetch");
+      },
+    });
+    assert.equal(nonStrictRes.complete, false);
+    assert.equal(nonStrictRes.gapsCount, 1);
+    assert.equal(nonStrictRes.recordsCount, 3);
+
+    const missingTurnStrictDir = path.join(workDir, "missing-turn-strict");
+    let strictFetched = false;
+    await assert.rejects(
+      () =>
+        deliverArchiveExportBundleToDirectory({
+          stream: createNdjsonExportStream<ArchiveExportRecord>([
+            obsRecord,
+            writtenChange,
+            txInline,
+          ]),
+          outputDir: missingTurnStrictDir,
+          exportKind: "ticket_graph",
+          cwd: workDir,
+          strict: true,
+          fetchAttachment: async () => {
+            strictFetched = true;
+            return { bytes: attBytes };
+          },
+        }),
+      (err: unknown) =>
+        err instanceof ExportDeliveryError && err.code === "EXPORT_INCOMPLETE",
+    );
+    assert.equal(strictFetched, false);
+    assert.equal(existsSync(missingTurnStrictDir), false);
+
+    // fileState="observed" with ticketChangeOrigin without a turn record must NOT trigger missing-write-turn.
+    const observedOnlyDir = path.join(workDir, "observed-no-turn");
+    const observedOnlyRes = await deliverArchiveExportBundleToDirectory({
+      stream: createNdjsonExportStream<ArchiveExportRecord>([
+        {
+          ...obsRecord,
+          operation: "sync",
+          completeness: "complete_manifest",
+          manifestTicketIds: ["01"],
+        },
+        {
+          ...writtenChange,
+          operation: "sync",
+          fileState: "observed",
+        },
+      ]),
+      outputDir: observedOnlyDir,
+      exportKind: "ticket_graph",
+      cwd: workDir,
+      strict: true,
+      fetchAttachment: async () => {
+        throw new Error("should not fetch");
+      },
+    });
+    assert.equal(observedOnlyRes.complete, true);
+    assert.equal(observedOnlyRes.gapsCount, 0);
   });
 });

@@ -440,6 +440,9 @@ function resolveHubFailureNextStep(payload: {
     if (/^Turn\b/iu.test(payload.message)) {
       return "Run 'star-hub turns <sessionId>' or 'star-hub sessions' to locate archived turns.";
     }
+    if (/^Ticket graph\b/iu.test(payload.message)) {
+      return "Run 'star-hub tickets graphs' to list archived ticket graphs.";
+    }
     return "Run 'star-hub sessions' or 'star-hub nodes' to list archived records (local_only or unuploaded sessions do not appear on the Hub).";
   }
   if (payload.code === "BAD_REQUEST") {

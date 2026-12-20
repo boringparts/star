@@ -102,6 +102,18 @@ export async function verifyStarHubRpcContracts(
     query: { graph: "tg_111111111111111111111111" },
   });
 
+  await client.api.v2.export["ticket-graph"][":ticketGraphId"].$get(
+    {
+      param: { ticketGraphId: "tg_111111111111111111111111" },
+    },
+    { headers },
+  );
+
+  await client.api.v2.export["ticket-graph"][":ticketGraphId"].$get({
+    // @ts-expect-error missing required `ticketGraphId` param
+    param: {},
+  });
+
   const sesMilRes = await client.api.v2.sessions[":sessionId"].milestones.$get(
     { param: { sessionId: "ses_1" }, query: { tail: "10", afterSeq: "0" } },
     { headers },

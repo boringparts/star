@@ -340,6 +340,13 @@ export const ticketsExportInputSchema = z.object({
   ...connectionInputShape,
 });
 
+export const ticketsExportGraphInputSchema = z.object({
+  ticketGraphId: ticketGraphIdSchema,
+  out: z.string().trim().min(1),
+  strict: z.boolean().default(false),
+  ...connectionInputShape,
+});
+
 export const ticketsGraphsOutputSchema = hubTicketGraphsPageResponseSchema;
 export const ticketsListOutputSchema = hubGraphTicketsPageResponseSchema;
 export const ticketsHistoryOutputSchema = hubTicketHistoryPageResponseSchema;
@@ -348,6 +355,7 @@ export const ticketsObservationsOutputSchema =
 export const ticketsObservationDetailOutputSchema =
   hubTicketObservationDetailResponseSchema;
 export const ticketsExportOutputSchema = archiveExportOutputSchema;
+export const ticketsExportGraphOutputSchema = archiveExportOutputSchema;
 
 export const ticketChangesInputSchema = z.object({
   id: urlSafeIdSchema,

@@ -1426,6 +1426,138 @@ export async function executeExecutionEventsCommand(
  * external references without fetching them, and commits files atomically only
  * after full completion.
  */
+async function deliverHubArchiveExportStream(options: {
+  readonly deps: HubCliDependencies;
+  readonly input: ConnectionInput & {
+    readonly out: string;
+    readonly strict?: boolean | undefined;
+  };
+  readonly exportKind: "execution_window" | "ticket_graph";
+  readonly endpointLabel: string;
+  readonly openStream: (args: {
+    readonly client: HubClient;
+    readonly headers: Readonly<Record<string, string>>;
+    readonly signal: AbortSignal | undefined;
+  }) => Promise<{
+    readonly status: number;
+    readonly headers: Headers | Readonly<Record<string, string | undefined>>;
+    readonly body: ReadableStream<Uint8Array> | null;
+    json(): Promise<unknown>;
+  }>;
+}): Promise<HubQueryResult<ArchiveExportOutput>> {
+  const { deps, input } = options;
+  const conn = resolveHubConnection({
+    hubUrl: input.hubUrl,
+    token: input.token,
+    env: deps.env,
+  });
+  if (!conn.ok) {
+    return conn.failure;
+  }
+
+  try {
+    validateExportDirectoryDestination(input.out, deps.cwd);
+  } catch (error) {
+    return mapExportDeliveryFailure(error, conn.baseUrl, deps.signal);
+  }
+
+  let exportResponse: Awaited<ReturnType<typeof options.openStream>>;
+  try {
+    exportResponse = await options.openStream({
+      client: conn.client,
+      headers: conn.headers,
+      signal: deps.signal,
+    });
+  } catch (error) {
+    return redactHubFailure(
+      mapHubRequestException(error, conn.baseUrl, deps.signal),
+      conn.headers,
+    );
+  }
+
+  const protocolFailure = await checkHubProtocolResponse(
+    exportResponse,
+    conn.baseUrl,
+  );
+  if (protocolFailure !== undefined) {
+    return redactHubFailure(protocolFailure, conn.headers);
+  }
+  if (exportResponse.status !== 200) {
+    return redactHubFailure(
+      await readHubHttpFailure(exportResponse, conn.baseUrl, deps.signal),
+      conn.headers,
+    );
+  }
+  if (deps.signal?.aborted) {
+    await exportResponse.body?.cancel().catch(() => {});
+    return redactHubFailure(createAbortedFailure(conn.baseUrl), conn.headers);
+  }
+  const rawContentType =
+    exportResponse.headers instanceof Headers
+      ? exportResponse.headers.get("content-type")
+      : (exportResponse.headers["content-type"] ??
+        exportResponse.headers["Content-Type"]);
+  const mediaType = rawContentType?.split(";")[0]?.trim().toLowerCase();
+  if (
+    mediaType !== "application/x-ndjson" &&
+    mediaType !== "application/ndjson" &&
+    mediaType !== "application/jsonl"
+  ) {
+    await exportResponse.body?.cancel().catch(() => {});
+    const contentTypeDetail =
+      mediaType !== undefined && mediaType.length > 0
+        ? `unexpected Content-Type '${mediaType}'`
+        : "missing Content-Type";
+    return redactHubFailure(
+      {
+        kind: "failure",
+        code: "INVALID_RESPONSE",
+        statusCode: 200,
+        message: `Hub at '${conn.baseUrl}' returned ${contentTypeDetail} for NDJSON ${options.endpointLabel}.`,
+      },
+      conn.headers,
+    );
+  }
+  if (exportResponse.body === null) {
+    return {
+      kind: "failure",
+      code: "EXPORT_FAILED",
+      message: `Hub ${options.endpointLabel} endpoint returned an empty response body.`,
+    };
+  }
+
+  try {
+    const delivered = await deliverArchiveExportBundleToDirectory({
+      stream: exportResponse.body,
+      outputDir: input.out,
+      exportKind: options.exportKind,
+      cwd: deps.cwd,
+      ...(input.strict !== undefined ? { strict: input.strict } : {}),
+      ...(deps.signal !== undefined ? { signal: deps.signal } : {}),
+      fetchAttachment: (att, signal) =>
+        openHubAttachmentPayload({
+          client: conn.client,
+          baseUrl: conn.baseUrl,
+          headers: conn.headers,
+          signal,
+          attachmentId: att.attachmentId,
+          expectedByteLength: att.byteLength,
+          expectedSha256: att.sha256,
+        }),
+    });
+
+    return {
+      kind: "ok",
+      data: delivered,
+    };
+  } catch (error) {
+    return redactHubFailure(
+      mapExportDeliveryFailure(error, conn.baseUrl, deps.signal),
+      conn.headers,
+    );
+  }
+}
+
 export async function executeExportCommand(
   deps: HubCliDependencies,
   input: ConnectionInput & {
@@ -1454,118 +1586,49 @@ export async function executeExportCommand(
     };
   }
 
-  const conn = resolveHubConnection({
-    hubUrl: input.hubUrl,
-    token: input.token,
-    env: deps.env,
+  return deliverHubArchiveExportStream({
+    deps,
+    input,
+    exportKind: "execution_window",
+    endpointLabel: "export",
+    openStream: ({ client, headers, signal }) =>
+      client.api.v2.export.execution.$get(
+        {
+          query: parsedQuery.data,
+        },
+        requestInit(headers, signal),
+      ),
   });
-  if (!conn.ok) {
-    return conn.failure;
-  }
+}
 
-  try {
-    validateExportDirectoryDestination(input.out, deps.cwd);
-  } catch (error) {
-    return mapExportDeliveryFailure(error, conn.baseUrl, deps.signal);
-  }
-
-  let exportResponse: Awaited<
-    ReturnType<HubClient["api"]["v2"]["export"]["execution"]["$get"]>
-  >;
-  try {
-    exportResponse = await conn.client.api.v2.export.execution.$get(
-      {
-        query: parsedQuery.data,
-      },
-      requestInit(conn.headers, deps.signal),
-    );
-  } catch (error) {
-    return redactHubFailure(
-      mapHubRequestException(error, conn.baseUrl, deps.signal),
-      conn.headers,
-    );
-  }
-
-  const protocolFailure = await checkHubProtocolResponse(
-    exportResponse,
-    conn.baseUrl,
-  );
-  if (protocolFailure !== undefined) {
-    return redactHubFailure(protocolFailure, conn.headers);
-  }
-  if (exportResponse.status !== 200) {
-    return redactHubFailure(
-      await readHubHttpFailure(exportResponse, conn.baseUrl, deps.signal),
-      conn.headers,
-    );
-  }
-  if (deps.signal?.aborted) {
-    await exportResponse.body?.cancel().catch(() => {});
-    return redactHubFailure(createAbortedFailure(conn.baseUrl), conn.headers);
-  }
-  const mediaType = exportResponse.headers
-    .get("content-type")
-    ?.split(";")[0]
-    ?.trim()
-    .toLowerCase();
-  if (
-    mediaType !== "application/x-ndjson" &&
-    mediaType !== "application/ndjson" &&
-    mediaType !== "application/jsonl"
-  ) {
-    await exportResponse.body?.cancel().catch(() => {});
-    const contentTypeDetail =
-      mediaType !== undefined && mediaType.length > 0
-        ? `unexpected Content-Type '${mediaType}'`
-        : "missing Content-Type";
-    return redactHubFailure(
-      {
-        kind: "failure",
-        code: "INVALID_RESPONSE",
-        statusCode: 200,
-        message: `Hub at '${conn.baseUrl}' returned ${contentTypeDetail} for NDJSON export.`,
-      },
-      conn.headers,
-    );
-  }
-  if (exportResponse.body === null) {
-    return {
-      kind: "failure",
-      code: "EXPORT_FAILED",
-      message: "Hub export endpoint returned an empty response body.",
-    };
-  }
-
-  try {
-    const delivered = await deliverArchiveExportBundleToDirectory({
-      stream: exportResponse.body,
-      outputDir: input.out,
-      exportKind: "execution_window",
-      cwd: deps.cwd,
-      ...(input.strict !== undefined ? { strict: input.strict } : {}),
-      ...(deps.signal !== undefined ? { signal: deps.signal } : {}),
-      fetchAttachment: (att, signal) =>
-        openHubAttachmentPayload({
-          client: conn.client,
-          baseUrl: conn.baseUrl,
-          headers: conn.headers,
-          signal,
-          attachmentId: att.attachmentId,
-          expectedByteLength: att.byteLength,
-          expectedSha256: att.sha256,
-        }),
-    });
-
-    return {
-      kind: "ok",
-      data: delivered,
-    };
-  } catch (error) {
-    return redactHubFailure(
-      mapExportDeliveryFailure(error, conn.baseUrl, deps.signal),
-      conn.headers,
-    );
-  }
+/**
+ * Incrementally streams `GET /api/v2/export/ticket-graph/:ticketGraphId` to
+ * `<out>/archive.jsonl`, downloads inline attachments referenced by write-turn
+ * `transcript_entry` records without fetching external references, verifies
+ * protocol v2 headers, schema, uniqueness, reserved names, and optional
+ * `--strict` completeness (including missing archived write turns).
+ */
+export async function executeTicketsExportGraphCommand(
+  deps: HubCliDependencies,
+  input: ConnectionInput & {
+    readonly ticketGraphId: string;
+    readonly out: string;
+    readonly strict?: boolean | undefined;
+  },
+): Promise<HubQueryResult<ArchiveExportOutput>> {
+  return deliverHubArchiveExportStream({
+    deps,
+    input,
+    exportKind: "ticket_graph",
+    endpointLabel: "ticket-graph export",
+    openStream: ({ client, headers, signal }) =>
+      client.api.v2.export["ticket-graph"][":ticketGraphId"].$get(
+        {
+          param: { ticketGraphId: input.ticketGraphId },
+        },
+        requestInit(headers, signal),
+      ),
+  });
 }
 
 /** Queries `GET /api/v2/ticket-graphs` via `hc<HubApi>`. */

@@ -6835,6 +6835,160 @@ export class HubStorage {
     return snapshotId;
   }
 
+  #toArchiveSessionRecord(session: AgentSession): ArchiveExportRecord {
+    return {
+      schemaVersion: 2,
+      recordType: "session",
+      sessionId: session.sessionId,
+      nodeId: session.nodeId,
+      lifecycle: session.lifecycle,
+      summaryStatus: session.summaryStatus,
+      executionTarget: session.executionTarget,
+      effortSelection: session.effortSelection,
+      allowNestedDispatch: session.allowNestedDispatch,
+      ...(session.observedTarget !== undefined
+        ? { observedTarget: session.observedTarget }
+        : {}),
+      workspace: session.workspace,
+      ...(session.dispatchOrigin !== undefined
+        ? { dispatchOrigin: session.dispatchOrigin }
+        : {}),
+      createdAt: session.createdAt,
+      updatedAt: session.updatedAt,
+      ...(session.closedAt !== undefined ? { closedAt: session.closedAt } : {}),
+    };
+  }
+
+  #toArchiveTurnRecord(turn: Turn, nodeId: string): ArchiveExportRecord {
+    return {
+      schemaVersion: 2,
+      recordType: "turn",
+      turnId: turn.turnId,
+      sessionId: turn.sessionId,
+      nodeId,
+      turnSeq: turn.turnSeq,
+      ...(turn.daemonVersion !== undefined
+        ? { daemonVersion: turn.daemonVersion }
+        : {}),
+      status: turn.status,
+      replyDeliveryStatus: turn.replyDeliveryStatus,
+      ...(turn.replyDeliveryDetail !== undefined
+        ? { replyDeliveryDetail: turn.replyDeliveryDetail }
+        : {}),
+      requestedTarget: turn.requestedTarget,
+      effortSelection: turn.effortSelection,
+      // Keep observedTarget strictly from hub_turns without session/catalog backfill.
+      ...(turn.observedTarget !== undefined
+        ? { observedTarget: turn.observedTarget }
+        : {}),
+      ...(turn.targetDivergence !== undefined
+        ? { targetDivergence: turn.targetDivergence }
+        : {}),
+      ...(turn.promptText !== undefined ? { promptText: turn.promptText } : {}),
+      ...(turn.resultText !== undefined ? { resultText: turn.resultText } : {}),
+      ...(turn.error !== undefined ? { error: turn.error } : {}),
+      hasTranscriptGap: turn.hasTranscriptGap,
+      ...(turn.observationGaps !== undefined
+        ? { observationGaps: turn.observationGaps }
+        : {}),
+      ...(turn.dispatchOrigin !== undefined
+        ? { dispatchOrigin: turn.dispatchOrigin }
+        : {}),
+      startedAt: turn.startedAt,
+      ...(turn.endedAt !== undefined ? { endedAt: turn.endedAt } : {}),
+    };
+  }
+
+  #toArchiveTurnObservationRecord(options: {
+    readonly factId: string;
+    readonly nodeId: string;
+    readonly sessionId: string;
+    readonly turnId: string;
+    readonly observedAt: string;
+    readonly contentSha256: string;
+    readonly payload: z.output<typeof turnObservationPayloadSchema>;
+  }): ArchiveExportRecord {
+    const { payload } = options;
+    return {
+      schemaVersion: 2,
+      recordType: "turn_observation",
+      factId: options.factId,
+      nodeId: options.nodeId,
+      sessionId: options.sessionId,
+      turnId: options.turnId,
+      observedAt: options.observedAt,
+      contentSha256: options.contentSha256,
+      turnSeq: payload.turnSeq,
+      status: payload.status,
+      replyDeliveryStatus: payload.replyDeliveryStatus,
+      ...(payload.replyDeliveryDetail !== undefined
+        ? { replyDeliveryDetail: payload.replyDeliveryDetail }
+        : {}),
+      ...(payload.daemonVersion !== undefined
+        ? { daemonVersion: payload.daemonVersion }
+        : {}),
+      ...(payload.observedTarget !== undefined
+        ? { observedTarget: payload.observedTarget }
+        : {}),
+      hasTranscriptGap: payload.hasTranscriptGap,
+      ...(payload.observationGaps !== undefined
+        ? { observationGaps: payload.observationGaps }
+        : {}),
+      ...(payload.error !== undefined ? { error: payload.error } : {}),
+      startedAt: payload.startedAt,
+      ...(payload.endedAt !== undefined ? { endedAt: payload.endedAt } : {}),
+    };
+  }
+
+  *#iterateReferencedQuotaSnapshots(
+    referencedQuotaSnapshotIds: ReadonlySet<string>,
+    emittedSnapshotIds: Set<string>,
+    emittedFactIds: Set<string>,
+  ): Generator<ArchiveExportRecord, void, void> {
+    const missingSnapshotIds = [...referencedQuotaSnapshotIds].filter(
+      (snapshotId) => !emittedSnapshotIds.has(snapshotId),
+    );
+    if (missingSnapshotIds.length === 0) {
+      return;
+    }
+    const snapshotRows = this.#loadRowsByStringColumn(
+      "hub_quota_snapshots",
+      "snapshot_id",
+      missingSnapshotIds,
+    );
+    const snapshotsWithOrder = snapshotRows
+      .map((row) => ({
+        observedAtMs: reqNum(row, "observed_at_ms"),
+        sourceFactId: optStr(row, "source_fact_id"),
+        snapshot: this.#projectQuotaSnapshotRow(row),
+      }))
+      .toSorted(
+        (left, right) =>
+          left.observedAtMs - right.observedAtMs ||
+          compareStrings(left.snapshot.snapshotId, right.snapshot.snapshotId),
+      );
+    for (const item of snapshotsWithOrder) {
+      if (emittedSnapshotIds.has(item.snapshot.snapshotId)) {
+        continue;
+      }
+      const factId = this.#resolveQuotaSnapshotFactId(
+        item.snapshot.snapshotId,
+        item.sourceFactId,
+      );
+      if (emittedFactIds.has(factId)) {
+        continue;
+      }
+      emittedSnapshotIds.add(item.snapshot.snapshotId);
+      emittedFactIds.add(factId);
+      yield {
+        schemaVersion: 2,
+        recordType: "quota_snapshot",
+        factId,
+        ...item.snapshot,
+      };
+    }
+  }
+
   /**
    * Streams v2 multi-record-type `archive.jsonl` records for execution-side
    * facts matching `query`: first deduplicated context records (`session`,
@@ -6953,29 +7107,7 @@ export class HubStorage {
       }
       emittedSessionIds.add(session.sessionId);
       sessionNodeIds.set(session.sessionId, session.nodeId);
-      yield {
-        schemaVersion: 2,
-        recordType: "session",
-        sessionId: session.sessionId,
-        nodeId: session.nodeId,
-        lifecycle: session.lifecycle,
-        summaryStatus: session.summaryStatus,
-        executionTarget: session.executionTarget,
-        effortSelection: session.effortSelection,
-        allowNestedDispatch: session.allowNestedDispatch,
-        ...(session.observedTarget !== undefined
-          ? { observedTarget: session.observedTarget }
-          : {}),
-        workspace: session.workspace,
-        ...(session.dispatchOrigin !== undefined
-          ? { dispatchOrigin: session.dispatchOrigin }
-          : {}),
-        createdAt: session.createdAt,
-        updatedAt: session.updatedAt,
-        ...(session.closedAt !== undefined
-          ? { closedAt: session.closedAt }
-          : {}),
-      };
+      yield this.#toArchiveSessionRecord(session);
     }
 
     // 1b. Context turn records (observedTarget strictly from hub_turns only).
@@ -7001,46 +7133,7 @@ export class HubStorage {
         continue;
       }
       emittedTurnIds.add(turn.turnId);
-      yield {
-        schemaVersion: 2,
-        recordType: "turn",
-        turnId: turn.turnId,
-        sessionId: turn.sessionId,
-        nodeId: turnNodeId,
-        turnSeq: turn.turnSeq,
-        ...(turn.daemonVersion !== undefined
-          ? { daemonVersion: turn.daemonVersion }
-          : {}),
-        status: turn.status,
-        replyDeliveryStatus: turn.replyDeliveryStatus,
-        ...(turn.replyDeliveryDetail !== undefined
-          ? { replyDeliveryDetail: turn.replyDeliveryDetail }
-          : {}),
-        requestedTarget: turn.requestedTarget,
-        effortSelection: turn.effortSelection,
-        ...(turn.observedTarget !== undefined
-          ? { observedTarget: turn.observedTarget }
-          : {}),
-        ...(turn.targetDivergence !== undefined
-          ? { targetDivergence: turn.targetDivergence }
-          : {}),
-        ...(turn.promptText !== undefined
-          ? { promptText: turn.promptText }
-          : {}),
-        ...(turn.resultText !== undefined
-          ? { resultText: turn.resultText }
-          : {}),
-        ...(turn.error !== undefined ? { error: turn.error } : {}),
-        hasTranscriptGap: turn.hasTranscriptGap,
-        ...(turn.observationGaps !== undefined
-          ? { observationGaps: turn.observationGaps }
-          : {}),
-        ...(turn.dispatchOrigin !== undefined
-          ? { dispatchOrigin: turn.dispatchOrigin }
-          : {}),
-        startedAt: turn.startedAt,
-        ...(turn.endedAt !== undefined ? { endedAt: turn.endedAt } : {}),
-      };
+      yield this.#toArchiveTurnRecord(turn, turnNodeId);
     }
 
     // 1c. Context tool_call records scoped by (sessionId, toolCallId).
@@ -7187,37 +7280,15 @@ export class HubStorage {
           }
           case "turn_observation": {
             const payload = turnObservationPayloadSchema.parse(rawPayload);
-            yield {
-              schemaVersion: 2,
-              recordType: "turn_observation",
+            yield this.#toArchiveTurnObservationRecord({
               factId,
               nodeId,
               sessionId: String(subject.sessionId),
               turnId: String(subject.turnId),
               observedAt,
               contentSha256,
-              turnSeq: payload.turnSeq,
-              status: payload.status,
-              replyDeliveryStatus: payload.replyDeliveryStatus,
-              ...(payload.replyDeliveryDetail !== undefined
-                ? { replyDeliveryDetail: payload.replyDeliveryDetail }
-                : {}),
-              ...(payload.daemonVersion !== undefined
-                ? { daemonVersion: payload.daemonVersion }
-                : {}),
-              ...(payload.observedTarget !== undefined
-                ? { observedTarget: payload.observedTarget }
-                : {}),
-              hasTranscriptGap: payload.hasTranscriptGap,
-              ...(payload.observationGaps !== undefined
-                ? { observationGaps: payload.observationGaps }
-                : {}),
-              ...(payload.error !== undefined ? { error: payload.error } : {}),
-              startedAt: payload.startedAt,
-              ...(payload.endedAt !== undefined
-                ? { endedAt: payload.endedAt }
-                : {}),
-            };
+              payload,
+            });
             break;
           }
           case "milestone": {
@@ -7305,42 +7376,11 @@ export class HubStorage {
     }
 
     // Pass 3: emit deduplicated quota_snapshot records referenced by emitted usage_ledger entries.
-    const missingSnapshotIds = [...referencedQuotaSnapshotIds].filter(
-      (snapshotId) => !emittedSnapshotIds.has(snapshotId),
+    yield* this.#iterateReferencedQuotaSnapshots(
+      referencedQuotaSnapshotIds,
+      emittedSnapshotIds,
+      emittedFactIds,
     );
-    if (missingSnapshotIds.length > 0) {
-      const snapshotRows = this.#loadRowsByStringColumn(
-        "hub_quota_snapshots",
-        "snapshot_id",
-        missingSnapshotIds,
-      );
-      const snapshotsWithOrder = snapshotRows
-        .map((row) => ({
-          observedAtMs: reqNum(row, "observed_at_ms"),
-          sourceFactId: optStr(row, "source_fact_id"),
-          snapshot: this.#projectQuotaSnapshotRow(row),
-        }))
-        .toSorted(
-          (left, right) =>
-            left.observedAtMs - right.observedAtMs ||
-            compareStrings(left.snapshot.snapshotId, right.snapshot.snapshotId),
-        );
-      for (const item of snapshotsWithOrder) {
-        if (emittedSnapshotIds.has(item.snapshot.snapshotId)) {
-          continue;
-        }
-        emittedSnapshotIds.add(item.snapshot.snapshotId);
-        yield {
-          schemaVersion: 2,
-          recordType: "quota_snapshot",
-          factId: this.#resolveQuotaSnapshotFactId(
-            item.snapshot.snapshotId,
-            item.sourceFactId,
-          ),
-          ...item.snapshot,
-        };
-      }
-    }
   }
 
   #hydrateTranscriptRecord(row: SqlRow): TranscriptRecord {
@@ -9023,5 +9063,334 @@ export class HubStorage {
         };
       }
     }
+  }
+
+  /** Returns whether at least one archived observation exists for `ticketGraphId`. */
+  hasTicketGraph(ticketGraphId: string): boolean {
+    const row = this.#db
+      .prepare(
+        "SELECT 1 FROM hub_ticket_observations WHERE ticket_graph_id = ? LIMIT 1",
+      )
+      .get(ticketGraphId);
+    return row !== undefined;
+  }
+
+  /**
+   * Streams a self-contained v2 `archive.jsonl` view for one ticket graph:
+   * all archived observations and ticket changes across every node/replica,
+   * followed strictly by archived turns directly linked via
+   * `hub_ticket_items (file_state = 'written' AND origin_turn_id IS NOT NULL)`
+   * and their deduplicated session contexts, observations, milestones, tool
+   * calls, transcript entries, sparse usage ledgers, and referenced quota
+   * snapshots. Unrelated turns (same session read-only turns, `dispatchOrigin`
+   * relatives, prompt mentions, overlapping timestamps, or failed writes) are
+   * never pulled in.
+   */
+  *iterateTicketGraphExportRecords(
+    ticketGraphId: string,
+  ): Generator<ArchiveExportRecord, void, void> {
+    if (!this.hasTicketGraph(ticketGraphId)) {
+      return;
+    }
+
+    // Step 2: emit full archived ticket graph history across all nodes and replicas.
+    yield* this.iterateTicketExportRecords({ ticketGraphId });
+
+    // Step 3: strictly extract unique write-origin turn IDs for written items in this graph.
+    const writeTurnIds = this.#db
+      .prepare(
+        `SELECT DISTINCT origin_turn_id
+         FROM hub_ticket_items
+         WHERE ticket_graph_id = ? AND file_state = 'written' AND origin_turn_id IS NOT NULL`,
+      )
+      .all(ticketGraphId)
+      .map((row) => reqStr(asPlainRow(row), "origin_turn_id"));
+
+    if (writeTurnIds.length === 0) {
+      return;
+    }
+
+    // Step 4: emit deduplicated session contexts and archived write turns with linked evidence.
+    const archivedTurns = this.#loadRowsByStringColumn(
+      "hub_turns",
+      "turn_id",
+      writeTurnIds,
+    )
+      .map((row) => this.#projectTurn(row))
+      .toSorted(
+        (left, right) =>
+          toEpochMs(left.startedAt) - toEpochMs(right.startedAt) ||
+          compareStrings(left.turnId, right.turnId),
+      );
+
+    if (archivedTurns.length === 0) {
+      return;
+    }
+
+    const sessionIds = [
+      ...new Set(archivedTurns.map((turn) => turn.sessionId)),
+    ];
+    const sessionRows = this.#loadRowsByStringColumn(
+      "hub_sessions",
+      "session_id",
+      sessionIds,
+    );
+    const emittedSessionIds = new Set<string>();
+    const sessionNodeIds = new Map<string, string>();
+    const sessions = sessionRows
+      .map((row) => this.#projectSession(row))
+      .toSorted((left, right) =>
+        compareStrings(left.sessionId, right.sessionId),
+      );
+    for (const session of sessions) {
+      if (emittedSessionIds.has(session.sessionId)) {
+        continue;
+      }
+      emittedSessionIds.add(session.sessionId);
+      sessionNodeIds.set(session.sessionId, session.nodeId);
+      yield this.#toArchiveSessionRecord(session);
+    }
+
+    const emittedTurnIds = new Set<string>();
+    const emittedFactIds = new Set<string>();
+    const emittedMilestoneIds = new Set<string>();
+    const emittedToolCallKeys = new Set<string>();
+    const emittedEntryIds = new Set<string>();
+    const emittedLedgerIds = new Set<string>();
+    const emittedSnapshotIds = new Set<string>();
+    const referencedQuotaSnapshotIds = new Set<string>();
+
+    const selectFallbackTurnNodeStmt = this.#db.prepare(
+      `SELECT node_id FROM hub_turn_observations
+       WHERE turn_id = ?
+       ORDER BY observed_at_ms ASC, fact_id ASC
+       LIMIT 1`,
+    );
+    const selectTurnObsStmt = this.#db.prepare(
+      `SELECT fact_id, node_id, session_id, turn_id, observed_at, content_sha256, payload_json
+       FROM hub_turn_observations
+       WHERE turn_id = ?
+       ORDER BY observed_at_ms ASC, fact_id ASC`,
+    );
+    const selectTurnMilestonesStmt = this.#db.prepare(
+      `SELECT fact_id, node_id, payload_json
+       FROM hub_facts
+       WHERE fact_type = 'milestone'
+         AND json_extract(subject_json, '$.turnId') = ?
+       ORDER BY CAST(json_extract(payload_json, '$.sequence') AS INTEGER) ASC,
+                observed_at_ms ASC,
+                fact_id ASC`,
+    );
+    const selectTurnToolCallsStmt = this.#db.prepare(
+      `SELECT * FROM hub_tool_calls
+       WHERE session_id = ? AND turn_id = ?
+       ORDER BY started_at_ms ASC, tool_call_id ASC`,
+    );
+    const selectTurnToolObsStmt = this.#db.prepare(
+      `SELECT fact_id, node_id, session_id, turn_id, tool_call_id, observed_at, content_sha256, payload_json
+       FROM hub_tool_call_observations
+       WHERE session_id = ? AND turn_id = ?
+       ORDER BY observed_at_ms ASC, fact_id ASC`,
+    );
+    const selectTurnTranscriptFactsStmt = this.#db.prepare(
+      `SELECT fact_id, node_id, subject_json, payload_json
+       FROM hub_facts
+       WHERE fact_type = 'transcript_entry'
+         AND json_extract(subject_json, '$.turnId') = ?
+       ORDER BY CAST(json_extract(payload_json, '$.sequence') AS INTEGER) ASC,
+                observed_at_ms ASC,
+                fact_id ASC`,
+    );
+    const selectTxByEntryIdStmt = this.#db.prepare(
+      "SELECT * FROM hub_transcript_entries WHERE entry_id = ?",
+    );
+    const selectTurnLedgersStmt = this.#db.prepare(
+      `SELECT fact_id, payload_json
+       FROM hub_facts
+       WHERE fact_type = 'usage_ledger'
+         AND json_extract(subject_json, '$.turnId') = ?
+       ORDER BY observed_at_ms ASC, fact_id ASC`,
+    );
+
+    for (const turn of archivedTurns) {
+      if (emittedTurnIds.has(turn.turnId)) {
+        continue;
+      }
+      let turnNodeId = sessionNodeIds.get(turn.sessionId);
+      if (turnNodeId === undefined) {
+        const fallbackRow = selectFallbackTurnNodeStmt.get(turn.turnId);
+        if (fallbackRow !== undefined) {
+          turnNodeId = reqStr(asPlainRow(fallbackRow), "node_id");
+        }
+      }
+      if (turnNodeId === undefined) {
+        continue;
+      }
+
+      emittedTurnIds.add(turn.turnId);
+      yield this.#toArchiveTurnRecord(turn, turnNodeId);
+
+      // All turn_observation facts for this write turn (e.g., running + completed).
+      for (const rawRow of selectTurnObsStmt.all(turn.turnId)) {
+        const row = asPlainRow(rawRow);
+        const factId = reqStr(row, "fact_id");
+        if (emittedFactIds.has(factId)) {
+          continue;
+        }
+        emittedFactIds.add(factId);
+        const payload = turnObservationPayloadSchema.parse(
+          JSON.parse(reqStr(row, "payload_json")),
+        );
+        yield this.#toArchiveTurnObservationRecord({
+          factId,
+          nodeId: reqStr(row, "node_id"),
+          sessionId: reqStr(row, "session_id"),
+          turnId: reqStr(row, "turn_id"),
+          observedAt: reqStr(row, "observed_at"),
+          contentSha256: reqStr(row, "content_sha256"),
+          payload,
+        });
+      }
+
+      // All milestones belonging to this write turn.
+      for (const rawRow of selectTurnMilestonesStmt.all(turn.turnId)) {
+        const row = asPlainRow(rawRow);
+        const factId = reqStr(row, "fact_id");
+        if (emittedFactIds.has(factId)) {
+          continue;
+        }
+        const milestone = milestoneEventSchema.parse(
+          JSON.parse(reqStr(row, "payload_json")),
+        );
+        if (emittedMilestoneIds.has(milestone.milestoneId)) {
+          continue;
+        }
+        emittedFactIds.add(factId);
+        emittedMilestoneIds.add(milestone.milestoneId);
+        yield {
+          schemaVersion: 2,
+          recordType: "milestone",
+          factId,
+          nodeId: reqStr(row, "node_id"),
+          ...milestone,
+        };
+      }
+
+      // Tool calls and their observations for this write turn.
+      const toolRows = selectTurnToolCallsStmt
+        .all(turn.sessionId, turn.turnId)
+        .map(asPlainRow);
+      if (toolRows.length > 0) {
+        const childrenByParent = this.#loadChildToolCallIdsByParent(
+          turn.sessionId,
+          toolRows.map((row) => reqStr(row, "tool_call_id")),
+        );
+        for (const toolRow of toolRows) {
+          const toolCall = this.#projectToolCall(toolRow);
+          const key = `${toolCall.sessionId}\0${toolCall.toolCallId}`;
+          if (emittedToolCallKeys.has(key)) {
+            continue;
+          }
+          emittedToolCallKeys.add(key);
+          yield {
+            schemaVersion: 2,
+            recordType: "tool_call",
+            ...toolCall,
+            childToolCallIds: childrenByParent.get(toolCall.toolCallId) ?? [],
+          };
+        }
+      }
+
+      for (const rawRow of selectTurnToolObsStmt.all(
+        turn.sessionId,
+        turn.turnId,
+      )) {
+        const row = asPlainRow(rawRow);
+        const factId = reqStr(row, "fact_id");
+        if (emittedFactIds.has(factId)) {
+          continue;
+        }
+        emittedFactIds.add(factId);
+        const toolCall = toolCallSchema.parse(
+          JSON.parse(reqStr(row, "payload_json")),
+        );
+        yield {
+          schemaVersion: 2,
+          recordType: "tool_call_observation",
+          factId,
+          nodeId: reqStr(row, "node_id"),
+          sessionId: reqStr(row, "session_id"),
+          turnId: reqStr(row, "turn_id"),
+          toolCallId: reqStr(row, "tool_call_id"),
+          observedAt: reqStr(row, "observed_at"),
+          contentSha256: reqStr(row, "content_sha256"),
+          toolCall,
+        };
+      }
+
+      // Transcript entries belonging to this write turn (never embedding usageLedger).
+      for (const rawRow of selectTurnTranscriptFactsStmt.all(turn.turnId)) {
+        const row = asPlainRow(rawRow);
+        const factId = reqStr(row, "fact_id");
+        if (emittedFactIds.has(factId)) {
+          continue;
+        }
+        const subject = JSON.parse(reqStr(row, "subject_json")) as Record<
+          string,
+          unknown
+        >;
+        const entryId = String(subject.entryId);
+        if (emittedEntryIds.has(entryId)) {
+          continue;
+        }
+        emittedFactIds.add(factId);
+        emittedEntryIds.add(entryId);
+        const txRaw = selectTxByEntryIdStmt.get(entryId);
+        const entry =
+          txRaw !== undefined
+            ? this.#hydrateTranscriptRecord(asPlainRow(txRaw))
+            : transcriptRecordSchema.parse(
+                JSON.parse(reqStr(row, "payload_json")),
+              );
+        yield this.#buildArchiveTranscriptRecord({
+          factId,
+          nodeId: reqStr(row, "node_id"),
+          entry,
+        });
+      }
+
+      // Sparse usage_ledger entries for this write turn (strictly once per ledgerId).
+      for (const rawRow of selectTurnLedgersStmt.all(turn.turnId)) {
+        const row = asPlainRow(rawRow);
+        const factId = reqStr(row, "fact_id");
+        if (emittedFactIds.has(factId)) {
+          continue;
+        }
+        const entry = usageLedgerEntrySchema.parse(
+          JSON.parse(reqStr(row, "payload_json")),
+        );
+        if (emittedLedgerIds.has(entry.ledgerId)) {
+          continue;
+        }
+        emittedFactIds.add(factId);
+        emittedLedgerIds.add(entry.ledgerId);
+        if (entry.quotaSnapshotId !== undefined) {
+          referencedQuotaSnapshotIds.add(entry.quotaSnapshotId);
+        }
+        yield {
+          schemaVersion: 2,
+          recordType: "usage_ledger",
+          factId,
+          ...entry,
+        };
+      }
+    }
+
+    // Deduplicated quota_snapshot records referenced by emitted usage_ledger rows.
+    yield* this.#iterateReferencedQuotaSnapshots(
+      referencedQuotaSnapshotIds,
+      emittedSnapshotIds,
+      emittedFactIds,
+    );
   }
 }

@@ -532,111 +532,6 @@ export const archiveQuotaSnapshotExportRecordSchema = z.strictObject({
   ...quotaSnapshotSchema.shape,
 });
 
-export const archiveExportRecordTypeValues = [
-  "session",
-  "session_observation",
-  "worktree_reclamation",
-  "turn",
-  "turn_observation",
-  "milestone",
-  "tool_call",
-  "tool_call_observation",
-  "transcript_entry",
-  "usage_ledger",
-  "quota_snapshot",
-] as const;
-export const archiveExportRecordTypeSchema = z.enum(
-  archiveExportRecordTypeValues,
-);
-export type ArchiveExportRecordType = z.output<
-  typeof archiveExportRecordTypeSchema
->;
-
-/**
- * Multi-record-type Hub v2 NDJSON line schema (`archive.jsonl`), keeping each
- * entity and archive fact distinct and linked strictly by original identifiers.
- */
-export const archiveExportRecordSchema = z.discriminatedUnion("recordType", [
-  archiveSessionExportRecordSchema,
-  archiveSessionObservationExportRecordSchema,
-  archiveWorktreeReclamationExportRecordSchema,
-  archiveTurnExportRecordSchema,
-  archiveTurnObservationExportRecordSchema,
-  archiveMilestoneExportRecordSchema,
-  archiveToolCallExportRecordSchema,
-  archiveToolCallObservationExportRecordSchema,
-  archiveTranscriptEntryExportRecordSchema,
-  archiveUsageLedgerExportRecordSchema,
-  archiveQuotaSnapshotExportRecordSchema,
-]);
-export type ArchiveExportRecord = z.output<typeof archiveExportRecordSchema>;
-
-export const KNOWN_ARCHIVE_TRANSCRIPT_EXPORT_KEYS: ReadonlySet<string> =
-  new Set([
-    ...Object.keys(archiveTranscriptEntryExportRecordSchema.shape),
-    "usageLedger",
-  ]);
-
-/**
- * Reports whether an `archive.jsonl` record represents an actual transcript
- * gap, harness truncation, or omitted byte range.
- */
-export function isArchiveExportRecordGap(record: ArchiveExportRecord): boolean {
-  if (record.recordType !== "transcript_entry") {
-    return false;
-  }
-  return (
-    record.kind === "gap" ||
-    record.role === "gap" ||
-    isGapTranscriptCompleteness(record.completeness) ||
-    (record.omittedBytes !== undefined && record.omittedBytes > 0)
-  );
-}
-
-/**
- * Reports whether an `archive.jsonl` record carries incomplete execution or
- * observation evidence, used to evaluate `--strict` exports.
- */
-export function isArchiveExportRecordIncomplete(
-  record: ArchiveExportRecord,
-): boolean {
-  switch (record.recordType) {
-    case "transcript_entry":
-      return (
-        isArchiveExportRecordGap(record) ||
-        record.completeness === "partial_interrupted"
-      );
-    case "turn":
-    case "turn_observation":
-      return (
-        record.hasTranscriptGap === true ||
-        (record.observationGaps !== undefined &&
-          record.observationGaps.length > 0) ||
-        record.replyDeliveryStatus === "delivery_failed" ||
-        record.replyDeliveryStatus === "unknown" ||
-        record.status === "lost" ||
-        record.status === "unknown"
-      );
-    case "tool_call":
-      return (
-        isIncompleteTranscriptCompleteness(record.completeness) ||
-        record.status === "unknown"
-      );
-    case "tool_call_observation":
-      return (
-        isIncompleteTranscriptCompleteness(record.toolCall.completeness) ||
-        record.toolCall.status === "unknown"
-      );
-    case "session":
-    case "session_observation":
-    case "worktree_reclamation":
-    case "milestone":
-    case "usage_ledger":
-    case "quota_snapshot":
-      return false;
-  }
-}
-
 /**
  * One v2 `archive.jsonl` row describing a single `ticket_graph_observation`
  * fact, preserving original identifiers, replica source, completeness, and gaps.
@@ -732,7 +627,7 @@ export type TicketChangeExportRecord = z.output<
 
 /**
  * Discriminated union of ticket-domain `archive.jsonl` records emitted by
- * `GET /api/v2/export/tickets` (composable into the full archive record union).
+ * `GET /api/v2/export/tickets` (also included in `archiveExportRecordSchema`).
  */
 export const ticketExportRecordSchema = z.discriminatedUnion("recordType", [
   ticketGraphObservationExportRecordSchema,
@@ -754,4 +649,124 @@ export function isTicketExportRecordIncomplete(
     );
   }
   return record.fileState === "failed" || record.historyState === "failed";
+}
+
+export const archiveExportRecordTypeValues = [
+  "session",
+  "session_observation",
+  "worktree_reclamation",
+  "turn",
+  "turn_observation",
+  "milestone",
+  "tool_call",
+  "tool_call_observation",
+  "transcript_entry",
+  "usage_ledger",
+  "quota_snapshot",
+  "ticket_graph_observation",
+  "ticket_change",
+] as const;
+export const archiveExportRecordTypeSchema = z.enum(
+  archiveExportRecordTypeValues,
+);
+export type ArchiveExportRecordType = z.output<
+  typeof archiveExportRecordTypeSchema
+>;
+
+/**
+ * Multi-record-type Hub v2 NDJSON line schema (`archive.jsonl`), keeping each
+ * entity and archive fact distinct (across both execution and ticket domains)
+ * and linked strictly by original identifiers.
+ */
+export const archiveExportRecordSchema = z.discriminatedUnion("recordType", [
+  archiveSessionExportRecordSchema,
+  archiveSessionObservationExportRecordSchema,
+  archiveWorktreeReclamationExportRecordSchema,
+  archiveTurnExportRecordSchema,
+  archiveTurnObservationExportRecordSchema,
+  archiveMilestoneExportRecordSchema,
+  archiveToolCallExportRecordSchema,
+  archiveToolCallObservationExportRecordSchema,
+  archiveTranscriptEntryExportRecordSchema,
+  archiveUsageLedgerExportRecordSchema,
+  archiveQuotaSnapshotExportRecordSchema,
+  ticketGraphObservationExportRecordSchema,
+  ticketChangeExportRecordSchema,
+]);
+export type ArchiveExportRecord = z.output<typeof archiveExportRecordSchema>;
+
+export const KNOWN_ARCHIVE_TRANSCRIPT_EXPORT_KEYS: ReadonlySet<string> =
+  new Set([
+    ...Object.keys(archiveTranscriptEntryExportRecordSchema.shape),
+    "usageLedger",
+  ]);
+
+/**
+ * Reports whether an `archive.jsonl` record represents an actual transcript
+ * gap, harness truncation, omitted byte range, ticket observation gap, or
+ * failed ticket write/history item.
+ */
+export function isArchiveExportRecordGap(record: ArchiveExportRecord): boolean {
+  if (
+    record.recordType === "ticket_graph_observation" ||
+    record.recordType === "ticket_change"
+  ) {
+    return isTicketExportRecordIncomplete(record);
+  }
+  if (record.recordType !== "transcript_entry") {
+    return false;
+  }
+  return (
+    record.kind === "gap" ||
+    record.role === "gap" ||
+    isGapTranscriptCompleteness(record.completeness) ||
+    (record.omittedBytes !== undefined && record.omittedBytes > 0)
+  );
+}
+
+/**
+ * Reports whether an `archive.jsonl` record carries incomplete execution,
+ * observation, or ticket evidence, used to evaluate `--strict` exports.
+ */
+export function isArchiveExportRecordIncomplete(
+  record: ArchiveExportRecord,
+): boolean {
+  switch (record.recordType) {
+    case "transcript_entry":
+      return (
+        isArchiveExportRecordGap(record) ||
+        record.completeness === "partial_interrupted"
+      );
+    case "turn":
+    case "turn_observation":
+      return (
+        record.hasTranscriptGap === true ||
+        (record.observationGaps !== undefined &&
+          record.observationGaps.length > 0) ||
+        record.replyDeliveryStatus === "delivery_failed" ||
+        record.replyDeliveryStatus === "unknown" ||
+        record.status === "lost" ||
+        record.status === "unknown"
+      );
+    case "tool_call":
+      return (
+        isIncompleteTranscriptCompleteness(record.completeness) ||
+        record.status === "unknown"
+      );
+    case "tool_call_observation":
+      return (
+        isIncompleteTranscriptCompleteness(record.toolCall.completeness) ||
+        record.toolCall.status === "unknown"
+      );
+    case "ticket_graph_observation":
+    case "ticket_change":
+      return isTicketExportRecordIncomplete(record);
+    case "session":
+    case "session_observation":
+    case "worktree_reclamation":
+    case "milestone":
+    case "usage_ledger":
+    case "quota_snapshot":
+      return false;
+  }
 }
