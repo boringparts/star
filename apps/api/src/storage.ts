@@ -30,6 +30,7 @@ import {
   executionTargetSchema,
   executionTargetsEqual,
   factIdSchema,
+  hubSessionHistoryItemSchema,
   isTerminalToolCallStatus,
   isTerminalTurnStatus,
   MAX_MILESTONE_AFTER_SEQ,
@@ -59,6 +60,7 @@ import {
   turnStatusSchema,
   usageCostSchema,
   workspaceSchema,
+  worktreeRetentionReasonSchema,
   type AgentSession,
   type AgentSessionLifecycle,
   type ArchiveFact,
@@ -85,6 +87,8 @@ import {
   type HubNodesResponse,
   type HubRecordCounts,
   type HubSessionDetailResponse,
+  type HubSessionHistoryItem,
+  type HubSessionHistoryPageResponse,
   type HubSessionListItem,
   type HubSessionsQuery,
   type HubSessionsResponse,
@@ -114,6 +118,7 @@ import {
   type TurnsPageResponse,
   type UsageLedgerEntry,
   type Workspace,
+  type WorktreeReclamationFactPayload,
 } from "@star/protocol";
 import { z } from "zod";
 
@@ -171,6 +176,13 @@ const sessionsCursorSchema = z.strictObject({
   createdAtMs: z.number().finite(),
   createdAt: z.string().min(1),
   sessionId: z.string().min(1),
+});
+
+const sessionHistoryCursorSchema = z.strictObject({
+  kind: z.literal("session_history"),
+  scopeId: sessionIdSchema,
+  observedAtMs: z.number().finite(),
+  factId: factIdSchema,
 });
 
 const toolsCursorSchema = z.strictObject({
@@ -1145,6 +1157,40 @@ export class HubStorage {
       CREATE INDEX IF NOT EXISTS idx_hub_turn_observations_session_order
         ON hub_turn_observations (session_id, observed_at_ms ASC, fact_id ASC);
 
+      CREATE TABLE IF NOT EXISTS hub_session_events (
+        fact_id TEXT PRIMARY KEY REFERENCES hub_facts(fact_id),
+        fact_type TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        observed_at TEXT NOT NULL,
+        observed_at_ms INTEGER NOT NULL,
+        content_sha256 TEXT NOT NULL,
+        subject_json TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        received_at TEXT NOT NULL
+      ) STRICT;
+
+      CREATE INDEX IF NOT EXISTS idx_hub_session_events_session_order
+        ON hub_session_events (session_id, observed_at_ms ASC, fact_id ASC);
+
+      CREATE TABLE IF NOT EXISTS hub_session_reclamations (
+        session_id TEXT PRIMARY KEY,
+        node_id TEXT NOT NULL,
+        latest_fact_id TEXT NOT NULL REFERENCES hub_facts(fact_id),
+        latest_fact_hash TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        observed_at TEXT NOT NULL,
+        observed_at_ms INTEGER NOT NULL,
+        worktree_path TEXT NOT NULL,
+        repo_root TEXT,
+        base_commit TEXT,
+        retention_reason TEXT,
+        retention_detail TEXT,
+        reclaimed_at TEXT,
+        commit_hash TEXT,
+        preserved_git_ref TEXT
+      ) STRICT;
+
       CREATE INDEX IF NOT EXISTS idx_hub_usage_turn
         ON hub_usage_ledger (turn_id, observed_at_ms ASC, ledger_id ASC);
     `);
@@ -1387,6 +1433,27 @@ export class HubStorage {
       }
       return undefined;
     }
+    const existingReclamation = this.#db
+      .prepare(
+        "SELECT node_id, latest_fact_id, latest_fact_hash FROM hub_session_reclamations WHERE session_id = ?",
+      )
+      .get(options.sessionId);
+    if (existingReclamation !== undefined) {
+      const row = asPlainRow(existingReclamation);
+      const owner = reqStr(row, "node_id");
+      if (owner !== options.nodeId) {
+        return this.#makeConflict({
+          factId: options.factId,
+          factType: options.factType,
+          reason: "NODE_OWNERSHIP_CONFLICT",
+          existingFactId: reqStr(row, "latest_fact_id"),
+          existingContentSha256: reqStr(row, "latest_fact_hash"),
+          incomingContentSha256: options.incomingContentSha256,
+          message: `Session '${options.sessionId}' is owned by node '${owner}', not '${options.nodeId}'.`,
+        });
+      }
+      return undefined;
+    }
     const existingObs = this.#db
       .prepare(
         "SELECT node_id, fact_id, content_sha256 FROM hub_turn_observations WHERE session_id = ? LIMIT 1",
@@ -1413,6 +1480,7 @@ export class HubStorage {
   #getFactSessionId(fact: ArchiveFact): string | undefined {
     switch (fact.factType) {
       case "session_state":
+      case "worktree_reclamation":
       case "turn_observation":
       case "milestone":
       case "transcript_entry":
@@ -1791,8 +1859,22 @@ export class HubStorage {
       case "session_state":
         return this.#applySessionStateFactInTx({
           factId: fact.factId,
+          nodeId: fact.nodeId,
+          observedAt: fact.observedAt,
           contentSha256,
+          subject: fact.subject,
           session: fact.payload,
+          receivedAt,
+        });
+      case "worktree_reclamation":
+        return this.#applyWorktreeReclamationFactInTx({
+          factId: fact.factId,
+          nodeId: fact.nodeId,
+          observedAt: fact.observedAt,
+          contentSha256,
+          subject: fact.subject,
+          payload: fact.payload,
+          receivedAt,
         });
       case "turn_observation":
         return this.#applyTurnObservationFactInTx({
@@ -2088,16 +2170,384 @@ export class HubStorage {
     return undefined;
   }
 
+  #insertSessionEventInTx(options: {
+    readonly factId: string;
+    readonly factType: "session_state" | "worktree_reclamation";
+    readonly nodeId: string;
+    readonly sessionId: string;
+    readonly observedAt: string;
+    readonly contentSha256: string;
+    readonly subject: Record<string, unknown>;
+    readonly payload: Record<string, unknown>;
+    readonly receivedAt: string;
+  }): void {
+    this.#db
+      .prepare(
+        `INSERT INTO hub_session_events (
+          fact_id, fact_type, node_id, session_id, observed_at, observed_at_ms,
+          content_sha256, subject_json, payload_json, received_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        options.factId,
+        options.factType,
+        options.nodeId,
+        options.sessionId,
+        options.observedAt,
+        toEpochMs(options.observedAt),
+        options.contentSha256,
+        JSON.stringify(options.subject),
+        JSON.stringify(options.payload),
+        options.receivedAt,
+      );
+  }
+
+  #getSessionReclamationRow(sessionId: string): SqlRow | undefined {
+    const raw = this.#db
+      .prepare("SELECT * FROM hub_session_reclamations WHERE session_id = ?")
+      .get(sessionId);
+    return raw !== undefined ? asPlainRow(raw) : undefined;
+  }
+
+  #overlayReclamationOnWorkspace(
+    workspace: Workspace,
+    recRow: SqlRow | undefined,
+  ): Workspace {
+    if (recRow === undefined) {
+      return workspace;
+    }
+    const outcome = reqStr(recRow, "outcome");
+    if (outcome === "reclaimed") {
+      const reclaimedAt = optStr(recRow, "reclaimed_at");
+      const commitHash = optStr(recRow, "commit_hash");
+      const preservedGitRef = optStr(recRow, "preserved_git_ref");
+      if (
+        reclaimedAt !== undefined &&
+        commitHash !== undefined &&
+        preservedGitRef !== undefined
+      ) {
+        const next: Record<string, unknown> = {
+          ...workspace,
+          worktreeRetained: false,
+          reclamation: {
+            reclaimedAt,
+            commitHash,
+            preservedGitRef,
+          },
+        };
+        delete next.worktreeRetainedReason;
+        delete next.worktreeRetainedDetail;
+        return workspaceSchema.parse(next);
+      }
+      return workspace;
+    }
+    if (
+      outcome === "retained" &&
+      !(!workspace.worktreeRetained && workspace.reclamation !== undefined)
+    ) {
+      const reasonRaw = optStr(recRow, "retention_reason");
+      const detail = optStr(recRow, "retention_detail");
+      const next: Record<string, unknown> = {
+        ...workspace,
+        worktreeRetained: true,
+        ...(reasonRaw !== undefined
+          ? {
+              worktreeRetainedReason:
+                worktreeRetentionReasonSchema.parse(reasonRaw),
+            }
+          : {}),
+        ...(detail !== undefined ? { worktreeRetainedDetail: detail } : {}),
+      };
+      delete next.reclamation;
+      return workspaceSchema.parse(next);
+    }
+    return workspace;
+  }
+
+  #applyWorktreeReclamationFactInTx(options: {
+    readonly factId: string;
+    readonly nodeId: string;
+    readonly observedAt: string;
+    readonly contentSha256: string;
+    readonly subject: { readonly sessionId: string };
+    readonly payload: WorktreeReclamationFactPayload;
+    readonly receivedAt: string;
+  }): HubConflictedFactItem | undefined {
+    const { factId, nodeId, observedAt, contentSha256, subject, payload } =
+      options;
+    const sessionId = subject.sessionId;
+    const existingSessionRaw = this.#db
+      .prepare("SELECT * FROM hub_sessions WHERE session_id = ?")
+      .get(sessionId);
+    const existingSessionRow =
+      existingSessionRaw !== undefined
+        ? asPlainRow(existingSessionRaw)
+        : undefined;
+    const existingSession =
+      existingSessionRow !== undefined
+        ? this.#projectSessionRowWithoutTurns(existingSessionRow)
+        : undefined;
+
+    if (existingSession !== undefined) {
+      const sessionConflict =
+        existingSession.nodeId !== nodeId ||
+        existingSession.workspace.mode !== "worktree" ||
+        (existingSession.workspace.worktreePath !== undefined &&
+          existingSession.workspace.worktreePath !== payload.worktreePath) ||
+        (existingSession.workspace.repoRoot !== undefined &&
+          payload.repoRoot !== undefined &&
+          existingSession.workspace.repoRoot !== payload.repoRoot) ||
+        (existingSession.workspace.baseCommit !== undefined &&
+          payload.baseCommit !== undefined &&
+          existingSession.workspace.baseCommit !== payload.baseCommit) ||
+        (existingSession.workspace.reclamation !== undefined &&
+          payload.outcome === "reclaimed" &&
+          (existingSession.workspace.reclamation.commitHash !==
+            payload.reclamation.commitHash ||
+            existingSession.workspace.reclamation.preservedGitRef !==
+              payload.reclamation.preservedGitRef));
+      if (sessionConflict) {
+        return this.#makeConflict({
+          factId,
+          factType: "worktree_reclamation",
+          reason: "OBJECT_INVARIANT_CONFLICT",
+          existingFactId:
+            existingSessionRow !== undefined
+              ? optStr(existingSessionRow, "source_fact_id")
+              : undefined,
+          existingContentSha256:
+            existingSessionRow !== undefined
+              ? reqStr(existingSessionRow, "fact_hash")
+              : undefined,
+          incomingContentSha256: contentSha256,
+          message: `Worktree reclamation for session '${sessionId}' conflicts with session workspace invariants.`,
+        });
+      }
+    }
+
+    const existingRec = this.#getSessionReclamationRow(sessionId);
+    let shouldUpdateProjection = false;
+
+    if (existingRec === undefined) {
+      this.#db
+        .prepare(
+          `INSERT INTO hub_session_reclamations (
+            session_id, node_id, latest_fact_id, latest_fact_hash,
+            outcome, observed_at, observed_at_ms,
+            worktree_path, repo_root, base_commit,
+            retention_reason, retention_detail,
+            reclaimed_at, commit_hash, preserved_git_ref
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          sessionId,
+          nodeId,
+          factId,
+          contentSha256,
+          payload.outcome,
+          observedAt,
+          toEpochMs(observedAt),
+          payload.worktreePath,
+          payload.repoRoot ?? null,
+          payload.baseCommit ?? null,
+          payload.outcome === "retained" ? payload.retentionReason : null,
+          payload.outcome === "retained" ? payload.retentionDetail : null,
+          payload.outcome === "reclaimed"
+            ? payload.reclamation.reclaimedAt
+            : null,
+          payload.outcome === "reclaimed"
+            ? payload.reclamation.commitHash
+            : null,
+          payload.outcome === "reclaimed"
+            ? payload.reclamation.preservedGitRef
+            : null,
+        );
+      shouldUpdateProjection = true;
+    } else {
+      const existingRecFactId = reqStr(existingRec, "latest_fact_id");
+      const existingRecFactHash = reqStr(existingRec, "latest_fact_hash");
+      const existingOutcome = reqStr(existingRec, "outcome");
+      const existingWorktreePath = reqStr(existingRec, "worktree_path");
+      const existingRepoRoot = optStr(existingRec, "repo_root");
+      const existingBaseCommit = optStr(existingRec, "base_commit");
+      const existingCommitHash = optStr(existingRec, "commit_hash");
+      const existingPreservedRef = optStr(existingRec, "preserved_git_ref");
+
+      const recMismatch =
+        existingWorktreePath !== payload.worktreePath ||
+        (existingRepoRoot !== undefined &&
+          payload.repoRoot !== undefined &&
+          existingRepoRoot !== payload.repoRoot) ||
+        (existingBaseCommit !== undefined &&
+          payload.baseCommit !== undefined &&
+          existingBaseCommit !== payload.baseCommit) ||
+        (existingOutcome === "reclaimed" &&
+          payload.outcome === "reclaimed" &&
+          (existingCommitHash !== payload.reclamation.commitHash ||
+            existingPreservedRef !== payload.reclamation.preservedGitRef));
+      if (recMismatch) {
+        return this.#makeConflict({
+          factId,
+          factType: "worktree_reclamation",
+          reason: "OBJECT_INVARIANT_CONFLICT",
+          existingFactId: existingRecFactId,
+          existingContentSha256: existingRecFactHash,
+          incomingContentSha256: contentSha256,
+          message: `Worktree reclamation for session '${sessionId}' conflicts with previously recorded reclamation invariants.`,
+        });
+      }
+
+      const existingRank = existingOutcome === "reclaimed" ? 2 : 1;
+      const incomingRank = payload.outcome === "reclaimed" ? 2 : 1;
+      const observedCmp = compareIsoTimestamps(
+        observedAt,
+        reqStr(existingRec, "observed_at"),
+      );
+      if (
+        incomingRank > existingRank ||
+        (incomingRank === existingRank &&
+          incomingRank === 1 &&
+          observedCmp >= 0)
+      ) {
+        this.#db
+          .prepare(
+            `UPDATE hub_session_reclamations SET
+              latest_fact_id = ?,
+              latest_fact_hash = ?,
+              outcome = ?,
+              observed_at = ?,
+              observed_at_ms = ?,
+              repo_root = COALESCE(repo_root, ?),
+              base_commit = COALESCE(base_commit, ?),
+              retention_reason = ?,
+              retention_detail = ?,
+              reclaimed_at = ?,
+              commit_hash = ?,
+              preserved_git_ref = ?
+             WHERE session_id = ?`,
+          )
+          .run(
+            factId,
+            contentSha256,
+            payload.outcome,
+            observedAt,
+            toEpochMs(observedAt),
+            payload.repoRoot ?? null,
+            payload.baseCommit ?? null,
+            payload.outcome === "retained" ? payload.retentionReason : null,
+            payload.outcome === "retained" ? payload.retentionDetail : null,
+            payload.outcome === "reclaimed"
+              ? payload.reclamation.reclaimedAt
+              : null,
+            payload.outcome === "reclaimed"
+              ? payload.reclamation.commitHash
+              : null,
+            payload.outcome === "reclaimed"
+              ? payload.reclamation.preservedGitRef
+              : null,
+            sessionId,
+          );
+        shouldUpdateProjection = true;
+      }
+    }
+
+    if (shouldUpdateProjection && existingSessionRow !== undefined) {
+      const baseWorkspace = parseJsonWithSchema(
+        reqStr(existingSessionRow, "workspace_json"),
+        workspaceSchema,
+      )!;
+      const recRow = this.#getSessionReclamationRow(sessionId);
+      const mergedWorkspace = this.#overlayReclamationOnWorkspace(
+        baseWorkspace,
+        recRow,
+      );
+      this.#db
+        .prepare(
+          `UPDATE hub_sessions SET
+            workspace_json = ?,
+            reclaimed_at = ?,
+            reclaimed_commit_hash = ?,
+            preserved_git_ref = ?
+           WHERE session_id = ?`,
+        )
+        .run(
+          JSON.stringify(mergedWorkspace),
+          mergedWorkspace.reclamation?.reclaimedAt ?? null,
+          mergedWorkspace.reclamation?.commitHash ?? null,
+          mergedWorkspace.reclamation?.preservedGitRef ?? null,
+          sessionId,
+        );
+    }
+
+    this.#insertSessionEventInTx({
+      factId,
+      factType: "worktree_reclamation",
+      nodeId,
+      sessionId,
+      observedAt,
+      contentSha256,
+      subject,
+      payload,
+      receivedAt: options.receivedAt,
+    });
+    return undefined;
+  }
+
   #applySessionStateFactInTx(options: {
     readonly factId: string;
+    readonly nodeId: string;
+    readonly observedAt: string;
     readonly contentSha256: string;
+    readonly subject: { readonly sessionId: string };
     readonly session: AgentSession;
+    readonly receivedAt: string;
   }): HubConflictedFactItem | undefined {
-    const { factId, contentSha256, session } = options;
+    const {
+      factId,
+      nodeId,
+      observedAt,
+      contentSha256,
+      subject,
+      session,
+      receivedAt,
+    } = options;
+    if (subject.sessionId !== session.sessionId) {
+      return this.#makeConflict({
+        factId,
+        factType: "session_state",
+        reason: "OBJECT_INVARIANT_CONFLICT",
+        incomingContentSha256: contentSha256,
+        message: `Session fact subject '${subject.sessionId}' does not match payload sessionId '${session.sessionId}'.`,
+      });
+    }
     const incomingObserved = normalizeObservedTarget(session.observedTarget);
     const existingRaw = this.#db
       .prepare("SELECT * FROM hub_sessions WHERE session_id = ?")
       .get(session.sessionId);
+    const recRow = this.#getSessionReclamationRow(session.sessionId);
+    if (
+      recRow !== undefined &&
+      reqStr(recRow, "outcome") === "reclaimed" &&
+      session.workspace.reclamation !== undefined &&
+      (session.workspace.reclamation.commitHash !==
+        optStr(recRow, "commit_hash") ||
+        session.workspace.reclamation.preservedGitRef !==
+          optStr(recRow, "preserved_git_ref"))
+    ) {
+      return this.#makeConflict({
+        factId,
+        factType: "session_state",
+        reason: "OBJECT_INVARIANT_CONFLICT",
+        existingFactId: reqStr(recRow, "latest_fact_id"),
+        existingContentSha256: reqStr(recRow, "latest_fact_hash"),
+        incomingContentSha256: contentSha256,
+        message: `Session '${session.sessionId}' workspace reclamation conflicts with recorded worktree reclamation.`,
+      });
+    }
+    const persistedWorkspace = this.#overlayReclamationOnWorkspace(
+      session.workspace,
+      recRow,
+    );
 
     if (existingRaw === undefined) {
       this.#db
@@ -2128,10 +2578,10 @@ export class HubStorage {
           incomingObserved?.model ?? null,
           incomingObserved?.effort ?? null,
           incomingObserved?.nativeSessionId ?? null,
-          JSON.stringify(session.workspace),
-          session.workspace.reclamation?.reclaimedAt ?? null,
-          session.workspace.reclamation?.commitHash ?? null,
-          session.workspace.reclamation?.preservedGitRef ?? null,
+          JSON.stringify(persistedWorkspace),
+          persistedWorkspace.reclamation?.reclaimedAt ?? null,
+          persistedWorkspace.reclamation?.commitHash ?? null,
+          persistedWorkspace.reclamation?.preservedGitRef ?? null,
           session.archiveMode,
           session.archiveHubUrl ?? null,
           session.nativeContextRecoverable ? 1 : 0,
@@ -2142,6 +2592,17 @@ export class HubStorage {
           session.updatedAt,
           session.closedAt ?? null,
         );
+      this.#insertSessionEventInTx({
+        factId,
+        factType: "session_state",
+        nodeId,
+        sessionId: session.sessionId,
+        observedAt,
+        contentSha256,
+        subject,
+        payload: session,
+        receivedAt,
+      });
       return undefined;
     }
 
@@ -2197,7 +2658,18 @@ export class HubStorage {
 
     if (existingSession.lifecycle !== "open") {
       if (session.lifecycle === "open") {
-        // Late pre-close open observation stays in hub_facts without re-opening hub_sessions.
+        // Late pre-close open observation stays in hub_facts + hub_session_events without re-opening hub_sessions.
+        this.#insertSessionEventInTx({
+          factId,
+          factType: "session_state",
+          nodeId,
+          sessionId: session.sessionId,
+          observedAt,
+          contentSha256,
+          subject,
+          payload: session,
+          receivedAt,
+        });
         return undefined;
       }
 
@@ -2229,11 +2701,38 @@ export class HubStorage {
       }
 
       if (updatedCmp < 0) {
+        this.#insertSessionEventInTx({
+          factId,
+          factType: "session_state",
+          nodeId,
+          sessionId: session.sessionId,
+          observedAt,
+          contentSha256,
+          subject,
+          payload: session,
+          receivedAt,
+        });
         return undefined;
       }
 
       if (updatedCmp === 0) {
-        if (!canonicalJsonEqual(existingSession.workspace, session.workspace)) {
+        const existingEventRaw =
+          existingFactId !== undefined
+            ? this.#db
+                .prepare(
+                  "SELECT payload_json FROM hub_session_events WHERE fact_id = ?",
+                )
+                .get(existingFactId)
+            : undefined;
+        const rawExistingWorkspace =
+          existingEventRaw !== undefined
+            ? (
+                JSON.parse(
+                  reqStr(asPlainRow(existingEventRaw), "payload_json"),
+                ) as AgentSession
+              ).workspace
+            : existingSession.workspace;
+        if (!canonicalJsonEqual(rawExistingWorkspace, session.workspace)) {
           return this.#makeConflict({
             factId,
             factType: "session_state",
@@ -2244,6 +2743,17 @@ export class HubStorage {
             message: `Closed session '${session.sessionId}' workspace conflicts at identical updatedAt.`,
           });
         }
+        this.#insertSessionEventInTx({
+          factId,
+          factType: "session_state",
+          nodeId,
+          sessionId: session.sessionId,
+          observedAt,
+          contentSha256,
+          subject,
+          payload: session,
+          receivedAt,
+        });
         return undefined;
       }
 
@@ -2262,17 +2772,39 @@ export class HubStorage {
         .run(
           factId,
           contentSha256,
-          JSON.stringify(session.workspace),
-          session.workspace.reclamation?.reclaimedAt ?? null,
-          session.workspace.reclamation?.commitHash ?? null,
-          session.workspace.reclamation?.preservedGitRef ?? null,
+          JSON.stringify(persistedWorkspace),
+          persistedWorkspace.reclamation?.reclaimedAt ?? null,
+          persistedWorkspace.reclamation?.commitHash ?? null,
+          persistedWorkspace.reclamation?.preservedGitRef ?? null,
           session.updatedAt,
           session.sessionId,
         );
+      this.#insertSessionEventInTx({
+        factId,
+        factType: "session_state",
+        nodeId,
+        sessionId: session.sessionId,
+        observedAt,
+        contentSha256,
+        subject,
+        payload: session,
+        receivedAt,
+      });
       return undefined;
     }
 
     if (updatedCmp < 0) {
+      this.#insertSessionEventInTx({
+        factId,
+        factType: "session_state",
+        nodeId,
+        sessionId: session.sessionId,
+        observedAt,
+        contentSha256,
+        subject,
+        payload: session,
+        receivedAt,
+      });
       return undefined;
     }
 
@@ -2287,6 +2819,17 @@ export class HubStorage {
 
     if (updatedCmp === 0) {
       if (session.turnCount < existingSession.turnCount) {
+        this.#insertSessionEventInTx({
+          factId,
+          factType: "session_state",
+          nodeId,
+          sessionId: session.sessionId,
+          observedAt,
+          contentSha256,
+          subject,
+          payload: session,
+          receivedAt,
+        });
         return undefined;
       }
       if (session.turnCount === existingSession.turnCount) {
@@ -2309,9 +2852,31 @@ export class HubStorage {
           existingSession.latestTurnId !== undefined &&
           session.latestTurnId === undefined
         ) {
+          this.#insertSessionEventInTx({
+            factId,
+            factType: "session_state",
+            nodeId,
+            sessionId: session.sessionId,
+            observedAt,
+            contentSha256,
+            subject,
+            payload: session,
+            receivedAt,
+          });
           return undefined;
         }
         if (incomingRank < existingRank) {
+          this.#insertSessionEventInTx({
+            factId,
+            factType: "session_state",
+            nodeId,
+            sessionId: session.sessionId,
+            observedAt,
+            contentSha256,
+            subject,
+            payload: session,
+            receivedAt,
+          });
           return undefined;
         }
         if (
@@ -2436,10 +3001,10 @@ export class HubStorage {
         mergedObserved?.model ?? null,
         mergedObserved?.effort ?? null,
         mergedObserved?.nativeSessionId ?? null,
-        JSON.stringify(session.workspace),
-        session.workspace.reclamation?.reclaimedAt ?? null,
-        session.workspace.reclamation?.commitHash ?? null,
-        session.workspace.reclamation?.preservedGitRef ?? null,
+        JSON.stringify(persistedWorkspace),
+        persistedWorkspace.reclamation?.reclaimedAt ?? null,
+        persistedWorkspace.reclamation?.commitHash ?? null,
+        persistedWorkspace.reclamation?.preservedGitRef ?? null,
         nextRecoverable ? 1 : 0,
         nextTurnCount,
         nextLatestTurnId ?? null,
@@ -2448,6 +3013,17 @@ export class HubStorage {
         nextClosedAt ?? null,
         session.sessionId,
       );
+    this.#insertSessionEventInTx({
+      factId,
+      factType: "session_state",
+      nodeId,
+      sessionId: session.sessionId,
+      observedAt,
+      contentSha256,
+      subject,
+      payload: session,
+      receivedAt,
+    });
     return undefined;
   }
 
@@ -3525,6 +4101,97 @@ export class HubStorage {
       ...(latestTurn !== undefined ? { latestTurn } : {}),
       turnsCount,
       ...counts,
+    };
+  }
+
+  /**
+   * Lists append-only `session_state` and `worktree_reclamation` archive facts
+   * for `sessionId` ordered by `(observedAtMs ASC, factId ASC)`. Returns
+   * `undefined` only when neither `hub_sessions` nor `hub_session_events` has
+   * any record for the session.
+   */
+  listSessionHistory(
+    sessionId: string,
+    query: PaginationQuery = {},
+  ): HubSessionHistoryPageResponse | undefined {
+    const hasSession = this.#db
+      .prepare("SELECT 1 FROM hub_sessions WHERE session_id = ?")
+      .get(sessionId);
+    const hasEvent = this.#db
+      .prepare("SELECT 1 FROM hub_session_events WHERE session_id = ? LIMIT 1")
+      .get(sessionId);
+    if (hasSession === undefined && hasEvent === undefined) {
+      return undefined;
+    }
+
+    const cursorKey =
+      query.cursor !== undefined
+        ? decodeCursor(query.cursor, sessionHistoryCursorSchema)
+        : undefined;
+    if (cursorKey !== undefined && cursorKey.scopeId !== sessionId) {
+      throw new InvalidCursorError("Cursor does not belong to this session.");
+    }
+
+    const limit = query.limit ?? DEFAULT_PAGE_LIMIT;
+    const rows =
+      cursorKey !== undefined
+        ? this.#db
+            .prepare(
+              `SELECT fact_id, fact_type, node_id, observed_at, observed_at_ms, content_sha256, subject_json, payload_json
+               FROM hub_session_events
+               WHERE session_id = ?
+                 AND (observed_at_ms > ? OR (observed_at_ms = ? AND fact_id > ?))
+               ORDER BY observed_at_ms ASC, fact_id ASC
+               LIMIT ?`,
+            )
+            .all(
+              sessionId,
+              cursorKey.observedAtMs,
+              cursorKey.observedAtMs,
+              cursorKey.factId,
+              limit + 1,
+            )
+            .map(asPlainRow)
+        : this.#db
+            .prepare(
+              `SELECT fact_id, fact_type, node_id, observed_at, observed_at_ms, content_sha256, subject_json, payload_json
+               FROM hub_session_events
+               WHERE session_id = ?
+               ORDER BY observed_at_ms ASC, fact_id ASC
+               LIMIT ?`,
+            )
+            .all(sessionId, limit + 1)
+            .map(asPlainRow);
+
+    const hasMore = rows.length > limit;
+    const pageRows = rows.slice(0, limit);
+    const items: HubSessionHistoryItem[] = pageRows.map((row) =>
+      hubSessionHistoryItemSchema.parse({
+        factId: reqStr(row, "fact_id"),
+        factType: reqStr(row, "fact_type"),
+        nodeId: reqStr(row, "node_id"),
+        observedAt: reqStr(row, "observed_at"),
+        contentSha256: reqStr(row, "content_sha256"),
+        subject: JSON.parse(reqStr(row, "subject_json")),
+        payload: JSON.parse(reqStr(row, "payload_json")),
+      }),
+    );
+
+    const lastRow = pageRows.at(-1);
+    const nextCursor =
+      hasMore && lastRow !== undefined
+        ? encodeCursor({
+            kind: "session_history",
+            scopeId: sessionId,
+            observedAtMs: reqNum(lastRow, "observed_at_ms"),
+            factId: reqStr(lastRow, "fact_id"),
+          })
+        : undefined;
+
+    return {
+      sessionId,
+      items,
+      ...(nextCursor !== undefined ? { nextCursor } : {}),
     };
   }
 
@@ -5154,22 +5821,25 @@ export class HubStorage {
     const reclaimedAt = optStr(row, "reclaimed_at");
     const reclaimedCommitHash = optStr(row, "reclaimed_commit_hash");
     const preservedGitRef = optStr(row, "preserved_git_ref");
-    if (
+    const baseWorkspace =
       parsedWorkspace.reclamation === undefined &&
       reclaimedAt !== undefined &&
       reclaimedCommitHash !== undefined &&
       preservedGitRef !== undefined
-    ) {
-      return {
-        ...parsedWorkspace,
-        reclamation: {
-          reclaimedAt,
-          commitHash: reclaimedCommitHash,
-          preservedGitRef,
-        },
-      };
-    }
-    return parsedWorkspace;
+        ? {
+            ...parsedWorkspace,
+            reclamation: {
+              reclaimedAt,
+              commitHash: reclaimedCommitHash,
+              preservedGitRef,
+            },
+          }
+        : parsedWorkspace;
+    const sessionId = reqStr(row, "session_id");
+    return this.#overlayReclamationOnWorkspace(
+      baseWorkspace,
+      this.#getSessionReclamationRow(sessionId),
+    );
   }
 
   #projectSessionRowWithoutTurns(row: SqlRow): AgentSession {

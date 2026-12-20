@@ -12,6 +12,10 @@ import {
   updateTicketStatus,
 } from "./graph.ts";
 import { resolveTicketsStateDirRealpath } from "./history-store.ts";
+import {
+  assertManagedTurnHistoryAuthorized,
+  resolveManagedWriteOrigin,
+} from "./origin.ts";
 import type {
   BatchCreateTicketsInput,
   BatchCreateTicketsResult,
@@ -119,26 +123,39 @@ export function createTicketsClient(
     ),
     env,
   });
+  const resolveWriteHistoryContext = async () => {
+    const stateDirRealpath = resolveTicketsStateDirRealpath(
+      cwd,
+      options?.stateDir,
+      env,
+    );
+    const writeOrigin = await resolveManagedWriteOrigin(env, stateDirRealpath);
+    return {
+      stateDirRealpath,
+      env,
+      ...(writeOrigin !== undefined ? { writeOrigin } : {}),
+    };
+  };
 
   return {
     initGraph(input: InitTicketGraphInput): Promise<InitTicketGraphResult> {
-      return Promise.resolve().then(() =>
-        initGraph(cwd, input, resolveHistoryContext()),
+      return resolveWriteHistoryContext().then((ctx) =>
+        initGraph(cwd, input, ctx),
       );
     },
     checkGraph(input?: CheckTicketGraphInput): Promise<CheckTicketGraphResult> {
       return Promise.resolve().then(() => checkGraph(cwd, input));
     },
     createTicket(input: CreateTicketInput): Promise<CreateTicketResult> {
-      return Promise.resolve().then(() =>
-        createTicket(cwd, input, resolveHistoryContext()),
+      return resolveWriteHistoryContext().then((ctx) =>
+        createTicket(cwd, input, ctx),
       );
     },
     batchCreateTickets(
       input: BatchCreateTicketsInput,
     ): Promise<BatchCreateTicketsResult> {
-      return Promise.resolve().then(() =>
-        batchCreateTickets(cwd, input, resolveHistoryContext()),
+      return resolveWriteHistoryContext().then((ctx) =>
+        batchCreateTickets(cwd, input, ctx),
       );
     },
     showTicket(input: ShowTicketInput): Promise<ShowTicketResult> {
@@ -150,34 +167,39 @@ export function createTicketsClient(
     updateTicketStatus(
       input: UpdateTicketStatusInput,
     ): Promise<UpdateTicketStatusResult> {
-      return Promise.resolve().then(() =>
-        updateTicketStatus(cwd, input, resolveHistoryContext()),
+      return resolveWriteHistoryContext().then((ctx) =>
+        updateTicketStatus(cwd, input, ctx),
       );
     },
     updateTicketDeps(
       input: UpdateTicketDepsInput,
     ): Promise<UpdateTicketDepsResult> {
-      return Promise.resolve().then(() =>
-        updateTicketDeps(cwd, input, resolveHistoryContext()),
+      return resolveWriteHistoryContext().then((ctx) =>
+        updateTicketDeps(cwd, input, ctx),
       );
     },
     listHistory(
       input?: ListTicketHistoryInput,
     ): Promise<ListTicketHistoryResult> {
-      return Promise.resolve().then(() =>
-        listHistory(cwd, input, resolveHistoryContext()),
-      );
+      return Promise.resolve().then(async () => {
+        if (input?.turnId !== undefined) {
+          await assertManagedTurnHistoryAuthorized(env, () =>
+            resolveTicketsStateDirRealpath(cwd, options?.stateDir, env),
+          );
+        }
+        return listHistory(cwd, input, resolveHistoryContext());
+      });
     },
     forkGraphId(
       input?: ForkTicketGraphIdInput,
     ): Promise<ForkTicketGraphIdResult> {
-      return Promise.resolve().then(() =>
-        forkGraphId(cwd, input, resolveHistoryContext()),
+      return resolveWriteHistoryContext().then((ctx) =>
+        forkGraphId(cwd, input, ctx),
       );
     },
     syncGraph(input?: SyncTicketGraphInput): Promise<SyncTicketGraphResult> {
-      return Promise.resolve().then(() =>
-        syncGraph(cwd, input, resolveHistoryContext()),
+      return resolveWriteHistoryContext().then((ctx) =>
+        syncGraph(cwd, input, ctx),
       );
     },
   };

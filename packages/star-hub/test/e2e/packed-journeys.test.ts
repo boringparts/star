@@ -370,6 +370,7 @@ void test(
         "sessions",
         "turns",
         "session",
+        "session-history",
         "turn",
         "turn-history",
         "ledger",
@@ -424,6 +425,15 @@ void test(
             c !== null &&
             "command" in c &&
             c.command === "sessions",
+        ),
+      );
+      assert.ok(
+        schemaDoc.children.some(
+          (c) =>
+            typeof c === "object" &&
+            c !== null &&
+            "name" in c &&
+            c.name === "session-history",
         ),
       );
       assert.ok(
@@ -495,7 +505,23 @@ void test(
       assert.equal(packedSessionHelp.includes("--cursor"), false);
       assert.equal(packedSessionHelp.includes("--limit"), false);
       assert.equal(packedSessionHelp.includes("nextTranscriptCursor"), false);
+      assert.match(packedSessionHelp, /star-hub session-history/u);
       assert.match(packedSessionHelp, /star-hub transcript/u);
+
+      const packedSessionHistoryHelp = runExec(
+        packedBin,
+        ["session-history", "--help"],
+        consumerDir,
+      );
+      assert.match(packedSessionHistoryHelp, /--cursor <nextCursor>/u);
+      assert.match(packedSessionHistoryHelp, /worktree_reclamation/u);
+
+      const packedSessionHistorySchema = runExec(
+        packedBin,
+        ["session-history", "--schema=input"],
+        consumerDir,
+      );
+      assert.match(packedSessionHistorySchema, /sessionId/u);
 
       const packedTurnHelp = runExec(
         packedBin,

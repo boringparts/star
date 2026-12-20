@@ -5853,7 +5853,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Local-only operation:",
           "  All `star tickets` subcommands read and write the graph configuration (`star-tickets.json` by default) and Markdown ticket files inside `ticketsDir`, storing local operation history outside the project in `<stateDir>/tickets.sqlite`. They never require node setup, a running daemon, harnesses, or a Hub.",
-          "  Managed sub-agents (`STAR_MANAGED=1`) may run `star tickets` directly without `--allow-nested-dispatch`; doing so never grants session control, `setup`/`daemon` access, or `star-hub` access.",
+          "  Managed sub-agents (`STAR_MANAGED=1`) may run `star tickets` directly without `--allow-nested-dispatch` (except `history --turn`, which requires nested dispatch authorization); doing so never grants session control, `setup`/`daemon` access, or `star-hub` access.",
           "  Queries (`check`, `list`, `show`, `history`) are strictly read-only and never add history observations.",
           "  Ticket IDs are preserved verbatim as strings (leading zeros matter: `01` and `1` are distinct tickets). References inside ticket bodies (paths, URLs, commit hashes) are preserved unchanged and never accessed.",
           "  Legacy Tickets 2.0 configurations and ticket files lacking `id` are rejected with `UNSUPPORTED_LEGACY_TICKET_FORMAT` without modifying original files.",
@@ -6978,6 +6978,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Strictly read-only: reads `<stateDir>/tickets.sqlite` without starting a daemon or adding observations.",
           "Use `--config <path>` (default: `star-tickets.json` in cwd) or `--graph-id <id>` (mutually exclusive) so history remains queryable even after moving or deleting the original worktree.",
+          "Pass `--turn <turnId>` to reverse-lookup ticket writes confirmed from a specific turn (works with or without `--config`/`--graph-id`; in managed sessions, `--turn` requires nested dispatch authorization and fails with `MANAGED_RECURSION_FORBIDDEN` otherwise).",
           "Pass `--replica <copyRoot>` to filter observations to a single replica directory, `--ticket <ticketId>` to filter to one exact ticket ID (leading zeros preserved), `--include-content` to include saved Markdown snapshots, and `--limit`/`--cursor` for opaque cursor pagination.",
         ]),
         fields: {
@@ -6994,6 +6995,13 @@ function createStarCliContract(identity: CliCommandIdentity) {
             placeholder: "ticketGraphId",
             description:
               "Stable ticket graph identifier `tg_*` (mutually exclusive with --config; works after worktree deletion).",
+          },
+          turn: {
+            kind: "valueOption",
+            longOption: "--turn",
+            placeholder: "turnId",
+            description:
+              "Optional origin turn ID filter to reverse-lookup writes confirmed from that turn (works without --config or --graph-id).",
           },
           replica: {
             kind: "valueOption",
@@ -7049,6 +7057,12 @@ function createStarCliContract(identity: CliCommandIdentity) {
               ticket: "01",
               includeContent: true,
               limit: "20",
+            },
+          },
+          {
+            input: {
+              turn: "trn_0123456789abcdef01234567",
+              includeContent: true,
             },
           },
         ],

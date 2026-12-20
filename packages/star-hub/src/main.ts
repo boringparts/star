@@ -28,6 +28,7 @@ import {
   executeNodeCommand,
   executeNodesCommand,
   executeSessionCommand,
+  executeSessionHistoryCommand,
   executeSessionsCommand,
   executeToolCommand,
   executeToolsCommand,
@@ -49,6 +50,7 @@ import {
   presentNodeDetailText,
   presentNodesText,
   presentSessionDetailText,
+  presentSessionHistoryText,
   presentSessionsText,
   presentToolDetailText,
   presentToolsText,
@@ -80,6 +82,8 @@ import {
   notFoundFailurePayloadSchema,
   sessionDetailInputSchema,
   sessionDetailOutputSchema,
+  sessionHistoryInputSchema,
+  sessionHistoryOutputSchema,
   sessionsInputSchema,
   sessionsOutputSchema,
   toolInputSchema,
@@ -670,7 +674,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Returns only the archived session object, nodeLastHeartbeatAt, a compact latestTurn summary (omitted for empty sessions), turnsCount, and aggregate counts (toolCallsCount, transcriptEntriesCount, transcriptGapsCount, milestonesCount including session-level null-turnId milestones, usageLedgerCount).",
           "Reflects acknowledged archive snapshots only and never infers live node execution state; never embeds turns, toolCalls, milestones, usageLedger, or transcriptEntries arrays.",
-          "Drill down with returned IDs via `star-hub turns <sessionId>`, `star-hub turn <turnId>`, `star-hub logs <sessionId>`, `star-hub ledger <sessionId>`, `star-hub tools <sessionId>`, and `star-hub transcript <sessionId>`. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
+          "Drill down with returned IDs via `star-hub session-history <sessionId>`, `star-hub turns <sessionId>`, `star-hub turn <turnId>`, `star-hub logs <sessionId>`, `star-hub ledger <sessionId>`, `star-hub tools <sessionId>`, and `star-hub transcript <sessionId>`. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
         ]),
         examples: [
           {
@@ -726,6 +730,100 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
               text: execution.text({
                 description: "Human-readable English text",
                 success: { session: presentSessionDetailText },
+                failures: {
+                  notFound: formatFailureLine,
+                  requestFailed: formatFailureLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("sessionHistory")({
+        kind: "command",
+        parent: "starHub",
+        name: "session-history",
+        description:
+          "List archived session_state and independent worktree_reclamation facts for a session in ascending observation order.",
+        helpSupplement: text.lines([
+          "Returns each acknowledged session_state observation and independent worktree_reclamation fact with its own factId, nodeId, observedAt, contentSha256, subject, and payload.",
+          "Pagination uses opaque nextCursor strings ordered ascending by observedAt then factId (server default limit=50, max 1000). Pass nextCursor via --cursor verbatim to continue.",
+          "Reflects acknowledged archive facts only, preserves close snapshots separately from later worktree reclamation, and exits 1 (notFound / NOT_FOUND) if neither session state nor session events exist on this Hub.",
+        ]),
+        examples: [
+          {
+            input: {
+              sessionId: "ses_1",
+              limit: "50",
+            },
+          },
+          {
+            input: {
+              sessionId: "ses_1",
+            },
+            outputMode: "text",
+          },
+        ],
+        fields: {
+          sessionId: {
+            kind: "positional",
+            placeholder: "sessionId",
+            description: "Session identifier.",
+          },
+          cursor: {
+            kind: "valueOption",
+            longOption: "--cursor",
+            placeholder: "nextCursor",
+            description:
+              "Opaque nextCursor string returned by a previous session-history call.",
+          },
+          limit: {
+            kind: "valueOption",
+            longOption: "--limit",
+            placeholder: "n",
+            description:
+              "Maximum number of session history facts per page (1-1000; server default: 50).",
+          },
+          ...connectionFields,
+        },
+        input: sessionHistoryInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                sessionHistory: {
+                  description:
+                    "Paginated archived session_state and worktree_reclamation facts",
+                  exitCode: 0,
+                  schema: sessionHistoryOutputSchema,
+                },
+              },
+            },
+            failures: {
+              notFound: notFoundDef,
+              requestFailed: requestFailedDef,
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeSessionHistoryCommand(
+                dependencies,
+                input,
+              );
+              return res.kind === "ok"
+                ? outcome.data.sessionHistory(res.data)
+                : mapHubFailure(res, outcome, input.sessionId);
+            },
+          });
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: { sessionHistory: presentSessionHistoryText },
                 failures: {
                   notFound: formatFailureLine,
                   requestFailed: formatFailureLine,

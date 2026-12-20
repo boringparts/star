@@ -66,6 +66,7 @@ import {
   hubNodesResponseSchema,
   hubRecordCountsSchema,
   hubSessionDetailResponseSchema,
+  hubSessionHistoryPageResponseSchema,
   hubSessionsQuerySchema,
   hubSessionsResponseSchema,
   hubTurnDetailResponseSchema,
@@ -124,6 +125,8 @@ import {
   usageLedgerEntrySchema,
   workspaceSchema,
   worktreeReclamationEvidenceSchema,
+  worktreeReclamationFactPayloadSchema,
+  worktreeReclamationFactSchema,
   type AgentSessionLifecycle,
   type AgentSessionSummaryStatus,
   type TurnStatus,
@@ -1080,6 +1083,7 @@ void describe("@star/protocol domain contracts", () => {
         readonly factId: string;
         readonly factType:
           | "session_state"
+          | "worktree_reclamation"
           | "turn_observation"
           | "milestone"
           | "transcript_entry"
@@ -1111,6 +1115,7 @@ void describe("@star/protocol domain contracts", () => {
     );
     assert.deepStrictEqual(archiveFactTypeValues, [
       "session_state",
+      "worktree_reclamation",
       "turn_observation",
       "milestone",
       "transcript_entry",
@@ -1245,6 +1250,102 @@ void describe("@star/protocol domain contracts", () => {
     });
     assert.equal(ack.unconfirmed[0]?.reason, "MISSING_BLOB");
     assert.equal(ack.acked[0]?.disposition, "stored");
+
+    const reclaimedPayload = worktreeReclamationFactPayloadSchema.parse({
+      worktreePath: "/tmp/wt/ses_hub_1",
+      repoRoot: "/tmp/repo",
+      baseCommit: "abc123",
+      outcome: "reclaimed",
+      reclamation: {
+        reclaimedAt: now,
+        commitHash: "def456",
+        preservedGitRef: "refs/star/sessions/ses_hub_1",
+      },
+    });
+    assert.equal(reclaimedPayload.outcome, "reclaimed");
+
+    assert.equal(
+      worktreeReclamationFactPayloadSchema.safeParse({
+        worktreePath: "/tmp/wt/ses_hub_1",
+        outcome: "reclaimed",
+      }).success,
+      false,
+    );
+    assert.equal(
+      worktreeReclamationFactPayloadSchema.safeParse({
+        worktreePath: "/tmp/wt/ses_hub_1",
+        outcome: "reclaimed",
+        reclamation: {
+          reclaimedAt: now,
+          commitHash: "def456",
+          preservedGitRef: "refs/star/sessions/ses_hub_1",
+        },
+        retentionReason: "dirty_workspace",
+        retentionDetail: "must not appear",
+      }).success,
+      false,
+    );
+
+    const retainedPayload = worktreeReclamationFactPayloadSchema.parse({
+      worktreePath: "/tmp/wt/ses_hub_1",
+      outcome: "retained",
+      retentionReason: "explicit_keep",
+      retentionDetail: "keepWorktree enabled",
+    });
+    assert.equal(retainedPayload.outcome, "retained");
+
+    assert.equal(
+      worktreeReclamationFactPayloadSchema.safeParse({
+        worktreePath: "/tmp/wt/ses_hub_1",
+        outcome: "retained",
+        retentionReason: "explicit_keep",
+      }).success,
+      false,
+    );
+    assert.equal(
+      worktreeReclamationFactPayloadSchema.safeParse({
+        worktreePath: "/tmp/wt/ses_hub_1",
+        outcome: "retained",
+        retentionReason: "explicit_keep",
+        retentionDetail: "keepWorktree enabled",
+        reclamation: {
+          reclaimedAt: now,
+          commitHash: "def456",
+          preservedGitRef: "refs/star/sessions/ses_hub_1",
+        },
+      }).success,
+      false,
+    );
+
+    const wtFact = makeFact({
+      factId: "fct_000000000000000000000009",
+      factType: "worktree_reclamation" as const,
+      nodeId: "node-alpha",
+      observedAt: now,
+      subject: { sessionId: "ses_hub_1" },
+      payload: reclaimedPayload,
+    });
+    assert.equal(worktreeReclamationFactSchema.safeParse(wtFact).success, true);
+    assert.equal(archiveFactSchema.safeParse(wtFact).success, true);
+
+    const retainedWs = workspaceSchema.parse({
+      mode: "worktree",
+      requestedCwd: "/tmp/repo",
+      effectiveCwd: "/tmp/wt/ses_hub_1",
+      worktreePath: "/tmp/wt/ses_hub_1",
+      keepWorktree: false,
+      worktreeRetained: true,
+      worktreeRetainedReason: "shared_in_use",
+      worktreeRetainedDetail: "Still used by ses_peer.",
+    });
+    assert.equal(retainedWs.worktreeRetainedReason, "shared_in_use");
+    assert.equal(retainedWs.worktreeRetainedDetail, "Still used by ses_peer.");
+
+    const historyPage = hubSessionHistoryPageResponseSchema.parse({
+      sessionId: "ses_hub_1",
+      items: [sesFact, wtFact],
+    });
+    assert.equal(historyPage.items.length, 2);
     assert.equal(
       hubIngestBatchAckSchema.safeParse({
         acked: [
