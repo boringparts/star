@@ -2486,8 +2486,10 @@ void describe("@star/protocol domain contracts", () => {
     assert.equal(completeRecord.turnSeq, 1);
     assert.equal(completeRecord.turnStatus, "failed");
     assert.equal(completeRecord.turnError?.code, "harness_error");
-    assert.equal(completeRecord.observedTarget?.harnessVersion, "0.177.0");
+    assert.equal(completeRecord.observedTarget?.harnessVersion, undefined);
+    assert.equal(completeRecord.observedTarget?.provider, undefined);
     assert.equal(completeRecord.observedTarget?.model, "gpt-5-codex");
+    assert.equal(completeRecord.observedTarget?.effort, "low");
     assert.equal(completeRecord.usageLedger?.length, 1);
     assert.deepStrictEqual(
       (completeRecord as Record<string, unknown>).vendorCustom,

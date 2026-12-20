@@ -5026,7 +5026,6 @@ export class DaemonCoordinator {
     const resolvedHarnessVersion =
       event.harnessVersion ??
       turnRuntime.observedTarget?.harnessVersion ??
-      session.observedTarget?.harnessVersion ??
       turnRuntime.workerHarnessVersion;
 
     if (event.kind === "usage") {

@@ -290,6 +290,7 @@ export const turnSchema = z.object({
   sessionId: sessionIdSchema,
   turnSeq: z.number().int().positive(),
   status: turnStatusSchema,
+  daemonVersion: z.string().min(1).optional(),
   replyDeliveryStatus: replyDeliveryStatusSchema,
   replyDeliveryDetail: z.string().min(1).optional(),
   requestedTarget: executionTargetSchema,
@@ -323,6 +324,9 @@ export function toTurnSummary(turn: Turn): TurnSummary {
     sessionId: turn.sessionId,
     turnSeq: turn.turnSeq,
     status: turn.status,
+    ...(turn.daemonVersion !== undefined
+      ? { daemonVersion: turn.daemonVersion }
+      : {}),
     replyDeliveryStatus: turn.replyDeliveryStatus,
     ...(turn.replyDeliveryDetail !== undefined
       ? { replyDeliveryDetail: turn.replyDeliveryDetail }

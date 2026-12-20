@@ -127,6 +127,7 @@ export type StarStorageOptions = {
   readonly stateDir: string;
   readonly nodeId: string;
   readonly daemonInstanceId?: string;
+  readonly daemonVersion?: string;
   readonly minFreeDiskBytes?: number;
   readonly getAvailableDiskBytes?: () => number;
   readonly onOutboxEnqueued?: () => void;
@@ -930,6 +931,7 @@ export class StarStorage {
   readonly #nodeId: string;
   readonly #wasNodeInitializedBeforeOpen: boolean;
   readonly #daemonInstanceId: string;
+  readonly #daemonVersion: string | undefined;
   readonly #minFreeDiskBytes: number;
   readonly #getAvailableDiskBytes: (() => number) | undefined;
   readonly #pendingDeferredGaps: {
@@ -959,6 +961,11 @@ export class StarStorage {
     this.#dbPath = options.dbPath;
     this.#stateDir = options.stateDir;
     this.#daemonInstanceId = options.daemonInstanceId ?? makeId("dmn");
+    const trimmedDaemonVersion = options.daemonVersion?.trim();
+    this.#daemonVersion =
+      trimmedDaemonVersion !== undefined && trimmedDaemonVersion.length > 0
+        ? trimmedDaemonVersion
+        : undefined;
     this.#minFreeDiskBytes = options.minFreeDiskBytes ?? 1_048_576;
     this.#getAvailableDiskBytes = options.getAvailableDiskBytes;
     this.#onOutboxEnqueued = options.onOutboxEnqueued;
@@ -1101,6 +1108,7 @@ export class StarStorage {
         session_id TEXT NOT NULL REFERENCES sessions(session_id),
         turn_seq INTEGER NOT NULL,
         status TEXT NOT NULL,
+        daemon_version TEXT,
         reply_delivery_status TEXT NOT NULL DEFAULT 'pending',
         reply_delivery_detail TEXT,
         requested_harness TEXT NOT NULL,
@@ -1329,6 +1337,7 @@ export class StarStorage {
       "CREATE INDEX IF NOT EXISTS idx_outbox_hub_kind_object ON outbox (target_hub_url, fact_kind, object_id)",
     );
     this.#ensureColumn("turns", "target_divergence_json", "TEXT");
+    this.#ensureColumn("turns", "daemon_version", "TEXT");
     this.#ensureColumn(
       "turns",
       "reply_delivery_status",
@@ -2295,12 +2304,14 @@ export class StarStorage {
       deferred?.observationGaps,
       this.#getDeferredObservationGaps(turnId),
     );
+    const daemonVersion = optStr(row, "daemon_version");
 
     return {
       turnId,
       sessionId: reqStr(row, "session_id"),
       turnSeq: reqNum(row, "turn_seq"),
       status: effectiveStatus,
+      ...(daemonVersion !== undefined ? { daemonVersion } : {}),
       replyDeliveryStatus: effectiveReplyDeliveryStatus,
       ...(effectiveReplyDeliveryDetail !== undefined
         ? { replyDeliveryDetail: effectiveReplyDeliveryDetail }
@@ -3414,19 +3425,20 @@ export class StarStorage {
     this.#db
       .prepare(
         `INSERT INTO turns (
-          turn_id, session_id, turn_seq, status, reply_delivery_status,
+          turn_id, session_id, turn_seq, status, daemon_version, reply_delivery_status,
           requested_harness, requested_model,
           requested_effort, effort_selection, prompt_blob_hash, has_transcript_gap,
           owner_daemon_instance_id, dispatch_state,
           dispatch_origin_session_id, dispatch_origin_turn_id,
           dispatch_origin_archive_mode, dispatch_origin_archive_hub_url,
           started_at
-        ) VALUES (?, ?, ?, 'running', 'pending', ?, ?, ?, ?, ?, 0, ?, 'dispatching', ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, 'running', ?, 'pending', ?, ?, ?, ?, ?, 0, ?, 'dispatching', ?, ?, ?, ?, ?)`,
       )
       .run(
         options.turnId,
         options.sessionId,
         options.turnSeq,
+        this.#daemonVersion ?? null,
         options.requestedTarget.harness,
         options.requestedTarget.model,
         options.requestedTarget.effort ?? null,

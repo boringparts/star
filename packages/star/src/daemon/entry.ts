@@ -11,6 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import http from "node:http";
+import { createRequire } from "node:module";
 import net from "node:net";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -42,6 +43,22 @@ import {
 import { StarStorage } from "../storage/sqlite.ts";
 import { createDaemonApp } from "./app.ts";
 import { DaemonCoordinator } from "./coordinator.ts";
+
+const require = createRequire(import.meta.url);
+
+function readDaemonPackageVersion(): string {
+  const pkg: unknown = require("../../package.json");
+  if (
+    typeof pkg !== "object" ||
+    pkg === null ||
+    !("version" in pkg) ||
+    typeof pkg.version !== "string" ||
+    pkg.version.trim().length === 0
+  ) {
+    throw new Error("Invalid @boringparts/star package.json version.");
+  }
+  return pkg.version.trim();
+}
 
 function parseMinFreeDiskBytes(
   env: Readonly<Record<string, string | undefined>>,
@@ -741,6 +758,7 @@ async function runDaemon(): Promise<void> {
       stateDir: realStateDir,
       nodeId: preferredNodeId,
       daemonInstanceId,
+      daemonVersion: readDaemonPackageVersion(),
       ...(minFreeDiskBytes !== undefined ? { minFreeDiskBytes } : {}),
     });
 

@@ -46,6 +46,7 @@ import {
   replyDeliveryStatusSchema,
   sanitizeExtraRecordFields,
   sessionIdSchema,
+  snapshotIdSchema,
   targetDivergenceSchema,
   tokenUsageSchema,
   toolCallStatusRank,
@@ -83,6 +84,8 @@ import {
   type HubNodeSummary,
   type HubNodesQuery,
   type HubNodesResponse,
+  type HubQuotasQuery,
+  type HubQuotasResponse,
   type HubRecordCounts,
   type HubSessionDetailResponse,
   type HubSessionHistoryItem,
@@ -164,6 +167,12 @@ const modelsCursorSchema = z.strictObject({
   provider: z.string(),
   model: z.string().min(1),
   dupIndex: z.number().int().nonnegative(),
+});
+
+const quotasCursorSchema = z.strictObject({
+  kind: z.literal("quotas"),
+  observedAtMs: z.number().int(),
+  snapshotId: snapshotIdSchema,
 });
 
 const sessionsCursorSchema = z.strictObject({
@@ -945,6 +954,12 @@ export class HubStorage {
       CREATE INDEX IF NOT EXISTS idx_hub_quota_node_harness
         ON hub_quota_snapshots (node_id, harness, observed_at_ms DESC, snapshot_id DESC);
 
+      CREATE INDEX IF NOT EXISTS idx_hub_quota_node_observed_asc
+        ON hub_quota_snapshots (node_id, observed_at_ms ASC, snapshot_id ASC);
+
+      CREATE INDEX IF NOT EXISTS idx_hub_quota_observed_asc
+        ON hub_quota_snapshots (observed_at_ms ASC, snapshot_id ASC);
+
       CREATE TABLE IF NOT EXISTS hub_sessions (
         session_id TEXT PRIMARY KEY,
         fact_hash TEXT NOT NULL,
@@ -983,6 +998,7 @@ export class HubStorage {
         session_id TEXT NOT NULL,
         turn_seq INTEGER NOT NULL,
         status TEXT NOT NULL,
+        daemon_version TEXT,
         reply_delivery_status TEXT NOT NULL DEFAULT 'pending',
         reply_delivery_detail TEXT,
         requested_target_json TEXT NOT NULL,
@@ -1194,6 +1210,7 @@ export class HubStorage {
     this.#ensureColumn("hub_sessions", "reclaimed_commit_hash", "TEXT");
     this.#ensureColumn("hub_sessions", "preserved_git_ref", "TEXT");
     this.#ensureColumn("hub_turns", "target_divergence_json", "TEXT");
+    this.#ensureColumn("hub_turns", "daemon_version", "TEXT");
     this.#ensureColumn(
       "hub_turns",
       "reply_delivery_status",
@@ -2119,7 +2136,7 @@ export class HubStorage {
         snap.nodeId,
         snap.harness,
         snap.observedAt,
-        Date.parse(snap.observedAt),
+        toEpochMs(snap.observedAt),
         snap.authError ?? null,
         snap.rateLimitError ?? null,
         JSON.stringify(snap.windows),
@@ -3053,6 +3070,7 @@ export class HubStorage {
         .prepare(
           `INSERT INTO hub_turns (
             turn_id, source_fact_id, fact_hash, session_id, turn_seq, status,
+            daemon_version,
             reply_delivery_status, reply_delivery_detail,
             requested_target_json, effort_selection,
             observed_harness_version, observed_provider, observed_model,
@@ -3060,7 +3078,7 @@ export class HubStorage {
             target_divergence_json,
             prompt_blob_hash, result_blob_hash, error_json,
             has_transcript_gap, observation_gaps_json, started_at, ended_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           turn.turnId,
@@ -3069,6 +3087,7 @@ export class HubStorage {
           turn.sessionId,
           turn.turnSeq,
           turn.status,
+          turn.daemonVersion ?? null,
           turn.replyDeliveryStatus,
           turn.replyDeliveryDetail ?? null,
           JSON.stringify(turn.requestedTarget),
@@ -3108,6 +3127,9 @@ export class HubStorage {
       ) ||
       existingTurn.effortSelection !== turn.effortSelection ||
       existingTurn.startedAt !== turn.startedAt ||
+      (existingTurn.daemonVersion !== undefined &&
+        turn.daemonVersion !== undefined &&
+        existingTurn.daemonVersion !== turn.daemonVersion) ||
       (existingTurn.promptText !== undefined &&
         turn.promptText !== undefined &&
         existingTurn.promptText !== turn.promptText);
@@ -3130,20 +3152,30 @@ export class HubStorage {
     if (existingTerminal) {
       if (!incomingTerminal) {
         // Late non-terminal observation stays in hub_facts and hub_turn_observations
-        // without regressing hub_turns; backfill missing immutable promptBlobHash only.
-        if (
+        // without regressing hub_turns; backfill missing immutable acceptance fields
+        // (promptBlobHash, daemonVersion) from the same turnId only.
+        const missingPrompt =
           optStr(row, "prompt_blob_hash") === undefined &&
-          turn.promptText !== undefined
-        ) {
-          const promptBlobHash = this.#ensureInternalTextBlobInTx(
-            turn.promptText,
-            receivedAt,
-          );
+          turn.promptText !== undefined;
+        const missingDaemonVersion =
+          optStr(row, "daemon_version") === undefined &&
+          turn.daemonVersion !== undefined;
+        if (missingPrompt || missingDaemonVersion) {
+          const promptBlobHash = missingPrompt
+            ? this.#ensureInternalTextBlobInTx(turn.promptText!, receivedAt)
+            : undefined;
           this.#db
             .prepare(
-              "UPDATE hub_turns SET prompt_blob_hash = COALESCE(prompt_blob_hash, ?) WHERE turn_id = ?",
+              `UPDATE hub_turns SET
+                prompt_blob_hash = COALESCE(prompt_blob_hash, ?),
+                daemon_version = COALESCE(daemon_version, ?)
+               WHERE turn_id = ?`,
             )
-            .run(promptBlobHash, turn.turnId);
+            .run(
+              promptBlobHash ?? null,
+              turn.daemonVersion ?? null,
+              turn.turnId,
+            );
         }
         return undefined;
       }
@@ -3182,6 +3214,9 @@ export class HubStorage {
         turn.promptText !== undefined
           ? this.#ensureInternalTextBlobInTx(turn.promptText, receivedAt)
           : undefined;
+      const missingDaemonVersion =
+        optStr(row, "daemon_version") === undefined &&
+        turn.daemonVersion !== undefined;
       const mergedGaps = mergeObservationGaps(
         existingTurn.observationGaps,
         turn.observationGaps,
@@ -3192,6 +3227,7 @@ export class HubStorage {
       );
       if (
         promptBlobHash !== undefined ||
+        missingDaemonVersion ||
         (turn.hasTranscriptGap && !existingTurn.hasTranscriptGap) ||
         gapsChanged
       ) {
@@ -3199,12 +3235,14 @@ export class HubStorage {
           .prepare(
             `UPDATE hub_turns SET
               prompt_blob_hash = COALESCE(prompt_blob_hash, ?),
+              daemon_version = COALESCE(daemon_version, ?),
               has_transcript_gap = CASE WHEN ? = 1 THEN 1 ELSE has_transcript_gap END,
               observation_gaps_json = ?
              WHERE turn_id = ?`,
           )
           .run(
             promptBlobHash ?? null,
+            turn.daemonVersion ?? null,
             turn.hasTranscriptGap ? 1 : 0,
             mergedGaps !== undefined && mergedGaps.length > 0
               ? JSON.stringify(mergedGaps)
@@ -3218,19 +3256,24 @@ export class HubStorage {
     const existingRank = turnStatusRank(existingTurn.status);
     const incomingRank = turnStatusRank(turn.status);
     if (incomingRank < existingRank) {
-      if (
+      const missingPrompt =
         optStr(row, "prompt_blob_hash") === undefined &&
-        turn.promptText !== undefined
-      ) {
-        const promptBlobHash = this.#ensureInternalTextBlobInTx(
-          turn.promptText,
-          receivedAt,
-        );
+        turn.promptText !== undefined;
+      const missingDaemonVersion =
+        optStr(row, "daemon_version") === undefined &&
+        turn.daemonVersion !== undefined;
+      if (missingPrompt || missingDaemonVersion) {
+        const promptBlobHash = missingPrompt
+          ? this.#ensureInternalTextBlobInTx(turn.promptText!, receivedAt)
+          : undefined;
         this.#db
           .prepare(
-            "UPDATE hub_turns SET prompt_blob_hash = COALESCE(prompt_blob_hash, ?) WHERE turn_id = ?",
+            `UPDATE hub_turns SET
+              prompt_blob_hash = COALESCE(prompt_blob_hash, ?),
+              daemon_version = COALESCE(daemon_version, ?)
+             WHERE turn_id = ?`,
           )
-          .run(promptBlobHash, turn.turnId);
+          .run(promptBlobHash ?? null, turn.daemonVersion ?? null, turn.turnId);
       }
       return undefined;
     }
@@ -3269,6 +3312,7 @@ export class HubStorage {
           source_fact_id = ?,
           fact_hash = ?,
           status = ?,
+          daemon_version = COALESCE(daemon_version, ?),
           reply_delivery_status = ?,
           reply_delivery_detail = ?,
           observed_harness_version = ?,
@@ -3289,6 +3333,7 @@ export class HubStorage {
         factId,
         contentSha256,
         turn.status,
+        turn.daemonVersion ?? null,
         nextReplyDeliveryStatus,
         nextReplyDeliveryDetail ?? null,
         mergedObserved?.harnessVersion ?? null,
@@ -3950,6 +3995,7 @@ export class HubStorage {
           t.session_id,
           t.turn_seq,
           t.status,
+          t.daemon_version,
           t.reply_delivery_status,
           t.reply_delivery_detail,
           t.requested_target_json,
@@ -4970,6 +5016,85 @@ export class HubStorage {
     };
   }
 
+  /**
+   * Lists archived quota snapshot history in `(observed_at_ms ASC, snapshot_id ASC)`
+   * order with optional node, harness, and closed `[from, to]` observation-time
+   * filters using SQL keyset pagination. Quota snapshots are advisory history only.
+   */
+  listQuotas(query: HubQuotasQuery = {}): HubQuotasResponse {
+    const effectiveLimit = Math.min(
+      query.limit ?? DEFAULT_PAGE_LIMIT,
+      MAX_PAGE_LIMIT,
+    );
+    const cursorKey =
+      query.cursor !== undefined
+        ? decodeCursor(query.cursor, quotasCursorSchema)
+        : undefined;
+
+    const clauses: string[] = [];
+    const params: SQLInputValue[] = [];
+    if (query.nodeId !== undefined) {
+      clauses.push("node_id = ?");
+      params.push(query.nodeId);
+    }
+    if (query.harness !== undefined) {
+      clauses.push("harness = ?");
+      params.push(query.harness);
+    }
+    if (query.from !== undefined) {
+      clauses.push("observed_at_ms >= ?");
+      params.push(toEpochMs(query.from));
+    }
+    if (query.to !== undefined) {
+      clauses.push("observed_at_ms <= ?");
+      params.push(toEpochMs(query.to));
+    }
+    if (cursorKey !== undefined) {
+      clauses.push(
+        "(observed_at_ms > ? OR (observed_at_ms = ? AND snapshot_id > ?))",
+      );
+      params.push(
+        cursorKey.observedAtMs,
+        cursorKey.observedAtMs,
+        cursorKey.snapshotId,
+      );
+    }
+    params.push(effectiveLimit + 1);
+
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.#db
+      .prepare(
+        `SELECT * FROM hub_quota_snapshots
+         ${whereSql}
+         ORDER BY observed_at_ms ASC, snapshot_id ASC
+         LIMIT ?`,
+      )
+      .all(...params)
+      .map(asPlainRow);
+
+    const hasMore = rows.length > effectiveLimit;
+    const pageRows = hasMore ? rows.slice(0, effectiveLimit) : rows;
+    const items = pageRows.map((row) => this.#projectQuotaSnapshotRow(row));
+
+    let nextCursor: string | undefined;
+    if (hasMore && pageRows.length > 0) {
+      const lastRow = pageRows.at(-1)!;
+      const lastSnap = items.at(-1)!;
+      const lastObservedAtMs =
+        optNum(lastRow, "observed_at_ms") ?? toEpochMs(lastSnap.observedAt);
+      nextCursor = encodeCursor({
+        kind: "quotas",
+        observedAtMs: lastObservedAtMs,
+        snapshotId: lastSnap.snapshotId,
+      });
+    }
+
+    return {
+      items,
+      ...(nextCursor !== undefined ? { nextCursor } : {}),
+    };
+  }
+
   listSessions(query: HubSessionsQuery = {}): HubSessionsResponse {
     const clauses: string[] = [];
     const params: SQLInputValue[] = [];
@@ -5107,6 +5232,7 @@ export class HubStorage {
           t.session_id,
           t.turn_seq,
           t.status,
+          t.daemon_version,
           t.reply_delivery_status,
           t.reply_delivery_detail,
           t.requested_target_json,
@@ -5337,6 +5463,7 @@ export class HubStorage {
     );
     const endedAt = optStr(row, "ended_at");
     const status = turnStatusSchema.parse(reqStr(row, "status"));
+    const daemonVersion = optStr(row, "daemon_version");
     const hasTranscriptGap = reqBool(row, "has_transcript_gap");
     const storedReplyDelivery = optStr(row, "reply_delivery_status");
     const resultByteLength =
@@ -5371,6 +5498,7 @@ export class HubStorage {
       sessionId: reqStr(row, "session_id"),
       turnSeq: reqNum(row, "turn_seq"),
       status,
+      ...(daemonVersion !== undefined ? { daemonVersion } : {}),
       replyDeliveryStatus,
       ...(replyDeliveryDetail !== undefined ? { replyDeliveryDetail } : {}),
       requestedTarget,

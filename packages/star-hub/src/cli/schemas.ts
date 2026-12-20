@@ -6,6 +6,7 @@ import {
   hubModelsResponseSchema,
   hubNodeDetailResponseSchema,
   hubNodesResponseSchema,
+  hubQuotasResponseSchema,
   hubSessionDetailResponseSchema,
   hubSessionHistoryPageResponseSchema,
   hubSessionsResponseSchema,
@@ -57,6 +58,16 @@ export const modelsInputSchema = z.object({
   harness: harnessSchema.optional(),
   provider: providerSchema.optional(),
   model: modelSchema.optional(),
+  cursor: z.string().min(1).optional(),
+  limit: positiveIntStringSchema.optional(),
+  ...connectionInputShape,
+});
+
+export const quotasInputSchema = z.object({
+  node: nodeIdSchema.optional(),
+  harness: harnessSchema.optional(),
+  from: isoTimestampSchema.optional(),
+  to: isoTimestampSchema.optional(),
   cursor: z.string().min(1).optional(),
   limit: positiveIntStringSchema.optional(),
   ...connectionInputShape,
@@ -185,6 +196,7 @@ export const exportInputSchema = z.object({
 export const nodesOutputSchema = hubNodesResponseSchema;
 export const nodeDetailOutputSchema = hubNodeDetailResponseSchema;
 export const modelsOutputSchema = hubModelsResponseSchema;
+export const quotasOutputSchema = hubQuotasResponseSchema;
 export const sessionsOutputSchema = hubSessionsResponseSchema;
 export const turnsOutputSchema = turnsPageResponseSchema;
 export const sessionDetailOutputSchema = hubSessionDetailResponseSchema;

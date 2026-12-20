@@ -5,6 +5,8 @@ import {
   hubModelsResponseSchema,
   hubNodeDetailResponseSchema,
   hubNodesResponseSchema,
+  hubQuotasQuerySchema,
+  hubQuotasResponseSchema,
   hubSessionDetailResponseSchema,
   hubSessionHistoryPageResponseSchema,
   hubSessionsResponseSchema,
@@ -21,6 +23,7 @@ import {
   type HubModelsResponse,
   type HubNodeDetailResponse,
   type HubNodesResponse,
+  type HubQuotasResponse,
   type HubSessionDetailResponse,
   type HubSessionHistoryPageResponse,
   type HubSessionsResponse,
@@ -449,6 +452,72 @@ export async function executeModelsCommand(
         baseUrl,
         signal,
         schema: hubModelsResponseSchema,
+      });
+    },
+  );
+}
+
+/** Queries `GET /api/v2/quotas` via `hc<HubApi>` for advisory historical quota snapshots. */
+export async function executeQuotasCommand(
+  deps: HubCliDependencies,
+  input: ConnectionInput & {
+    readonly node?: string | undefined;
+    readonly harness?: string | undefined;
+    readonly from?: string | undefined;
+    readonly to?: string | undefined;
+    readonly cursor?: string | undefined;
+    readonly limit?: string | undefined;
+  },
+): Promise<HubQueryResult<HubQuotasResponse>> {
+  const parsedQuery = hubQuotasQuerySchema.safeParse({
+    ...(input.node !== undefined ? { nodeId: input.node } : {}),
+    ...(input.harness !== undefined ? { harness: input.harness } : {}),
+    ...(input.from !== undefined ? { from: input.from } : {}),
+    ...(input.to !== undefined ? { to: input.to } : {}),
+    ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+    ...(input.limit !== undefined ? { limit: input.limit } : {}),
+  });
+  if (!parsedQuery.success) {
+    const issueMsg = formatHubValidationIssues(parsedQuery.error.issues);
+    return {
+      kind: "failure",
+      code: "BAD_REQUEST",
+      message: issueMsg || "Invalid quota query parameters.",
+    };
+  }
+
+  return withHubRequest(
+    deps,
+    input,
+    async ({ client, baseUrl, headers, signal }) => {
+      const res = await client.api.v2.quotas.$get(
+        {
+          query: {
+            ...(parsedQuery.data.nodeId !== undefined
+              ? { nodeId: parsedQuery.data.nodeId }
+              : {}),
+            ...(parsedQuery.data.harness !== undefined
+              ? { harness: parsedQuery.data.harness }
+              : {}),
+            ...(parsedQuery.data.from !== undefined
+              ? { from: parsedQuery.data.from }
+              : {}),
+            ...(parsedQuery.data.to !== undefined
+              ? { to: parsedQuery.data.to }
+              : {}),
+            ...(parsedQuery.data.cursor !== undefined
+              ? { cursor: parsedQuery.data.cursor }
+              : {}),
+            ...(input.limit !== undefined ? { limit: input.limit } : {}),
+          },
+        },
+        requestInit(headers, signal),
+      );
+      return parseHubJsonResponse({
+        response: res,
+        baseUrl,
+        signal,
+        schema: hubQuotasResponseSchema,
       });
     },
   );

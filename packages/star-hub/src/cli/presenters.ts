@@ -6,6 +6,7 @@ import {
   type HubModelsResponse,
   type HubNodeDetailResponse,
   type HubNodesResponse,
+  type HubQuotasResponse,
   type HubSessionDetailResponse,
   type HubSessionHistoryPageResponse,
   type HubSessionsResponse,
@@ -48,8 +49,13 @@ const MAX_NODE_DETAIL_SESSIONS = 10;
 
 function formatQuotaSnapshotLines(
   snapshot: QuotaSnapshot,
-  options?: { readonly compact?: boolean | undefined },
+  options?: {
+    readonly compact?: boolean | undefined;
+    readonly includeNodeId?: boolean | undefined;
+  },
 ): string[] {
+  const nodePart =
+    options?.includeNodeId === true ? ` node=${snapshot.nodeId}` : "";
   const auth =
     snapshot.authError !== undefined
       ? ` authError=${toSingleSafeLine(snapshot.authError, "")}`
@@ -63,7 +69,7 @@ function formatQuotaSnapshotLines(
       ? ""
       : " [advisory only; does not imply dispatch permission]";
   const lines: string[] = [
-    `  Quota ${snapshot.harness} (${snapshot.snapshotId}): observedAt=${snapshot.observedAt}${auth}${rate}${advisory}`,
+    `  Quota ${snapshot.harness} (${snapshot.snapshotId}):${nodePart} observedAt=${snapshot.observedAt}${auth}${rate}${advisory}`,
   ];
   if (snapshot.windows.length === 0) {
     if (options?.compact !== true || auth.length > 0 || rate.length > 0) {
@@ -131,6 +137,7 @@ function formatTurnTargetAndErrorLines(
       ? `provider=${obs.provider ?? "-"} model=${obs.model ?? "-"} effort=${obs.effort ?? "-"} version=${obs.harnessVersion ?? "-"} nativeSession=${obs.nativeSessionId ?? "-"}`
       : "(none reported)";
   const lines: string[] = [
+    `${indent}DaemonVersion: ${turn.daemonVersion ?? "-"}`,
     `${indent}RequestedTarget: ${toSingleSafeLine(reqTarget, "-")} (${turn.effortSelection})`,
     `${indent}ObservedTarget: ${toSingleSafeLine(obsTarget, "-")}`,
   ];
@@ -532,6 +539,29 @@ export function presentModelsText(payload: HubModelsResponse) {
   return text.lines(lines);
 }
 
+/** Formats paginated historical quota snapshots as advisory-only evidence. */
+export function presentQuotasText(payload: HubQuotasResponse) {
+  const lines: [string, ...string[]] = [
+    `QuotaSnapshots: count=${String(payload.items.length)} [advisory only; does not imply dispatch permission]`,
+  ];
+  if (payload.items.length === 0) {
+    lines.push("No matching quota snapshots found.");
+  } else {
+    for (const snapshot of payload.items) {
+      lines.push(
+        ...formatQuotaSnapshotLines(snapshot, {
+          compact: true,
+          includeNodeId: true,
+        }),
+      );
+    }
+  }
+  if (payload.nextCursor !== undefined) {
+    lines.push(`NextCursor: ${payload.nextCursor}`);
+  }
+  return text.lines(lines);
+}
+
 export function presentSessionsText(payload: HubSessionsResponse) {
   const lines: [string, ...string[]] = [
     `Sessions: count=${String(payload.items.length)} total=${String(payload.totalCount)}`,
@@ -563,10 +593,19 @@ export function presentTurnsText(payload: TurnsPageResponse) {
     lines.push("  No archived turns found for this session.");
   } else {
     for (const t of payload.items) {
+      const reqTarget = `${t.requestedTarget.harness}/${t.requestedTarget.model}${t.requestedTarget.effort !== undefined ? ` effort=${t.requestedTarget.effort}` : ""}`;
+      const obs = t.observedTarget;
+      const obsTarget =
+        obs !== undefined
+          ? `provider=${obs.provider ?? "-"} model=${obs.model ?? "-"} effort=${obs.effort ?? "-"} version=${obs.harnessVersion ?? "-"} nativeSession=${obs.nativeSessionId ?? "-"}`
+          : "(none reported)";
       const parts: string[] = [
         `#${String(t.turnSeq)} ${t.turnId}`,
         `status=${t.status}`,
+        `daemonVersion=${t.daemonVersion ?? "-"}`,
         `ReplyDelivery: ${t.replyDeliveryStatus}`,
+        `requestedTarget=${toSingleSafeLine(reqTarget, "-")}(${t.effortSelection})`,
+        `observedTarget=[${toSingleSafeLine(obsTarget, "-")}]`,
         `startedAt=${t.startedAt}`,
         `endedAt=${t.endedAt ?? "-"}`,
         `gap=${String(t.hasTranscriptGap)}`,
