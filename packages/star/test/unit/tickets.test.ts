@@ -14,10 +14,12 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 
+import { createStarClient } from "../../src/client/client.ts";
 import {
   createTicketsClient,
   isStarTicketsError,
@@ -1395,106 +1397,121 @@ void describe("local ticket graph SDK", () => {
         ticketsDir: "issues",
         completedStatuses: ["resolved"],
       });
-      const graphB = await clientB.initGraph({
-        ticketsDir: "issues",
-        completedStatuses: ["done"],
-      });
+      const starClient = createStarClient({ stateDir, env });
+      try {
+        const graphB = await clientB.initGraph({
+          ticketsDir: "issues",
+          completedStatuses: ["done"],
+        });
 
-      await clientA.createTicket({
-        id: "01",
-        status: "open",
-        body: "# Graph A Ticket 01\n",
-      });
-      await clientB.createTicket({
-        id: "01",
-        status: "open",
-        body: "# Graph B Ticket 01\n",
-      });
-      await clientA.createTicket({
-        id: "1",
-        status: "open",
-        body: "# Graph A Ticket Unpadded 1\n",
-      });
+        await clientA.createTicket({
+          id: "01",
+          status: "open",
+          body: "# Graph A Ticket 01\n",
+        });
+        await clientB.createTicket({
+          id: "01",
+          status: "open",
+          body: "# Graph B Ticket 01\n",
+        });
+        await clientA.createTicket({
+          id: "1",
+          status: "open",
+          body: "# Graph A Ticket Unpadded 1\n",
+        });
 
-      // Move graph A directory and update ticket 01 from the new path.
-      renameSync(graphADir, movedADir);
-      const movedClientA = createTicketsClient({
-        cwd: movedADir,
-        stateDir,
-        env,
-      });
-      await movedClientA.updateTicketStatus({
-        ticketIds: ["01"],
-        status: "resolved",
-      });
+        // Move graph A directory and update ticket 01 from the new path.
+        renameSync(graphADir, movedADir);
+        const movedClientA = createTicketsClient({
+          cwd: movedADir,
+          stateDir,
+          env,
+        });
+        await movedClientA.updateTicketStatus({
+          ticketIds: ["01"],
+          status: "resolved",
+        });
 
-      // Copy graph A to a fresh stateDir environment: current files visible, zero old history.
-      cpSync(movedADir, copiedADir, { recursive: true });
-      const freshClient = createTicketsClient({
-        cwd: copiedADir,
-        stateDir: freshStateDir,
-      });
-      assert.equal(
-        (await freshClient.showTicket({ ticketId: "01" })).ticket.status,
-        "resolved",
-      );
-      const freshHistory = await freshClient.listHistory({
-        includeContent: true,
-      });
-      assert.equal(freshHistory.ticketGraphId, graphA.ticketGraphId);
-      assert.deepStrictEqual(freshHistory.items, []);
-      assert.equal(existsSync(freshStateDir), false);
+        // Copy graph A to a fresh stateDir environment: current files visible, zero old history.
+        cpSync(movedADir, copiedADir, { recursive: true });
+        const freshClient = createTicketsClient({
+          cwd: copiedADir,
+          stateDir: freshStateDir,
+        });
+        assert.equal(
+          (await freshClient.showTicket({ ticketId: "01" })).ticket.status,
+          "resolved",
+        );
+        const freshHistory = await freshClient.listHistory({
+          includeContent: true,
+        });
+        assert.equal(freshHistory.ticketGraphId, graphA.ticketGraphId);
+        assert.deepStrictEqual(freshHistory.items, []);
+        assert.equal(existsSync(freshStateDir), false);
 
-      // Delete original moved worktree; original stateDir still serves full history by graphId.
-      rmSync(movedADir, { recursive: true, force: true });
-      assert.equal(existsSync(movedADir), false);
+        // Delete original moved worktree; original stateDir still serves full history by graphId.
+        rmSync(movedADir, { recursive: true, force: true });
+        assert.equal(existsSync(movedADir), false);
 
-      const histA01 = await movedClientA.listHistory({
-        graphId: graphA.ticketGraphId,
-        ticketId: "01",
-        includeContent: true,
-      });
-      assert.equal(histA01.items.length, 2);
-      assert.equal(histA01.items[0]?.copyRoot, movedADir);
-      assert.equal(histA01.items[1]?.copyRoot, graphADir);
-      assert.equal(
-        histA01.items[1]?.items[0]?.content?.includes("Graph A Ticket 01"),
-        true,
-      );
+        const histA01 = await movedClientA.listHistory({
+          graphId: graphA.ticketGraphId,
+          ticketId: "01",
+          includeContent: true,
+        });
+        assert.equal(histA01.items.length, 2);
+        assert.equal(histA01.items[0]?.copyRoot, movedADir);
+        assert.equal(histA01.items[1]?.copyRoot, graphADir);
+        assert.equal(
+          histA01.items[1]?.items[0]?.content?.includes("Graph A Ticket 01"),
+          true,
+        );
 
-      // Distinct ticket 1 (unpadded) and distinct graph B ticket 01 never collide.
-      const histA1 = await movedClientA.listHistory({
-        graphId: graphA.ticketGraphId,
-        ticketId: "1",
-        includeContent: true,
-      });
-      assert.equal(histA1.items.length, 1);
-      assert.equal(
-        histA1.items[0]?.items[0]?.content?.includes(
-          "Graph A Ticket Unpadded 1",
-        ),
-        true,
-      );
+        // Distinct ticket 1 (unpadded) and distinct graph B ticket 01 never collide.
+        const histA1 = await movedClientA.listHistory({
+          graphId: graphA.ticketGraphId,
+          ticketId: "1",
+          includeContent: true,
+        });
+        assert.equal(histA1.items.length, 1);
+        assert.equal(
+          histA1.items[0]?.items[0]?.content?.includes(
+            "Graph A Ticket Unpadded 1",
+          ),
+          true,
+        );
 
-      const histB01 = await clientB.listHistory({
-        ticketId: "01",
-        includeContent: true,
-      });
-      assert.equal(histB01.ticketGraphId, graphB.ticketGraphId);
-      assert.equal(histB01.items.length, 1);
-      assert.equal(
-        histB01.items[0]?.items[0]?.content?.includes("Graph B Ticket 01"),
-        true,
-      );
+        const histB01 = await clientB.listHistory({
+          ticketId: "01",
+          includeContent: true,
+        });
+        assert.equal(histB01.ticketGraphId, graphB.ticketGraphId);
+        assert.equal(histB01.items.length, 1);
+        assert.equal(
+          histB01.items[0]?.items[0]?.content?.includes("Graph B Ticket 01"),
+          true,
+        );
 
-      // Business records must never contain secrets, env dumps, or raw argv.
-      const serialized = JSON.stringify([histA01, histA1, histB01]);
-      assert.equal(serialized.includes(secretToken), false);
-      assert.equal(serialized.includes(unrelatedEnvVal), false);
-      assert.equal(serialized.includes(process.execPath), false);
-      assert.equal(serialized.includes("--test-reporter"), false);
-      assert.equal(histA01.items[0]?.archiveMode, "hub");
-      assert.equal(histA01.items[0]?.archiveHubUrl, "https://hub.example.test");
+        // Business records must never contain secrets, env dumps, or raw argv.
+        const serialized = JSON.stringify([histA01, histA1, histB01]);
+        assert.equal(serialized.includes(secretToken), false);
+        assert.equal(serialized.includes(unrelatedEnvVal), false);
+        assert.equal(serialized.includes(process.execPath), false);
+        assert.equal(serialized.includes("--test-reporter"), false);
+        assert.equal(histA01.items[0]?.archiveMode, "hub");
+        assert.equal(
+          histA01.items[0]?.archiveHubUrl,
+          "https://hub.example.test",
+        );
+      } finally {
+        const deadline = Date.now() + 10_000;
+        while (Date.now() < deadline) {
+          const stopped = await starClient.stopDaemon().catch(() => undefined);
+          if (stopped?.stopped && !stopped.alreadyStopped) {
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+      }
     });
   });
 
@@ -3460,6 +3477,339 @@ void describe("local ticket graph SDK", () => {
             }
           }
         }
+      }
+    });
+  });
+
+  void it("supports reverse turnId history lookup, records resolved write origins without polluting project files, and denies unauthorized managed turn lookups", async () => {
+    await withTempDir(async (root, stateDir) => {
+      const emptyCwd = path.join(root, "empty");
+      const graphADir = path.join(root, "graph-a");
+      const graphBDir = path.join(root, "graph-b");
+      mkdirSync(emptyCwd, { recursive: true });
+      mkdirSync(graphADir, { recursive: true });
+      mkdirSync(graphBDir, { recursive: true });
+
+      const cleanEnv: Record<string, string | undefined> = {};
+      for (const [key, value] of Object.entries(process.env)) {
+        if (
+          !key.startsWith("STAR_MANAGED") &&
+          key !== "CODEX_THREAD_ID" &&
+          key !== "OPENCODE_SESSION_ID" &&
+          key !== "MCODE_SESSION_ID" &&
+          key !== "AGY_SESSION_ID"
+        ) {
+          cleanEnv[key] = value;
+        }
+      }
+      const uninitClient = createTicketsClient({
+        cwd: emptyCwd,
+        stateDir,
+        env: cleanEnv,
+      });
+      const missingTurnPage = await uninitClient.listHistory({
+        turnId: "trn_missing",
+      });
+      assert.equal(missingTurnPage.turnId, "trn_missing");
+      assert.equal(missingTurnPage.ticketGraphId, undefined);
+      assert.deepStrictEqual(missingTurnPage.items, []);
+      assert.equal(existsSync(path.join(stateDir, "tickets.sqlite")), false);
+
+      // Managed callers without verifiable nested dispatch credentials are rejected before touching DB or config.
+      const bareManagedClient = createTicketsClient({
+        cwd: emptyCwd,
+        stateDir,
+        env: { ...process.env, STAR_MANAGED: "1" },
+      });
+      await assert.rejects(
+        () => bareManagedClient.listHistory({ turnId: "trn_alpha" }),
+        (error: unknown) =>
+          isStarTicketsError(error) &&
+          error.category === "managed_forbidden" &&
+          error.code === "MANAGED_RECURSION_FORBIDDEN",
+      );
+      assert.equal(existsSync(path.join(stateDir, "tickets.sqlite")), false);
+
+      // Spin up a minimal Unix socket simulating the daemon's read-only origin & auth endpoints.
+      const socketPath = path.join(stateDir, "mock-daemon.sock");
+      writeFileSync(
+        path.join(stateDir, "daemon.endpoint"),
+        `${socketPath}\n`,
+        "utf8",
+      );
+      let currentOrigin:
+        | { readonly resolved: false }
+        | {
+            readonly resolved: true;
+            readonly origin: {
+              readonly sessionId: string;
+              readonly turnId?: string;
+              readonly archiveMode: "local_only" | "hub";
+              readonly archiveHubUrl?: string;
+            };
+          } = { resolved: false };
+      let authorizeStatus = 403;
+      const seenRequests: Array<{
+        readonly method: string;
+        readonly url: string;
+        readonly body: string;
+        readonly headers: http.IncomingHttpHeaders;
+      }> = [];
+
+      const server = http.createServer((req, res) => {
+        let body = "";
+        req.setEncoding("utf8");
+        req.on("data", (chunk: string) => {
+          body += chunk;
+        });
+        req.on("end", () => {
+          seenRequests.push({
+            method: req.method ?? "",
+            url: req.url ?? "",
+            body,
+            headers: req.headers,
+          });
+          if (req.url === "/v1/managed/resolve-write-origin") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify(currentOrigin));
+            return;
+          }
+          if (req.url === "/v1/sessions?allRepos=true&limit=1") {
+            res.writeHead(authorizeStatus, {
+              "content-type": "application/json",
+            });
+            res.end(
+              authorizeStatus === 200
+                ? JSON.stringify({ items: [] })
+                : JSON.stringify({
+                    code: "MANAGED_RECURSION_FORBIDDEN",
+                    message: "forbidden",
+                  }),
+            );
+            return;
+          }
+          res.writeHead(404);
+          res.end();
+        });
+      });
+      await new Promise<void>((resolve) => {
+        server.listen(socketPath, resolve);
+      });
+
+      try {
+        const plainA = createTicketsClient({
+          cwd: graphADir,
+          stateDir,
+          env: cleanEnv,
+        });
+        const plainB = createTicketsClient({
+          cwd: graphBDir,
+          stateDir,
+          env: cleanEnv,
+        });
+        const graphA = await plainA.initGraph({
+          ticketsDir: "issues",
+          completedStatuses: ["resolved"],
+        });
+        const graphB = await plainB.initGraph({
+          ticketsDir: "issues",
+          completedStatuses: ["done"],
+        });
+
+        const unmanagedCreate = await plainA.createTicket({
+          id: "04",
+          status: "open",
+          body: "# Ticket 04\n",
+        });
+        assert.equal(unmanagedCreate.historyRecorded, true);
+
+        const managedEnv = {
+          STAR_MANAGED: "1",
+          STAR_MANAGED_STATE_DIR: stateDir,
+          STAR_MANAGED_WORKER_TOKEN: "wtok_test",
+        };
+        const managedA = createTicketsClient({
+          cwd: graphADir,
+          stateDir,
+          env: managedEnv,
+        });
+        const managedB = createTicketsClient({
+          cwd: graphBDir,
+          stateDir,
+          env: managedEnv,
+        });
+
+        currentOrigin = {
+          resolved: true,
+          origin: {
+            sessionId: "ses_alpha",
+            turnId: "trn_alpha",
+            archiveMode: "hub",
+            archiveHubUrl: "https://hub.example.invalid",
+          },
+        };
+        await managedA.createTicket({
+          id: "07",
+          status: "open",
+          body: "# Ticket 07 v1\n",
+        });
+        await managedB.createTicket({
+          id: "01",
+          status: "open",
+          body: "# Graph B 01\n",
+        });
+
+        // Origin probe must send only managed headers and an empty JSON body without sessionId.
+        const originReq = seenRequests.find(
+          (entry) => entry.url === "/v1/managed/resolve-write-origin",
+        );
+        assert.ok(originReq);
+        assert.equal(originReq.method, "POST");
+        assert.equal(originReq.body, "{}");
+        assert.equal(originReq.headers["x-star-managed-caller"], "1");
+        assert.equal(
+          originReq.headers["x-star-managed-worker-token"],
+          "wtok_test",
+        );
+
+        // Session-only origin (no active turn) leaves originTurnId omitted.
+        currentOrigin = {
+          resolved: true,
+          origin: {
+            sessionId: "ses_idle",
+            archiveMode: "local_only",
+          },
+        };
+        await managedA.updateTicketStatus({
+          ticketIds: ["04"],
+          status: "in_progress",
+        });
+
+        // Unresolved origin leaves all origin fields omitted.
+        currentOrigin = { resolved: false };
+        await managedA.updateTicketStatus({
+          ticketIds: ["07"],
+          status: "review",
+        });
+
+        // Pure read queries never produce origin probes or new history.
+        const reqCountBeforeReads = seenRequests.length;
+        await managedA.showTicket({ ticketId: "07" });
+        await managedA.listTickets();
+        await managedA.checkGraph();
+        assert.equal(seenRequests.length, reqCountBeforeReads);
+
+        // Project files must contain zero origin fields or turn/session IDs.
+        for (const filePath of [
+          graphA.configPath,
+          path.join(graphADir, "issues", "07.md"),
+          path.join(graphADir, "issues", "04.md"),
+        ]) {
+          const text = readFileSync(filePath, "utf8");
+          assert.equal(text.includes("origin"), false);
+          assert.equal(text.includes("ses_alpha"), false);
+          assert.equal(text.includes("trn_alpha"), false);
+        }
+
+        // Reverse lookup across all graphs works without configPath/graphId.
+        const byTurnAll = await uninitClient.listHistory({
+          turnId: "trn_alpha",
+          includeContent: true,
+          limit: 1,
+        });
+        assert.equal(byTurnAll.turnId, "trn_alpha");
+        assert.equal(byTurnAll.ticketGraphId, undefined);
+        assert.equal(byTurnAll.items.length, 1);
+        assert.ok(byTurnAll.nextCursor);
+        const byTurnPage2 = await uninitClient.listHistory({
+          turnId: "trn_alpha",
+          includeContent: true,
+          limit: 1,
+          cursor: byTurnAll.nextCursor,
+        });
+        assert.equal(byTurnPage2.items.length, 1);
+        assert.equal(byTurnPage2.nextCursor, undefined);
+
+        const obsA07 = [...byTurnAll.items, ...byTurnPage2.items].find(
+          (obs) => obs.ticketGraphId === graphA.ticketGraphId,
+        )!;
+        assert.equal(obsA07.originSessionId, "ses_alpha");
+        assert.equal(obsA07.originTurnId, "trn_alpha");
+        assert.equal(obsA07.originArchiveMode, "hub");
+        assert.equal(obsA07.originArchiveHubUrl, "https://hub.example.invalid");
+        assert.equal(obsA07.items[0]?.ticketId, "07");
+        assert.match(obsA07.items[0]?.content ?? "", /Ticket 07 v1/u);
+
+        // Combine turnId with graphId, reject mismatched cursor.
+        const byTurnAndGraph = await uninitClient.listHistory({
+          graphId: graphB.ticketGraphId,
+          turnId: "trn_alpha",
+        });
+        assert.equal(byTurnAndGraph.items.length, 1);
+        assert.equal(byTurnAndGraph.ticketGraphId, graphB.ticketGraphId);
+        await assert.rejects(
+          () =>
+            uninitClient.listHistory({
+              graphId: graphB.ticketGraphId,
+              turnId: "trn_alpha",
+              cursor: byTurnAll.nextCursor,
+            }),
+          (error: unknown) =>
+            isStarTicketsError(error) && error.code === "INVALID_CURSOR",
+        );
+
+        // Forward lookup shows omitted fields for unmanaged, resolved:false, and no-turn writes.
+        const hist04 = await plainA.listHistory({ ticketId: "04" });
+        assert.equal(hist04.items[0]?.originSessionId, "ses_idle");
+        assert.equal(hist04.items[0]?.originTurnId, undefined);
+        assert.equal(hist04.items[0]?.originArchiveMode, "local_only");
+        assert.equal(hist04.items[1]?.originSessionId, undefined);
+        assert.equal(hist04.items[1]?.originTurnId, undefined);
+
+        const hist07 = await plainA.listHistory({ ticketId: "07" });
+        assert.equal(hist07.items[0]?.originSessionId, undefined);
+        assert.equal(hist07.items[0]?.originTurnId, undefined);
+        assert.equal(hist07.items[1]?.originTurnId, "trn_alpha");
+
+        // Managed caller with credentials is still denied when daemon returns 403, allowed when 200.
+        const credManagedClient = createTicketsClient({
+          cwd: emptyCwd,
+          stateDir,
+          env: {
+            STAR_MANAGED: "1",
+            STAR_MANAGED_STATE_DIR: stateDir,
+            STAR_MANAGED_CALLER_TOKEN: "ctok_test",
+          },
+        });
+        authorizeStatus = 403;
+        await assert.rejects(
+          () => credManagedClient.listHistory({ turnId: "trn_alpha" }),
+          (error: unknown) =>
+            isStarTicketsError(error) &&
+            error.category === "managed_forbidden" &&
+            error.code === "MANAGED_RECURSION_FORBIDDEN",
+        );
+        authorizeStatus = 200;
+        const allowedByAuth = await credManagedClient.listHistory({
+          turnId: "trn_alpha",
+        });
+        assert.equal(allowedByAuth.items.length, 2);
+
+        // Combine configPath + graphId + turnId still rejects mutually exclusive configPath & graphId.
+        await assert.rejects(
+          () =>
+            uninitClient.listHistory({
+              configPath: graphA.configPath,
+              graphId: graphA.ticketGraphId,
+              turnId: "trn_alpha",
+            }),
+          (error: unknown) =>
+            isStarTicketsError(error) && error.code === "INVALID_ARGUMENT",
+        );
+      } finally {
+        await new Promise<void>((resolve) => {
+          server.close(() => resolve());
+        });
       }
     });
   });

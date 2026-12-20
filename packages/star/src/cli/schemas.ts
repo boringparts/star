@@ -569,6 +569,7 @@ export const ticketsDepsOutputSchema = updateTicketDepsResultSchema;
 export const ticketsHistoryInputSchema = z.object({
   config: z.string().min(1).optional(),
   graphId: ticketGraphIdSchema.optional(),
+  turn: turnIdSchema.optional(),
   replica: z.string().min(1).optional(),
   ticket: ticketIdSchema.optional(),
   includeContent: z.boolean().default(false),

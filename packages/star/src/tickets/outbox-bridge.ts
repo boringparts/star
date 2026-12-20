@@ -1,5 +1,13 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import {
+  closeSync,
+  ftruncateSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  writeSync,
+} from "node:fs";
 import http from "node:http";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -161,6 +169,47 @@ async function sendDaemonOutboxWake(ipcEndpoint: string): Promise<boolean> {
   });
 }
 
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return getErrnoCode(error) === "EPERM";
+  }
+}
+
+function readSpawnLockInfo(
+  lockPath: string,
+): { readonly pid: number; readonly createdAtMs?: number } | undefined {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(lockPath, "utf8"));
+    if (typeof parsed !== "object" || parsed === null) {
+      return undefined;
+    }
+    const rec = parsed as {
+      readonly pid?: unknown;
+      readonly createdAt?: unknown;
+    };
+    if (
+      typeof rec.pid !== "number" ||
+      !Number.isInteger(rec.pid) ||
+      rec.pid <= 0
+    ) {
+      return undefined;
+    }
+    const createdAtMs =
+      typeof rec.createdAt === "string"
+        ? Date.parse(rec.createdAt)
+        : Number.NaN;
+    return {
+      pid: rec.pid,
+      ...(Number.isFinite(createdAtMs) ? { createdAtMs } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 async function wakeOrSpawnDaemonForOutbox(
   stateDirRealpath: string,
   env: Readonly<Record<string, string | undefined>>,
@@ -182,13 +231,66 @@ async function wakeOrSpawnDaemonForOutbox(
     if (ownerProbe.alive) {
       return;
     }
-    const args = resolveDaemonSpawnArgs();
-    const child = spawn(process.execPath, [...args], {
-      detached: true,
-      stdio: "ignore",
-      env: effectiveEnv,
-    });
-    child.unref();
+
+    // Coordinate concurrent ticket writes via the standard daemon startup lock
+    // so back-to-back writes do not spawn duplicate daemons before the first
+    // child binds its owner socket.
+    let lockFd: number | undefined;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        lockFd = openSync(paths.lockPath, "wx", 0o600);
+        break;
+      } catch (error) {
+        if (getErrnoCode(error) !== "EEXIST") {
+          throw error;
+        }
+        const holder = readSpawnLockInfo(paths.lockPath);
+        const isStaleAge =
+          holder?.createdAtMs !== undefined &&
+          Date.now() - holder.createdAtMs > 30_000;
+        if (holder !== undefined && isProcessAlive(holder.pid) && !isStaleAge) {
+          return;
+        }
+        if (holder === undefined) {
+          return;
+        }
+        rmSync(paths.lockPath, { force: true });
+      }
+    }
+    if (lockFd === undefined) {
+      return;
+    }
+
+    let spawnedChildPid: number | undefined;
+    try {
+      const nowIso = new Date().toISOString();
+      const args = resolveDaemonSpawnArgs();
+      writeSync(
+        lockFd,
+        JSON.stringify({ pid: process.pid, createdAt: nowIso }),
+      );
+      const child = spawn(process.execPath, [...args], {
+        detached: true,
+        stdio: "ignore",
+        env: effectiveEnv,
+      });
+      spawnedChildPid = child.pid;
+      if (spawnedChildPid !== undefined) {
+        ftruncateSync(lockFd, 0);
+        writeSync(
+          lockFd,
+          JSON.stringify({ pid: spawnedChildPid, createdAt: nowIso }),
+          0,
+          "utf8",
+        );
+      }
+      child.unref();
+    } finally {
+      closeSync(lockFd);
+      if (spawnedChildPid === undefined) {
+        rmSync(paths.lockPath, { force: true });
+      }
+    }
   } catch {
     // Outbox rows are already durably committed in star.sqlite; a subsequent
     // wake or daemon start will flush them without failing local ticket writes.

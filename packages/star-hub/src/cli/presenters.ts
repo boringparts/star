@@ -8,6 +8,7 @@ import {
   type HubNodeDetailResponse,
   type HubNodesResponse,
   type HubSessionDetailResponse,
+  type HubSessionHistoryPageResponse,
   type HubSessionsResponse,
   type HubTicketGraphsPageResponse,
   type HubTicketHistoryPageResponse,
@@ -107,6 +108,14 @@ function formatWorkspaceLines(ws: Workspace): string[] {
   }
   if (ws.baseCommit !== undefined) {
     lines.push(`BaseCommit: ${ws.baseCommit}`);
+  }
+  if (ws.worktreeRetained && ws.worktreeRetainedReason !== undefined) {
+    lines.push(`WorktreeRetainedReason: ${ws.worktreeRetainedReason}`);
+  }
+  if (ws.worktreeRetained && ws.worktreeRetainedDetail !== undefined) {
+    lines.push(
+      `WorktreeRetainedDetail: ${toSingleSafeLine(ws.worktreeRetainedDetail, "-")}`,
+    );
   }
   if (ws.reclamation !== undefined) {
     lines.push(
@@ -615,6 +624,7 @@ export function presentSessionDetailText(payload: HubSessionDetailResponse) {
     );
   }
   const inspectTargets = [
+    `star-hub session-history ${s.sessionId}`,
     `star-hub turns ${s.sessionId}`,
     ...(payload.latestTurn !== undefined
       ? [`star-hub turn ${payload.latestTurn.turnId}`]
@@ -627,6 +637,57 @@ export function presentSessionDetailText(payload: HubSessionDetailResponse) {
     `star-hub transcript ${s.sessionId}`,
   ];
   lines.push(`InspectMore: ${inspectTargets.join(" | ")}`);
+  return text.lines(lines);
+}
+
+/** Formats paginated `session_state` and `worktree_reclamation` archive facts for a session. */
+export function presentSessionHistoryText(
+  payload: HubSessionHistoryPageResponse,
+) {
+  const lines: [string, ...string[]] = [
+    `SessionHistory: session=${payload.sessionId} count=${String(payload.items.length)}`,
+  ];
+  if (payload.items.length === 0) {
+    lines.push("  (no session history facts recorded)");
+  } else {
+    for (const item of payload.items) {
+      lines.push(
+        `  [${item.factType}] ${item.factId} node=${item.nodeId} observedAt=${item.observedAt} sha256=${item.contentSha256}`,
+      );
+      if (item.factType === "session_state") {
+        const s = item.payload;
+        const ws = s.workspace;
+        lines.push(
+          `    lifecycle=${s.lifecycle} summary=${s.summaryStatus} turns=${String(s.turnCount)} latestTurn=${s.latestTurnId ?? "none"}(${s.latestTurnStatus ?? "none"}) updatedAt=${s.updatedAt}${s.closedAt !== undefined ? ` closedAt=${s.closedAt}` : ""}`,
+        );
+        lines.push(
+          `    workspace mode=${ws.mode} worktreeRetained=${String(ws.worktreeRetained)} keepWorktree=${String(ws.keepWorktree)}${ws.worktreePath !== undefined ? ` path=${toSingleSafeLine(ws.worktreePath, "-")}` : ""}${ws.worktreeRetainedReason !== undefined ? ` reason=${ws.worktreeRetainedReason}` : ""}${ws.reclamation !== undefined ? ` reclaimedAt=${ws.reclamation.reclaimedAt} commit=${ws.reclamation.commitHash} ref=${toSingleSafeLine(ws.reclamation.preservedGitRef, "-")}` : ""}`,
+        );
+        if (ws.worktreeRetainedDetail !== undefined) {
+          lines.push(
+            `    detail=${toSingleSafeLine(ws.worktreeRetainedDetail, "-")}`,
+          );
+        }
+      } else {
+        const p = item.payload;
+        lines.push(
+          `    outcome=${p.outcome} worktreePath=${toSingleSafeLine(p.worktreePath, "-")}${p.repoRoot !== undefined ? ` repoRoot=${toSingleSafeLine(p.repoRoot, "-")}` : ""}${p.baseCommit !== undefined ? ` baseCommit=${p.baseCommit}` : ""}`,
+        );
+        if (p.outcome === "reclaimed") {
+          lines.push(
+            `    reclaimedAt=${p.reclamation.reclaimedAt} commitHash=${p.reclamation.commitHash} preservedGitRef=${toSingleSafeLine(p.reclamation.preservedGitRef, "-")}`,
+          );
+        } else {
+          lines.push(
+            `    retentionReason=${p.retentionReason} retentionDetail=${toSingleSafeLine(p.retentionDetail, "-")}`,
+          );
+        }
+      }
+    }
+  }
+  if (payload.nextCursor !== undefined) {
+    lines.push(`NextCursor: ${payload.nextCursor}`);
+  }
   return text.lines(lines);
 }
 

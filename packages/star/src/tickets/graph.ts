@@ -16,6 +16,7 @@ import {
   ticketIdSchema,
   ticketListFilterSchema,
   ticketStatusSchema,
+  turnIdSchema,
   type BatchCreateTicketItemResult,
   type BatchCreateTicketsResult,
   type CheckTicketGraphResult,
@@ -2095,7 +2096,7 @@ export function listHistory(
     });
   }
 
-  let ticketGraphId: string;
+  let ticketGraphId: string | undefined;
   if (input?.graphId !== undefined) {
     const parsedGraphId = ticketGraphIdSchema.safeParse(input.graphId);
     if (!parsedGraphId.success) {
@@ -2108,9 +2109,23 @@ export function listHistory(
       });
     }
     ticketGraphId = parsedGraphId.data;
-  } else {
+  } else if (input?.configPath !== undefined || input?.turnId === undefined) {
     const configPath = resolveTicketGraphConfigPath(cwd, input?.configPath);
     ticketGraphId = loadTicketGraphConfig(configPath).config.ticketGraphId;
+  }
+
+  let turnId: string | undefined;
+  if (input?.turnId !== undefined) {
+    const parsedTurnId = turnIdSchema.safeParse(input.turnId);
+    if (!parsedTurnId.success) {
+      throw new StarTicketsError({
+        category: "invalid_argument",
+        code: "INVALID_ARGUMENT",
+        message: parsedTurnId.error.issues[0]?.message ?? "Invalid turn ID.",
+        details: { field: "turnId" },
+      });
+    }
+    turnId = parsedTurnId.data;
   }
 
   let ticketId: string | undefined;
@@ -2145,7 +2160,8 @@ export function listHistory(
   }
 
   return listTicketHistory(historyContext.stateDirRealpath, {
-    ticketGraphId,
+    ...(ticketGraphId !== undefined ? { ticketGraphId } : {}),
+    ...(turnId !== undefined ? { turnId } : {}),
     ...(copyRoot !== undefined ? { copyRoot } : {}),
     ...(ticketId !== undefined ? { ticketId } : {}),
     ...(input?.includeContent !== undefined

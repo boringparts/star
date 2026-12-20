@@ -326,6 +326,7 @@ export const ticketHistoryObservationSchema = z.object({
   originSessionId: sessionIdSchema.optional(),
   originTurnId: turnIdSchema.optional(),
   originArchiveMode: archiveModeSchema.optional(),
+  originArchiveHubUrl: z.string().min(1).optional(),
   archiveMode: archiveModeSchema,
   archiveHubUrl: z.string().min(1).optional(),
   archiveConflictReason: z.string().min(1).optional(),
@@ -339,6 +340,7 @@ export type TicketHistoryObservation = z.output<
 
 export const listTicketHistoryResultSchema = z.object({
   ticketGraphId: ticketGraphIdSchema.optional(),
+  turnId: turnIdSchema.optional(),
   ticketId: ticketIdSchema.optional(),
   copyRoot: z.string().min(1).optional(),
   items: z.array(ticketHistoryObservationSchema),

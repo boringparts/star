@@ -40,6 +40,7 @@ import {
   StateGenerationError,
 } from "../shared/state-generation.ts";
 import { StarTicketsError } from "./errors.ts";
+import type { TicketWriteOrigin } from "./origin.ts";
 
 const require = createRequire(import.meta.url);
 let cachedDatabaseSync: typeof DatabaseSync | undefined;
@@ -89,6 +90,7 @@ export type PendingArchiveObservationHook = {
 export type TicketHistoryContext = {
   readonly stateDirRealpath: string;
   readonly env: Readonly<Record<string, string | undefined>>;
+  readonly writeOrigin?: TicketWriteOrigin | undefined;
   readonly onObservationRecorded?: (obs: PendingArchiveObservationHook) => void;
 };
 
@@ -120,6 +122,7 @@ export type RecordTicketObservationInput = {
   readonly completeness: TicketObservationCompleteness;
   readonly observedAt?: string | undefined;
   readonly gaps?: readonly TicketHistoryGap[] | undefined;
+  readonly writeOrigin?: TicketWriteOrigin | undefined;
   readonly resultStatus: TicketObservationResultStatus;
   readonly details?: TicketObservationDetails | undefined;
   readonly items: readonly TicketObservationItemInput[];
@@ -135,7 +138,8 @@ export type RecordedTicketObservation = {
 const historyCursorSchema = z.strictObject({
   v: z.literal(1),
   kind: z.literal("ticket_history"),
-  graphId: z.string().min(1),
+  graphId: z.string().min(1).nullable(),
+  turnId: z.string().min(1).nullable().optional(),
   copyRoot: z.string().min(1).nullable(),
   ticketId: z.string().min(1).nullable(),
   observedAt: z.string().min(1),
@@ -272,6 +276,7 @@ function initializeTicketsSchema(db: DatabaseSync): void {
       origin_session_id TEXT,
       origin_turn_id TEXT,
       origin_archive_mode TEXT,
+      origin_archive_hub_url TEXT,
       archive_mode TEXT NOT NULL,
       archive_hub_url TEXT,
       archive_conflict_reason TEXT,
@@ -305,6 +310,15 @@ function initializeTicketsSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_ticket_obs_items_ticket
       ON ticket_observation_items (ticket_id, observation_id);
   `);
+
+  const tableInfo = db
+    .prepare("PRAGMA table_info(ticket_observations)")
+    .all() as readonly { readonly name?: unknown }[];
+  if (!tableInfo.some((col) => col.name === "origin_archive_hub_url")) {
+    db.exec(
+      "ALTER TABLE ticket_observations ADD COLUMN origin_archive_hub_url TEXT",
+    );
+  }
 
   const insertMeta = db.prepare(
     "INSERT OR IGNORE INTO tickets_meta (key, value) VALUES (?, ?)",
@@ -787,6 +801,7 @@ export function recordTicketObservation(
       );
     }
 
+    const origin = input.writeOrigin ?? context.writeOrigin;
     db.prepare(
       `INSERT INTO ticket_observations (
         observation_id,
@@ -801,12 +816,13 @@ export function recordTicketObservation(
         origin_session_id,
         origin_turn_id,
         origin_archive_mode,
+        origin_archive_hub_url,
         archive_mode,
         archive_hub_url,
         archive_conflict_reason,
         result_status,
         details_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       observationId,
       factId,
@@ -817,9 +833,10 @@ export function recordTicketObservation(
       observedAt,
       input.completeness,
       cleanGaps !== undefined ? JSON.stringify(cleanGaps) : null,
-      null,
-      null,
-      null,
+      origin?.originSessionId ?? null,
+      origin?.originTurnId ?? null,
+      origin?.originArchiveMode ?? null,
+      origin?.originArchiveHubUrl ?? null,
       archiveMeta.archiveMode,
       archiveMeta.archiveHubUrl ?? null,
       archiveMeta.archiveConflictReason ?? null,
@@ -963,7 +980,8 @@ function parseStringArrayJson(raw: unknown): string[] | undefined {
 export function listTicketHistory(
   stateDirRealpath: string,
   options: {
-    readonly ticketGraphId: string;
+    readonly ticketGraphId?: string | undefined;
+    readonly turnId?: string | undefined;
     readonly copyRoot?: string | undefined;
     readonly ticketId?: string | undefined;
     readonly includeContent?: boolean | undefined;
@@ -971,6 +989,14 @@ export function listTicketHistory(
     readonly cursor?: string | undefined;
   },
 ): ListTicketHistoryResult {
+  if (options.ticketGraphId === undefined && options.turnId === undefined) {
+    throw new StarTicketsError({
+      category: "invalid_argument",
+      code: "INVALID_ARGUMENT",
+      message: "Specify a ticket graph or turnId when querying history.",
+      details: { field: "turnId" },
+    });
+  }
   const limit = options.limit ?? DEFAULT_TICKET_HISTORY_LIMIT;
   if (
     !Number.isInteger(limit) ||
@@ -990,7 +1016,8 @@ export function listTicketHistory(
     cursorPayload = decodeHistoryCursor(options.cursor);
     if (
       cursorPayload === undefined ||
-      cursorPayload.graphId !== options.ticketGraphId ||
+      cursorPayload.graphId !== (options.ticketGraphId ?? null) ||
+      (cursorPayload.turnId ?? null) !== (options.turnId ?? null) ||
       cursorPayload.copyRoot !== (options.copyRoot ?? null) ||
       cursorPayload.ticketId !== (options.ticketId ?? null)
     ) {
@@ -1005,8 +1032,26 @@ export function listTicketHistory(
 
   const includeContent = options.includeContent === true;
   const page = withReadOnlyTicketsDb(stateDirRealpath, (db) => {
-    const conditions: string[] = ["o.ticket_graph_id = ?"];
-    const params: (string | number)[] = [options.ticketGraphId];
+    const tableInfo = db
+      .prepare("PRAGMA table_info(ticket_observations)")
+      .all() as readonly { readonly name?: unknown }[];
+    const hasOriginArchiveHubUrl = tableInfo.some(
+      (col) => col.name === "origin_archive_hub_url",
+    );
+    const originArchiveHubUrlSelect = hasOriginArchiveHubUrl
+      ? "o.origin_archive_hub_url"
+      : "NULL AS origin_archive_hub_url";
+
+    const conditions: string[] = [];
+    const params: (string | number)[] = [];
+    if (options.ticketGraphId !== undefined) {
+      conditions.push("o.ticket_graph_id = ?");
+      params.push(options.ticketGraphId);
+    }
+    if (options.turnId !== undefined) {
+      conditions.push("o.origin_turn_id = ?");
+      params.push(options.turnId);
+    }
     if (options.copyRoot !== undefined) {
       conditions.push("o.copy_root = ?");
       params.push(options.copyRoot);
@@ -1045,6 +1090,7 @@ export function listTicketHistory(
           o.origin_session_id,
           o.origin_turn_id,
           o.origin_archive_mode,
+          ${originArchiveHubUrlSelect},
           o.archive_mode,
           o.archive_hub_url,
           o.archive_conflict_reason,
@@ -1168,6 +1214,9 @@ export function listTicketHistory(
         row.origin_archive_mode === "hub"
           ? { originArchiveMode: row.origin_archive_mode }
           : {}),
+        ...(typeof row.origin_archive_hub_url === "string"
+          ? { originArchiveHubUrl: row.origin_archive_hub_url }
+          : {}),
         archiveMode: row.archive_mode === "hub" ? "hub" : "local_only",
         ...(typeof row.archive_hub_url === "string"
           ? { archiveHubUrl: row.archive_hub_url }
@@ -1189,7 +1238,8 @@ export function listTicketHistory(
         ? encodeHistoryCursor({
             v: 1,
             kind: "ticket_history",
-            graphId: options.ticketGraphId,
+            graphId: options.ticketGraphId ?? null,
+            turnId: options.turnId ?? null,
             copyRoot: options.copyRoot ?? null,
             ticketId: options.ticketId ?? null,
             observedAt: String(lastRow.observed_at),
@@ -1204,7 +1254,10 @@ export function listTicketHistory(
   });
 
   return {
-    ticketGraphId: options.ticketGraphId as `tg_${string}`,
+    ...(options.ticketGraphId !== undefined
+      ? { ticketGraphId: options.ticketGraphId as `tg_${string}` }
+      : {}),
+    ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
     ...(options.ticketId !== undefined ? { ticketId: options.ticketId } : {}),
     ...(options.copyRoot !== undefined ? { copyRoot: options.copyRoot } : {}),
     items: page?.items ?? [],

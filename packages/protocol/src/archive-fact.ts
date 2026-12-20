@@ -27,6 +27,10 @@ import {
   transcriptRecordSchema,
 } from "./transcript.ts";
 import { quotaSnapshotSchema, usageLedgerEntrySchema } from "./usage.ts";
+import {
+  worktreeReclamationEvidenceSchema,
+  worktreeRetentionReasonSchema,
+} from "./workspace.ts";
 
 /** HTTP response header carrying the Hub archive protocol generation. */
 export const HUB_ARCHIVE_PROTOCOL_HEADER = "x-star-archive-protocol" as const;
@@ -111,11 +115,11 @@ export type Sha256Hex = z.output<typeof sha256HexSchema>;
 
 /**
  * Active archive fact types currently emitted and persisted on Hub v2.
- * Future tickets extend this enum alongside `archiveFactSchema` (e.g.
- * `worktree_reclamation`).
+ * Future tickets extend this enum alongside `archiveFactSchema`.
  */
 export const archiveFactTypeValues = [
   "session_state",
+  "worktree_reclamation",
   "turn_observation",
   "milestone",
   "transcript_entry",
@@ -188,6 +192,43 @@ export const sessionStateFactSchema = z.strictObject({
   factType: z.literal("session_state"),
   subject: sessionStateFactSubjectSchema,
   payload: agentSessionSchema,
+});
+
+export const worktreeReclamationFactSubjectSchema = z.strictObject({
+  sessionId: sessionIdSchema,
+});
+
+const worktreeReclamationFactBasePayloadShape = {
+  worktreePath: z.string().min(1),
+  repoRoot: z.string().min(1).optional(),
+  baseCommit: z.string().min(1).optional(),
+};
+
+export const worktreeReclamationFactPayloadSchema = z.discriminatedUnion(
+  "outcome",
+  [
+    z.strictObject({
+      ...worktreeReclamationFactBasePayloadShape,
+      outcome: z.literal("reclaimed"),
+      reclamation: worktreeReclamationEvidenceSchema,
+    }),
+    z.strictObject({
+      ...worktreeReclamationFactBasePayloadShape,
+      outcome: z.literal("retained"),
+      retentionReason: worktreeRetentionReasonSchema,
+      retentionDetail: z.string().min(1),
+    }),
+  ],
+);
+export type WorktreeReclamationFactPayload = z.output<
+  typeof worktreeReclamationFactPayloadSchema
+>;
+
+export const worktreeReclamationFactSchema = z.strictObject({
+  ...archiveFactEnvelopeBaseShape,
+  factType: z.literal("worktree_reclamation"),
+  subject: worktreeReclamationFactSubjectSchema,
+  payload: worktreeReclamationFactPayloadSchema,
 });
 
 export const turnObservationFactSubjectSchema = z.strictObject({
@@ -284,6 +325,7 @@ export const ticketGraphObservationFactSchema = z.strictObject({
 
 export const archiveFactSchema = z.discriminatedUnion("factType", [
   sessionStateFactSchema,
+  worktreeReclamationFactSchema,
   turnObservationFactSchema,
   milestoneFactSchema,
   transcriptEntryFactSchema,

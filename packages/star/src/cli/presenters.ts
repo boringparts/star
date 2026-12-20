@@ -1322,6 +1322,9 @@ export function presentTicketsHistoryText(payload: ListTicketHistoryResult) {
   if (payload.ticketGraphId !== undefined) {
     scopeParts.push(`graph=${payload.ticketGraphId}`);
   }
+  if (payload.turnId !== undefined) {
+    scopeParts.push(`turn=${toSingleSafeLine(payload.turnId, "-")}`);
+  }
   if (payload.copyRoot !== undefined) {
     scopeParts.push(`replica=${toSingleSafeLine(payload.copyRoot, "-")}`);
   }
@@ -1342,6 +1345,18 @@ export function presentTicketsHistoryText(payload: ListTicketHistoryResult) {
       lines.push(
         `    CopyRoot: ${toSingleSafeLine(obs.copyRoot, "-")}  Config: ${toSingleSafeLine(obs.configPath, "-")}`,
       );
+      if (obs.originSessionId !== undefined || obs.originTurnId !== undefined) {
+        const originParts: string[] = [];
+        if (obs.originSessionId !== undefined) {
+          originParts.push(
+            `session=${toSingleSafeLine(obs.originSessionId, "-")}`,
+          );
+        }
+        if (obs.originTurnId !== undefined) {
+          originParts.push(`turn=${toSingleSafeLine(obs.originTurnId, "-")}`);
+        }
+        lines.push(`    Origin: ${originParts.join(" ")}`);
+      }
       if (obs.details?.previousTicketGraphId !== undefined) {
         lines.push(
           `    PreviousTicketGraph: ${obs.details.previousTicketGraphId}`,

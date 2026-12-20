@@ -151,6 +151,7 @@ export type UpdateTicketDepsInput = {
 export type ListTicketHistoryInput = {
   readonly configPath?: string | undefined;
   readonly graphId?: string | undefined;
+  readonly turnId?: string | undefined;
   readonly copyRoot?: string | undefined;
   readonly ticketId?: string | undefined;
   readonly includeContent?: boolean | undefined;

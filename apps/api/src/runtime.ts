@@ -236,6 +236,31 @@ export function createHubApp(options: HubAppOptions) {
       },
     )
     .get(
+      "/api/v2/sessions/:sessionId/history",
+      requireReadAuth,
+      zValidator("param", sessionIdParamSchema),
+      zValidator("query", paginationQuerySchema),
+      (context) => {
+        const { sessionId } = context.req.valid("param");
+        const query = context.req.valid("query");
+        try {
+          const page = storage.listSessionHistory(sessionId, query);
+          if (page === undefined) {
+            return context.json(
+              {
+                code: "SESSION_NOT_FOUND",
+                message: `Session '${sessionId}' not found.`,
+              },
+              404,
+            );
+          }
+          return context.json(page, 200);
+        } catch (error) {
+          return mapCursorErrorResponse(context, error);
+        }
+      },
+    )
+    .get(
       "/api/v2/sessions/:sessionId/turns",
       requireReadAuth,
       zValidator("param", sessionIdParamSchema),

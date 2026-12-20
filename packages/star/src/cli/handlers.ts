@@ -2424,6 +2424,7 @@ export function executeTicketsHistoryCommand(
   input: {
     readonly config?: string | undefined;
     readonly graphId?: string | undefined;
+    readonly turn?: string | undefined;
     readonly replica?: string | undefined;
     readonly ticket?: string | undefined;
     readonly includeContent?: boolean | undefined;
@@ -2437,6 +2438,7 @@ export function executeTicketsHistoryCommand(
     client.listHistory({
       ...(input.config !== undefined ? { configPath: input.config } : {}),
       ...(input.graphId !== undefined ? { graphId: input.graphId } : {}),
+      ...(input.turn !== undefined ? { turnId: input.turn } : {}),
       ...(input.replica !== undefined ? { copyRoot: input.replica } : {}),
       ...(input.ticket !== undefined ? { ticketId: input.ticket } : {}),
       ...(input.includeContent !== undefined

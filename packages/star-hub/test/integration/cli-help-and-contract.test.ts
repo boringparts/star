@@ -193,6 +193,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
           children: z.array(
             z.object({
               command: z.string(),
+              name: z.string(),
               kind: z.enum(["group", "command"]),
               nextArgv: z.array(z.string()),
             }),
@@ -203,10 +204,17 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
 
       const queue: Array<{
         readonly command: string;
+        readonly name: string;
         readonly kind: "group" | "command";
         readonly nextArgv: string[];
-      }> = [...rootSchema.children];
+        readonly prefix: string[];
+      }> = rootSchema.children.map((child) => ({ ...child, prefix: [] }));
       for (const child of queue) {
+        const expectedPath = [...child.prefix, child.name];
+        assert.deepStrictEqual(
+          child.nextArgv.slice(0, expectedPath.length),
+          expectedPath,
+        );
         if (child.kind === "group") {
           const groupRun = testRuntime({ args: child.nextArgv });
           assert.equal(await runCli(groupRun.runtime), 0);
@@ -217,6 +225,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
               children: z.array(
                 z.object({
                   command: z.string(),
+                  name: z.string(),
                   kind: z.enum(["group", "command"]),
                   nextArgv: z.array(z.string()),
                 }),
@@ -224,7 +233,12 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
             })
             .parse(parseJsonUnknown(groupRun.stdout()));
           assert.ok(groupDir.children.length >= 1);
-          queue.push(...groupDir.children);
+          queue.push(
+            ...groupDir.children.map((nested) => ({
+              ...nested,
+              prefix: expectedPath,
+            })),
+          );
           continue;
         }
         assert.equal(child.kind, "command");
@@ -238,7 +252,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
           ["structured", "text"],
         );
         for (const ex of summaryDoc.examples) {
-          assert.equal(ex.argv[0], child.command);
+          assert.equal(ex.argv[0], child.name);
           assert.notEqual(ex.argv[0], identity.commandName);
           assert.equal("shell" in ex, false);
         }

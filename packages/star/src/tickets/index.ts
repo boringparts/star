@@ -17,6 +17,10 @@ import {
   type PendingArchiveObservationHook,
   type TicketHistoryContext,
 } from "./history-store.ts";
+import {
+  assertManagedTurnHistoryAuthorized,
+  resolveManagedWriteOrigin,
+} from "./origin.ts";
 import { finalizeTicketArchiveObservation } from "./outbox-bridge.ts";
 import type {
   BatchCreateTicketsInput,
@@ -130,12 +134,25 @@ export function createTicketsClient(
     ),
     env,
   });
+  const resolveWriteHistoryContext = async () => {
+    const stateDirRealpath = resolveTicketsStateDirRealpath(
+      cwd,
+      options?.stateDir,
+      env,
+    );
+    const writeOrigin = await resolveManagedWriteOrigin(env, stateDirRealpath);
+    return {
+      stateDirRealpath,
+      env,
+      ...(writeOrigin !== undefined ? { writeOrigin } : {}),
+    };
+  };
 
   const runWriteWithArchive = async <T extends object>(
     fn: (historyContext: TicketHistoryContext) => T,
   ): Promise<T> => {
     let pending: PendingArchiveObservationHook | undefined;
-    const base = resolveHistoryContext();
+    const base = await resolveWriteHistoryContext();
     const historyContext: TicketHistoryContext = {
       ...base,
       onObservationRecorded: (obs) => {
@@ -221,9 +238,14 @@ export function createTicketsClient(
     listHistory(
       input?: ListTicketHistoryInput,
     ): Promise<ListTicketHistoryResult> {
-      return Promise.resolve().then(() =>
-        listHistory(cwd, input, resolveHistoryContext()),
-      );
+      return Promise.resolve().then(async () => {
+        if (input?.turnId !== undefined) {
+          await assertManagedTurnHistoryAuthorized(env, () =>
+            resolveTicketsStateDirRealpath(cwd, options?.stateDir, env),
+          );
+        }
+        return listHistory(cwd, input, resolveHistoryContext());
+      });
     },
     forkGraphId(
       input?: ForkTicketGraphIdInput,
