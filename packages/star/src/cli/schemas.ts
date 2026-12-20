@@ -18,6 +18,7 @@ import {
   effortSelectionSchema,
   entryIdSchema,
   executionTargetSchema,
+  forkTicketGraphIdResultSchema,
   harnessSchema,
   initTicketGraphResultSchema,
   isoTimestampSchema,
@@ -44,6 +45,7 @@ import {
   sessionListResponseSchema,
   sessionStatusResponseSchema,
   showTicketResultSchema,
+  syncTicketGraphResultSchema,
   targetDivergenceSchema,
   ticketBatchIssueSchema,
   ticketGraphIdSchema,
@@ -566,6 +568,7 @@ export const ticketsDepsOutputSchema = updateTicketDepsResultSchema;
 export const ticketsHistoryInputSchema = z.object({
   config: z.string().min(1).optional(),
   graphId: ticketGraphIdSchema.optional(),
+  replica: z.string().min(1).optional(),
   ticket: ticketIdSchema.optional(),
   includeContent: z.boolean().default(false),
   limit: positiveIntStringSchema.optional(),
@@ -573,6 +576,18 @@ export const ticketsHistoryInputSchema = z.object({
 });
 
 export const ticketsHistoryOutputSchema = listTicketHistoryResultSchema;
+
+export const ticketsForkIdInputSchema = z.object({
+  config: z.string().min(1).optional(),
+});
+
+export const ticketsForkIdOutputSchema = forkTicketGraphIdResultSchema;
+
+export const ticketsSyncInputSchema = z.object({
+  config: z.string().min(1).optional(),
+});
+
+export const ticketsSyncOutputSchema = syncTicketGraphResultSchema;
 
 export const ticketFailurePayloadSchema = z.object({
   code: z.string().min(1),

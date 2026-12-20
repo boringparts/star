@@ -2744,4 +2744,723 @@ void describe("local ticket graph SDK", () => {
       );
     });
   });
+
+  void it("preserves separate replica histories for shared ticketGraphId and filters by copyRoot and observedAt", async () => {
+    await withTempDir(async (root, stateDir) => {
+      const copyA = path.join(root, "copy-a");
+      const copyB = path.join(root, "copy-b");
+      const copyC = path.join(root, "copy-c");
+      const clientA = createTicketsClient({ cwd: copyA, stateDir });
+      const init = await clientA.initGraph({
+        ticketsDir: "issues",
+        completedStatuses: ["resolved"],
+      });
+      const created = await clientA.createTicket({
+        id: "01",
+        status: "open",
+        body: "# Shared Ticket\n\nInitial version.\n",
+      });
+
+      cpSync(copyA, copyB, { recursive: true });
+      const configB = JSON.parse(
+        readFileSync(path.join(copyB, "star-tickets.json"), "utf8"),
+      ) as { readonly ticketGraphId: string };
+      assert.equal(configB.ticketGraphId, init.ticketGraphId);
+
+      // Diverge ticket 01 body and status in both copies using Star writes.
+      writeFileSync(
+        created.ticket.filePath,
+        '---\nid: "01"\nstatus: "open"\nblocked_by: []\n---\n\n# Shared Ticket\n\nReplica A body.\n',
+        "utf8",
+      );
+      await clientA.updateTicketStatus({
+        ticketIds: ["01"],
+        status: "in-progress",
+      });
+
+      const clientB = createTicketsClient({ cwd: copyB, stateDir });
+      const ticketBPath = path.join(copyB, "issues", "01.md");
+      writeFileSync(
+        ticketBPath,
+        '---\nid: "01"\nstatus: "open"\nblocked_by: []\n---\n\n# Shared Ticket\n\nReplica B body.\n',
+        "utf8",
+      );
+      await clientB.updateTicketStatus({
+        ticketIds: ["01"],
+        status: "resolved",
+      });
+
+      const allHistory = await clientA.listHistory({
+        ticketId: "01",
+        includeContent: true,
+      });
+      assert.equal(allHistory.copyRoot, undefined);
+      assert.equal(allHistory.items.length, 3);
+      assert.deepStrictEqual(
+        allHistory.items.map((obs) => ({
+          copyRoot: obs.copyRoot,
+          configPath: obs.configPath,
+          statusAfter: obs.items[0]?.statusAfter,
+        })),
+        [
+          {
+            copyRoot: copyB,
+            configPath: path.join(copyB, "star-tickets.json"),
+            statusAfter: "resolved",
+          },
+          {
+            copyRoot: copyA,
+            configPath: path.join(copyA, "star-tickets.json"),
+            statusAfter: "in-progress",
+          },
+          {
+            copyRoot: copyA,
+            configPath: path.join(copyA, "star-tickets.json"),
+            statusAfter: "open",
+          },
+        ],
+      );
+      assert.equal(
+        allHistory.items[0]?.items[0]?.content?.includes("Replica B body."),
+        true,
+      );
+      assert.equal(
+        allHistory.items[1]?.items[0]?.content?.includes("Replica A body."),
+        true,
+      );
+
+      // Filter by copyRoot (also accepts relative paths resolved against client cwd).
+      const replicaA = await clientA.listHistory({
+        ticketId: "01",
+        copyRoot: ".",
+        includeContent: true,
+        limit: 1,
+      });
+      assert.equal(replicaA.copyRoot, copyA);
+      assert.equal(replicaA.items.length, 1);
+      assert.equal(replicaA.items[0]?.copyRoot, copyA);
+      assert.equal(replicaA.items[0]?.items[0]?.statusAfter, "in-progress");
+      assert.ok(replicaA.nextCursor !== undefined);
+
+      // Cursor from replica A must be rejected when querying replica B or unfiltered history.
+      await assert.rejects(
+        () =>
+          clientA.listHistory({
+            ticketId: "01",
+            copyRoot: copyB,
+            cursor: replicaA.nextCursor,
+          }),
+        (error: unknown) =>
+          isStarTicketsError(error) && error.code === "INVALID_CURSOR",
+      );
+      await assert.rejects(
+        () =>
+          clientA.listHistory({
+            ticketId: "01",
+            cursor: replicaA.nextCursor,
+          }),
+        (error: unknown) =>
+          isStarTicketsError(error) && error.code === "INVALID_CURSOR",
+      );
+
+      const replicaAPage2 = await clientA.listHistory({
+        ticketId: "01",
+        copyRoot: copyA,
+        includeContent: true,
+        limit: 1,
+        cursor: replicaA.nextCursor,
+      });
+      assert.equal(replicaAPage2.items.length, 1);
+      assert.equal(replicaAPage2.items[0]?.copyRoot, copyA);
+      assert.equal(replicaAPage2.items[0]?.items[0]?.statusAfter, "open");
+      assert.equal(replicaAPage2.nextCursor, undefined);
+
+      const replicaB = await clientA.listHistory({
+        graphId: init.ticketGraphId,
+        copyRoot: copyB,
+        ticketId: "01",
+        includeContent: true,
+      });
+      assert.equal(replicaB.copyRoot, copyB);
+      assert.equal(replicaB.items.length, 1);
+      assert.equal(replicaB.items[0]?.copyRoot, copyB);
+      assert.equal(
+        replicaB.items[0]?.items[0]?.content?.includes("Replica B body."),
+        true,
+      );
+
+      // Move copyB to copyC; ticketGraphId stays intact and old observations remain queryable.
+      renameSync(copyB, copyC);
+      const clientC = createTicketsClient({ cwd: copyC, stateDir });
+      const afterMove = await clientC.listHistory({
+        ticketId: "01",
+        copyRoot: copyB,
+      });
+      assert.equal(afterMove.ticketGraphId, init.ticketGraphId);
+      assert.equal(afterMove.items.length, 1);
+      assert.equal(afterMove.items[0]?.copyRoot, copyB);
+
+      await assert.rejects(
+        () => clientA.listHistory({ copyRoot: "   " }),
+        (error: unknown) =>
+          isStarTicketsError(error) &&
+          error.category === "invalid_argument" &&
+          error.code === "INVALID_ARGUMENT",
+      );
+    });
+  });
+
+  void it("forks a replica into a new ticketGraphId while leaving tickets, original replica, and original history intact", async () => {
+    await withTempDir(async (root, stateDir) => {
+      const copyA = path.join(root, "copy-a");
+      const copyB = path.join(root, "copy-b");
+      const clientA = createTicketsClient({ cwd: copyA, stateDir });
+      const init = await clientA.initGraph({
+        ticketsDir: "issues",
+        completedStatuses: ["done"],
+      });
+      const t1 = await clientA.createTicket({
+        id: "01",
+        status: "open",
+        body: "# First\n\nOriginal body 01.\n",
+      });
+      const t2 = await clientA.createTicket({
+        id: "02",
+        status: "open",
+        blockedBy: ["01"],
+        body: "# Second\n\nDepends on 01.\n",
+      });
+      const origConfigRaw = readFileSync(init.configPath, "utf8");
+      const origT1Raw = readFileSync(t1.ticket.filePath, "utf8");
+      const origT2Raw = readFileSync(t2.ticket.filePath, "utf8");
+      const origHistoryBefore = await clientA.listHistory({
+        graphId: init.ticketGraphId,
+        includeContent: true,
+      });
+
+      cpSync(copyA, copyB, { recursive: true });
+      const clientB = createTicketsClient({ cwd: copyB, stateDir });
+      const forked = await clientB.forkGraphId();
+
+      assert.equal(forked.configPath, path.join(copyB, "star-tickets.json"));
+      assert.equal(forked.copyRoot, copyB);
+      assert.equal(forked.previousTicketGraphId, init.ticketGraphId);
+      assert.match(forked.ticketGraphId, /^tg_[0-9a-f]{24}$/u);
+      assert.notEqual(forked.ticketGraphId, init.ticketGraphId);
+      assert.equal(forked.ticketsDir, "issues");
+      assert.deepStrictEqual(forked.completedStatuses, ["done"]);
+      assert.equal(forked.historyRecorded, true);
+      assert.equal(forked.historyGap, undefined);
+      assert.match(forked.observationId ?? "", /^obs_[0-9a-f]{24}$/u);
+      assert.equal(forked.factId, forked.observationId);
+
+      // Only ticketGraphId changed in copy B config; tickets and copy A stay byte-for-byte identical.
+      assert.deepStrictEqual(
+        JSON.parse(readFileSync(forked.configPath, "utf8")),
+        {
+          format: "star-ticket-graph",
+          schemaVersion: 1,
+          ticketGraphId: forked.ticketGraphId,
+          ticketsDir: "issues",
+          completedStatuses: ["done"],
+        },
+      );
+      assert.equal(readFileSync(init.configPath, "utf8"), origConfigRaw);
+      assert.equal(
+        readFileSync(path.join(copyB, "issues", "01.md"), "utf8"),
+        origT1Raw,
+      );
+      assert.equal(
+        readFileSync(path.join(copyB, "issues", "02.md"), "utf8"),
+        origT2Raw,
+      );
+
+      // New graph records fork_id observation pointing to previousTicketGraphId.
+      const forkedHistory = await clientB.listHistory();
+      assert.equal(forkedHistory.ticketGraphId, forked.ticketGraphId);
+      assert.equal(forkedHistory.items.length, 1);
+      assert.equal(forkedHistory.items[0]?.operation, "fork_id");
+      assert.equal(forkedHistory.items[0]?.completeness, "partial");
+      assert.equal(forkedHistory.items[0]?.resultStatus, "succeeded");
+      assert.equal(forkedHistory.items[0]?.observationId, forked.observationId);
+      assert.equal(forkedHistory.items[0]?.factId, forked.factId);
+      assert.equal(forkedHistory.items[0]?.observedAt, forked.observedAt);
+      assert.equal(
+        forkedHistory.items[0]?.details?.previousTicketGraphId,
+        init.ticketGraphId,
+      );
+      assert.deepStrictEqual(forkedHistory.items[0]?.items, []);
+
+      // Subsequent writes on copy B go only to the new graph.
+      await clientB.updateTicketStatus({ ticketIds: ["01"], status: "done" });
+      await clientB.createTicket({ status: "open", body: "# New on fork\n" });
+      const forkedHistoryAfter = await clientB.listHistory();
+      assert.equal(forkedHistoryAfter.items.length, 3);
+      assert.deepStrictEqual(
+        forkedHistoryAfter.items.map((obs) => obs.operation),
+        ["create", "status", "fork_id"],
+      );
+      const origHistoryAfter = await clientA.listHistory({
+        graphId: init.ticketGraphId,
+        includeContent: true,
+      });
+      assert.deepStrictEqual(origHistoryAfter, origHistoryBefore);
+
+      // Missing and legacy configs fail cleanly without modifying files.
+      await assert.rejects(
+        () => clientB.forkGraphId({ configPath: "missing.json" }),
+        (error: unknown) =>
+          isStarTicketsError(error) && error.code === "GRAPH_CONFIG_NOT_FOUND",
+      );
+      const legacyConfigPath = path.join(root, "legacy.json");
+      const legacyRaw = JSON.stringify({
+        tickets: "issues",
+        completion: { field: "status", values: ["done"] },
+      });
+      writeFileSync(legacyConfigPath, legacyRaw, "utf8");
+      await assert.rejects(
+        () => clientA.forkGraphId({ configPath: legacyConfigPath }),
+        (error: unknown) =>
+          isStarTicketsError(error) &&
+          error.code === "UNSUPPORTED_LEGACY_TICKET_FORMAT",
+      );
+      assert.equal(readFileSync(legacyConfigPath, "utf8"), legacyRaw);
+
+      // History write failure leaves updated config in place and surfaces historyGap.
+      const copyC = path.join(root, "copy-c");
+      const roStateDir = path.join(root, "ro-state");
+      cpSync(copyA, copyC, { recursive: true });
+      mkdirSync(roStateDir, { mode: 0o555 });
+      const isRoot =
+        typeof process.getuid === "function" && process.getuid() === 0;
+      chmodSync(root, 0o755);
+      chmodSync(copyC, 0o755);
+      if (isRoot) {
+        chownSync(copyC, 65534, 65534);
+        chownSync(path.join(copyC, "star-tickets.json"), 65534, 65534);
+      }
+      try {
+        const script = [
+          'import { createTicketsClient } from "./packages/star/src/tickets/index.ts";',
+          `const client = createTicketsClient({ cwd: ${JSON.stringify(copyC)}, stateDir: ${JSON.stringify(roStateDir)} });`,
+          "const res = await client.forkGraphId();",
+          "process.stdout.write(JSON.stringify(res));",
+        ].join("\n");
+        const raw = execFileSync(
+          process.execPath,
+          [
+            "--disable-warning=ExperimentalWarning",
+            "--conditions=source",
+            "--input-type=module",
+            "-e",
+            script,
+          ],
+          {
+            cwd: process.cwd(),
+            encoding: "utf8",
+            ...(isRoot ? { uid: 65534, gid: 65534 } : {}),
+          },
+        );
+        const res = JSON.parse(raw) as {
+          readonly ticketGraphId: string;
+          readonly previousTicketGraphId: string;
+          readonly historyRecorded: boolean;
+          readonly observationId?: string;
+          readonly factId?: string;
+          readonly historyGap?: { readonly code: string };
+        };
+        assert.equal(res.previousTicketGraphId, init.ticketGraphId);
+        assert.notEqual(res.ticketGraphId, init.ticketGraphId);
+        assert.equal(res.historyRecorded, false);
+        assert.equal(res.observationId, undefined);
+        assert.equal(res.factId, undefined);
+        assert.equal(res.historyGap?.code, "TICKET_HISTORY_WRITE_FAILED");
+        const updatedC = JSON.parse(
+          readFileSync(path.join(copyC, "star-tickets.json"), "utf8"),
+        ) as { readonly ticketGraphId: string };
+        assert.equal(updatedC.ticketGraphId, res.ticketGraphId);
+      } finally {
+        chmodSync(roStateDir, 0o755);
+        if (isRoot) {
+          chownSync(copyC, 0, 0);
+          chownSync(path.join(copyC, "star-tickets.json"), 0, 0);
+        }
+      }
+    });
+  });
+
+  void it("distinguishes partial writes, complete sync manifests, and incomplete sync gaps without auto-collecting editor edits", async () => {
+    await withTempDir(async (root, stateDir) => {
+      const copyA = path.join(root, "copy-a");
+      const copyB = path.join(root, "copy-b");
+      const clientA = createTicketsClient({ cwd: copyA, stateDir });
+      const init = await clientA.initGraph({
+        ticketsDir: "issues",
+        completedStatuses: ["done"],
+      });
+      const t1 = await clientA.createTicket({
+        id: "01",
+        status: "open",
+        body: "# One\n\nInitial 01.\n",
+      });
+      const writeObs = (await clientA.listHistory()).items[0]!;
+      assert.equal(writeObs.operation, "create");
+      assert.equal(writeObs.completeness, "partial");
+      assert.equal(writeObs.details?.manifestTicketIds, undefined);
+
+      // Copy replica A to B before editor edits so B retains its own state.
+      cpSync(copyA, copyB, { recursive: true });
+      const clientB = createTicketsClient({ cwd: copyB, stateDir });
+      await clientB.createTicket({
+        id: "02",
+        status: "open",
+        body: "# Two on B\n\nReplica B keeps 02.\n",
+      });
+
+      // Editor edits 01 (with custom key + CRLF), adds plain README.md, and adds 02 directly on disk.
+      const editorOneRaw =
+        '---\r\nid: "01"\r\nstatus: "in-progress"\r\ncustom_note: "keep-me"\r\nblocked_by: []\r\n---\r\n\r\n# One Edited\r\n\r\nEdited in editor.\r\n';
+      const editorTwoPath = path.join(copyA, "issues", "02.md");
+      const editorTwoRaw =
+        '---\nid: "02"\nstatus: "open"\nblocked_by: ["01"]\n---\n\n# Two From Editor\n';
+      writeFileSync(t1.ticket.filePath, editorOneRaw, "utf8");
+      writeFileSync(
+        path.join(copyA, "issues", "README.md"),
+        "# Notes\n\nNo frontmatter.\n",
+        "utf8",
+      );
+      writeFileSync(editorTwoPath, editorTwoRaw, "utf8");
+
+      // Pure queries must not auto-collect editor edits.
+      const historyCountBeforeSync = (await clientA.listHistory()).items.length;
+      await clientA.listTickets();
+      await clientA.showTicket({ ticketId: "01" });
+      await clientA.checkGraph();
+      assert.equal(
+        (await clientA.listHistory()).items.length,
+        historyCountBeforeSync,
+      );
+
+      // Complete explicit sync captures graph config, full manifest, and exact raw content.
+      const sync1 = await clientA.syncGraph();
+      assert.equal(sync1.ticketGraphId, init.ticketGraphId);
+      assert.equal(sync1.copyRoot, copyA);
+      assert.equal(sync1.complete, true);
+      assert.equal(sync1.completeness, "complete");
+      assert.deepStrictEqual(sync1.ticketIds, ["01", "02"]);
+      assert.deepStrictEqual(sync1.manifestTicketIds, ["01", "02"]);
+      assert.deepStrictEqual(sync1.gaps, []);
+      assert.equal(sync1.historyRecorded, true);
+      assert.match(sync1.observationId ?? "", /^obs_[0-9a-f]{24}$/u);
+      assert.equal(sync1.factId, sync1.observationId);
+
+      const sync1Obs = (
+        await clientA.listHistory({ copyRoot: copyA, includeContent: true })
+      ).items[0]!;
+      assert.equal(sync1Obs.operation, "sync");
+      assert.equal(sync1Obs.completeness, "complete");
+      assert.equal(sync1Obs.resultStatus, "succeeded");
+      assert.equal(sync1Obs.observationId, sync1.observationId);
+      assert.equal(sync1Obs.factId, sync1.factId);
+      assert.equal(sync1Obs.observedAt, sync1.observedAt);
+      assert.deepStrictEqual(sync1Obs.details?.manifestTicketIds, ["01", "02"]);
+      assert.deepStrictEqual(sync1Obs.details?.ticketIds, ["01", "02"]);
+      assert.deepStrictEqual(
+        sync1Obs.items.map((item) => ({
+          ticketId: item.ticketId,
+          fileState: item.fileState,
+          statusBefore: item.statusBefore,
+          statusAfter: item.statusAfter,
+          blockedByBefore: item.blockedByBefore,
+          blockedByAfter: item.blockedByAfter,
+          content: item.content,
+        })),
+        [
+          {
+            ticketId: "01",
+            fileState: "observed",
+            statusBefore: undefined,
+            statusAfter: "in-progress",
+            blockedByBefore: undefined,
+            blockedByAfter: [],
+            content: editorOneRaw,
+          },
+          {
+            ticketId: "02",
+            fileState: "observed",
+            statusBefore: undefined,
+            statusAfter: "open",
+            blockedByBefore: undefined,
+            blockedByAfter: ["01"],
+            content: editorTwoRaw,
+          },
+        ],
+      );
+
+      // Delete 02 on copy A and run another complete sync; ID 02 stays registered so auto-ID picks 03.
+      rmSync(editorTwoPath);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const sync2 = await clientA.syncGraph();
+      assert.equal(sync2.complete, true);
+      assert.equal(sync2.completeness, "complete");
+      assert.notEqual(sync2.observationId, sync1.observationId);
+      assert.notEqual(sync2.factId, sync1.factId);
+      assert.notEqual(sync2.observedAt, sync1.observedAt);
+      assert.deepStrictEqual(sync2.manifestTicketIds, ["01"]);
+      assert.deepStrictEqual(sync2.ticketIds, ["01"]);
+
+      const autoCreated = await clientA.createTicket({
+        status: "open",
+        body: "# Auto Three\n",
+      });
+      assert.equal(autoCreated.ticket.id, "03");
+
+      // Replica B still sees its own 02 on sync.
+      const syncB = await clientB.syncGraph();
+      assert.equal(syncB.complete, true);
+      assert.deepStrictEqual(syncB.manifestTicketIds, ["01", "02"]);
+
+      // Introduce invalid, legacy, and duplicate files; sync must become incomplete and omit manifestTicketIds.
+      const brokenPath = path.join(copyA, "issues", "broken-08.md");
+      const legacyPath = path.join(copyA, "issues", "legacy.md");
+      const dupAPath = path.join(copyA, "issues", "dup-a.md");
+      const dupBPath = path.join(copyA, "issues", "dup-b.md");
+      writeFileSync(
+        brokenPath,
+        '---\nid: "08"\nblocked_by: []\n---\n\n# Missing status\n',
+        "utf8",
+      );
+      writeFileSync(
+        legacyPath,
+        "---\nstatus: open\nblocked_by: []\n---\n\n# Legacy\n",
+        "utf8",
+      );
+      writeFileSync(
+        dupAPath,
+        '---\nid: "09"\nstatus: "open"\nblocked_by: []\n---\n\n# Dup A\n',
+        "utf8",
+      );
+      writeFileSync(
+        dupBPath,
+        '---\nid: "09"\nstatus: "done"\nblocked_by: []\n---\n\n# Dup B\n',
+        "utf8",
+      );
+
+      const syncIncomplete = await clientA.syncGraph();
+      assert.equal(syncIncomplete.complete, false);
+      assert.equal(syncIncomplete.completeness, "incomplete");
+      assert.equal(syncIncomplete.manifestTicketIds, undefined);
+      assert.deepStrictEqual(syncIncomplete.ticketIds, ["01", "03", "09"]);
+      assert.equal(
+        syncIncomplete.gaps.some(
+          (gap) =>
+            gap.code === "TICKET_FILE_INVALID" &&
+            gap.filePath === brokenPath &&
+            gap.ticketId === "08",
+        ),
+        true,
+      );
+      assert.equal(
+        syncIncomplete.gaps.some(
+          (gap) =>
+            gap.code === "UNSUPPORTED_LEGACY_TICKET_FORMAT" &&
+            gap.filePath === legacyPath,
+        ),
+        true,
+      );
+      assert.equal(
+        syncIncomplete.gaps.some(
+          (gap) => gap.code === "DUPLICATE_TICKET_ID" && gap.ticketId === "09",
+        ),
+        true,
+      );
+
+      const incompleteObs = (
+        await clientA.listHistory({ copyRoot: copyA, includeContent: true })
+      ).items[0]!;
+      assert.equal(incompleteObs.operation, "sync");
+      assert.equal(incompleteObs.completeness, "incomplete");
+      assert.equal(incompleteObs.resultStatus, "partial");
+      assert.equal(incompleteObs.details?.manifestTicketIds, undefined);
+      assert.equal(incompleteObs.gaps?.length, 3);
+      assert.equal(
+        incompleteObs.items.some((item) => item.ticketId === "01"),
+        true,
+      );
+      assert.equal(
+        incompleteObs.items.filter((item) => item.ticketId === "09").length,
+        2,
+      );
+
+      // Missing ticketsDir records a failed incomplete sync without claiming an empty manifest.
+      const copyEmpty = path.join(root, "copy-empty");
+      const clientEmpty = createTicketsClient({ cwd: copyEmpty, stateDir });
+      await clientEmpty.initGraph({
+        ticketsDir: "issues",
+        completedStatuses: ["done"],
+      });
+      const emptyComplete = await clientEmpty.syncGraph();
+      assert.equal(emptyComplete.complete, true);
+      assert.deepStrictEqual(emptyComplete.manifestTicketIds, []);
+      rmSync(path.join(copyEmpty, "issues"), { recursive: true, force: true });
+      const missingDirSync = await clientEmpty.syncGraph();
+      assert.equal(missingDirSync.complete, false);
+      assert.equal(missingDirSync.completeness, "incomplete");
+      assert.equal(missingDirSync.manifestTicketIds, undefined);
+      assert.equal(missingDirSync.gaps[0]?.code, "TICKET_STORAGE_ERROR");
+      const missingDirObs = (await clientEmpty.listHistory()).items[0]!;
+      assert.equal(missingDirObs.resultStatus, "failed");
+
+      // Real EACCES unreadable file and subdirectory (uid 65534) + read-only history store decoupling.
+      const copyPerm = path.join(root, "copy-perm");
+      const roStateDir = path.join(root, "ro-state");
+      const clientPerm = createTicketsClient({ cwd: copyPerm, stateDir });
+      await clientPerm.initGraph({
+        ticketsDir: "issues",
+        completedStatuses: ["done"],
+      });
+      await clientPerm.createTicket({
+        id: "01",
+        status: "open",
+        body: "# Readable\n",
+      });
+      const unreadableFile = path.join(copyPerm, "issues", "02.md");
+      const unreadableDir = path.join(copyPerm, "issues", "secret");
+      writeFileSync(
+        unreadableFile,
+        '---\nid: "02"\nstatus: "open"\n---\n\n# Secret\n',
+        "utf8",
+      );
+      mkdirSync(unreadableDir, { recursive: true });
+      writeFileSync(
+        path.join(unreadableDir, "03.md"),
+        '---\nid: "03"\nstatus: "open"\n---\n\n# Nested\n',
+        "utf8",
+      );
+      mkdirSync(roStateDir, { mode: 0o555 });
+      const isRoot =
+        typeof process.getuid === "function" && process.getuid() === 0;
+      chmodSync(root, 0o755);
+      chmodSync(copyPerm, 0o755);
+      chmodSync(path.join(copyPerm, "issues"), 0o755);
+      chmodSync(unreadableFile, 0o000);
+      chmodSync(unreadableDir, 0o000);
+      if (isRoot) {
+        chmodSync(stateDir, 0o755);
+        const dbPath = path.join(stateDir, "tickets.sqlite");
+        chownSync(stateDir, 65534, 65534);
+        if (existsSync(dbPath)) {
+          chownSync(dbPath, 65534, 65534);
+        }
+        for (const sidecar of [`${dbPath}-wal`, `${dbPath}-shm`]) {
+          if (existsSync(sidecar)) {
+            chownSync(sidecar, 65534, 65534);
+          }
+        }
+      }
+      try {
+        const permScript = [
+          'import { createTicketsClient } from "./packages/star/src/tickets/index.ts";',
+          `const client = createTicketsClient({ cwd: ${JSON.stringify(copyPerm)}, stateDir: ${JSON.stringify(stateDir)} });`,
+          "const res = await client.syncGraph();",
+          "process.stdout.write(JSON.stringify(res));",
+        ].join("\n");
+        const permRaw = execFileSync(
+          process.execPath,
+          [
+            "--disable-warning=ExperimentalWarning",
+            "--conditions=source",
+            "--input-type=module",
+            "-e",
+            permScript,
+          ],
+          {
+            cwd: process.cwd(),
+            encoding: "utf8",
+            ...(isRoot ? { uid: 65534, gid: 65534 } : {}),
+          },
+        );
+        const permRes = JSON.parse(permRaw) as {
+          readonly complete: boolean;
+          readonly completeness: string;
+          readonly ticketIds: readonly string[];
+          readonly manifestTicketIds?: readonly string[];
+          readonly historyRecorded: boolean;
+          readonly gaps: ReadonlyArray<{
+            readonly code: string;
+            readonly filePath?: string;
+          }>;
+        };
+        assert.equal(permRes.complete, false);
+        assert.equal(permRes.completeness, "incomplete");
+        assert.equal(permRes.manifestTicketIds, undefined);
+        assert.deepStrictEqual(permRes.ticketIds, ["01"]);
+        assert.equal(permRes.historyRecorded, true);
+        assert.equal(
+          permRes.gaps.some(
+            (gap) =>
+              gap.code === "TICKET_STORAGE_ERROR" &&
+              gap.filePath === unreadableFile,
+          ),
+          true,
+        );
+        assert.equal(
+          permRes.gaps.some(
+            (gap) =>
+              gap.code === "TICKET_STORAGE_ERROR" &&
+              gap.filePath === unreadableDir,
+          ),
+          true,
+        );
+
+        const roScript = [
+          'import { createTicketsClient } from "./packages/star/src/tickets/index.ts";',
+          `const client = createTicketsClient({ cwd: ${JSON.stringify(copyEmpty)}, stateDir: ${JSON.stringify(roStateDir)} });`,
+          "const res = await client.syncGraph();",
+          "process.stdout.write(JSON.stringify(res));",
+        ].join("\n");
+        const roRaw = execFileSync(
+          process.execPath,
+          [
+            "--disable-warning=ExperimentalWarning",
+            "--conditions=source",
+            "--input-type=module",
+            "-e",
+            roScript,
+          ],
+          {
+            cwd: process.cwd(),
+            encoding: "utf8",
+            ...(isRoot ? { uid: 65534, gid: 65534 } : {}),
+          },
+        );
+        const roRes = JSON.parse(roRaw) as {
+          readonly historyRecorded: boolean;
+          readonly observationId?: string;
+          readonly factId?: string;
+          readonly historyGap?: { readonly code: string };
+        };
+        assert.equal(roRes.historyRecorded, false);
+        assert.equal(roRes.observationId, undefined);
+        assert.equal(roRes.factId, undefined);
+        assert.equal(roRes.historyGap?.code, "TICKET_HISTORY_WRITE_FAILED");
+      } finally {
+        chmodSync(unreadableFile, 0o644);
+        chmodSync(unreadableDir, 0o755);
+        chmodSync(roStateDir, 0o755);
+        if (isRoot) {
+          const dbPath = path.join(stateDir, "tickets.sqlite");
+          chownSync(stateDir, 0, 0);
+          if (existsSync(dbPath)) {
+            chownSync(dbPath, 0, 0);
+          }
+          for (const sidecar of [`${dbPath}-wal`, `${dbPath}-shm`]) {
+            if (existsSync(sidecar)) {
+              chownSync(sidecar, 0, 0);
+            }
+          }
+        }
+      }
+    });
+  });
 });

@@ -64,6 +64,8 @@ void describe("star tickets CLI", () => {
           "status",
           "deps",
           "history",
+          "fork-id",
+          "sync",
         ];
         const groupHelp = await runSourceCliCommand({
           args: ["tickets", "--help"],
@@ -1463,6 +1465,525 @@ void describe("star tickets CLI", () => {
           (await sdk.showTicket({ ticketId: "03" })).ticket.status,
           "resolved",
         );
+      });
+    },
+  );
+
+  void it(
+    "supports multi-replica history filtering, fork-id, explicit sync, and incomplete EACCES sync purely locally via CLI",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        const copyA = path.join(envCtx.repoDir, "copy-a");
+        const copyB = path.join(envCtx.repoDir, "copy-b");
+        const copyFork = path.join(envCtx.repoDir, "copy-fork");
+        mkdirSync(copyA, { recursive: true });
+
+        const initRes = await runSourceCliCommand({
+          args: [
+            "tickets",
+            "init",
+            "--tickets-dir",
+            "issues",
+            "--completed-status",
+            "resolved",
+          ],
+          cwd: copyA,
+          env: envCtx.env,
+        });
+        assert.equal(initRes.exitCode, 0, initRes.stderr);
+        const initJson = parseJson<{
+          readonly ticketGraphId: string;
+          readonly configPath: string;
+        }>(initRes.stdout);
+
+        const c1 = await runSourceCliCommand({
+          args: [
+            "tickets",
+            "create",
+            "--id",
+            "01",
+            "--status",
+            "open",
+            "--body",
+            "# One\n\nInitial 01.\n",
+          ],
+          cwd: copyA,
+          env: envCtx.env,
+        });
+        assert.equal(c1.exitCode, 0, c1.stderr);
+        const c2 = await runSourceCliCommand({
+          args: [
+            "tickets",
+            "create",
+            "--id",
+            "02",
+            "--status",
+            "open",
+            "--blocked-by",
+            "01",
+            "--body",
+            "# Two\n\nDepends on 01.\n",
+          ],
+          cwd: copyA,
+          env: envCtx.env,
+        });
+        assert.equal(c2.exitCode, 0, c2.stderr);
+
+        cpSync(copyA, copyB, { recursive: true });
+        cpSync(copyA, copyFork, { recursive: true });
+
+        // Diverge ticket 01 across copyA and copyB under the shared ticketGraphId.
+        const t1A = path.join(copyA, "issues", "01.md");
+        const t1B = path.join(copyB, "issues", "01.md");
+        writeFileSync(
+          t1A,
+          '---\nid: "01"\nstatus: "open"\nblocked_by: []\n---\n\n# One\n\nCopy A variant.\n',
+          "utf8",
+        );
+        writeFileSync(
+          t1B,
+          '---\nid: "01"\nstatus: "open"\nblocked_by: []\n---\n\n# One\n\nCopy B variant.\n',
+          "utf8",
+        );
+        const stA = await runSourceCliCommand({
+          args: ["tickets", "status", "01", "--status", "in-progress"],
+          cwd: copyA,
+          env: envCtx.env,
+        });
+        assert.equal(stA.exitCode, 0, stA.stderr);
+        const stB = await runSourceCliCommand({
+          args: ["tickets", "status", "01", "--status", "resolved"],
+          cwd: copyB,
+          env: envCtx.env,
+        });
+        assert.equal(stB.exitCode, 0, stB.stderr);
+
+        const histA = await runSourceCliCommand({
+          args: [
+            "tickets",
+            "history",
+            "--graph-id",
+            initJson.data.ticketGraphId,
+            "--replica",
+            copyA,
+            "--ticket",
+            "01",
+            "--include-content",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(histA.exitCode, 0, histA.stderr);
+        const histAJson = parseJson<{
+          readonly copyRoot?: string;
+          readonly items: ReadonlyArray<{
+            readonly copyRoot: string;
+            readonly operation: string;
+            readonly completeness: string;
+            readonly items: ReadonlyArray<{ readonly content?: string }>;
+          }>;
+        }>(histA.stdout);
+        assert.equal(histAJson.data.copyRoot, copyA);
+        assert.equal(histAJson.data.items.length, 2);
+        assert.equal(
+          histAJson.data.items.every((obs) => obs.copyRoot === copyA),
+          true,
+        );
+        assert.equal(
+          histAJson.data.items[0]?.items[0]?.content?.includes(
+            "Copy A variant.",
+          ),
+          true,
+        );
+
+        const histBText = await runSourceCliCommand({
+          args: [
+            "tickets",
+            "history",
+            "--config",
+            path.join(copyB, "star-tickets.json"),
+            "--replica",
+            "./copy-b",
+            "--ticket",
+            "01",
+            "--output",
+            "text",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(histBText.exitCode, 0, histBText.stderr);
+        assert.equal(histBText.stdout.includes(`replica=${copyB}`), true);
+        assert.equal(
+          histBText.stdout.includes("status=open -> resolved"),
+          true,
+        );
+
+        // Fork copyFork into its own ticketGraphId.
+        const origAHistory = await runSourceCliCommand({
+          args: [
+            "tickets",
+            "history",
+            "--graph-id",
+            initJson.data.ticketGraphId,
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        const forkOrigT2Raw = readFileSync(
+          path.join(copyFork, "issues", "02.md"),
+          "utf8",
+        );
+        const forkRes = await runSourceCliCommand({
+          args: [
+            "tickets",
+            "fork-id",
+            "--config",
+            path.join(copyFork, "star-tickets.json"),
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(forkRes.exitCode, 0, forkRes.stderr);
+        const forkJson = parseJson<{
+          readonly previousTicketGraphId: string;
+          readonly ticketGraphId: string;
+          readonly historyRecorded: boolean;
+        }>(forkRes.stdout);
+        assert.equal(
+          forkJson.data.previousTicketGraphId,
+          initJson.data.ticketGraphId,
+        );
+        assert.match(forkJson.data.ticketGraphId, /^tg_[0-9a-f]{24}$/u);
+        assert.notEqual(
+          forkJson.data.ticketGraphId,
+          initJson.data.ticketGraphId,
+        );
+        assert.equal(forkJson.data.historyRecorded, true);
+        assert.equal(
+          readFileSync(path.join(copyFork, "issues", "02.md"), "utf8"),
+          forkOrigT2Raw,
+        );
+
+        // Subsequent write on copyFork goes exclusively to the new graph ID.
+        const forkStatusRes = await runSourceCliCommand({
+          args: ["tickets", "status", "01", "--status", "resolved"],
+          cwd: copyFork,
+          env: envCtx.env,
+        });
+        assert.equal(forkStatusRes.exitCode, 0, forkStatusRes.stderr);
+
+        const forkHistText = await runSourceCliCommand({
+          args: [
+            "tickets",
+            "history",
+            "--config",
+            path.join(copyFork, "star-tickets.json"),
+            "--output",
+            "text",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(forkHistText.exitCode, 0, forkHistText.stderr);
+        assert.equal(
+          forkHistText.stdout.includes(
+            `PreviousTicketGraph: ${initJson.data.ticketGraphId}`,
+          ),
+          true,
+        );
+
+        const afterForkOrigHistory = await runSourceCliCommand({
+          args: [
+            "tickets",
+            "history",
+            "--graph-id",
+            initJson.data.ticketGraphId,
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(afterForkOrigHistory.stdout, origAHistory.stdout);
+
+        // Editor edit on copyA must not auto-collect on pure queries.
+        const editedBodyA =
+          '---\nid: "01"\nstatus: "in-progress"\nblocked_by: []\n---\n\n# One\n\nEditor change before sync.\n';
+        writeFileSync(t1A, editedBodyA, "utf8");
+        const countBefore = parseJson<{ readonly items: readonly unknown[] }>(
+          (
+            await runSourceCliCommand({
+              args: ["tickets", "history", "--replica", copyA],
+              cwd: copyA,
+              env: envCtx.env,
+            })
+          ).stdout,
+        ).data.items.length;
+        await runSourceCliCommand({
+          args: ["tickets", "list"],
+          cwd: copyA,
+          env: envCtx.env,
+        });
+        await runSourceCliCommand({
+          args: ["tickets", "show", "01"],
+          cwd: copyA,
+          env: envCtx.env,
+        });
+        await runSourceCliCommand({
+          args: ["tickets", "check"],
+          cwd: copyA,
+          env: envCtx.env,
+        });
+        const countAfter = parseJson<{ readonly items: readonly unknown[] }>(
+          (
+            await runSourceCliCommand({
+              args: ["tickets", "history", "--replica", copyA],
+              cwd: copyA,
+              env: envCtx.env,
+            })
+          ).stdout,
+        ).data.items.length;
+        assert.equal(countAfter, countBefore);
+
+        // Complete sync on copyA captures both 01 and 02.
+        const sync1Res = await runSourceCliCommand({
+          args: [
+            "tickets",
+            "sync",
+            "--config",
+            path.join(copyA, "star-tickets.json"),
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(sync1Res.exitCode, 0, sync1Res.stderr);
+        const sync1Json = parseJson<{
+          readonly complete: boolean;
+          readonly completeness: string;
+          readonly observationId?: string;
+          readonly factId?: string;
+          readonly observedAt: string;
+          readonly ticketIds: readonly string[];
+          readonly manifestTicketIds?: readonly string[];
+          readonly gaps: readonly unknown[];
+        }>(sync1Res.stdout);
+        assert.equal(sync1Json.data.complete, true);
+        assert.equal(sync1Json.data.completeness, "complete");
+        assert.deepStrictEqual(sync1Json.data.manifestTicketIds, ["01", "02"]);
+        assert.deepStrictEqual(sync1Json.data.gaps, []);
+
+        // Delete 02 on copyA and sync again: confirms copyA lacks 02, copyB unaffected.
+        rmSync(path.join(copyA, "issues", "02.md"));
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        const sync2Res = await runSourceCliCommand({
+          args: [
+            "tickets",
+            "sync",
+            "--config",
+            path.join(copyA, "star-tickets.json"),
+            "--output",
+            "text",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(sync2Res.exitCode, 0, sync2Res.stderr);
+        assert.equal(sync2Res.stdout.includes("Completeness: complete"), true);
+        assert.equal(sync2Res.stdout.includes("Manifest: 01"), true);
+
+        const syncBRes = await runSourceCliCommand({
+          args: [
+            "tickets",
+            "sync",
+            "--config",
+            path.join(copyB, "star-tickets.json"),
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(syncBRes.exitCode, 0, syncBRes.stderr);
+        const syncBJson = parseJson<{
+          readonly manifestTicketIds?: readonly string[];
+        }>(syncBRes.stdout);
+        assert.deepStrictEqual(syncBJson.data.manifestTicketIds, ["01", "02"]);
+
+        // Real EACCES unreadable file and directory via uid 65534 -> incomplete sync with gaps and no manifestTicketIds.
+        const unreadableFile = path.join(copyA, "issues", "03.md");
+        const unreadableDir = path.join(copyA, "issues", "restricted");
+        writeFileSync(
+          unreadableFile,
+          '---\nid: "03"\nstatus: "open"\n---\n\n# Secret\n',
+          "utf8",
+        );
+        mkdirSync(unreadableDir, { recursive: true });
+        writeFileSync(
+          path.join(unreadableDir, "04.md"),
+          '---\nid: "04"\nstatus: "open"\n---\n\n# Restricted\n',
+          "utf8",
+        );
+        const isRoot =
+          typeof process.getuid === "function" && process.getuid() === 0;
+        const dbPath = path.join(envCtx.stateDir, "tickets.sqlite");
+        chmodSync(envCtx.rootDir, 0o755);
+        chmodSync(envCtx.repoDir, 0o755);
+        chmodSync(copyA, 0o755);
+        chmodSync(path.join(copyA, "issues"), 0o755);
+        chmodSync(envCtx.stateDir, 0o755);
+        chmodSync(unreadableFile, 0o000);
+        chmodSync(unreadableDir, 0o000);
+        if (isRoot) {
+          chownSync(envCtx.stateDir, 65534, 65534);
+          if (existsSync(dbPath)) {
+            chownSync(dbPath, 65534, 65534);
+          }
+          for (const sidecar of [`${dbPath}-wal`, `${dbPath}-shm`]) {
+            if (existsSync(sidecar)) {
+              chownSync(sidecar, 65534, 65534);
+            }
+          }
+        }
+        let incompleteStdout = "";
+        try {
+          incompleteStdout = execFileSync(
+            process.execPath,
+            [
+              "--disable-warning=ExperimentalWarning",
+              "--conditions=source",
+              path.resolve("packages/star/src/cli.ts"),
+              "tickets",
+              "sync",
+              "--config",
+              path.join(copyA, "star-tickets.json"),
+            ],
+            {
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+              encoding: "utf8",
+              stdio: ["ignore", "pipe", "pipe"],
+              ...(isRoot ? { uid: 65534, gid: 65534 } : {}),
+            },
+          );
+        } finally {
+          chmodSync(unreadableFile, 0o644);
+          chmodSync(unreadableDir, 0o755);
+          if (isRoot) {
+            chownSync(envCtx.stateDir, 0, 0);
+            if (existsSync(dbPath)) {
+              chownSync(dbPath, 0, 0);
+            }
+            for (const sidecar of [`${dbPath}-wal`, `${dbPath}-shm`]) {
+              if (existsSync(sidecar)) {
+                chownSync(sidecar, 0, 0);
+              }
+            }
+          }
+        }
+        const incompleteJson = parseJson<{
+          readonly complete: boolean;
+          readonly completeness: string;
+          readonly ticketIds: readonly string[];
+          readonly manifestTicketIds?: readonly string[];
+          readonly gaps: ReadonlyArray<{
+            readonly code: string;
+            readonly filePath?: string;
+          }>;
+        }>(incompleteStdout);
+        assert.equal(incompleteJson.data.complete, false);
+        assert.equal(incompleteJson.data.completeness, "incomplete");
+        assert.equal(incompleteJson.data.manifestTicketIds, undefined);
+        assert.deepStrictEqual(incompleteJson.data.ticketIds, ["01"]);
+        assert.equal(
+          incompleteJson.data.gaps.some(
+            (gap) =>
+              gap.code === "TICKET_STORAGE_ERROR" &&
+              gap.filePath === unreadableFile,
+          ),
+          true,
+        );
+        assert.equal(
+          incompleteJson.data.gaps.some(
+            (gap) =>
+              gap.code === "TICKET_STORAGE_ERROR" &&
+              gap.filePath === unreadableDir,
+          ),
+          true,
+        );
+
+        // Compare partial, complete, and incomplete observations side-by-side in history.
+        const copyAHistory = parseJson<{
+          readonly items: ReadonlyArray<{
+            readonly operation: string;
+            readonly completeness: string;
+            readonly details?: {
+              readonly manifestTicketIds?: readonly string[];
+            };
+          }>;
+        }>(
+          (
+            await runSourceCliCommand({
+              args: [
+                "tickets",
+                "history",
+                "--graph-id",
+                initJson.data.ticketGraphId,
+                "--replica",
+                copyA,
+              ],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            })
+          ).stdout,
+        );
+        const partialObs = copyAHistory.data.items.find(
+          (obs) => obs.operation === "status",
+        );
+        const completeObs = copyAHistory.data.items.find(
+          (obs) => obs.operation === "sync" && obs.completeness === "complete",
+        );
+        const incompleteObs = copyAHistory.data.items.find(
+          (obs) =>
+            obs.operation === "sync" && obs.completeness === "incomplete",
+        );
+        assert.equal(partialObs?.completeness, "partial");
+        assert.equal(partialObs?.details?.manifestTicketIds, undefined);
+        assert.deepStrictEqual(completeObs?.details?.manifestTicketIds, ["01"]);
+        assert.equal(incompleteObs?.details?.manifestTicketIds, undefined);
+
+        // Text history clearly renders gap file path and manifest absence for incomplete sync.
+        const copyAHistoryText = await runSourceCliCommand({
+          args: [
+            "tickets",
+            "history",
+            "--graph-id",
+            initJson.data.ticketGraphId,
+            "--replica",
+            copyA,
+            "--output",
+            "text",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(copyAHistoryText.exitCode, 0, copyAHistoryText.stderr);
+        assert.equal(
+          copyAHistoryText.stdout.includes("completeness=partial"),
+          true,
+        );
+        assert.equal(
+          copyAHistoryText.stdout.includes("completeness=complete"),
+          true,
+        );
+        assert.equal(
+          copyAHistoryText.stdout.includes("completeness=incomplete"),
+          true,
+        );
+        assert.equal(copyAHistoryText.stdout.includes(unreadableFile), true);
+
+        // Pure local operation must never create daemon files, node config, or Hub config.
+        assert.deepStrictEqual(readdirSync(envCtx.stateDir), [
+          "tickets.sqlite",
+        ]);
+        assert.equal(existsSync(envCtx.socketPath), false);
       });
     },
   );
