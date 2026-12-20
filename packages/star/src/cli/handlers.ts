@@ -38,11 +38,15 @@ import { parseIngestTokenFromStdin } from "../shared/node-config.ts";
 import {
   createTicketsClient,
   isStarTicketsError,
+  type CheckTicketGraphResult,
   type CreateTicketResult,
   type InitTicketGraphResult,
   type ListTicketsResult,
   type ShowTicketResult,
   type StarTicketsErrorCategory,
+  type TicketListFilter,
+  type UpdateTicketDepsResult,
+  type UpdateTicketStatusResult,
 } from "../tickets/index.ts";
 
 export type StarCliDependencies = {
@@ -2098,15 +2102,67 @@ export function executeTicketsShowCommand(
   );
 }
 
-export function executeTicketsListCommand(
+export function executeTicketsCheckCommand(
   deps: StarCliDependencies,
   input: {
     readonly config?: string | undefined;
   },
-): Promise<TicketsCliResult<ListTicketsResult>> {
+): Promise<TicketsCliResult<CheckTicketGraphResult>> {
   return runTicketsSdkCall(deps, (client) =>
-    client.listTickets(
+    client.checkGraph(
       input.config !== undefined ? { configPath: input.config } : undefined,
     ),
+  );
+}
+
+export function executeTicketsListCommand(
+  deps: StarCliDependencies,
+  input: {
+    readonly config?: string | undefined;
+    readonly filter?: TicketListFilter | undefined;
+    readonly status?: string | undefined;
+  },
+): Promise<TicketsCliResult<ListTicketsResult>> {
+  return runTicketsSdkCall(deps, (client) =>
+    client.listTickets({
+      ...(input.config !== undefined ? { configPath: input.config } : {}),
+      ...(input.filter !== undefined ? { filter: input.filter } : {}),
+      ...(input.status !== undefined ? { status: input.status } : {}),
+    }),
+  );
+}
+
+export function executeTicketsStatusCommand(
+  deps: StarCliDependencies,
+  input: {
+    readonly ticketIds: readonly string[];
+    readonly config?: string | undefined;
+    readonly status: string;
+  },
+): Promise<TicketsCliResult<UpdateTicketStatusResult>> {
+  return runTicketsSdkCall(deps, (client) =>
+    client.updateTicketStatus({
+      ...(input.config !== undefined ? { configPath: input.config } : {}),
+      ticketIds: input.ticketIds,
+      status: input.status,
+    }),
+  );
+}
+
+export function executeTicketsDepsCommand(
+  deps: StarCliDependencies,
+  input: {
+    readonly ticketId: string;
+    readonly config?: string | undefined;
+    readonly set: readonly string[];
+    readonly clear: boolean;
+  },
+): Promise<TicketsCliResult<UpdateTicketDepsResult>> {
+  return runTicketsSdkCall(deps, (client) =>
+    client.updateTicketDeps({
+      ...(input.config !== undefined ? { configPath: input.config } : {}),
+      ticketId: input.ticketId,
+      blockedBy: input.clear ? [] : input.set,
+    }),
   );
 }
