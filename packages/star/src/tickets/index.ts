@@ -1,11 +1,9 @@
 import { StarTicketsError } from "./errors.ts";
 import {
   checkGraph,
-  createTicket,
   initGraph,
   listHistory,
   listTickets,
-  showTicket,
   syncGraph,
   updateTicketDeps,
   updateTicketStatus,
@@ -25,16 +23,12 @@ import { finalizeTicketArchiveObservation } from "./outbox-bridge.ts";
 import type {
   CheckTicketGraphInput,
   CheckTicketGraphResult,
-  CreateTicketInput,
-  CreateTicketResult,
   InitTicketGraphInput,
   InitTicketGraphResult,
   ListTicketHistoryInput,
   ListTicketHistoryResult,
   ListTicketsInput,
   ListTicketsResult,
-  ShowTicketInput,
-  ShowTicketResult,
   StarTicketsClient,
   StarTicketsClientOptions,
   SyncTicketGraphInput,
@@ -55,16 +49,12 @@ export type {
   ArchiveNotice,
   CheckTicketGraphInput,
   CheckTicketGraphResult,
-  CreateTicketInput,
-  CreateTicketResult,
   InitTicketGraphInput,
   InitTicketGraphResult,
   ListTicketHistoryInput,
   ListTicketHistoryResult,
   ListTicketsInput,
   ListTicketsResult,
-  ShowTicketInput,
-  ShowTicketResult,
   StarTicketsClient,
   StarTicketsClientOptions,
   SyncTicketGraphInput,
@@ -88,7 +78,6 @@ export type {
   TicketObservationId,
   TicketObservationOperation,
   TicketObservationResultStatus,
-  TicketRecord,
   TicketStatus,
   TicketSummary,
   UpdateTicketDepsInput,
@@ -201,12 +190,6 @@ export function createTicketsClient(
     },
     checkGraph(input?: CheckTicketGraphInput): Promise<CheckTicketGraphResult> {
       return Promise.resolve().then(() => checkGraph(cwd, input));
-    },
-    createTicket(input: CreateTicketInput): Promise<CreateTicketResult> {
-      return runWriteWithArchive((ctx) => createTicket(cwd, input, ctx));
-    },
-    showTicket(input: ShowTicketInput): Promise<ShowTicketResult> {
-      return Promise.resolve().then(() => showTicket(cwd, input));
     },
     listTickets(input?: ListTicketsInput): Promise<ListTicketsResult> {
       return Promise.resolve().then(() => listTickets(cwd, input));

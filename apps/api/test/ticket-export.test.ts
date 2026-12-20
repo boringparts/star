@@ -110,7 +110,7 @@ void describe("GET /api/v2/export/tickets and multi-replica isolation", () => {
         subject: { ticketGraphId: graphA },
         payload: {
           observationId: "obs_100000000000000000000001",
-          operation: "create",
+          operation: "status",
           replica: { copyRoot: "/wt-a", configPath: "star-tickets.json" },
           graphConfig: {
             ticketGraphId: graphA,
@@ -463,7 +463,7 @@ void describe("GET /api/v2/export/tickets and multi-replica isolation", () => {
         subject: { ticketGraphId: graphId },
         payload: {
           observationId: "obs_200000000000000000000001",
-          operation: "create",
+          operation: "status",
           replica: { copyRoot: "/wt-1", configPath: "star-tickets.json" },
           completeness: "partial_write",
           items: [
@@ -489,7 +489,7 @@ void describe("GET /api/v2/export/tickets and multi-replica isolation", () => {
         subject: { ticketGraphId: graphId },
         payload: {
           observationId: "obs_200000000000000000000002",
-          operation: "create",
+          operation: "status",
           replica: { copyRoot: "/wt-2", configPath: "star-tickets.json" },
           completeness: "partial_write",
           items: [

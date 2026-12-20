@@ -204,7 +204,7 @@ void describe("star-hub tickets history origin reverse lookup CLI", () => {
           subject: { ticketGraphId: graphId },
           payload: {
             observationId: "obs_232300000000000000000002",
-            operation: "create",
+            operation: "status",
             replica: { copyRoot: "/repo", configPath: "star-tickets.json" },
             graphConfig: {
               ticketGraphId: graphId,

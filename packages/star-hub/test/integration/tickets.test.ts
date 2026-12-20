@@ -102,7 +102,7 @@ void describe("star-hub tickets read-only commands", () => {
         subject: { ticketGraphId: graphId },
         payload: {
           observationId: "obs_111111111111111111111111",
-          operation: "create" as const,
+          operation: "deps" as const,
           replica: { copyRoot: "/repo-x", configPath: "star-tickets.json" },
           graphConfig: {
             ticketGraphId: graphId,

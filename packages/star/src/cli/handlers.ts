@@ -40,11 +40,9 @@ import {
   createTicketsClient,
   isStarTicketsError,
   type CheckTicketGraphResult,
-  type CreateTicketResult,
   type InitTicketGraphResult,
   type ListTicketHistoryResult,
   type ListTicketsResult,
-  type ShowTicketResult,
   type StarTicketsErrorCategory,
   type SyncTicketGraphResult,
   type TicketListFilter,
@@ -2007,38 +2005,6 @@ async function runTicketsSdkCall<T>(
   }
 }
 
-async function readTicketBodyFromStdin(
-  stdin: string | AsyncIterable<string | Uint8Array> | undefined,
-  signal: AbortSignal | undefined,
-): Promise<
-  | { readonly ok: true; readonly body: string }
-  | {
-      readonly ok: false;
-      readonly code: "INVALID_ARGUMENT" | "OPERATION_ABORTED";
-      readonly message: string;
-    }
-> {
-  const res = await readRawStdin(stdin, signal, {
-    maxBytes: MAX_STDIN_PROMPT_BYTES,
-    errorCode: "INVALID_ARGUMENT",
-    subject: "ticket body",
-    ttyMessage:
-      "Ticket body must be piped or redirected via stdin when --body-stdin is specified; interactive input is not supported.",
-    tooLargeMessage: `Ticket body read from stdin exceeds maximum size (${String(MAX_STDIN_PROMPT_BYTES)} bytes).`,
-  });
-  if (!res.ok) {
-    return res;
-  }
-  if (res.raw.length === 0) {
-    return {
-      ok: false,
-      code: "INVALID_ARGUMENT",
-      message: "Ticket body read from stdin must not be empty.",
-    };
-  }
-  return { ok: true, body: res.raw };
-}
-
 export function executeTicketsInitCommand(
   deps: StarCliDependencies,
   input: {
@@ -2052,73 +2018,6 @@ export function executeTicketsInitCommand(
       ...(input.config !== undefined ? { configPath: input.config } : {}),
       ticketsDir: input.ticketsDir,
       completedStatuses: input.completedStatus,
-    }),
-  );
-}
-
-export async function executeTicketsCreateCommand(
-  deps: StarCliDependencies,
-  input: {
-    readonly config?: string | undefined;
-    readonly id?: string | undefined;
-    readonly status: string;
-    readonly blockedBy: readonly string[];
-    readonly body?: string | undefined;
-    readonly bodyStdin?: boolean | undefined;
-    readonly filename?: string | undefined;
-  },
-): Promise<
-  | TicketsCliResult<CreateTicketResult>
-  | {
-      readonly kind: "aborted";
-      readonly code: string;
-      readonly message: string;
-    }
-> {
-  let body = input.body;
-  if (input.bodyStdin === true) {
-    const stdinResult = await readTicketBodyFromStdin(deps.stdin, deps.signal);
-    if (!stdinResult.ok) {
-      if (stdinResult.code === "OPERATION_ABORTED") {
-        return {
-          kind: "aborted",
-          code: stdinResult.code,
-          message: stdinResult.message,
-        };
-      }
-      return {
-        kind: "failure",
-        category: "invalid_argument",
-        code: stdinResult.code,
-        message: stdinResult.message,
-      };
-    }
-    body = stdinResult.body;
-  }
-
-  return runTicketsSdkCall(deps, (client) =>
-    client.createTicket({
-      ...(input.config !== undefined ? { configPath: input.config } : {}),
-      ...(input.id !== undefined ? { id: input.id } : {}),
-      status: input.status,
-      blockedBy: input.blockedBy,
-      ...(body !== undefined ? { body } : {}),
-      ...(input.filename !== undefined ? { filename: input.filename } : {}),
-    }),
-  );
-}
-
-export function executeTicketsShowCommand(
-  deps: StarCliDependencies,
-  input: {
-    readonly ticketId: string;
-    readonly config?: string | undefined;
-  },
-): Promise<TicketsCliResult<ShowTicketResult>> {
-  return runTicketsSdkCall(deps, (client) =>
-    client.showTicket({
-      ...(input.config !== undefined ? { configPath: input.config } : {}),
-      ticketId: input.ticketId,
     }),
   );
 }

@@ -523,7 +523,7 @@ void describe("star-hub tickets export --include-write-turns command", () => {
         subject: { ticketGraphId: graphMissingTurn },
         payload: {
           observationId: "obs_tg_cli_missing_turn",
-          operation: "create",
+          operation: "status",
           replica: { copyRoot: "/wt-g", configPath: "star-tickets.json" },
           completeness: "partial_write",
           ticketChangeOrigin: {

@@ -433,11 +433,9 @@ import {
   isStarTicketsError,
   StarTicketsError,
   type CheckTicketGraphResult,
-  type CreateTicketResult,
   type InitTicketGraphResult,
   type ListTicketHistoryResult,
   type ListTicketsResult,
-  type ShowTicketResult,
   type StarTicketsClient,
   type SyncTicketGraphResult,
   type TicketGraphIssue,
@@ -701,18 +699,6 @@ async function exerciseTypes(): Promise<void> {
   const checkedGraph: CheckTicketGraphResult = await ticketsClient.checkGraph();
   const checkedIssues: readonly TicketGraphIssue[] = checkedGraph.issues;
   void checkedIssues;
-  const createdTicket: CreateTicketResult = await ticketsClient.createTicket({
-    id: "01",
-    status: "open",
-    blockedBy: [],
-    body: "# Ticket\\n",
-  });
-  void createdTicket.ticket.filePath;
-  const shownTicket: ShowTicketResult = await ticketsClient.showTicket({
-    ticketId: "01",
-  });
-  void shownTicket.ticket.body;
-  void shownTicket.ticket.unfinishedDirectPrerequisites;
   const ticketFilter: TicketListFilter = "unblocked";
   const listedTickets: ListTicketsResult = await ticketsClient.listTickets({
     filter: ticketFilter,
@@ -759,7 +745,7 @@ async function exerciseTypes(): Promise<void> {
   void syncedGraph.manifestTicketIds;
   void syncedGraph.gaps;
   try {
-    await ticketsClient.showTicket({ ticketId: "missing" });
+    await ticketsClient.listTickets({ filter: "unblocked" });
   } catch (error) {
     if (isStarTicketsError(error) || error instanceof StarTicketsError) {
       void error.category;
@@ -778,6 +764,10 @@ void client.listTurns({ sessionId: "ses_1", limit: "10" });
 void client.gc({ idleMs: "0" });
 // @ts-expect-error sendTurn forbids overriding target model or harness
 void client.sendTurn({ sessionId: "ses_1", prompt: "hi", model: "other" });
+// @ts-expect-error createTicket was removed from StarTicketsClient
+void ticketsClient.createTicket;
+// @ts-expect-error showTicket was removed from StarTicketsClient
+void ticketsClient.showTicket;
 // @ts-expect-error sendTurn forbids overriding archiveMode on an existing session
 void client.sendTurn({ sessionId: "ses_1", prompt: "hi", archiveMode: "local_only" });
 // @ts-expect-error createSession requires valid workspace mode
@@ -1502,15 +1492,20 @@ const ticketsHelpOut = execFileSync(packedBin, ["tickets", "--help"], {
   env: ticketEnv,
   encoding: "utf8",
 });
-assert.equal(ticketsHelpOut.includes("init"), true);
-assert.equal(ticketsHelpOut.includes("check"), true);
-assert.equal(ticketsHelpOut.includes("create"), true);
-assert.equal(ticketsHelpOut.includes("show"), true);
-assert.equal(ticketsHelpOut.includes("list"), true);
-assert.equal(ticketsHelpOut.includes("status"), true);
-assert.equal(ticketsHelpOut.includes("deps"), true);
-assert.equal(ticketsHelpOut.includes("history"), true);
-assert.equal(ticketsHelpOut.includes("sync"), true);
+const ticketsSchemaOut = JSON.parse(
+  execFileSync(packedBin, ["tickets", "--schema"], {
+    cwd: repoDir,
+    env: ticketEnv,
+    encoding: "utf8",
+  }),
+);
+assert.deepStrictEqual(
+  (ticketsSchemaOut.children ?? []).map((entry) => entry.name).toSorted(),
+  ["check", "deps", "history", "init", "list", "status", "sync"],
+);
+for (const sub of ["init", "check", "list", "status", "deps", "history", "sync"]) {
+  assert.equal(ticketsHelpOut.includes(sub), true);
+}
 assert.equal(existsSync(untouchedStateDir), false);
 assert.equal(existsSync(untouchedSocketPath), false);
 

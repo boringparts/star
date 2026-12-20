@@ -6,7 +6,6 @@ import {
   archiveNoticeSchema,
   attachmentIdSchema,
   checkTicketGraphResultSchema,
-  createTicketResultSchema,
   daemonStatusResultSchema,
   daemonStopBlockerSchema,
   daemonStopResultSchema,
@@ -41,7 +40,6 @@ import {
   sessionIdSchema,
   sessionListResponseSchema,
   sessionStatusResponseSchema,
-  showTicketResultSchema,
   syncTicketGraphResultSchema,
   targetDivergenceSchema,
   ticketArchiveStatusSchema,
@@ -503,25 +501,6 @@ export const ticketsCheckInputSchema = z.object({
 });
 
 export const ticketsCheckOutputSchema = checkTicketGraphResultSchema;
-
-export const ticketsCreateInputSchema = z.object({
-  config: z.string().min(1).optional(),
-  id: ticketIdSchema.optional(),
-  status: ticketStatusSchema,
-  blockedBy: z.array(ticketIdSchema).default([]),
-  body: z.string().optional(),
-  bodyStdin: z.boolean().default(false),
-  filename: z.string().min(1).optional(),
-});
-
-export const ticketsCreateOutputSchema = createTicketResultSchema;
-
-export const ticketsShowInputSchema = z.object({
-  ticketId: ticketIdSchema,
-  config: z.string().min(1).optional(),
-});
-
-export const ticketsShowOutputSchema = showTicketResultSchema;
 
 export const ticketsListInputSchema = z.object({
   config: z.string().min(1).optional(),

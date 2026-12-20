@@ -1,11 +1,9 @@
 import type {
   ArchiveNotice,
   CheckTicketGraphResult,
-  CreateTicketResult,
   InitTicketGraphResult,
   ListTicketHistoryResult,
   ListTicketsResult,
-  ShowTicketResult,
   SyncTicketGraphResult,
   TicketArchiveStatus,
   TicketGraphConfig,
@@ -26,7 +24,6 @@ import type {
   TicketObservationId,
   TicketObservationOperation,
   TicketObservationResultStatus,
-  TicketRecord,
   TicketStatus,
   TicketSummary,
   UpdateTicketDepsResult,
@@ -38,11 +35,9 @@ import type {
 export type {
   ArchiveNotice,
   CheckTicketGraphResult,
-  CreateTicketResult,
   InitTicketGraphResult,
   ListTicketHistoryResult,
   ListTicketsResult,
-  ShowTicketResult,
   SyncTicketGraphResult,
   TicketArchiveStatus,
   TicketGraphConfig,
@@ -63,7 +58,6 @@ export type {
   TicketObservationId,
   TicketObservationOperation,
   TicketObservationResultStatus,
-  TicketRecord,
   TicketStatus,
   TicketSummary,
   UpdateTicketDepsResult,
@@ -86,20 +80,6 @@ export type InitTicketGraphInput = {
 
 export type CheckTicketGraphInput = {
   readonly configPath?: string | undefined;
-};
-
-export type CreateTicketInput = {
-  readonly configPath?: string | undefined;
-  readonly id?: string | undefined;
-  readonly status: string;
-  readonly blockedBy?: readonly string[] | undefined;
-  readonly body?: string | undefined;
-  readonly filename?: string | undefined;
-};
-
-export type ShowTicketInput = {
-  readonly configPath?: string | undefined;
-  readonly ticketId: string;
 };
 
 export type ListTicketsInput = {
@@ -138,8 +118,6 @@ export type SyncTicketGraphInput = {
 export interface StarTicketsClient {
   initGraph(input: InitTicketGraphInput): Promise<InitTicketGraphResult>;
   checkGraph(input?: CheckTicketGraphInput): Promise<CheckTicketGraphResult>;
-  createTicket(input: CreateTicketInput): Promise<CreateTicketResult>;
-  showTicket(input: ShowTicketInput): Promise<ShowTicketResult>;
   listTickets(input?: ListTicketsInput): Promise<ListTicketsResult>;
   updateTicketStatus(
     input: UpdateTicketStatusInput,

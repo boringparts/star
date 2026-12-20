@@ -157,11 +157,6 @@ export const ticketSummarySchema = z.object({
 });
 export type TicketSummary = z.output<typeof ticketSummarySchema>;
 
-export const ticketRecordSchema = ticketSummarySchema.extend({
-  body: z.string(),
-});
-export type TicketRecord = z.output<typeof ticketRecordSchema>;
-
 export const ticketObservationIdSchema = z
   .string()
   .regex(
@@ -172,7 +167,6 @@ export type TicketObservationId = z.output<typeof ticketObservationIdSchema>;
 
 export const ticketObservationOperationSchema = z.enum([
   "init",
-  "create",
   "status",
   "deps",
   "sync",
@@ -350,25 +344,6 @@ export const checkTicketGraphResultSchema = z.object({
 export type CheckTicketGraphResult = z.output<
   typeof checkTicketGraphResultSchema
 >;
-
-export const createTicketResultSchema = z.object({
-  ticketGraphId: ticketGraphIdSchema,
-  configPath: z.string().min(1),
-  ticket: ticketRecordSchema,
-  fileWritten: z.literal(true),
-  historyRecorded: z.boolean(),
-  historyGap: ticketHistoryGapSchema.optional(),
-  archiveStatus: ticketArchiveStatusSchema.optional(),
-  archiveNotice: archiveNoticeSchema.optional(),
-});
-export type CreateTicketResult = z.output<typeof createTicketResultSchema>;
-
-export const showTicketResultSchema = z.object({
-  ticketGraphId: ticketGraphIdSchema,
-  configPath: z.string().min(1),
-  ticket: ticketRecordSchema,
-});
-export type ShowTicketResult = z.output<typeof showTicketResultSchema>;
 
 export const listTicketsResultSchema = z.object({
   ticketGraphId: ticketGraphIdSchema,

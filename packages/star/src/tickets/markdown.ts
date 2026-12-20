@@ -714,25 +714,3 @@ export function replaceTicketBlockedByInMarkdown(
     raw.suffix
   );
 }
-
-/**
- * Serializes a new Star ticket Markdown file with explicit double-quoted
- * string `id` and `status` fields, preserving leading zeros and exact body text.
- */
-export function serializeTicketMarkdown(ticket: {
-  readonly id: string;
-  readonly status: string;
-  readonly blockedBy: readonly string[];
-  readonly body: string;
-}): string {
-  const header = [
-    "---",
-    `id: ${JSON.stringify(ticket.id)}`,
-    `status: ${JSON.stringify(ticket.status)}`,
-    `blocked_by: [${ticket.blockedBy.map((dep) => JSON.stringify(dep)).join(", ")}]`,
-    "---",
-  ].join("\n");
-  return ticket.body.length === 0
-    ? `${header}\n`
-    : `${header}\n\n${ticket.body}`;
-}

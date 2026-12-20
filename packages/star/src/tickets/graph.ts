@@ -1,6 +1,5 @@
 import {
   existsSync,
-  mkdirSync,
   readdirSync,
   readFileSync,
   statSync,
@@ -9,7 +8,6 @@ import {
 import path from "node:path";
 
 import {
-  normalizeTicketRelativeFilePath,
   ticketBlockedBySchema,
   ticketGraphIdSchema,
   ticketIdSchema,
@@ -17,16 +15,13 @@ import {
   ticketStatusSchema,
   turnIdSchema,
   type CheckTicketGraphResult,
-  type CreateTicketResult,
   type InitTicketGraphResult,
   type ListTicketHistoryResult,
   type ListTicketsResult,
-  type ShowTicketResult,
   type SyncTicketGraphResult,
   type TicketGraphIssue,
   type TicketGraphIssueCode,
   type TicketHistoryGap,
-  type TicketRecord,
   type TicketSummary,
   type UpdateTicketDepsResult,
   type UpdateTicketStatusItemResult,
@@ -49,7 +44,6 @@ import {
   generateObservationId,
   hasWrittenTicketChange,
   listTicketHistory,
-  loadKnownTicketIds,
   recordTicketObservation,
   resolveTicketObservationArchiveMeta,
   toTicketHistoryGap,
@@ -61,27 +55,20 @@ import {
   parseTicketMarkdown,
   replaceTicketBlockedByInMarkdown,
   replaceTicketStatusInMarkdown,
-  serializeTicketMarkdown,
 } from "./markdown.ts";
 import type {
   CheckTicketGraphInput,
-  CreateTicketInput,
   InitTicketGraphInput,
   ListTicketHistoryInput,
   ListTicketsInput,
-  ShowTicketInput,
   SyncTicketGraphInput,
   UpdateTicketDepsInput,
   UpdateTicketStatusInput,
 } from "./types.ts";
 
-function isNodeErrorWithCode(error: unknown, code: string): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    (error as { readonly code?: unknown }).code === code
-  );
-}
+type ScannedTicketRecord = TicketSummary & {
+  readonly body: string;
+};
 
 function compareAscii(left: string, right: string): number {
   if (left < right) {
@@ -156,9 +143,9 @@ export function assertNoLegacyTicketFiles(ticketsDirPath: string): void {
 function loadAllTickets(
   ticketsDirPath: string,
   completedStatuses: readonly string[],
-): TicketRecord[] {
+): ScannedTicketRecord[] {
   const completedSet = new Set(completedStatuses);
-  const byId = new Map<string, TicketRecord>();
+  const byId = new Map<string, ScannedTicketRecord>();
 
   for (const filePath of collectMarkdownFiles(ticketsDirPath)) {
     let content: string;
@@ -219,7 +206,7 @@ function loadAllTickets(
     .toSorted((a, b) => compareAscii(a.id, b.id));
 }
 
-function toTicketSummary(ticket: TicketRecord): TicketSummary {
+function toTicketSummary(ticket: ScannedTicketRecord): TicketSummary {
   return {
     id: ticket.id,
     status: ticket.status,
@@ -231,68 +218,10 @@ function toTicketSummary(ticket: TicketRecord): TicketSummary {
   };
 }
 
-function allocateNextTicketId(existingIds: ReadonlySet<string>): string {
-  let maxNumber = 0n;
-  let width = 2;
-  for (const id of existingIds) {
-    if (!/^\d+$/u.test(id)) {
-      continue;
-    }
-    const parsed = BigInt(id);
-    if (parsed > maxNumber) {
-      maxNumber = parsed;
-    }
-    if (id.length > width && id.startsWith("0")) {
-      width = id.length;
-    }
-  }
-  let candidateNumber = maxNumber + 1n;
-  for (;;) {
-    const candidate = candidateNumber.toString(10).padStart(width, "0");
-    if (!existingIds.has(candidate)) {
-      return candidate;
-    }
-    candidateNumber += 1n;
-  }
-}
-
-function resolveTargetTicketFilePath(
-  ticketsDirPath: string,
-  ticketId: string,
-  filename?: string,
-): string {
-  const rawRel = filename ?? `${ticketId}.md`;
-  const normalizedRel = normalizeTicketRelativeFilePath(rawRel);
-  if (normalizedRel === undefined) {
-    throw new StarTicketsError({
-      category: "invalid_argument",
-      code: "INVALID_ARGUMENT",
-      message: `Invalid ticket filename '${rawRel}': expected a relative POSIX '.md' path inside ticketsDir.`,
-      details: { field: "filename", filename: rawRel },
-    });
-  }
-  const targetPath = path.resolve(ticketsDirPath, normalizedRel);
-  const rel = path.relative(ticketsDirPath, targetPath);
-  if (
-    rel.length === 0 ||
-    rel === ".." ||
-    rel.startsWith(`..${path.sep}`) ||
-    path.isAbsolute(rel)
-  ) {
-    throw new StarTicketsError({
-      category: "invalid_argument",
-      code: "INVALID_ARGUMENT",
-      message: `Ticket filename '${rawRel}' escapes ticketsDir '${ticketsDirPath}'.`,
-      details: { field: "filename", filename: rawRel },
-    });
-  }
-  return targetPath;
-}
-
 type ScannedGraph = {
-  readonly validTickets: TicketRecord[];
+  readonly validTickets: ScannedTicketRecord[];
   readonly filesById: Map<string, string[]>;
-  readonly validById: Map<string, TicketRecord[]>;
+  readonly validById: Map<string, ScannedTicketRecord[]>;
   readonly errorByFile: Map<string, StarTicketsError>;
   readonly issues: TicketGraphIssue[];
 };
@@ -302,9 +231,9 @@ function scanTicketsLenient(
   completedStatuses: readonly string[],
 ): ScannedGraph {
   const completedSet = new Set(completedStatuses);
-  const validTickets: TicketRecord[] = [];
+  const validTickets: ScannedTicketRecord[] = [];
   const filesById = new Map<string, string[]>();
-  const validById = new Map<string, TicketRecord[]>();
+  const validById = new Map<string, ScannedTicketRecord[]>();
   const errorByFile = new Map<string, StarTicketsError>();
   const issues: TicketGraphIssue[] = [];
 
@@ -370,7 +299,7 @@ function scanTicketsLenient(
       continue;
     }
 
-    const record: TicketRecord = {
+    const record: ScannedTicketRecord = {
       id: parsed.id,
       status: parsed.status,
       completed: completedSet.has(parsed.status),
@@ -404,7 +333,7 @@ function canonicalizeCyclePath(rawCycle: readonly string[]): string[] {
 }
 
 function findAllDependencyCycles(
-  uniqueValidById: ReadonlyMap<string, TicketRecord>,
+  uniqueValidById: ReadonlyMap<string, ScannedTicketRecord>,
 ): TicketGraphIssue[] {
   const sortedIds = [...uniqueValidById.keys()].toSorted(compareAscii);
   const state = new Map<string, 0 | 1 | 2>();
@@ -489,7 +418,7 @@ export function checkGraph(
     }
   }
 
-  const uniqueValidById = new Map<string, TicketRecord>();
+  const uniqueValidById = new Map<string, ScannedTicketRecord>();
   for (const [id, records] of scanned.validById.entries()) {
     if (!duplicateIds.has(id) && records.length === 1) {
       uniqueValidById.set(id, records[0]!);
@@ -645,7 +574,7 @@ function tryRecordObservation(
 }
 
 type SyncedTicketEntry = {
-  readonly record: TicketRecord;
+  readonly record: ScannedTicketRecord;
   readonly rawContent: string;
 };
 
@@ -985,293 +914,6 @@ export function initGraph(
   };
 }
 
-export function createTicket(
-  cwd: string,
-  input: CreateTicketInput,
-  historyContext?: TicketHistoryContext,
-): CreateTicketResult {
-  if (historyContext !== undefined) {
-    assertSupportedStateDir(historyContext.stateDirRealpath);
-  }
-  const configPath = resolveTicketGraphConfigPath(cwd, input.configPath);
-  const loaded = loadTicketGraphConfig(configPath);
-
-  const statusParsed = ticketStatusSchema.safeParse(input.status);
-  if (!statusParsed.success) {
-    throw new StarTicketsError({
-      category: "invalid_argument",
-      code: "INVALID_ARGUMENT",
-      message: statusParsed.error.issues[0]?.message ?? "Invalid status.",
-      details: { field: "status" },
-    });
-  }
-
-  const blockedByParsed = ticketBlockedBySchema.safeParse(
-    input.blockedBy ?? [],
-  );
-  if (!blockedByParsed.success) {
-    throw new StarTicketsError({
-      category: "invalid_argument",
-      code: "INVALID_ARGUMENT",
-      message:
-        blockedByParsed.error.issues[0]?.message ?? "Invalid blockedBy list.",
-      details: { field: "blockedBy" },
-    });
-  }
-
-  const scanned = scanTicketsLenient(
-    loaded.ticketsDirPath,
-    loaded.config.completedStatuses,
-  );
-  const existingIds = new Set(scanned.filesById.keys());
-
-  let ticketId: string;
-  if (input.id !== undefined) {
-    const idParsed = ticketIdSchema.safeParse(input.id);
-    if (!idParsed.success) {
-      throw new StarTicketsError({
-        category: "invalid_argument",
-        code: "INVALID_ARGUMENT",
-        message: idParsed.error.issues[0]?.message ?? "Invalid ticket ID.",
-        details: { field: "id", ticketId: input.id },
-      });
-    }
-    ticketId = idParsed.data;
-    const existingFiles = scanned.filesById.get(ticketId);
-    if (existingFiles !== undefined && existingFiles.length > 1) {
-      throw new StarTicketsError({
-        category: "state_conflict",
-        code: "DUPLICATE_TICKET_ID",
-        message: `Ticket ID '${ticketId}' is already ambiguous across ${existingFiles.map((p) => `'${p}'`).join(", ")}.`,
-        details: {
-          ticketGraphId: loaded.config.ticketGraphId,
-          ticketId,
-          filePaths: existingFiles,
-        },
-      });
-    }
-    if (existingIds.has(ticketId)) {
-      throw new StarTicketsError({
-        category: "state_conflict",
-        code: "TICKET_ID_ALREADY_EXISTS",
-        message: `Ticket ID '${ticketId}' already exists in graph '${loaded.config.ticketGraphId}'.`,
-        details: {
-          ticketGraphId: loaded.config.ticketGraphId,
-          ticketId,
-        },
-      });
-    }
-  } else {
-    const occupiedIds = new Set(existingIds);
-    if (historyContext !== undefined) {
-      try {
-        for (const knownId of loadKnownTicketIds(
-          historyContext.stateDirRealpath,
-          loaded.config.ticketGraphId,
-        )) {
-          occupiedIds.add(knownId);
-        }
-      } catch {
-        // Proceed with on-disk IDs; the post-write observation will surface the history gap.
-      }
-    }
-    ticketId = allocateNextTicketId(occupiedIds);
-  }
-
-  if (blockedByParsed.data.includes(ticketId)) {
-    throw new StarTicketsError({
-      category: "state_conflict",
-      code: "SELF_DEPENDENCY",
-      message: `Ticket '${ticketId}' cannot depend on itself.`,
-      details: {
-        ticketGraphId: loaded.config.ticketGraphId,
-        ticketId,
-        field: "blockedBy",
-        cyclePath: [ticketId, ticketId],
-      },
-    });
-  }
-
-  const filePath = resolveTargetTicketFilePath(
-    loaded.ticketsDirPath,
-    ticketId,
-    input.filename,
-  );
-  if (existsSync(filePath)) {
-    throw new StarTicketsError({
-      category: "state_conflict",
-      code: "TICKET_FILE_EXISTS",
-      message: `Ticket file already exists at '${filePath}'.`,
-      details: { filePath, ticketId },
-    });
-  }
-
-  const body = input.body ?? "";
-  const content = serializeTicketMarkdown({
-    id: ticketId,
-    status: statusParsed.data,
-    blockedBy: blockedByParsed.data,
-    body,
-  });
-
-  let createFailure:
-    | {
-        readonly category: "state_conflict" | "storage_error";
-        readonly code: "TICKET_FILE_EXISTS" | "TICKET_STORAGE_ERROR";
-        readonly message: string;
-        readonly cause: unknown;
-      }
-    | undefined;
-  try {
-    mkdirSync(path.dirname(filePath), { recursive: true });
-  } catch (error) {
-    createFailure = {
-      category: "storage_error",
-      code: "TICKET_STORAGE_ERROR",
-      message: `Failed to create parent directory for ticket file '${filePath}'.`,
-      cause: error,
-    };
-  }
-  if (createFailure === undefined) {
-    try {
-      writeFileSync(filePath, content, { encoding: "utf8", flag: "wx" });
-    } catch (error) {
-      const isExists = isNodeErrorWithCode(error, "EEXIST");
-      createFailure = {
-        category: isExists ? "state_conflict" : "storage_error",
-        code: isExists ? "TICKET_FILE_EXISTS" : "TICKET_STORAGE_ERROR",
-        message: isExists
-          ? `Ticket file already exists at '${filePath}'.`
-          : `Failed to write ticket file at '${filePath}'.`,
-        cause: error,
-      };
-    }
-  }
-  if (createFailure !== undefined) {
-    const recorded = tryRecordObservation(historyContext, {
-      ticketGraphId: loaded.config.ticketGraphId,
-      ticketsDir: loaded.config.ticketsDir,
-      completedStatuses: loaded.config.completedStatuses,
-      upsertGraph: true,
-      operation: "create",
-      copyRoot: loaded.configDir,
-      configPath: loaded.configPath,
-      completeness: "partial",
-      resultStatus: "failed",
-      details: {
-        completedStatuses: loaded.config.completedStatuses,
-      },
-      items: [
-        {
-          seq: 0,
-          ticketId,
-          filePath,
-          fileState: "failed",
-          historyState: "recorded",
-          statusAfter: statusParsed.data,
-          blockedByAfter: blockedByParsed.data,
-          error: {
-            code: createFailure.code,
-            message: createFailure.message,
-          },
-        },
-      ],
-    });
-    throw new StarTicketsError({
-      category: createFailure.category,
-      code: createFailure.code,
-      message:
-        recorded.historyGap !== undefined
-          ? `${createFailure.message} History gap [${recorded.historyGap.code}]: ${recorded.historyGap.message}`
-          : createFailure.message,
-      details: {
-        ticketGraphId: loaded.config.ticketGraphId,
-        configPath: loaded.configPath,
-        filePath,
-        ticketId,
-        fileWritten: false,
-        historyRecorded: recorded.historyRecorded,
-        ...(recorded.historyGap !== undefined
-          ? { historyGap: recorded.historyGap }
-          : {}),
-      },
-      cause: createFailure.cause,
-    });
-  }
-
-  const parsedWritten = parseTicketMarkdown(content, filePath);
-  const completedById = new Map<string, boolean>();
-  for (const [existingId, records] of scanned.validById.entries()) {
-    const existingFiles = scanned.filesById.get(existingId);
-    if (
-      records.length === 1 &&
-      (existingFiles === undefined || existingFiles.length === 1)
-    ) {
-      completedById.set(existingId, records[0]!.completed);
-    }
-  }
-  const completed = loaded.config.completedStatuses.includes(statusParsed.data);
-  completedById.set(ticketId, completed);
-  const ticket: TicketRecord = {
-    id: ticketId,
-    status: statusParsed.data,
-    completed,
-    blockedBy: [...blockedByParsed.data],
-    unfinishedDirectPrerequisites: blockedByParsed.data.filter(
-      (depId) => completedById.get(depId) !== true,
-    ),
-    filePath,
-    ...(parsedWritten?.title !== undefined
-      ? { title: parsedWritten.title }
-      : {}),
-    body,
-  };
-
-  const recorded = tryRecordObservation(historyContext, {
-    ticketGraphId: loaded.config.ticketGraphId,
-    ticketsDir: loaded.config.ticketsDir,
-    completedStatuses: loaded.config.completedStatuses,
-    upsertGraph: true,
-    operation: "create",
-    copyRoot: loaded.configDir,
-    configPath: loaded.configPath,
-    completeness: "partial",
-    resultStatus: "succeeded",
-    details: {
-      completedStatuses: loaded.config.completedStatuses,
-    },
-    items: [
-      {
-        seq: 0,
-        ticketId: ticket.id,
-        filePath: ticket.filePath,
-        fileState: "written",
-        historyState: "recorded",
-        statusAfter: ticket.status,
-        blockedByAfter: ticket.blockedBy,
-        content,
-        metadata: {
-          ...(ticket.title !== undefined ? { title: ticket.title } : {}),
-          status: ticket.status,
-          completed: ticket.completed,
-          blockedBy: ticket.blockedBy,
-        },
-      },
-    ],
-  });
-
-  return {
-    ticketGraphId: loaded.config.ticketGraphId,
-    configPath: loaded.configPath,
-    ticket,
-    fileWritten: true,
-    historyRecorded: recorded.historyRecorded,
-    ...(recorded.historyGap !== undefined
-      ? { historyGap: recorded.historyGap }
-      : {}),
-  };
-}
-
 export function listHistory(
   cwd: string,
   input: ListTicketHistoryInput | undefined,
@@ -1363,44 +1005,6 @@ export function listHistory(
   });
 }
 
-export function showTicket(
-  cwd: string,
-  input: ShowTicketInput,
-): ShowTicketResult {
-  const idParsed = ticketIdSchema.safeParse(input.ticketId);
-  if (!idParsed.success) {
-    throw new StarTicketsError({
-      category: "invalid_argument",
-      code: "INVALID_ARGUMENT",
-      message: idParsed.error.issues[0]?.message ?? "Invalid ticket ID.",
-      details: { field: "ticketId", ticketId: input.ticketId },
-    });
-  }
-  const configPath = resolveTicketGraphConfigPath(cwd, input.configPath);
-  const loaded = loadTicketGraphConfig(configPath);
-  const tickets = loadAllTickets(
-    loaded.ticketsDirPath,
-    loaded.config.completedStatuses,
-  );
-  const match = tickets.find((ticket) => ticket.id === idParsed.data);
-  if (match === undefined) {
-    throw new StarTicketsError({
-      category: "not_found",
-      code: "TICKET_NOT_FOUND",
-      message: `Ticket '${idParsed.data}' not found in graph '${loaded.config.ticketGraphId}'.`,
-      details: {
-        ticketGraphId: loaded.config.ticketGraphId,
-        ticketId: idParsed.data,
-      },
-    });
-  }
-  return {
-    ticketGraphId: loaded.config.ticketGraphId,
-    configPath: loaded.configPath,
-    ticket: match,
-  };
-}
-
 export function listTickets(
   cwd: string,
   input?: ListTicketsInput,
@@ -1465,7 +1069,7 @@ function resolveUniqueValidTicket(
   scanned: ScannedGraph,
   ticketGraphId: string,
   ticketId: string,
-): TicketRecord {
+): ScannedTicketRecord {
   const matchingFiles = scanned.filesById.get(ticketId);
   if (matchingFiles === undefined || matchingFiles.length === 0) {
     throw new StarTicketsError({
@@ -1660,7 +1264,7 @@ export function updateTicketStatus(
 
   // Validate and prepare every target before writing any file on disk.
   const prepared: Array<{
-    readonly record: TicketRecord;
+    readonly record: ScannedTicketRecord;
     readonly rawContent: string;
     readonly updatedContent?: string;
   }> = [];
