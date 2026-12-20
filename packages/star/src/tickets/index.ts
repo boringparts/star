@@ -1,4 +1,5 @@
 import {
+  batchCreateTickets,
   checkGraph,
   createTicket,
   initGraph,
@@ -10,6 +11,8 @@ import {
 } from "./graph.ts";
 import { resolveTicketsStateDirRealpath } from "./history-store.ts";
 import type {
+  BatchCreateTicketsInput,
+  BatchCreateTicketsResult,
   CheckTicketGraphInput,
   CheckTicketGraphResult,
   CreateTicketInput,
@@ -37,6 +40,11 @@ export {
   type StarTicketsErrorInit,
 } from "./errors.ts";
 export type {
+  BatchCreateTicketEntryInput,
+  BatchCreateTicketFileState,
+  BatchCreateTicketItemResult,
+  BatchCreateTicketsInput,
+  BatchCreateTicketsResult,
   CheckTicketGraphInput,
   CheckTicketGraphResult,
   CreateTicketInput,
@@ -51,6 +59,9 @@ export type {
   ShowTicketResult,
   StarTicketsClient,
   StarTicketsClientOptions,
+  TicketBatchIssue,
+  TicketBatchIssueCode,
+  TicketBatchRef,
   TicketGraphConfig,
   TicketGraphId,
   TicketGraphIssue,
@@ -74,6 +85,7 @@ export type {
   TicketSummary,
   UpdateTicketDepsInput,
   UpdateTicketDepsResult,
+  UpdateTicketStatusFileState,
   UpdateTicketStatusInput,
   UpdateTicketStatusItemResult,
   UpdateTicketStatusResult,
@@ -110,6 +122,13 @@ export function createTicketsClient(
     createTicket(input: CreateTicketInput): Promise<CreateTicketResult> {
       return Promise.resolve().then(() =>
         createTicket(cwd, input, resolveHistoryContext()),
+      );
+    },
+    batchCreateTickets(
+      input: BatchCreateTicketsInput,
+    ): Promise<BatchCreateTicketsResult> {
+      return Promise.resolve().then(() =>
+        batchCreateTickets(cwd, input, resolveHistoryContext()),
       );
     },
     showTicket(input: ShowTicketInput): Promise<ShowTicketResult> {
