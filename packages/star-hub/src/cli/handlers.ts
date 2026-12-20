@@ -8,6 +8,7 @@ import {
   hubSessionDetailResponseSchema,
   hubSessionHistoryPageResponseSchema,
   hubSessionsResponseSchema,
+  hubToolCallHistoryPageResponseSchema,
   hubTurnDetailResponseSchema,
   ledgerPageResponseSchema,
   toolCallDetailResponseSchema,
@@ -24,6 +25,7 @@ import {
   type HubSessionDetailResponse,
   type HubSessionHistoryPageResponse,
   type HubSessionsResponse,
+  type HubToolCallHistoryPageResponse,
   type HubTurnDetailResponse,
   type LedgerPageResponse,
   type MilestoneEvent,
@@ -963,6 +965,61 @@ export async function executeToolCommand(
             baseUrl,
             signal,
             schema: toolCallDetailResponseSchema,
+          }),
+      });
+    },
+  );
+}
+
+/**
+ * Queries `GET /api/v2/{sessions/:id|turns/:id}/tool/history?toolCallId=...`
+ * via `hc<HubApi>`.
+ *
+ * Strictly never falls back across scope on `TOOL_CALL_NOT_FOUND` (404) or
+ * `TOOL_CALL_TURN_MISMATCH` (409).
+ */
+export async function executeToolHistoryCommand(
+  deps: HubCliDependencies,
+  input: ConnectionInput & {
+    readonly id: string;
+    readonly toolCallId: string;
+    readonly cursor?: string | undefined;
+    readonly limit?: string | undefined;
+  },
+): Promise<HubQueryResult<HubToolCallHistoryPageResponse>> {
+  return withHubRequest(
+    deps,
+    input,
+    async ({ client, baseUrl, headers, signal }) => {
+      const query = {
+        toolCallId: input.toolCallId,
+        ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+        ...(input.limit !== undefined ? { limit: input.limit } : {}),
+      };
+      const init = requestInit(headers, signal);
+      return executeScopedHubQuery({
+        id: input.id,
+        fetchBySession: async () =>
+          parseHubJsonResponse({
+            response: await client.api.v2.sessions[
+              ":sessionId"
+            ].tool.history.$get(
+              { param: { sessionId: input.id }, query },
+              init,
+            ),
+            baseUrl,
+            signal,
+            schema: hubToolCallHistoryPageResponseSchema,
+          }),
+        fetchByTurn: async () =>
+          parseHubJsonResponse({
+            response: await client.api.v2.turns[":turnId"].tool.history.$get(
+              { param: { turnId: input.id }, query },
+              init,
+            ),
+            baseUrl,
+            signal,
+            schema: hubToolCallHistoryPageResponseSchema,
           }),
       });
     },
