@@ -17,7 +17,6 @@ import {
   archiveExportOutputSchema,
   computeArchiveFactContentSha256,
   HUB_ARCHIVE_PROTOCOL_HEADER,
-  HUB_ARCHIVE_PROTOCOL_VERSION,
   hubTicketHistoryPageResponseSchema,
   ticketExportRecordSchema,
   type ArchiveFact,
@@ -431,7 +430,7 @@ void describe("star-hub tickets export command", () => {
         cwd: dir,
       });
       assert.equal(textRes.exitCode, 0, textRes.stderr);
-      assert.match(textRes.stdout, /Ticket export completed:/u);
+      assert.match(textRes.stdout, /Export completed: kind=ticket_window/u);
       assert.match(textRes.stdout, /archive\.jsonl/u);
 
       // --strict rejects incomplete_gap observation without creating output directory
@@ -548,7 +547,6 @@ void describe("star-hub tickets export command", () => {
       } finally {
         await legacyServer.close();
       }
-      assert.equal(HUB_ARCHIVE_PROTOCOL_VERSION, "2");
     } finally {
       await hub.stop();
       rmSync(dir, { recursive: true, force: true });

@@ -162,8 +162,8 @@ async function waitFor<T>(
   );
 }
 
-void describe("ticket 25: real node to offline star-hub tickets export-graph", () => {
-  void it("archives one turn writing four tickets plus a read-only same-session turn and manual ticket, stops the node, exports offline via star-hub tickets export-graph without duplicating usage or pulling review turn, and protects existing exports", async (t) => {
+void describe("ticket 25: real node to offline star-hub tickets export --include-write-turns", () => {
+  void it("archives one turn writing four tickets plus a read-only same-session turn and manual ticket, stops the node, exports offline via unified tickets export with includeWriteTurns=true without duplicating usage or pulling review turn, and protects existing exports", async (t) => {
     await withIsolatedTestEnv(
       t,
       { extraEnv: { STAR_HUB_SYNC_INTERVAL_MS: "100" } },
@@ -396,10 +396,11 @@ void describe("ticket 25: real node to offline star-hub tickets export-graph", (
           const exportDir = path.join(ctx.rootDir, "offline-export");
           mkdirSync(exportDir);
           writeFileSync(path.join(exportDir, "notes.txt"), "keep", "utf8");
-          const exportHttp = await hubRead.api.v2.export["ticket-graph"][
-            ":ticketGraphId"
-          ].$get({
-            param: { ticketGraphId: graph.ticketGraphId },
+          const exportHttp = await hubRead.api.v2.export.tickets.$get({
+            query: {
+              ticketGraphId: graph.ticketGraphId,
+              includeWriteTurns: "true",
+            },
           });
           assertHubProtocolV2(exportHttp);
           assert.equal(exportHttp.status, 200);
@@ -442,10 +443,11 @@ void describe("ticket 25: real node to offline star-hub tickets export-graph", (
             path.join(exportDir, "archive.jsonl"),
             "utf8",
           );
-          const collideHttp = await hubRead.api.v2.export["ticket-graph"][
-            ":ticketGraphId"
-          ].$get({
-            param: { ticketGraphId: graph.ticketGraphId },
+          const collideHttp = await hubRead.api.v2.export.tickets.$get({
+            query: {
+              ticketGraphId: graph.ticketGraphId,
+              includeWriteTurns: "true",
+            },
           });
           assertHubProtocolV2(collideHttp);
           assert.equal(collideHttp.status, 200);

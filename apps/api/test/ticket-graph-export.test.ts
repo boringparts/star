@@ -125,8 +125,8 @@ function parseArchiveNdjson(body: string): ArchiveExportRecord[] {
     .map((line) => archiveExportRecordSchema.parse(JSON.parse(line)));
 }
 
-void describe("GET /api/v2/export/ticket-graph/:ticketGraphId", () => {
-  void it("enforces auth, protocol header, and 404, keeps multi-replica/gap/no-origin history, excludes non-write turns strictly, and deduplicates 1-turn-writes-4-tickets evidence", async (t) => {
+void describe("GET /api/v2/export/tickets?includeWriteTurns=true", () => {
+  void it("enforces auth, protocol header, query validation, 404 (including removed route), keeps multi-replica/gap/no-origin history, excludes non-write turns strictly, and deduplicates 1-turn-writes-4-tickets evidence", async (t) => {
     const dir = mkdtempSync(path.join(tmpdir(), "hub-tg-export-"));
     const storage = new HubStorage({ dbPath: path.join(dir, "hub-v2.sqlite") });
     const app = createHubApp({
@@ -142,8 +142,10 @@ void describe("GET /api/v2/export/ticket-graph/:ticketGraphId", () => {
     const graphA = "tg_aaaaaaaaaaaaaaaaaaaaaaaa";
     const graphB = "tg_bbbbbbbbbbbbbbbbbbbbbbbb";
 
-    // Auth and unknown graph checks.
-    const unauth = await app.request(`/api/v2/export/ticket-graph/${graphA}`);
+    // Auth, query validation, removed route, and unknown graph checks.
+    const unauth = await app.request(
+      `/api/v2/export/tickets?ticketGraphId=${graphA}&includeWriteTurns=true`,
+    );
     assert.equal(unauth.status, 401);
     assert.equal(
       unauth.headers.get(HUB_ARCHIVE_PROTOCOL_HEADER),
@@ -151,7 +153,7 @@ void describe("GET /api/v2/export/ticket-graph/:ticketGraphId", () => {
     );
 
     const forbidden = await app.request(
-      `/api/v2/export/ticket-graph/${graphA}`,
+      `/api/v2/export/tickets?ticketGraphId=${graphA}&includeWriteTurns=true`,
       { headers: readHeaders(INGEST_TOKEN) },
     );
     assert.equal(forbidden.status, 403);
@@ -160,9 +162,41 @@ void describe("GET /api/v2/export/ticket-graph/:ticketGraphId", () => {
       HUB_ARCHIVE_PROTOCOL_VERSION,
     );
 
-    const missing = await app.request(`/api/v2/export/ticket-graph/${graphA}`, {
-      headers: readHeaders(),
-    });
+    for (const badQuery of [
+      "includeWriteTurns=true",
+      `ticketGraphId=${graphA}&nodeId=node-a&includeWriteTurns=true`,
+      `ticketGraphId=${graphA}&from=2026-12-20T00:00:00Z&includeWriteTurns=true`,
+      `ticketGraphId=${graphA}&to=2026-12-20T01:00:00Z&includeWriteTurns=true`,
+      `ticketGraphId=${graphA}&includeWriteTurns=true&extra=1`,
+    ]) {
+      const badRes = await app.request(`/api/v2/export/tickets?${badQuery}`, {
+        headers: readHeaders(),
+      });
+      assert.equal(badRes.status, 400, badQuery);
+      assert.equal(
+        badRes.headers.get(HUB_ARCHIVE_PROTOCOL_HEADER),
+        HUB_ARCHIVE_PROTOCOL_VERSION,
+      );
+    }
+
+    const removedRoute = await app.request(
+      `/api/v2/export/ticket-graph/${graphA}`,
+      { headers: readHeaders() },
+    );
+    assert.equal(removedRoute.status, 404);
+    assert.equal(
+      removedRoute.headers.get(HUB_ARCHIVE_PROTOCOL_HEADER),
+      HUB_ARCHIVE_PROTOCOL_VERSION,
+    );
+    assert.equal(
+      ((await removedRoute.json()) as { readonly code: string }).code,
+      "NOT_FOUND",
+    );
+
+    const missing = await app.request(
+      `/api/v2/export/tickets?ticketGraphId=${graphA}&includeWriteTurns=true`,
+      { headers: readHeaders() },
+    );
     assert.equal(missing.status, 404);
     assert.equal(
       missing.headers.get(HUB_ARCHIVE_PROTOCOL_HEADER),
@@ -633,7 +667,7 @@ void describe("GET /api/v2/export/ticket-graph/:ticketGraphId", () => {
         },
         payload: sparseLedger,
       }),
-      // Read-only review turn in the SAME session (must be excluded from export-graph, remain in execution-events).
+      // Read-only review turn in the SAME session (must be excluded from unified graph export, remain in execution-events).
       makeArchiveFact({
         factId: "fct_trn_readonly",
         factType: "turn_observation",
@@ -1091,9 +1125,9 @@ void describe("GET /api/v2/export/ticket-graph/:ticketGraphId", () => {
     });
     assert.equal(nodeBIngest.status, 200, await nodeBIngest.text());
 
-    // Execute ticket-graph export.
+    // Execute unified ticket-graph export.
     const exportRes = await app.request(
-      `/api/v2/export/ticket-graph/${graphA}`,
+      `/api/v2/export/tickets?ticketGraphId=${graphA}&includeWriteTurns=true`,
       { headers: readHeaders() },
     );
     assert.equal(exportRes.status, 200);
@@ -1472,7 +1506,7 @@ void describe("GET /api/v2/export/ticket-graph/:ticketGraphId", () => {
     assert.equal(ingestRes.status, 200, await ingestRes.text());
 
     const multiRes = await app.request(
-      `/api/v2/export/ticket-graph/${graphMulti}`,
+      `/api/v2/export/tickets?ticketGraphId=${graphMulti}&includeWriteTurns=true`,
       { headers: readHeaders() },
     );
     assert.equal(multiRes.status, 200);
@@ -1491,7 +1525,7 @@ void describe("GET /api/v2/export/ticket-graph/:ticketGraphId", () => {
     );
 
     const emptyRes = await app.request(
-      `/api/v2/export/ticket-graph/${graphEmpty}`,
+      `/api/v2/export/tickets?ticketGraphId=${graphEmpty}&includeWriteTurns=true`,
       { headers: readHeaders() },
     );
     assert.equal(emptyRes.status, 200);
@@ -1502,9 +1536,280 @@ void describe("GET /api/v2/export/ticket-graph/:ticketGraphId", () => {
     );
 
     const badParamRes = await app.request(
-      "/api/v2/export/ticket-graph/not-a-valid-graph",
+      "/api/v2/export/tickets?ticketGraphId=not-a-valid-graph&includeWriteTurns=true",
       { headers: readHeaders() },
     );
     assert.equal(badParamRes.status, 400);
+  });
+
+  void it("includes only turns with written items using init/status/deps/sync facts and excludes unchanged, failed, not_attempted, and sync-only origins", async (t) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "hub-tg-export-scope-"));
+    const storage = new HubStorage({ dbPath: path.join(dir, "hub-v2.sqlite") });
+    const app = createHubApp({
+      storage,
+      ingestToken: INGEST_TOKEN,
+      readToken: READ_TOKEN,
+    });
+    t.after(() => {
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const graphId = "tg_121212121212121212121212";
+    const t0 = "2026-12-20T03:00:00.000Z";
+    const t1 = "2026-12-20T03:01:00.000Z";
+    const t2 = "2026-12-20T03:02:00.000Z";
+    const t3 = "2026-12-20T03:03:00.000Z";
+    const md01 = makeBlob('---\nid: "01"\nstatus: "in-progress"\n---\n# 01\n');
+    const md02 = makeBlob('---\nid: "02"\nstatus: "open"\n---\n# 02\n');
+
+    const ses = makeSession({
+      sessionId: "ses_scope_1",
+      nodeId: "node-a",
+      lifecycle: "open",
+      turnCount: 3,
+      updatedAt: t3,
+    });
+
+    const makeTurnFact = (turnId: string, turnSeq: number, at: string) =>
+      makeArchiveFact({
+        factId: `fct_${turnId}`,
+        factType: "turn_observation",
+        nodeId: "node-a",
+        observedAt: at,
+        subject: { sessionId: ses.sessionId, turnId },
+        payload: {
+          turnId,
+          sessionId: ses.sessionId,
+          turnSeq,
+          status: "completed",
+          replyDeliveryStatus: "delivered",
+          requestedTarget: { harness: "codex", model: "gpt-5" },
+          effortSelection: "harness_default",
+          hasTranscriptGap: false,
+          startedAt: at,
+          endedAt: at,
+        },
+      });
+
+    const ingestRes = await app.request("/api/v2/ingest/batch", {
+      method: "POST",
+      headers: ingestHeaders(),
+      body: JSON.stringify({
+        nodeId: "node-a",
+        sentAt: t3,
+        blobs: [md01, md02],
+        facts: [
+          makeArchiveFact({
+            factId: "fct_ses_scope_1",
+            factType: "session_state",
+            nodeId: "node-a",
+            observedAt: t0,
+            subject: { sessionId: ses.sessionId },
+            payload: ses,
+          }),
+          makeTurnFact("trn_scope_write", 1, t1),
+          makeTurnFact("trn_scope_nowrite", 2, t2),
+          makeTurnFact("trn_scope_sync", 3, t3),
+          // init uses partial_write with no manifestTicketIds.
+          makeArchiveFact({
+            factId: "obs_scope_init",
+            factType: "ticket_graph_observation",
+            nodeId: "node-a",
+            observedAt: t0,
+            subject: { ticketGraphId: graphId },
+            payload: {
+              observationId: "obs_scope_init",
+              operation: "init",
+              replica: { copyRoot: "/wt-s", configPath: "star-tickets.json" },
+              graphConfig: {
+                ticketGraphId: graphId,
+                ticketsDir: "issues",
+                completedStatuses: ["done"],
+              },
+              completeness: "partial_write",
+              items: [],
+            },
+          }),
+          // status batch where only 01 is written; 02 observed, 03 failed, 04 not_attempted.
+          makeArchiveFact({
+            factId: "obs_scope_status",
+            factType: "ticket_graph_observation",
+            nodeId: "node-a",
+            observedAt: t1,
+            subject: { ticketGraphId: graphId },
+            payload: {
+              observationId: "obs_scope_status",
+              operation: "status",
+              replica: { copyRoot: "/wt-s", configPath: "star-tickets.json" },
+              completeness: "incomplete_gap",
+              gaps: [{ code: "WRITE_ERROR", message: "disk full" }],
+              ticketChangeOrigin: {
+                sessionId: ses.sessionId,
+                turnId: "trn_scope_write",
+              },
+              items: [
+                {
+                  changeId: "tch_scope_01",
+                  seq: 1,
+                  ticketId: "01",
+                  filePath: "issues/01.md",
+                  fileState: "written",
+                  historyState: "recorded",
+                  statusBefore: "open",
+                  statusAfter: "in-progress",
+                  blockedByBefore: [],
+                  blockedByAfter: [],
+                  contentBlobHash: md01.blobHash,
+                },
+                {
+                  changeId: "tch_scope_02",
+                  seq: 2,
+                  ticketId: "02",
+                  filePath: "issues/02.md",
+                  fileState: "observed",
+                  historyState: "recorded",
+                  statusBefore: "open",
+                  statusAfter: "open",
+                  contentBlobHash: md02.blobHash,
+                },
+                {
+                  changeId: "tch_scope_03",
+                  seq: 3,
+                  ticketId: "03",
+                  filePath: "issues/03.md",
+                  fileState: "failed",
+                  historyState: "not_attempted",
+                  error: { code: "ENOSPC", message: "disk full" },
+                },
+                {
+                  changeId: "tch_scope_04",
+                  seq: 4,
+                  ticketId: "04",
+                  filePath: "issues/04.md",
+                  fileState: "not_attempted",
+                  historyState: "not_attempted",
+                },
+              ],
+            },
+          }),
+          // deps batch with zero written items must NOT pull trn_scope_nowrite.
+          makeArchiveFact({
+            factId: "obs_scope_deps_nowrite",
+            factType: "ticket_graph_observation",
+            nodeId: "node-a",
+            observedAt: t2,
+            subject: { ticketGraphId: graphId },
+            payload: {
+              observationId: "obs_scope_deps_nowrite",
+              operation: "deps",
+              replica: { copyRoot: "/wt-s", configPath: "star-tickets.json" },
+              completeness: "incomplete_gap",
+              gaps: [{ code: "WRITE_ERROR", message: "aborted" }],
+              ticketChangeOrigin: {
+                sessionId: ses.sessionId,
+                turnId: "trn_scope_nowrite",
+              },
+              items: [
+                {
+                  changeId: "tch_scope_deps_obs",
+                  seq: 1,
+                  ticketId: "02",
+                  filePath: "issues/02.md",
+                  fileState: "observed",
+                  historyState: "recorded",
+                  blockedByBefore: [],
+                  blockedByAfter: [],
+                  contentBlobHash: md02.blobHash,
+                },
+                {
+                  changeId: "tch_scope_deps_fail",
+                  seq: 2,
+                  ticketId: "03",
+                  filePath: "issues/03.md",
+                  fileState: "failed",
+                  historyState: "not_attempted",
+                  error: { code: "EIO", message: "failed" },
+                },
+                {
+                  changeId: "tch_scope_deps_skip",
+                  seq: 3,
+                  ticketId: "04",
+                  filePath: "issues/04.md",
+                  fileState: "not_attempted",
+                  historyState: "not_attempted",
+                },
+              ],
+            },
+          }),
+          // sync after manual edit must NOT pull trn_scope_sync.
+          makeArchiveFact({
+            factId: "obs_scope_sync",
+            factType: "ticket_graph_observation",
+            nodeId: "node-a",
+            observedAt: t3,
+            subject: { ticketGraphId: graphId },
+            payload: {
+              observationId: "obs_scope_sync",
+              operation: "sync",
+              replica: { copyRoot: "/wt-s", configPath: "star-tickets.json" },
+              graphConfig: {
+                ticketGraphId: graphId,
+                ticketsDir: "issues",
+                completedStatuses: ["done"],
+              },
+              completeness: "complete_manifest",
+              manifestTicketIds: ["01", "02"],
+              ticketChangeOrigin: {
+                sessionId: ses.sessionId,
+                turnId: "trn_scope_sync",
+              },
+              items: [
+                {
+                  changeId: "tch_scope_sync_02",
+                  seq: 1,
+                  ticketId: "02",
+                  filePath: "issues/02.md",
+                  fileState: "observed",
+                  historyState: "recorded",
+                  statusAfter: "open",
+                  blockedByAfter: [],
+                  contentBlobHash: md02.blobHash,
+                },
+              ],
+            },
+          }),
+        ],
+      }),
+    });
+    assert.equal(ingestRes.status, 200, await ingestRes.text());
+
+    // Default (includeWriteTurns omitted) emits ticket records only.
+    const defaultRes = await app.request(
+      `/api/v2/export/tickets?ticketGraphId=${graphId}`,
+      { headers: readHeaders() },
+    );
+    assert.equal(defaultRes.status, 200);
+    const defaultRecords = parseArchiveNdjson(await defaultRes.text());
+    assert.equal(
+      defaultRecords.every(
+        (r) =>
+          r.recordType === "ticket_graph_observation" ||
+          r.recordType === "ticket_change",
+      ),
+      true,
+    );
+
+    // includeWriteTurns=true pulls ONLY trn_scope_write.
+    const jointRes = await app.request(
+      `/api/v2/export/tickets?ticketGraphId=${graphId}&includeWriteTurns=true`,
+      { headers: readHeaders() },
+    );
+    assert.equal(jointRes.status, 200);
+    const jointRecords = parseArchiveNdjson(await jointRes.text());
+    assert.deepStrictEqual(
+      jointRecords.filter((r) => r.recordType === "turn").map((r) => r.turnId),
+      ["trn_scope_write"],
+    );
   });
 });

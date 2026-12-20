@@ -22,7 +22,6 @@ description: Query archived sessions, ticket graphs, provenance, or export offli
 Pick the export command matching your boundary (inspect `<cmd> --help` for filters, reserved destination names, and `--strict` checks):
 
 - `star-hub export`: execution window only (excludes ticket-graph records).
-- `star-hub tickets export`: ticket-graph window only (excludes execution records).
-- `star-hub tickets export-graph <ticketGraphId>`: full graph history plus deduplicated write-origin turns, transcripts, inline attachments, and one `usage_ledger` per turn (excludes same-session read-only turns, `dispatchOrigin` relatives, and prompt mentions).
+- `star-hub tickets export`: ticket-graph window only by default (`--graph`, `--node`, `--from`, `--to`; excludes execution records and attachments). Pass `--graph <ticketGraphId> --include-write-turns` (without `--node`, `--from`, or `--to`) to export full graph history plus deduplicated confirmed write-origin turns, transcripts, inline attachments, and one `usage_ledger` per turn (excludes same-session read-only turns, `dispatchOrigin` relatives, and prompt mentions).
 
 Passing `--strict` validates completeness of the exported archived records only; it never proves nodes have zero `local_only` or unacknowledged work.

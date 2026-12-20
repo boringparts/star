@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
+import { pinnedHarnessVersions } from "@star/tooling-config/harness-versions";
+
 import { createStarClient, isStarClientError } from "../../src/client/index.ts";
 import { withIsolatedMcodeTestEnv } from "../support/acp-test-env.ts";
 import {
@@ -248,7 +250,7 @@ void describe("Real harness isolation: opencode, mcode, and codex cancel/recover
   );
 
   void it(
-    "isolates interrupt and recovery on real mcode 0.8.8 without affecting concurrent sessions",
+    `isolates interrupt and recovery on real mcode ${pinnedHarnessVersions.mcode.version} without affecting concurrent sessions`,
     { timeout: 120_000 },
     async () => {
       await withIsolatedMcodeTestEnv(async (envCtx) => {
@@ -382,7 +384,7 @@ void describe("Real harness isolation: opencode, mcode, and codex cancel/recover
   );
 
   void it(
-    "supports SDK interrupt, dual-ID guard, recovery send, closeSession, and gc on real codex 0.177.0",
+    `supports SDK interrupt, dual-ID guard, recovery send, closeSession, and gc on real codex ${pinnedHarnessVersions.codex.version}`,
     { timeout: 120_000 },
     async (t) => {
       const fakeServer = await startFakeResponsesServer();

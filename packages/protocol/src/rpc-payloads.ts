@@ -948,23 +948,60 @@ export const hubSessionsResponseSchema = z.object({
 });
 export type HubSessionsResponse = z.output<typeof hubSessionsResponseSchema>;
 
+/**
+ * Query parameters for `GET /api/v2/export/tickets`.
+ * Default (`includeWriteTurns` omitted or `"false"`) exports ticket records
+ * only within optional node, graph, and `[from, to]` filters; setting
+ * `includeWriteTurns="true"` requires a complete single `ticketGraphId` and
+ * forbids `nodeId`, `from`, and `to` so write-origin evidence is not truncated.
+ */
 export const hubExportTicketsQuerySchema = z
-  .object({
+  .strictObject({
     nodeId: nodeIdSchema.optional(),
     ticketGraphId: ticketGraphIdSchema.optional(),
     from: isoTimestampSchema.optional(),
     to: isoTimestampSchema.optional(),
+    includeWriteTurns: z.enum(["true", "false"]).optional(),
   })
-  .refine(
-    (query) =>
-      query.from === undefined ||
-      query.to === undefined ||
-      Date.parse(query.from) <= Date.parse(query.to),
-    {
-      message: "`from` timestamp must be earlier than or equal to `to`.",
-      path: ["from"],
-    },
-  );
+  .superRefine((query, ctx) => {
+    if (
+      query.from !== undefined &&
+      query.to !== undefined &&
+      Date.parse(query.from) > Date.parse(query.to)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["from"],
+        message: "`from` timestamp must be earlier than or equal to `to`.",
+      });
+    }
+    if (query.includeWriteTurns === "true") {
+      if (query.ticketGraphId === undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["ticketGraphId"],
+          message:
+            "`ticketGraphId` (`--graph`) is required when `includeWriteTurns=true` (`--include-write-turns`).",
+        });
+      }
+      if (query.nodeId !== undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["nodeId"],
+          message:
+            "`nodeId` (`--node`) cannot be combined with `includeWriteTurns=true` (`--include-write-turns`).",
+        });
+      }
+      if (query.from !== undefined || query.to !== undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: [query.from !== undefined ? "from" : "to"],
+          message:
+            "Time window filters (`--from` / `--to`) cannot be combined with `includeWriteTurns=true` (`--include-write-turns`).",
+        });
+      }
+    }
+  });
 export type HubExportTicketsQuery = z.output<
   typeof hubExportTicketsQuerySchema
 >;

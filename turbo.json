@@ -61,7 +61,7 @@
     "//#setup:verification-env": {
       "tags": ["work:on-demand"],
       "cache": false,
-      "passThroughEnv": ["NPM_CONFIG_PREFIX", "PATH"]
+      "passThroughEnv": ["STAR_VERIFICATION_HARNESS_DIR", "PATH"]
     },
     "//#dev": {
       "cache": false,
