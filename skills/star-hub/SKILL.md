@@ -26,7 +26,3 @@ Pick the export command matching your boundary (inspect `<cmd> --help` for filte
 - `star-hub tickets export-graph <ticketGraphId>`: full graph history plus deduplicated write-origin turns, transcripts, inline attachments, and one `usage_ledger` per turn (excludes same-session read-only turns, `dispatchOrigin` relatives, and prompt mentions).
 
 Passing `--strict` validates completeness of the exported archived records only; it never proves nodes have zero `local_only` or unacknowledged work.
-
-## Upgrading from Star 0.2.0
-
-Hub v2 defaults to `/data/hub-v2.sqlite`, requires `X-Star-Archive-Protocol: 2`, and refuses 0.2.0 SQLite databases zero-write (`LEGACY_HUB_STORAGE_UNSUPPORTED`). Drain and stop 0.2.0 nodes and Hub first, deploy Hub v2 on a fresh `STAR_HUB_DB_PATH`, point fresh v2 nodes at it, then query with `star-hub`.
