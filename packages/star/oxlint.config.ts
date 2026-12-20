@@ -333,6 +333,52 @@ export default defineConfig({
       },
     },
     {
+      // Outbox bridge lazily imports StarStorage only when archiveMode === "hub"
+      // and wakes or spawns the daemon without pulling in hono or adapters.
+      files: ["src/tickets/outbox-bridge.ts"],
+      rules: {
+        "no-restricted-imports": [
+          "error",
+          {
+            paths: [
+              {
+                name: "node:sqlite",
+                message:
+                  "Use StarStorage lazily instead of importing node:sqlite directly in outbox-bridge.ts.",
+              },
+              {
+                name: "hono",
+                message: "Ticket graph module must not depend on hono.",
+              },
+              {
+                name: "@hono/node-server",
+                message:
+                  "Ticket graph module must not depend on @hono/node-server.",
+              },
+            ],
+            patterns: [
+              {
+                group: [
+                  "**/cli/**",
+                  "**/cli.ts",
+                  "**/main.ts",
+                  "**/client/**",
+                  "**/rpc/**",
+                  "**/daemon/**",
+                  "**/worktree/**",
+                  "**/adapters/**",
+                  "**/sync/**",
+                ],
+                message:
+                  "Ticket outbox bridge may only access storage/sqlite.ts lazily and shared leaf modules.",
+              },
+              restrictApiRuntimeImport,
+            ],
+          },
+        ],
+      },
+    },
+    {
       files: ["src/shared/**/*.ts"],
       rules: {
         "no-restricted-imports": [

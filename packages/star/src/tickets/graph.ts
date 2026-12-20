@@ -47,9 +47,11 @@ import {
 } from "./config.ts";
 import { StarTicketsError, type StarTicketsErrorCategory } from "./errors.ts";
 import {
+  generateObservationId,
   listTicketHistory,
   loadKnownTicketIds,
   recordTicketObservation,
+  resolveTicketObservationArchiveMeta,
   toTicketHistoryGap,
   type RecordedTicketObservation,
   type RecordTicketObservationInput,
@@ -542,13 +544,71 @@ function tryRecordObservation(
   if (historyContext === undefined) {
     return { historyRecorded: false };
   }
+  const observationId = input.observationId ?? generateObservationId();
+  const observedAt = input.observedAt ?? new Date().toISOString();
+  const emitPending = (params: {
+    readonly historyRecorded: boolean;
+    readonly historyGap?: TicketHistoryGap | undefined;
+    readonly archiveMeta: ReturnType<
+      typeof resolveTicketObservationArchiveMeta
+    >;
+  }): void => {
+    historyContext.onObservationRecorded?.({
+      observationId,
+      factId: observationId,
+      observedAt,
+      ticketGraphId: input.ticketGraphId,
+      ticketsDir: input.ticketsDir,
+      completedStatuses: input.completedStatuses,
+      operation: input.operation,
+      copyRoot: input.copyRoot,
+      configPath: input.configPath,
+      localCompleteness: input.completeness,
+      resultStatus: input.resultStatus,
+      previousTicketGraphId: input.details?.previousTicketGraphId,
+      manifestTicketIds: input.details?.manifestTicketIds,
+      gaps: input.gaps,
+      error: input.details?.error,
+      historyRecorded: params.historyRecorded,
+      historyGap: params.historyGap,
+      items: input.items,
+      archiveMode: params.archiveMeta.archiveMode,
+      archiveHubUrl: params.archiveMeta.archiveHubUrl,
+      archiveNotice: params.archiveMeta.archiveNotice,
+    });
+  };
   try {
-    const observation = recordTicketObservation(historyContext, input);
+    const observation = recordTicketObservation(historyContext, {
+      ...input,
+      observationId,
+      observedAt,
+    });
+    emitPending({
+      historyRecorded: true,
+      archiveMeta: observation.archiveMeta,
+    });
     return { historyRecorded: true, observation };
   } catch (error) {
+    const historyGap = toTicketHistoryGap(error);
+    let archiveMeta: ReturnType<typeof resolveTicketObservationArchiveMeta> = {
+      archiveMode: "local_only",
+    };
+    try {
+      archiveMeta = resolveTicketObservationArchiveMeta(
+        historyContext.stateDirRealpath,
+        historyContext.env,
+      );
+    } catch {
+      // Keep local_only fallback if node config cannot be read.
+    }
+    emitPending({
+      historyRecorded: false,
+      historyGap,
+      archiveMeta,
+    });
     return {
       historyRecorded: false,
-      historyGap: toTicketHistoryGap(error),
+      historyGap,
     };
   }
 }
@@ -1943,6 +2003,7 @@ export function batchCreateTickets(
     },
     items: executionResults.map((entry, seq) => ({
       seq,
+      ...(entry.ref !== undefined ? { ref: entry.ref } : {}),
       ticketId: entry.ticketId,
       filePath: entry.filePath,
       fileState: entry.fileState,

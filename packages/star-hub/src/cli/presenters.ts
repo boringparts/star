@@ -3,6 +3,7 @@ import {
   transcriptRecordSchema,
   type HarnessHealth,
   type HubDiagnostics,
+  type HubGraphTicketsPageResponse,
   type HubModelsResponse,
   type HubNodeDetailResponse,
   type HubNodesResponse,
@@ -10,6 +11,10 @@ import {
   type HubSessionDetailResponse,
   type HubSessionHistoryPageResponse,
   type HubSessionsResponse,
+  type HubTicketGraphsPageResponse,
+  type HubTicketHistoryPageResponse,
+  type HubTicketObservationDetailResponse,
+  type HubTicketObservationsPageResponse,
   type HubToolCallHistoryPageResponse,
   type HubTurnDetailResponse,
   type HubTurnHistoryPageResponse,
@@ -1095,6 +1100,173 @@ export function presentExportText(payload: ExportCommandData) {
   ];
   for (const relPath of payload.attachmentPaths) {
     lines.push(`  File: ${toSingleSafeLine(relPath, "-")}`);
+  }
+  return text.lines(lines);
+}
+
+export function presentTicketsGraphsText(payload: HubTicketGraphsPageResponse) {
+  const lines: [string, ...string[]] = [
+    `TicketGraphs: count=${String(payload.items.length)} total=${String(payload.totalCount)}`,
+  ];
+  if (payload.items.length === 0) {
+    lines.push("  No archived ticket graphs found.");
+  } else {
+    for (const graph of payload.items) {
+      lines.push(
+        `  ${graph.ticketGraphId}  observations=${String(graph.observationsCount)}  tickets=${String(graph.ticketsCount)}  first=${graph.firstObservedAt}  latest=${graph.latestObservedAt}`,
+      );
+      for (const replica of graph.replicas) {
+        lines.push(
+          `    replica node=${replica.nodeId}  copyRoot=${toSingleSafeLine(replica.copyRoot, "-")}  config=${toSingleSafeLine(replica.configPath, "-")}  op=${replica.latestOperation}  completeness=${replica.latestCompleteness}  obs=${String(replica.observationsCount)}  tickets=${String(replica.ticketsCount)}  latest=${replica.latestObservedAt}`,
+        );
+      }
+    }
+  }
+  if (payload.nextCursor !== undefined) {
+    lines.push(`NextCursor: ${payload.nextCursor}`);
+  }
+  return text.lines(lines);
+}
+
+export function presentTicketsListText(payload: HubGraphTicketsPageResponse) {
+  const lines: [string, ...string[]] = [
+    `TicketGraph: ${payload.ticketGraphId} count=${String(payload.items.length)} total=${String(payload.totalCount)}`,
+  ];
+  if (payload.items.length === 0) {
+    lines.push("  No archived tickets found.");
+  } else {
+    for (const item of payload.items) {
+      const blocked =
+        item.blockedBy !== undefined && item.blockedBy.length > 0
+          ? item.blockedBy.join(",")
+          : "none";
+      const absentPart = item.absentInLatestManifest
+        ? "  absentInLatestManifest=true"
+        : "";
+      lines.push(
+        `  ${item.ticketId}  node=${item.nodeId}  copyRoot=${toSingleSafeLine(item.copyRoot, "-")}  status=${toSingleSafeLine(item.status, "-")}  fileState=${item.fileState}  historyState=${item.historyState}  blockedBy=${toSingleSafeLine(blocked, "none")}${absentPart}  observedAt=${item.latestObservedAt}`,
+      );
+    }
+  }
+  if (payload.nextCursor !== undefined) {
+    lines.push(`NextCursor: ${payload.nextCursor}`);
+  }
+  return text.lines(lines);
+}
+
+export function presentTicketsHistoryText(
+  payload: HubTicketHistoryPageResponse,
+) {
+  const lines: [string, ...string[]] = [
+    `TicketHistory: graph=${payload.ticketGraphId} ticket=${payload.ticketId} count=${String(payload.items.length)} total=${String(payload.totalCount)}`,
+  ];
+  if (payload.items.length === 0) {
+    lines.push("  No archived history items found.");
+  } else {
+    for (const item of payload.items) {
+      const refPart =
+        item.ref !== undefined
+          ? `  ref=${toSingleSafeLine(item.ref, "-")}`
+          : "";
+      const statusPart =
+        item.statusBefore !== undefined || item.statusAfter !== undefined
+          ? `  status=${toSingleSafeLine(item.statusBefore ?? "none", "none")} -> ${toSingleSafeLine(item.statusAfter ?? "none", "none")}`
+          : "";
+      const originPart =
+        item.ticketChangeOrigin !== undefined
+          ? `  origin=${item.ticketChangeOrigin.sessionId}/${item.ticketChangeOrigin.turnId}`
+          : "";
+      lines.push(
+        `  ${item.changeId}  ${item.observedAt}  node=${item.nodeId}  op=${item.operation}  completeness=${item.completeness}  fileState=${item.fileState}  historyState=${item.historyState}${refPart}${statusPart}${originPart}`,
+      );
+      if (item.error !== undefined) {
+        lines.push(
+          `    Error: [${toSingleSafeLine(item.error.code, "ERROR")}] ${toSingleSafeLine(item.error.message, "-")}`,
+        );
+      }
+      if (item.content !== undefined && item.content.length > 0) {
+        lines.push("    ---");
+        for (const contentLine of toSafeTextLines(item.content, "")) {
+          lines.push(`    ${contentLine}`);
+        }
+      }
+    }
+  }
+  if (payload.nextCursor !== undefined) {
+    lines.push(`NextCursor: ${payload.nextCursor}`);
+  }
+  return text.lines(lines);
+}
+
+export function presentTicketsObservationsText(
+  payload: HubTicketObservationsPageResponse,
+) {
+  const lines: [string, ...string[]] = [
+    `TicketObservations: count=${String(payload.items.length)} total=${String(payload.totalCount)}`,
+  ];
+  if (payload.items.length === 0) {
+    lines.push("  No archived ticket observations found.");
+  } else {
+    for (const obs of payload.items) {
+      const manifestPart =
+        obs.manifestTicketIdsCount !== undefined
+          ? `  manifest=${String(obs.manifestTicketIdsCount)}`
+          : "";
+      lines.push(
+        `  ${obs.factId}  ${obs.observedAt}  graph=${obs.ticketGraphId}  node=${obs.nodeId}  op=${obs.operation}  completeness=${obs.completeness}  items=${String(obs.itemsCount)}  gaps=${String(obs.gapsCount)}${manifestPart}`,
+      );
+    }
+  }
+  if (payload.nextCursor !== undefined) {
+    lines.push(`NextCursor: ${payload.nextCursor}`);
+  }
+  return text.lines(lines);
+}
+
+export function presentTicketsObservationDetailText(
+  payload: HubTicketObservationDetailResponse,
+) {
+  const lines: [string, ...string[]] = [
+    `TicketObservation: ${payload.factId}  obs=${payload.observationId}`,
+    `Graph: ${payload.ticketGraphId}  node=${payload.nodeId}  op=${payload.operation}  completeness=${payload.completeness}`,
+    `Replica: copyRoot=${toSingleSafeLine(payload.replica.copyRoot, "-")}  config=${toSingleSafeLine(payload.replica.configPath, "-")}`,
+    `ObservedAt: ${payload.observedAt}  ReceivedAt: ${payload.receivedAt}`,
+  ];
+  if (payload.manifestTicketIds !== undefined) {
+    const manifestText =
+      payload.manifestTicketIds.length > 0
+        ? payload.manifestTicketIds.join(", ")
+        : "empty";
+    lines.push(`Manifest: ${toSingleSafeLine(manifestText, "empty")}`);
+  }
+  if (payload.gaps !== undefined) {
+    for (const gap of payload.gaps) {
+      lines.push(
+        `Gap: [${toSingleSafeLine(gap.code, "GAP")}] ${toSingleSafeLine(gap.message, "-")}`,
+      );
+    }
+  }
+  for (const item of payload.items) {
+    const refPart =
+      item.ref !== undefined ? `  ref=${toSingleSafeLine(item.ref, "-")}` : "";
+    const statusPart =
+      item.statusBefore !== undefined || item.statusAfter !== undefined
+        ? `  status=${toSingleSafeLine(item.statusBefore ?? "none", "none")} -> ${toSingleSafeLine(item.statusAfter ?? "none", "none")}`
+        : "";
+    lines.push(
+      `  ${item.seq}. ${item.ticketId}${refPart}  fileState=${item.fileState}  historyState=${item.historyState}${statusPart}`,
+    );
+    if (item.error !== undefined) {
+      lines.push(
+        `    Error: [${toSingleSafeLine(item.error.code, "ERROR")}] ${toSingleSafeLine(item.error.message, "-")}`,
+      );
+    }
+    if (item.content !== undefined && item.content.length > 0) {
+      lines.push("    ---");
+      for (const contentLine of toSafeTextLines(item.content, "")) {
+        lines.push(`    ${contentLine}`);
+      }
+    }
   }
   return text.lines(lines);
 }

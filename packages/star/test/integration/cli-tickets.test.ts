@@ -674,9 +674,11 @@ void describe("star tickets CLI", () => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
         const secretToken = "cli-secret-ingest-token-canary-98765";
         const privateEnvCanary = "cli-private-env-canary-54321";
+        // Pass an unpaired token alongside a private env canary so the run stays
+        // strictly local (no ephemeral_env Hub archiving or daemon startup) while
+        // still verifying neither secret is persisted in tickets.sqlite.
         const envWithSecrets = {
           ...envCtx.env,
-          STAR_HUB_INGEST_URL: "https://hub.cli.example.test",
           STAR_HUB_INGEST_TOKEN: secretToken,
           STAR_PRIVATE_TEST_CANARY: privateEnvCanary,
         };

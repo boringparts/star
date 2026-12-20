@@ -18,6 +18,10 @@ import { agentSessionSchema, turnSchema } from "./session.ts";
 import { canonicalSha256 } from "./sha256.ts";
 import { harnessSchema } from "./target.ts";
 import {
+  ticketGraphIdSchema,
+  ticketGraphObservationFactPayloadSchema,
+} from "./tickets.ts";
+import {
   toolCallSchema,
   transcriptAttachmentRefSchema,
   transcriptRecordSchema,
@@ -111,8 +115,7 @@ export type Sha256Hex = z.output<typeof sha256HexSchema>;
 
 /**
  * Active archive fact types currently emitted and persisted on Hub v2.
- * Future tickets extend this enum alongside `archiveFactSchema` (e.g.
- * `ticket_graph_observation`).
+ * Future tickets extend this enum alongside `archiveFactSchema`.
  */
 export const archiveFactTypeValues = [
   "session_state",
@@ -124,6 +127,7 @@ export const archiveFactTypeValues = [
   "attachment",
   "usage_ledger",
   "quota_snapshot",
+  "ticket_graph_observation",
 ] as const;
 
 export const archiveFactTypeSchema = z.enum(archiveFactTypeValues);
@@ -317,6 +321,16 @@ export const quotaSnapshotFactSchema = z.strictObject({
   payload: quotaSnapshotSchema,
 });
 
+export const ticketGraphObservationFactSubjectSchema = z.strictObject({
+  ticketGraphId: ticketGraphIdSchema,
+});
+export const ticketGraphObservationFactSchema = z.strictObject({
+  ...archiveFactEnvelopeBaseShape,
+  factType: z.literal("ticket_graph_observation"),
+  subject: ticketGraphObservationFactSubjectSchema,
+  payload: ticketGraphObservationFactPayloadSchema,
+});
+
 export const archiveFactSchema = z.discriminatedUnion("factType", [
   sessionStateFactSchema,
   worktreeReclamationFactSchema,
@@ -327,5 +341,6 @@ export const archiveFactSchema = z.discriminatedUnion("factType", [
   attachmentFactSchema,
   usageLedgerFactSchema,
   quotaSnapshotFactSchema,
+  ticketGraphObservationFactSchema,
 ]);
 export type ArchiveFact = z.output<typeof archiveFactSchema>;

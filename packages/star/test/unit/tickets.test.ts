@@ -19,6 +19,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 
+import { createStarClient } from "../../src/client/client.ts";
 import {
   createTicketsClient,
   isStarTicketsError,
@@ -1396,106 +1397,121 @@ void describe("local ticket graph SDK", () => {
         ticketsDir: "issues",
         completedStatuses: ["resolved"],
       });
-      const graphB = await clientB.initGraph({
-        ticketsDir: "issues",
-        completedStatuses: ["done"],
-      });
+      const starClient = createStarClient({ stateDir, env });
+      try {
+        const graphB = await clientB.initGraph({
+          ticketsDir: "issues",
+          completedStatuses: ["done"],
+        });
 
-      await clientA.createTicket({
-        id: "01",
-        status: "open",
-        body: "# Graph A Ticket 01\n",
-      });
-      await clientB.createTicket({
-        id: "01",
-        status: "open",
-        body: "# Graph B Ticket 01\n",
-      });
-      await clientA.createTicket({
-        id: "1",
-        status: "open",
-        body: "# Graph A Ticket Unpadded 1\n",
-      });
+        await clientA.createTicket({
+          id: "01",
+          status: "open",
+          body: "# Graph A Ticket 01\n",
+        });
+        await clientB.createTicket({
+          id: "01",
+          status: "open",
+          body: "# Graph B Ticket 01\n",
+        });
+        await clientA.createTicket({
+          id: "1",
+          status: "open",
+          body: "# Graph A Ticket Unpadded 1\n",
+        });
 
-      // Move graph A directory and update ticket 01 from the new path.
-      renameSync(graphADir, movedADir);
-      const movedClientA = createTicketsClient({
-        cwd: movedADir,
-        stateDir,
-        env,
-      });
-      await movedClientA.updateTicketStatus({
-        ticketIds: ["01"],
-        status: "resolved",
-      });
+        // Move graph A directory and update ticket 01 from the new path.
+        renameSync(graphADir, movedADir);
+        const movedClientA = createTicketsClient({
+          cwd: movedADir,
+          stateDir,
+          env,
+        });
+        await movedClientA.updateTicketStatus({
+          ticketIds: ["01"],
+          status: "resolved",
+        });
 
-      // Copy graph A to a fresh stateDir environment: current files visible, zero old history.
-      cpSync(movedADir, copiedADir, { recursive: true });
-      const freshClient = createTicketsClient({
-        cwd: copiedADir,
-        stateDir: freshStateDir,
-      });
-      assert.equal(
-        (await freshClient.showTicket({ ticketId: "01" })).ticket.status,
-        "resolved",
-      );
-      const freshHistory = await freshClient.listHistory({
-        includeContent: true,
-      });
-      assert.equal(freshHistory.ticketGraphId, graphA.ticketGraphId);
-      assert.deepStrictEqual(freshHistory.items, []);
-      assert.equal(existsSync(freshStateDir), false);
+        // Copy graph A to a fresh stateDir environment: current files visible, zero old history.
+        cpSync(movedADir, copiedADir, { recursive: true });
+        const freshClient = createTicketsClient({
+          cwd: copiedADir,
+          stateDir: freshStateDir,
+        });
+        assert.equal(
+          (await freshClient.showTicket({ ticketId: "01" })).ticket.status,
+          "resolved",
+        );
+        const freshHistory = await freshClient.listHistory({
+          includeContent: true,
+        });
+        assert.equal(freshHistory.ticketGraphId, graphA.ticketGraphId);
+        assert.deepStrictEqual(freshHistory.items, []);
+        assert.equal(existsSync(freshStateDir), false);
 
-      // Delete original moved worktree; original stateDir still serves full history by graphId.
-      rmSync(movedADir, { recursive: true, force: true });
-      assert.equal(existsSync(movedADir), false);
+        // Delete original moved worktree; original stateDir still serves full history by graphId.
+        rmSync(movedADir, { recursive: true, force: true });
+        assert.equal(existsSync(movedADir), false);
 
-      const histA01 = await movedClientA.listHistory({
-        graphId: graphA.ticketGraphId,
-        ticketId: "01",
-        includeContent: true,
-      });
-      assert.equal(histA01.items.length, 2);
-      assert.equal(histA01.items[0]?.copyRoot, movedADir);
-      assert.equal(histA01.items[1]?.copyRoot, graphADir);
-      assert.equal(
-        histA01.items[1]?.items[0]?.content?.includes("Graph A Ticket 01"),
-        true,
-      );
+        const histA01 = await movedClientA.listHistory({
+          graphId: graphA.ticketGraphId,
+          ticketId: "01",
+          includeContent: true,
+        });
+        assert.equal(histA01.items.length, 2);
+        assert.equal(histA01.items[0]?.copyRoot, movedADir);
+        assert.equal(histA01.items[1]?.copyRoot, graphADir);
+        assert.equal(
+          histA01.items[1]?.items[0]?.content?.includes("Graph A Ticket 01"),
+          true,
+        );
 
-      // Distinct ticket 1 (unpadded) and distinct graph B ticket 01 never collide.
-      const histA1 = await movedClientA.listHistory({
-        graphId: graphA.ticketGraphId,
-        ticketId: "1",
-        includeContent: true,
-      });
-      assert.equal(histA1.items.length, 1);
-      assert.equal(
-        histA1.items[0]?.items[0]?.content?.includes(
-          "Graph A Ticket Unpadded 1",
-        ),
-        true,
-      );
+        // Distinct ticket 1 (unpadded) and distinct graph B ticket 01 never collide.
+        const histA1 = await movedClientA.listHistory({
+          graphId: graphA.ticketGraphId,
+          ticketId: "1",
+          includeContent: true,
+        });
+        assert.equal(histA1.items.length, 1);
+        assert.equal(
+          histA1.items[0]?.items[0]?.content?.includes(
+            "Graph A Ticket Unpadded 1",
+          ),
+          true,
+        );
 
-      const histB01 = await clientB.listHistory({
-        ticketId: "01",
-        includeContent: true,
-      });
-      assert.equal(histB01.ticketGraphId, graphB.ticketGraphId);
-      assert.equal(histB01.items.length, 1);
-      assert.equal(
-        histB01.items[0]?.items[0]?.content?.includes("Graph B Ticket 01"),
-        true,
-      );
+        const histB01 = await clientB.listHistory({
+          ticketId: "01",
+          includeContent: true,
+        });
+        assert.equal(histB01.ticketGraphId, graphB.ticketGraphId);
+        assert.equal(histB01.items.length, 1);
+        assert.equal(
+          histB01.items[0]?.items[0]?.content?.includes("Graph B Ticket 01"),
+          true,
+        );
 
-      // Business records must never contain secrets, env dumps, or raw argv.
-      const serialized = JSON.stringify([histA01, histA1, histB01]);
-      assert.equal(serialized.includes(secretToken), false);
-      assert.equal(serialized.includes(unrelatedEnvVal), false);
-      assert.equal(serialized.includes(process.execPath), false);
-      assert.equal(serialized.includes("--test-reporter"), false);
-      assert.equal(histA01.items[0]?.archiveMode, "hub");
-      assert.equal(histA01.items[0]?.archiveHubUrl, "https://hub.example.test");
+        // Business records must never contain secrets, env dumps, or raw argv.
+        const serialized = JSON.stringify([histA01, histA1, histB01]);
+        assert.equal(serialized.includes(secretToken), false);
+        assert.equal(serialized.includes(unrelatedEnvVal), false);
+        assert.equal(serialized.includes(process.execPath), false);
+        assert.equal(serialized.includes("--test-reporter"), false);
+        assert.equal(histA01.items[0]?.archiveMode, "hub");
+        assert.equal(
+          histA01.items[0]?.archiveHubUrl,
+          "https://hub.example.test",
+        );
+      } finally {
+        const deadline = Date.now() + 10_000;
+        while (Date.now() < deadline) {
+          const stopped = await starClient.stopDaemon().catch(() => undefined);
+          if (stopped?.stopped && !stopped.alreadyStopped) {
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+      }
     });
   });
 
