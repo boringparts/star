@@ -2054,10 +2054,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
         }
 
         const outcome = sessionRes.data.outcome;
-        const isTurnTerminal =
-          outcome === "succeeded" ||
-          outcome === "failed" ||
-          outcome === "interrupted";
+        const isTurnTerminal = outcome !== undefined && outcome !== null;
         const normalizedDir = normalizeWorkspaceDir(turn.request.cwd);
 
         for (const rawMsg of msgRes.data) {
@@ -2103,7 +2100,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
                     : !isMsgFinished ||
                         msg.finish === "error" ||
                         msg.finish === "unknown" ||
-                        outcome === "failed"
+                        (isTurnTerminal && outcome !== "succeeded")
                       ? "unknown"
                       : msg.finish === "length"
                         ? "truncated_by_harness"
@@ -2144,7 +2141,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
                     : !isMsgFinished ||
                         msg.finish === "error" ||
                         msg.finish === "unknown" ||
-                        outcome === "failed"
+                        (isTurnTerminal && outcome !== "succeeded")
                       ? "unknown"
                       : msg.finish === "length"
                         ? "truncated_by_harness"
@@ -2359,7 +2356,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
               nativeContextRecoverable: true,
               hasTranscriptGap: turn.hasTranscriptGap,
             });
-          } else {
+          } else if (outcome === "failed") {
             this.#closeDanglingTools(turn, "failed", "unknown");
             turn.finish({
               status: "failed",
@@ -2367,6 +2364,22 @@ export class OpenCodeAdapter implements HarnessAdapter {
               error: {
                 code: "harness_error",
                 message: "OpenCode session failed during SSE disconnection.",
+              },
+              nativeContextRecoverable: true,
+              hasTranscriptGap: turn.hasTranscriptGap,
+            });
+          } else {
+            this.#closeDanglingTools(turn, "failed", "unknown");
+            turn.finish({
+              status: "failed",
+              observedTarget: turn.observedTarget,
+              ...(turn.resultText !== undefined
+                ? { resultText: turn.resultText }
+                : {}),
+              error: {
+                code: "harness_error",
+                message: `OpenCode session reported unrecognized terminal outcome '${outcome}'.`,
+                detail: `outcome=${outcome}`,
               },
               nativeContextRecoverable: true,
               hasTranscriptGap: turn.hasTranscriptGap,
@@ -3173,6 +3186,20 @@ export class OpenCodeAdapter implements HarnessAdapter {
           openCodeSessionResponseSchema,
         );
         sessionInfo = res.data;
+        if (sessionInfo.id !== request.nativeSessionId) {
+          return {
+            status: "failed",
+            observedTarget: {
+              harnessVersion: lease.harnessVersion,
+              nativeSessionId: request.nativeSessionId,
+            },
+            error: {
+              code: "harness_error",
+              message: `OpenCode session lookup returned unexpected session id '${sessionInfo.id}' instead of requested '${request.nativeSessionId}'.`,
+            },
+            nativeContextRecoverable: false,
+          };
+        }
         const prevMessages = await lease.getJson(
           `/api/session/${encodeURIComponent(request.nativeSessionId)}/message`,
           openCodeMessageListResponseSchema,
@@ -3444,7 +3471,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
                   !settled &&
                   !turnState.executionStarted &&
                   !turnState.inboxDelivered &&
-                  sesCheck.data.outcome === null &&
+                  sesCheck.data.outcome == null &&
                   inboxCheck.data.length === 0
                 ) {
                   turnState.finish({

@@ -17,7 +17,6 @@ import {
   createAgyAdapter,
   createMcodeAdapter,
 } from "../../src/adapters/acp-adapter.ts";
-import { parseAcpInitializeResult } from "../../src/adapters/acp-protocol.ts";
 import { buildManagedHarnessEnv } from "../../src/adapters/env.ts";
 import {
   JsonRpcStdioClient,
@@ -28,6 +27,7 @@ import {
   assertPinnedMcodeBinary,
   withIsolatedAgyUnauthTestEnv,
 } from "../support/acp-test-env.ts";
+import { assertAcpInitializeCompatible } from "../support/adapter-compatibility-checks.ts";
 import { testResultsRoot } from "../support/codex-test-env.ts";
 
 void describe("Real ACP handshake and version checks for mcode and unauthenticated agy", () => {
@@ -63,14 +63,10 @@ void describe("Real ACP handshake and version checks for mcode and unauthenticat
             },
             15_000,
           );
-          const init = parseAcpInitializeResult(rawInit);
-          assert.equal(init.protocolVersion, 1);
-          assert.equal(init.harnessVersion, pinnedHarnessVersions.agy.version);
-          assert.equal(init.capabilities.supportsLoadSession, true);
-          assert.equal(init.capabilities.supportsResume, true);
-          assert.equal(init.capabilities.supportsClose, true);
-          assert.equal(init.capabilities.supportsList, true);
-          assert.equal(init.capabilities.supportsFork, true);
+          assertAcpInitializeCompatible(
+            rawInit,
+            pinnedHarnessVersions.agy.version,
+          );
         } finally {
           await client.terminate();
         }
@@ -136,14 +132,10 @@ void describe("Real ACP handshake and version checks for mcode and unauthenticat
           },
           15_000,
         );
-        const init = parseAcpInitializeResult(rawInit);
-        assert.equal(init.protocolVersion, 1);
-        assert.equal(init.harnessVersion, pinnedHarnessVersions.mcode.version);
-        assert.equal(init.capabilities.supportsLoadSession, true);
-        assert.equal(init.capabilities.supportsResume, true);
-        assert.equal(init.capabilities.supportsClose, true);
-        assert.equal(init.capabilities.supportsList, true);
-        assert.equal(init.capabilities.supportsFork, true);
+        assertAcpInitializeCompatible(
+          rawInit,
+          pinnedHarnessVersions.mcode.version,
+        );
 
         const pool = new StdioWorkerPool();
         const adapter = createMcodeAdapter({
