@@ -676,7 +676,7 @@ console.log(JSON.stringify({ ok: true }));
           {
             matchPrompt: "CONCURRENT_A",
             turnStartedFile: aStarted,
-            waitForFilePath: releaseFile,
+            waitForFileBeforeTurnComplete: releaseFile,
             resultText: "a-done",
             runCommands: [
               {
@@ -713,7 +713,7 @@ console.log(JSON.stringify({ ok: true }));
           {
             matchPrompt: "CONCURRENT_B",
             turnStartedFile: bStarted,
-            waitForFilePath: releaseFile,
+            waitForFileBeforeTurnComplete: releaseFile,
             resultText: "b-done",
             runCommands: [
               {

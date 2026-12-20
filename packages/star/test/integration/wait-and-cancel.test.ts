@@ -1634,6 +1634,7 @@ void describe("Fixed-target turn waiting, combined dispatch-wait, and exit vs in
         sessionId: "ses_stub_abort",
         turnSeq: 1,
         status: "running" as const,
+        replyDeliveryStatus: "pending" as const,
         requestedTarget: { harness: "mcode", model: "acme/shared-model" },
         effortSelection: "harness_default" as const,
         promptText: "stub",
