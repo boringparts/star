@@ -5,6 +5,7 @@ import {
   factIdSchema,
   harnessSchema,
   hubDiagnosticsSchema,
+  hubDispatchedPageResponseSchema,
   hubGraphTicketsPageResponseSchema,
   hubModelsResponseSchema,
   hubNodeDetailResponseSchema,
@@ -128,6 +129,13 @@ export const turnHistoryInputSchema = z.object({
   ...connectionInputShape,
 });
 
+export const dispatchedInputSchema = z.object({
+  id: urlSafeIdSchema,
+  cursor: z.string().min(1).optional(),
+  limit: positiveIntStringSchema.optional(),
+  ...connectionInputShape,
+});
+
 export const ledgerInputSchema = z.object({
   id: urlSafeIdSchema,
   cursor: z.string().min(1).optional(),
@@ -231,6 +239,7 @@ export const sessionDetailOutputSchema = hubSessionDetailResponseSchema;
 export const sessionHistoryOutputSchema = hubSessionHistoryPageResponseSchema;
 export const turnDetailOutputSchema = hubTurnDetailResponseSchema;
 export const turnHistoryOutputSchema = hubTurnHistoryPageResponseSchema;
+export const dispatchedOutputSchema = hubDispatchedPageResponseSchema;
 export const ledgerOutputSchema = ledgerPageResponseSchema;
 export const toolsOutputSchema = toolsPageResponseSchema;
 export const toolOutputSchema = toolCallDetailResponseSchema;

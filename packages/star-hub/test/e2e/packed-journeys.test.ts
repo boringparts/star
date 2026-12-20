@@ -374,6 +374,7 @@ void test(
         "session-history",
         "turn",
         "turn-history",
+        "dispatched",
         "ledger",
         "logs",
         "tools",
@@ -496,6 +497,17 @@ void test(
             c.command === "ticketChanges" &&
             "name" in c &&
             c.name === "ticket-changes",
+        ),
+      );
+      assert.ok(
+        schemaDoc.children.some(
+          (c) =>
+            typeof c === "object" &&
+            c !== null &&
+            "command" in c &&
+            c.command === "dispatched" &&
+            "name" in c &&
+            c.name === "dispatched",
         ),
       );
       assert.ok(
@@ -684,6 +696,29 @@ void test(
         })
         .parse(packedTicketChangesSchemaRaw);
       assert.ok(packedTicketChangesSchema.examples.length >= 1);
+
+      const packedDispatchedHelp = runExec(
+        packedBin,
+        ["dispatched", "--help"],
+        consumerDir,
+      );
+      assert.match(packedDispatchedHelp, /--cursor <nextCursor>/u);
+      assert.match(packedDispatchedHelp, /--limit <n>/u);
+      assert.match(packedDispatchedHelp, /childArchived/u);
+      assert.match(packedDispatchedHelp, /\nExamples\n/u);
+
+      const packedDispatchedSchemaRaw: unknown = JSON.parse(
+        runExec(packedBin, ["dispatched", "--schema"], consumerDir),
+      );
+      const packedDispatchedSchema = z
+        .object({
+          command: z.literal("dispatched"),
+          name: z.literal("dispatched"),
+          examples: z.array(z.unknown()),
+          schemaVersion: z.literal("7"),
+        })
+        .parse(packedDispatchedSchemaRaw);
+      assert.ok(packedDispatchedSchema.examples.length >= 1);
 
       const packedExportInputRaw: unknown = JSON.parse(
         runExec(packedBin, ["export", "--schema=input"], consumerDir),
@@ -937,6 +972,7 @@ void test(
           ["nodes"],
           ["nodes", "--output", "text"],
           ["turn-history", "trn_1"],
+          ["dispatched", "ses_1"],
           ["tool-history", "ses_1", "call_1"],
           ["export", "--out", untouchedExportDir],
           ["tickets", "export", "--out", untouchedExportDir],

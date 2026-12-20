@@ -31,6 +31,7 @@ import {
   DEFAULT_PAGE_LIMIT,
   deriveAgentSessionSummary,
   deriveReplyDeliveryStatus,
+  dispatchOriginSchema,
   effortSelectionSchema,
   executionTargetSchema,
   executionTargetsEqual,
@@ -77,11 +78,14 @@ import {
   type ArchiveFact,
   type ArchiveFactType,
   type DaemonDiagnostics,
+  type DispatchOrigin,
   type HubAckedBlobItem,
   type HubAckedFactItem,
   type HubCatalogModelItem,
   type HubConflictedFactItem,
   type HubDiagnostics,
+  type HubDispatchedItem,
+  type HubDispatchedPageResponse,
   type HubExportJsonlQuery,
   type HubExportRecord,
   type HubExportTicketsQuery,
@@ -283,6 +287,15 @@ const turnHistoryCursorSchema = z.strictObject({
   scopeId: turnIdSchema,
   observedAtMs: z.number().int(),
   factId: factIdSchema,
+});
+
+const dispatchedCursorSchema = z.strictObject({
+  kind: z.literal("dispatched"),
+  scope: z.enum(["session", "turn"]),
+  scopeId: z.string().min(1),
+  observedAtMs: z.number().int(),
+  childSessionId: sessionIdSchema,
+  childTurnId: z.string(),
 });
 
 const ticketGraphsCursorSchema = z.strictObject({
@@ -1089,6 +1102,7 @@ export class HubStorage {
         preserved_git_ref TEXT,
         archive_mode TEXT NOT NULL,
         archive_hub_url TEXT,
+        dispatch_origin_json TEXT,
         native_context_recoverable INTEGER NOT NULL,
         reported_turn_count INTEGER NOT NULL,
         reported_latest_turn_id TEXT,
@@ -1123,6 +1137,7 @@ export class HubStorage {
         error_json TEXT,
         has_transcript_gap INTEGER NOT NULL,
         observation_gaps_json TEXT,
+        dispatch_origin_json TEXT,
         started_at TEXT NOT NULL,
         ended_at TEXT,
         UNIQUE (session_id, turn_seq)
@@ -1320,6 +1335,24 @@ export class HubStorage {
         preserved_git_ref TEXT
       ) STRICT;
 
+      CREATE TABLE IF NOT EXISTS hub_dispatch_origins (
+        child_session_id TEXT NOT NULL,
+        child_turn_id TEXT NOT NULL DEFAULT '',
+        parent_session_id TEXT NOT NULL,
+        parent_turn_id TEXT,
+        node_id TEXT NOT NULL,
+        observed_at TEXT NOT NULL,
+        observed_at_ms INTEGER NOT NULL,
+        source_fact_id TEXT NOT NULL,
+        PRIMARY KEY (child_session_id, child_turn_id)
+      ) STRICT;
+
+      CREATE INDEX IF NOT EXISTS idx_hub_dispatch_by_parent_session
+        ON hub_dispatch_origins (parent_session_id, observed_at_ms ASC, child_session_id ASC, child_turn_id ASC);
+
+      CREATE INDEX IF NOT EXISTS idx_hub_dispatch_by_parent_turn
+        ON hub_dispatch_origins (parent_turn_id, observed_at_ms ASC, child_session_id ASC, child_turn_id ASC);
+
       CREATE INDEX IF NOT EXISTS idx_hub_usage_turn
         ON hub_usage_ledger (turn_id, observed_at_ms ASC, ledger_id ASC);
 
@@ -1426,8 +1459,10 @@ export class HubStorage {
     this.#ensureColumn("hub_sessions", "reclaimed_at", "TEXT");
     this.#ensureColumn("hub_sessions", "reclaimed_commit_hash", "TEXT");
     this.#ensureColumn("hub_sessions", "preserved_git_ref", "TEXT");
+    this.#ensureColumn("hub_sessions", "dispatch_origin_json", "TEXT");
     this.#ensureColumn("hub_turns", "target_divergence_json", "TEXT");
     this.#ensureColumn("hub_turns", "daemon_version", "TEXT");
+    this.#ensureColumn("hub_turns", "dispatch_origin_json", "TEXT");
     this.#ensureColumn(
       "hub_turns",
       "reply_delivery_status",
@@ -3033,6 +3068,65 @@ export class HubStorage {
     return undefined;
   }
 
+  #recordDispatchOriginInTx(options: {
+    readonly childSessionId: string;
+    readonly childTurnId: string;
+    readonly dispatchOrigin: DispatchOrigin;
+    readonly nodeId: string;
+    readonly observedAt: string;
+    readonly factId: string;
+    readonly factType: "session_state" | "turn_observation";
+    readonly contentSha256: string;
+  }): HubConflictedFactItem | undefined {
+    const existingRaw = this.#db
+      .prepare(
+        `SELECT parent_session_id, parent_turn_id, node_id, source_fact_id
+         FROM hub_dispatch_origins
+         WHERE child_session_id = ? AND child_turn_id = ?`,
+      )
+      .get(options.childSessionId, options.childTurnId);
+    if (existingRaw !== undefined) {
+      const row = asPlainRow(existingRaw);
+      const existingParentSessionId = reqStr(row, "parent_session_id");
+      const existingParentTurnId = optStr(row, "parent_turn_id");
+      const existingNodeId = reqStr(row, "node_id");
+      if (
+        existingParentSessionId !== options.dispatchOrigin.sessionId ||
+        existingParentTurnId !== options.dispatchOrigin.turnId ||
+        existingNodeId !== options.nodeId
+      ) {
+        return this.#makeConflict({
+          factId: options.factId,
+          factType: options.factType,
+          reason: "OBJECT_INVARIANT_CONFLICT",
+          existingFactId: reqStr(row, "source_fact_id"),
+          incomingContentSha256: options.contentSha256,
+          message: `Dispatch origin for child '${options.childSessionId}'${options.childTurnId.length > 0 ? `/${options.childTurnId}` : ""} conflicts with previously recorded origin.`,
+        });
+      }
+      return undefined;
+    }
+
+    this.#db
+      .prepare(
+        `INSERT INTO hub_dispatch_origins (
+          child_session_id, child_turn_id, parent_session_id, parent_turn_id,
+          node_id, observed_at, observed_at_ms, source_fact_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        options.childSessionId,
+        options.childTurnId,
+        options.dispatchOrigin.sessionId,
+        options.dispatchOrigin.turnId ?? null,
+        options.nodeId,
+        options.observedAt,
+        toEpochMs(options.observedAt),
+        options.factId,
+      );
+    return undefined;
+  }
+
   #applySessionStateFactInTx(options: {
     readonly factId: string;
     readonly nodeId: string;
@@ -3088,6 +3182,26 @@ export class HubStorage {
       session.workspace,
       recRow,
     );
+    const incomingDispatchOriginJson =
+      session.dispatchOrigin !== undefined
+        ? JSON.stringify(session.dispatchOrigin)
+        : undefined;
+
+    if (session.dispatchOrigin !== undefined) {
+      const originConflict = this.#recordDispatchOriginInTx({
+        childSessionId: session.sessionId,
+        childTurnId: "",
+        dispatchOrigin: session.dispatchOrigin,
+        nodeId,
+        observedAt,
+        factId,
+        factType: "session_state",
+        contentSha256,
+      });
+      if (originConflict !== undefined) {
+        return originConflict;
+      }
+    }
 
     if (existingRaw === undefined) {
       this.#db
@@ -3097,11 +3211,11 @@ export class HubStorage {
             effort_selection, observed_harness_version, observed_provider,
             observed_model, observed_effort, observed_native_session_id,
             workspace_json, reclaimed_at, reclaimed_commit_hash, preserved_git_ref,
-            archive_mode, archive_hub_url,
+            archive_mode, archive_hub_url, dispatch_origin_json,
             native_context_recoverable, reported_turn_count,
             reported_latest_turn_id, reported_latest_turn_status,
             created_at, updated_at, closed_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           session.sessionId,
@@ -3124,6 +3238,7 @@ export class HubStorage {
           persistedWorkspace.reclamation?.preservedGitRef ?? null,
           session.archiveMode,
           session.archiveHubUrl ?? null,
+          incomingDispatchOriginJson ?? null,
           session.nativeContextRecoverable ? 1 : 0,
           session.turnCount,
           session.latestTurnId ?? null,
@@ -3150,6 +3265,19 @@ export class HubStorage {
     const existingFactId = optStr(row, "source_fact_id");
     const existingFactHash = reqStr(row, "fact_hash");
     const existingSession = this.#projectSessionRowWithoutTurns(row);
+
+    const backfillSessionDispatchOrigin = () => {
+      if (
+        existingSession.dispatchOrigin === undefined &&
+        incomingDispatchOriginJson !== undefined
+      ) {
+        this.#db
+          .prepare(
+            "UPDATE hub_sessions SET dispatch_origin_json = COALESCE(dispatch_origin_json, ?) WHERE session_id = ?",
+          )
+          .run(incomingDispatchOriginJson, session.sessionId);
+      }
+    };
 
     const immutableMismatch =
       existingSession.nodeId !== session.nodeId ||
@@ -3199,6 +3327,7 @@ export class HubStorage {
     if (existingSession.lifecycle !== "open") {
       if (session.lifecycle === "open") {
         // Late pre-close open observation stays in hub_facts + hub_session_events without re-opening hub_sessions.
+        backfillSessionDispatchOrigin();
         this.#insertSessionEventInTx({
           factId,
           factType: "session_state",
@@ -3241,6 +3370,7 @@ export class HubStorage {
       }
 
       if (updatedCmp < 0) {
+        backfillSessionDispatchOrigin();
         this.#insertSessionEventInTx({
           factId,
           factType: "session_state",
@@ -3283,6 +3413,7 @@ export class HubStorage {
             message: `Closed session '${session.sessionId}' workspace conflicts at identical updatedAt.`,
           });
         }
+        backfillSessionDispatchOrigin();
         this.#insertSessionEventInTx({
           factId,
           factType: "session_state",
@@ -3306,6 +3437,7 @@ export class HubStorage {
             reclaimed_at = ?,
             reclaimed_commit_hash = ?,
             preserved_git_ref = ?,
+            dispatch_origin_json = COALESCE(dispatch_origin_json, ?),
             updated_at = ?
            WHERE session_id = ?`,
         )
@@ -3316,6 +3448,7 @@ export class HubStorage {
           persistedWorkspace.reclamation?.reclaimedAt ?? null,
           persistedWorkspace.reclamation?.commitHash ?? null,
           persistedWorkspace.reclamation?.preservedGitRef ?? null,
+          incomingDispatchOriginJson ?? null,
           session.updatedAt,
           session.sessionId,
         );
@@ -3334,6 +3467,7 @@ export class HubStorage {
     }
 
     if (updatedCmp < 0) {
+      backfillSessionDispatchOrigin();
       this.#insertSessionEventInTx({
         factId,
         factType: "session_state",
@@ -3359,6 +3493,7 @@ export class HubStorage {
 
     if (updatedCmp === 0) {
       if (session.turnCount < existingSession.turnCount) {
+        backfillSessionDispatchOrigin();
         this.#insertSessionEventInTx({
           factId,
           factType: "session_state",
@@ -3392,6 +3527,7 @@ export class HubStorage {
           existingSession.latestTurnId !== undefined &&
           session.latestTurnId === undefined
         ) {
+          backfillSessionDispatchOrigin();
           this.#insertSessionEventInTx({
             factId,
             factType: "session_state",
@@ -3406,6 +3542,7 @@ export class HubStorage {
           return undefined;
         }
         if (incomingRank < existingRank) {
+          backfillSessionDispatchOrigin();
           this.#insertSessionEventInTx({
             factId,
             factType: "session_state",
@@ -3528,6 +3665,7 @@ export class HubStorage {
           reported_turn_count = ?,
           reported_latest_turn_id = ?,
           reported_latest_turn_status = ?,
+          dispatch_origin_json = COALESCE(dispatch_origin_json, ?),
           updated_at = ?,
           closed_at = COALESCE(closed_at, ?)
          WHERE session_id = ?`,
@@ -3549,6 +3687,7 @@ export class HubStorage {
         nextTurnCount,
         nextLatestTurnId ?? null,
         nextLatestTurnStatus ?? null,
+        incomingDispatchOriginJson ?? null,
         session.updatedAt,
         nextClosedAt ?? null,
         session.sessionId,
@@ -3604,6 +3743,27 @@ export class HubStorage {
         incomingContentSha256: contentSha256,
         message: `Turn '${turn.turnId}' resultBlobHash does not match resultText SHA-256 digest.`,
       });
+    }
+
+    const incomingDispatchOriginJson =
+      turn.dispatchOrigin !== undefined
+        ? JSON.stringify(turn.dispatchOrigin)
+        : undefined;
+
+    if (turn.dispatchOrigin !== undefined) {
+      const originConflict = this.#recordDispatchOriginInTx({
+        childSessionId: turn.sessionId,
+        childTurnId: turn.turnId,
+        dispatchOrigin: turn.dispatchOrigin,
+        nodeId,
+        observedAt,
+        factId,
+        factType: "turn_observation",
+        contentSha256,
+      });
+      if (originConflict !== undefined) {
+        return originConflict;
+      }
     }
 
     this.#db
@@ -3676,8 +3836,9 @@ export class HubStorage {
             observed_effort, observed_native_session_id,
             target_divergence_json,
             prompt_blob_hash, result_blob_hash, error_json,
-            has_transcript_gap, observation_gaps_json, started_at, ended_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            has_transcript_gap, observation_gaps_json, dispatch_origin_json,
+            started_at, ended_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           turn.turnId,
@@ -3706,6 +3867,7 @@ export class HubStorage {
           turn.observationGaps !== undefined && turn.observationGaps.length > 0
             ? JSON.stringify(turn.observationGaps)
             : null,
+          incomingDispatchOriginJson ?? null,
           turn.startedAt,
           turn.endedAt ?? null,
         );
@@ -3764,20 +3926,27 @@ export class HubStorage {
           existingTurn.daemonVersion === undefined
             ? turn.daemonVersion
             : undefined;
+        const backfillDispatchOriginJson =
+          existingTurn.dispatchOrigin === undefined
+            ? incomingDispatchOriginJson
+            : undefined;
         if (
           backfillPromptHash !== undefined ||
-          backfillDaemonVersion !== undefined
+          backfillDaemonVersion !== undefined ||
+          backfillDispatchOriginJson !== undefined
         ) {
           this.#db
             .prepare(
               `UPDATE hub_turns SET
                 prompt_blob_hash = COALESCE(prompt_blob_hash, ?),
-                daemon_version = COALESCE(daemon_version, ?)
+                daemon_version = COALESCE(daemon_version, ?),
+                dispatch_origin_json = COALESCE(dispatch_origin_json, ?)
                WHERE turn_id = ?`,
             )
             .run(
               backfillPromptHash ?? null,
               backfillDaemonVersion ?? null,
+              backfillDispatchOriginJson ?? null,
               turn.turnId,
             );
         }
@@ -3822,6 +3991,10 @@ export class HubStorage {
         existingTurn.daemonVersion === undefined
           ? turn.daemonVersion
           : undefined;
+      const backfillDispatchOriginJson =
+        existingTurn.dispatchOrigin === undefined
+          ? incomingDispatchOriginJson
+          : undefined;
       const mergedGaps = mergeObservationGaps(
         existingTurn.observationGaps,
         turn.observationGaps,
@@ -3833,6 +4006,7 @@ export class HubStorage {
       if (
         backfillPromptHash !== undefined ||
         backfillDaemonVersion !== undefined ||
+        backfillDispatchOriginJson !== undefined ||
         (turn.hasTranscriptGap && !existingTurn.hasTranscriptGap) ||
         gapsChanged
       ) {
@@ -3841,6 +4015,7 @@ export class HubStorage {
             `UPDATE hub_turns SET
               prompt_blob_hash = COALESCE(prompt_blob_hash, ?),
               daemon_version = COALESCE(daemon_version, ?),
+              dispatch_origin_json = COALESCE(dispatch_origin_json, ?),
               has_transcript_gap = CASE WHEN ? = 1 THEN 1 ELSE has_transcript_gap END,
               observation_gaps_json = ?
              WHERE turn_id = ?`,
@@ -3848,6 +4023,7 @@ export class HubStorage {
           .run(
             backfillPromptHash ?? null,
             backfillDaemonVersion ?? null,
+            backfillDispatchOriginJson ?? null,
             turn.hasTranscriptGap ? 1 : 0,
             mergedGaps !== undefined && mergedGaps.length > 0
               ? JSON.stringify(mergedGaps)
@@ -3869,20 +4045,27 @@ export class HubStorage {
         existingTurn.daemonVersion === undefined
           ? turn.daemonVersion
           : undefined;
+      const backfillDispatchOriginJson =
+        existingTurn.dispatchOrigin === undefined
+          ? incomingDispatchOriginJson
+          : undefined;
       if (
         backfillPromptHash !== undefined ||
-        backfillDaemonVersion !== undefined
+        backfillDaemonVersion !== undefined ||
+        backfillDispatchOriginJson !== undefined
       ) {
         this.#db
           .prepare(
             `UPDATE hub_turns SET
               prompt_blob_hash = COALESCE(prompt_blob_hash, ?),
-              daemon_version = COALESCE(daemon_version, ?)
+              daemon_version = COALESCE(daemon_version, ?),
+              dispatch_origin_json = COALESCE(dispatch_origin_json, ?)
              WHERE turn_id = ?`,
           )
           .run(
             backfillPromptHash ?? null,
             backfillDaemonVersion ?? null,
+            backfillDispatchOriginJson ?? null,
             turn.turnId,
           );
       }
@@ -3929,6 +4112,7 @@ export class HubStorage {
           error_json = COALESCE(error_json, ?),
           has_transcript_gap = CASE WHEN ? = 1 THEN 1 ELSE has_transcript_gap END,
           observation_gaps_json = ?,
+          dispatch_origin_json = COALESCE(dispatch_origin_json, ?),
           ended_at = COALESCE(ended_at, ?)
          WHERE turn_id = ?`,
       )
@@ -3954,6 +4138,7 @@ export class HubStorage {
         nextObservationGaps !== undefined
           ? JSON.stringify(nextObservationGaps)
           : null,
+        incomingDispatchOriginJson ?? null,
         turn.endedAt ?? null,
         turn.turnId,
       );
@@ -4770,6 +4955,184 @@ export class HubStorage {
 
     return {
       sessionId,
+      items,
+      ...(nextCursor !== undefined ? { nextCursor } : {}),
+    };
+  }
+
+  /**
+   * Lists child sessions and turns dispatched by `parentSessionId` ordered by
+   * `(observedAtMs ASC, childSessionId ASC, childTurnId ASC)`. Returns
+   * `undefined` only when neither `hub_sessions` nor `hub_dispatch_origins`
+   * contains `parentSessionId`.
+   */
+  listSessionDispatched(
+    sessionId: string,
+    query: PaginationQuery = {},
+  ): HubDispatchedPageResponse | undefined {
+    return this.#listDispatched("session", sessionId, query);
+  }
+
+  /**
+   * Lists child sessions and turns dispatched by `parentTurnId` ordered by
+   * `(observedAtMs ASC, childSessionId ASC, childTurnId ASC)`. Returns
+   * `undefined` only when neither `hub_turns` nor `hub_dispatch_origins`
+   * contains `parentTurnId`.
+   */
+  listTurnDispatched(
+    turnId: string,
+    query: PaginationQuery = {},
+  ): HubDispatchedPageResponse | undefined {
+    return this.#listDispatched("turn", turnId, query);
+  }
+
+  #listDispatched(
+    scope: "session" | "turn",
+    scopeId: string,
+    query: PaginationQuery = {},
+  ): HubDispatchedPageResponse | undefined {
+    const hasParent =
+      scope === "session"
+        ? this.#db
+            .prepare("SELECT 1 FROM hub_sessions WHERE session_id = ?")
+            .get(scopeId)
+        : this.#db
+            .prepare("SELECT 1 FROM hub_turns WHERE turn_id = ?")
+            .get(scopeId);
+    const hasIndexEntry =
+      scope === "session"
+        ? this.#db
+            .prepare(
+              "SELECT 1 FROM hub_dispatch_origins WHERE parent_session_id = ? LIMIT 1",
+            )
+            .get(scopeId)
+        : this.#db
+            .prepare(
+              "SELECT 1 FROM hub_dispatch_origins WHERE parent_turn_id = ? LIMIT 1",
+            )
+            .get(scopeId);
+    if (hasParent === undefined && hasIndexEntry === undefined) {
+      return undefined;
+    }
+
+    const cursorKey =
+      query.cursor !== undefined
+        ? decodeCursor(query.cursor, dispatchedCursorSchema)
+        : undefined;
+    if (
+      cursorKey !== undefined &&
+      (cursorKey.scope !== scope || cursorKey.scopeId !== scopeId)
+    ) {
+      throw new InvalidCursorError(
+        `Cursor does not belong to this ${scope} dispatched listing.`,
+      );
+    }
+
+    const limit = query.limit ?? DEFAULT_PAGE_LIMIT;
+    const parentColumn =
+      scope === "session" ? "parent_session_id" : "parent_turn_id";
+    const rows =
+      cursorKey !== undefined
+        ? this.#db
+            .prepare(
+              `SELECT
+                 d.child_session_id,
+                 d.child_turn_id,
+                 d.parent_session_id,
+                 d.parent_turn_id,
+                 d.node_id,
+                 d.observed_at,
+                 d.observed_at_ms,
+                 d.source_fact_id,
+                 CASE
+                   WHEN d.child_turn_id = '' THEN EXISTS (
+                     SELECT 1 FROM hub_sessions s WHERE s.session_id = d.child_session_id
+                   )
+                   ELSE EXISTS (
+                     SELECT 1 FROM hub_turns t WHERE t.turn_id = d.child_turn_id
+                   )
+                 END AS child_archived
+               FROM hub_dispatch_origins d
+               WHERE d.${parentColumn} = ?
+                 AND (
+                   d.observed_at_ms > ?
+                   OR (d.observed_at_ms = ? AND d.child_session_id > ?)
+                   OR (d.observed_at_ms = ? AND d.child_session_id = ? AND d.child_turn_id > ?)
+                 )
+               ORDER BY d.observed_at_ms ASC, d.child_session_id ASC, d.child_turn_id ASC
+               LIMIT ?`,
+            )
+            .all(
+              scopeId,
+              cursorKey.observedAtMs,
+              cursorKey.observedAtMs,
+              cursorKey.childSessionId,
+              cursorKey.observedAtMs,
+              cursorKey.childSessionId,
+              cursorKey.childTurnId,
+              limit + 1,
+            )
+            .map(asPlainRow)
+        : this.#db
+            .prepare(
+              `SELECT
+                 d.child_session_id,
+                 d.child_turn_id,
+                 d.parent_session_id,
+                 d.parent_turn_id,
+                 d.node_id,
+                 d.observed_at,
+                 d.observed_at_ms,
+                 d.source_fact_id,
+                 CASE
+                   WHEN d.child_turn_id = '' THEN EXISTS (
+                     SELECT 1 FROM hub_sessions s WHERE s.session_id = d.child_session_id
+                   )
+                   ELSE EXISTS (
+                     SELECT 1 FROM hub_turns t WHERE t.turn_id = d.child_turn_id
+                   )
+                 END AS child_archived
+               FROM hub_dispatch_origins d
+               WHERE d.${parentColumn} = ?
+               ORDER BY d.observed_at_ms ASC, d.child_session_id ASC, d.child_turn_id ASC
+               LIMIT ?`,
+            )
+            .all(scopeId, limit + 1)
+            .map(asPlainRow);
+
+    const hasMore = rows.length > limit;
+    const pageRows = rows.slice(0, limit);
+    const items: HubDispatchedItem[] = pageRows.map((row) => {
+      const childTurnId = reqStr(row, "child_turn_id");
+      const parentTurnId = optStr(row, "parent_turn_id");
+      return {
+        childSessionId: reqStr(row, "child_session_id"),
+        ...(childTurnId.length > 0 ? { childTurnId } : {}),
+        parentSessionId: reqStr(row, "parent_session_id"),
+        ...(parentTurnId !== undefined ? { parentTurnId } : {}),
+        nodeId: reqStr(row, "node_id"),
+        observedAt: reqStr(row, "observed_at"),
+        sourceFactId: reqStr(row, "source_fact_id"),
+        childArchived: reqBool(row, "child_archived"),
+      };
+    });
+
+    const lastRow = pageRows.at(-1);
+    const nextCursor =
+      hasMore && lastRow !== undefined
+        ? encodeCursor({
+            kind: "dispatched",
+            scope,
+            scopeId,
+            observedAtMs: reqNum(lastRow, "observed_at_ms"),
+            childSessionId: reqStr(lastRow, "child_session_id"),
+            childTurnId: reqStr(lastRow, "child_turn_id"),
+          })
+        : undefined;
+
+    return {
+      scope,
+      scopeId,
       items,
       ...(nextCursor !== undefined ? { nextCursor } : {}),
     };
@@ -6425,6 +6788,10 @@ export class HubStorage {
       optStr(row, "observation_gaps_json"),
       z.array(observationGapSchema),
     );
+    const dispatchOrigin = parseJsonWithSchema(
+      optStr(row, "dispatch_origin_json"),
+      dispatchOriginSchema,
+    );
 
     return {
       turnId: reqStr(row, "turn_id"),
@@ -6440,6 +6807,7 @@ export class HubStorage {
       ),
       ...(observedTarget !== undefined ? { observedTarget } : {}),
       ...(targetDivergence !== undefined ? { targetDivergence } : {}),
+      ...(dispatchOrigin !== undefined ? { dispatchOrigin } : {}),
       ...(error !== undefined ? { error } : {}),
       hasTranscriptGap,
       ...(observationGaps !== undefined && observationGaps.length > 0
@@ -6702,6 +7070,10 @@ export class HubStorage {
     const observedTarget = this.#projectObservedTarget(row);
     const workspace = this.#projectSessionWorkspace(row);
     const archiveHubUrl = optStr(row, "archive_hub_url");
+    const dispatchOrigin = parseJsonWithSchema(
+      optStr(row, "dispatch_origin_json"),
+      dispatchOriginSchema,
+    );
     const closedAt = optStr(row, "closed_at");
 
     return {
@@ -6722,6 +7094,7 @@ export class HubStorage {
       archiveMode: archiveModeSchema.parse(reqStr(row, "archive_mode")),
       ...(archiveHubUrl !== undefined ? { archiveHubUrl } : {}),
       allowNestedDispatch: false,
+      ...(dispatchOrigin !== undefined ? { dispatchOrigin } : {}),
       nativeContextRecoverable: reqBool(row, "native_context_recoverable"),
       turnCount: reportedTurnCount,
       ...(latestTurnId !== undefined ? { latestTurnId } : {}),
@@ -6825,6 +7198,10 @@ export class HubStorage {
     const observedTarget = this.#projectObservedTarget(row);
     const workspace = this.#projectSessionWorkspace(row);
     const archiveHubUrl = optStr(row, "archive_hub_url");
+    const dispatchOrigin = parseJsonWithSchema(
+      optStr(row, "dispatch_origin_json"),
+      dispatchOriginSchema,
+    );
     const closedAt = optStr(row, "closed_at");
 
     return {
@@ -6845,6 +7222,7 @@ export class HubStorage {
       archiveMode: archiveModeSchema.parse(reqStr(row, "archive_mode")),
       ...(archiveHubUrl !== undefined ? { archiveHubUrl } : {}),
       allowNestedDispatch: false,
+      ...(dispatchOrigin !== undefined ? { dispatchOrigin } : {}),
       nativeContextRecoverable: reqBool(row, "native_context_recoverable"),
       turnCount,
       ...(latestTurnId !== undefined ? { latestTurnId } : {}),

@@ -806,6 +806,33 @@ export type HubTurnHistoryPageResponse = z.output<
   typeof hubTurnHistoryPageResponseSchema
 >;
 
+/** Reverse nested-dispatch relationship entry indexed on the Hub. */
+export const hubDispatchedItemSchema = z.strictObject({
+  childSessionId: sessionIdSchema,
+  childTurnId: turnIdSchema.optional(),
+  parentSessionId: sessionIdSchema,
+  parentTurnId: turnIdSchema.optional(),
+  nodeId: nodeIdSchema,
+  observedAt: isoTimestampSchema,
+  sourceFactId: factIdSchema,
+  childArchived: z.boolean(),
+});
+export type HubDispatchedItem = z.output<typeof hubDispatchedItemSchema>;
+
+/**
+ * Paginated reverse lookup of child sessions or turns dispatched by a parent
+ * session or turn, returned by `GET /api/v2/{sessions|turns}/:id/dispatched`.
+ */
+export const hubDispatchedPageResponseSchema = z.strictObject({
+  scope: z.enum(["session", "turn"]),
+  scopeId: z.string().min(1),
+  items: z.array(hubDispatchedItemSchema),
+  nextCursor: z.string().min(1).optional(),
+});
+export type HubDispatchedPageResponse = z.output<
+  typeof hubDispatchedPageResponseSchema
+>;
+
 export const attachmentIdParamSchema = z.object({
   attachmentId: attachmentIdSchema,
 });

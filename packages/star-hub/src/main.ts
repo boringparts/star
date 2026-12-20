@@ -21,6 +21,7 @@ import type { CliCommandIdentity } from "./cli-command-identity.ts";
 import {
   executeAttachmentCommand,
   executeDiagnosticsCommand,
+  executeDispatchedCommand,
   executeEntryCommand,
   executeExportCommand,
   executeLedgerCommand,
@@ -51,6 +52,7 @@ import {
 import {
   formatFailureLine,
   presentDiagnosticsText,
+  presentDispatchedText,
   presentEntryDetailText,
   presentExportText,
   presentLedgerText,
@@ -82,6 +84,8 @@ import {
   attachmentDownloadOutputSchema,
   diagnosticsInputSchema,
   diagnosticsOutputSchema,
+  dispatchedInputSchema,
+  dispatchedOutputSchema,
   entryDetailInputSchema,
   entryDetailOutputSchema,
   exportInputSchema,
@@ -819,7 +823,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Returns only the archived session object, nodeLastHeartbeatAt, a compact latestTurn summary (omitted for empty sessions), turnsCount, and aggregate counts (toolCallsCount, transcriptEntriesCount, transcriptGapsCount, milestonesCount including session-level null-turnId milestones, usageLedgerCount).",
           "Reflects acknowledged archive snapshots only and never infers live node execution state; never embeds turns, toolCalls, milestones, usageLedger, or transcriptEntries arrays.",
-          "Drill down with returned IDs via `star-hub session-history <sessionId>`, `star-hub turns <sessionId>`, `star-hub turn <turnId>`, `star-hub logs <sessionId>`, `star-hub ledger <sessionId>`, `star-hub tools <sessionId>`, `star-hub transcript <sessionId>`, and `star-hub ticket-changes <sessionId>`. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
+          "Drill down with returned IDs via `star-hub session-history <sessionId>`, `star-hub dispatched <sessionId>`, `star-hub turns <sessionId>`, `star-hub turn <turnId>`, `star-hub logs <sessionId>`, `star-hub ledger <sessionId>`, `star-hub tools <sessionId>`, `star-hub transcript <sessionId>`, and `star-hub ticket-changes <sessionId>`. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
         ]),
         examples: [
           {
@@ -988,7 +992,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Returns static sessionContext (omitting summaryStatus, latestTurnId, and latestTurnStatus so inspecting an earlier turn never mixes in latest-turn state), nodeLastHeartbeatAt, the single archived turn (including daemonVersion, replyDeliveryStatus, observationGaps, promptText, resultText, error, and hasTranscriptGap), and per-turn counts.",
           "Reflects acknowledged Hub archive snapshots only (excludes unconfirmed node-local state) and never infers live node execution state; never embeds toolCalls, milestones, usageLedger, or transcriptEntries arrays.",
-          "Drill down with returned IDs via `star-hub turn-history <turnId>`, `star-hub logs <turnId>`, `star-hub ledger <turnId>`, `star-hub tools <turnId>`, `star-hub transcript <turnId>`, `star-hub ticket-changes <turnId>`, and `star-hub session <sessionId>`. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
+          "Drill down with returned IDs via `star-hub turn-history <turnId>`, `star-hub dispatched <turnId>`, `star-hub logs <turnId>`, `star-hub ledger <turnId>`, `star-hub tools <turnId>`, `star-hub transcript <turnId>`, `star-hub ticket-changes <turnId>`, and `star-hub session <sessionId>`. Exits 1 (notFound / NOT_FOUND) if absent on this Hub.",
         ]),
         examples: [
           {
@@ -1135,6 +1139,97 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
               text: execution.text({
                 description: "Human-readable English text",
                 success: { turnHistory: presentTurnHistoryText },
+                failures: {
+                  notFound: formatFailureLine,
+                  requestFailed: formatFailureLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("dispatched")({
+        kind: "command",
+        parent: "starHub",
+        name: "dispatched",
+        description:
+          "List child sessions and turns dispatched by a parent session or turn in ascending observation order.",
+        helpSupplement: text.lines([
+          "Routes by ID prefix (`ses_` checks sessions first, `trn_` checks turns first) and lists acknowledged nested-dispatch relationships recorded on this Hub, ordered ascending by observedAt, childSessionId, then childTurnId (server default limit=50, max 1000). Pass nextCursor via --cursor verbatim to continue.",
+          "Shows only dual-archived same-Hub dispatch relationships; local-only parents or children are never indexed on the Hub. Each item includes childArchived to indicate whether the child session or turn body has already arrived on this Hub.",
+          "Exits 1 (notFound / NOT_FOUND) if neither the parent record nor any dispatch index entry exists on this Hub.",
+        ]),
+        examples: [
+          {
+            input: {
+              id: "ses_1",
+              limit: "50",
+            },
+          },
+          {
+            input: {
+              id: "trn_1",
+            },
+            outputMode: "text",
+          },
+        ],
+        fields: {
+          id: {
+            kind: "positional",
+            placeholder: "sessionId|turnId",
+            description: "Parent session or turn identifier.",
+          },
+          cursor: {
+            kind: "valueOption",
+            longOption: "--cursor",
+            placeholder: "nextCursor",
+            description:
+              "Opaque nextCursor string returned by a previous dispatched call.",
+          },
+          limit: {
+            kind: "valueOption",
+            longOption: "--limit",
+            placeholder: "n",
+            description:
+              "Maximum number of dispatched entries per page (1-1000; server default: 50).",
+          },
+          ...connectionFields,
+        },
+        input: dispatchedInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                dispatched: {
+                  description:
+                    "Paginated nested dispatch relationships for a parent session or turn",
+                  exitCode: 0,
+                  schema: dispatchedOutputSchema,
+                },
+              },
+            },
+            failures: {
+              notFound: notFoundDef,
+              requestFailed: requestFailedDef,
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeDispatchedCommand(dependencies, input);
+              return res.kind === "ok"
+                ? outcome.data.dispatched(res.data)
+                : mapHubFailure(res, outcome, input.id);
+            },
+          });
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: { dispatched: presentDispatchedText },
                 failures: {
                   notFound: formatFailureLine,
                   requestFailed: formatFailureLine,
