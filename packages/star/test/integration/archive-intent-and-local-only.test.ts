@@ -233,10 +233,10 @@ void describe("Archive intent adjudication and local-only isolation", () => {
       assert.equal(omittedNoneBody.session.archiveMode, "local_only");
       assert.equal(omittedNoneBody.session.archiveHubUrl, undefined);
 
-      // Step 0 conflict: reusing exact requestId with altered `localOnly: true` -> 409 IDEMPOTENCY_CONFLICT.
+      // Step 0: reusing exact requestId with altered `model` -> 409 IDEMPOTENCY_CONFLICT.
       const idempMismatch = await postCreate(runtime.app, {
         requestId: "req-clean-local",
-        localOnly: true,
+        model: "acme/other-model",
         callerArchiveIntent: buildCallerArchiveIntent({}),
       });
       assert.equal(idempMismatch.status, 409);
@@ -324,14 +324,6 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           expectedCode: "INCOMPLETE_HUB_ENV_PAIR",
         },
         {
-          label: "Direction B: local_only daemon vs paired caller Hub env",
-          intent: buildCallerArchiveIntent({
-            STAR_HUB_INGEST_URL: hubA,
-            STAR_HUB_INGEST_TOKEN: tokenA,
-          }),
-          expectedCode: "ARCHIVE_DESTINATION_CONFLICT",
-        },
-        {
           label: "Invalid STAR_HUB_INGEST_TOKEN with newline",
           intent: buildCallerArchiveIntent({
             STAR_HUB_INGEST_URL: hubA,
@@ -373,10 +365,10 @@ void describe("Archive intent adjudication and local-only isolation", () => {
         assert.equal(body.message.includes("STAR_HUB_URL"), false, tc.label);
         if (
           tc.expectedCode === "INCOMPLETE_HUB_ENV_PAIR" ||
-          tc.expectedCode === "ARCHIVE_DESTINATION_CONFLICT" ||
           tc.expectedCode === "INVALID_HUB_INGEST_TOKEN"
         ) {
           assert.match(body.message, /--token-stdin/u, tc.label);
+          assert.doesNotMatch(body.message, /--local-only/u, tc.label);
         }
         const currentSessions = runtime.storage.listSessionsPage({
           allRepos: true,
@@ -391,17 +383,46 @@ void describe("Archive intent adjudication and local-only isolation", () => {
         );
       }
 
+      // Direction B: local_only daemon vs valid paired caller Hub env -> proceeds as local_only with archiveNotice!
+      const dirBDegraded = await postCreate(runtime.app, {
+        callerArchiveIntent: buildCallerArchiveIntent({
+          STAR_HUB_INGEST_URL: hubA,
+          STAR_HUB_INGEST_TOKEN: tokenA,
+        }),
+      });
+      assert.equal(dirBDegraded.status, 201);
+      const dirBDegradedBody = (await dirBDegraded.json()) as {
+        readonly session: {
+          readonly archiveMode: string;
+          readonly archiveHubUrl?: string;
+        };
+        readonly archiveNotice?: {
+          readonly code: string;
+          readonly queued: boolean;
+          readonly callerHubUrl?: string;
+          readonly nodeHubUrl?: string;
+        };
+      };
+      assert.equal(dirBDegradedBody.session.archiveMode, "local_only");
+      assert.equal(dirBDegradedBody.session.archiveHubUrl, undefined);
+      assert.equal(
+        dirBDegradedBody.archiveNotice?.code,
+        "ARCHIVE_DESTINATION_CONFLICT",
+      );
+      assert.equal(dirBDegradedBody.archiveNotice?.queued, false);
+      assert.equal(dirBDegradedBody.archiveNotice?.callerHubUrl, hubA);
+      assert.equal(dirBDegradedBody.archiveNotice?.nodeHubUrl, undefined);
+
       // Unapplied disk edit to config.json -> 409 UNAPPLIED_NODE_CONFIG, while Step 0 requestId replay still succeeds!
       writeNodeConfigAtomic(stateDir, {
         schemaVersion: 2,
         nodeId: "node-intent-kernel",
-        defaultHubUrl: hubA,
-        hubs: {
-          [hubA]: {
-            ingestToken: tokenA,
-            updatedAt: new Date().toISOString(),
-          },
+        hub: {
+          url: hubA,
+          ingestToken: tokenA,
+          updatedAt: new Date().toISOString(),
         },
+        paused: false,
         updatedAt: new Date().toISOString(),
       });
       const unappliedRes = await postCreate(runtime.app, {
@@ -429,12 +450,12 @@ void describe("Archive intent adjudication and local-only isolation", () => {
       assert.equal(replayBody.reused, true);
       assert.equal(replayBody.session.sessionId, cleanBody.session.sessionId);
 
-      // `--local-only` bypasses unapplied config change cleanly.
-      const bypassUnappliedRes = await postCreate(runtime.app, {
+      // Removed `localOnly` field in direct IPC payload is strictly rejected.
+      const rejectedLocalOnlyRes = await postCreate(runtime.app, {
         localOnly: true,
         callerArchiveIntent: buildCallerArchiveIntent({}),
       });
-      assert.equal(bypassUnappliedRes.status, 201);
+      assert.equal(rejectedLocalOnlyRes.status >= 400, true);
 
       await runtime.coordinator.shutdown();
       coord = undefined;
@@ -524,11 +545,24 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           STAR_HUB_INGEST_TOKEN: tokenB,
         }),
       });
-      assert.equal(persistedTokenMismatch.status, 409);
+      assert.equal(persistedTokenMismatch.status, 201);
+      const tokenMismatchBody = (await persistedTokenMismatch.json()) as {
+        readonly session: { readonly archiveMode: string };
+        readonly archiveNotice?: {
+          readonly code: string;
+          readonly queued: boolean;
+          readonly callerHubUrl?: string;
+          readonly nodeHubUrl?: string;
+        };
+      };
+      assert.equal(tokenMismatchBody.session.archiveMode, "local_only");
       assert.equal(
-        ((await persistedTokenMismatch.json()) as { code: string }).code,
+        tokenMismatchBody.archiveNotice?.code,
         "ARCHIVE_DESTINATION_CONFLICT",
       );
+      assert.equal(tokenMismatchBody.archiveNotice?.queued, false);
+      assert.equal(tokenMismatchBody.archiveNotice?.callerHubUrl, hubA);
+      assert.equal(tokenMismatchBody.archiveNotice?.nodeHubUrl, hubA);
 
       const persistedHubMismatch = await postCreate(runtime.app, {
         callerArchiveIntent: buildCallerArchiveIntent({
@@ -536,23 +570,35 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           STAR_HUB_INGEST_TOKEN: tokenB,
         }),
       });
-      assert.equal(persistedHubMismatch.status, 409);
+      assert.equal(persistedHubMismatch.status, 201);
+      const hubMismatchBody = (await persistedHubMismatch.json()) as {
+        readonly session: { readonly archiveMode: string };
+        readonly archiveNotice?: {
+          readonly code: string;
+          readonly queued: boolean;
+          readonly callerHubUrl?: string;
+          readonly nodeHubUrl?: string;
+        };
+      };
+      assert.equal(hubMismatchBody.session.archiveMode, "local_only");
       assert.equal(
-        ((await persistedHubMismatch.json()) as { code: string }).code,
+        hubMismatchBody.archiveNotice?.code,
         "ARCHIVE_DESTINATION_CONFLICT",
       );
+      assert.equal(hubMismatchBody.archiveNotice?.queued, false);
+      assert.equal(hubMismatchBody.archiveNotice?.callerHubUrl, hubB);
+      assert.equal(hubMismatchBody.archiveNotice?.nodeHubUrl, hubA);
 
       // Runtime config.json nodeId conflict -> 409 NODE_CONFIG_CORRUPT (never masked as UNAPPLIED_NODE_CONFIG or INCOMPLETE_HUB_ENV_PAIR).
       writeNodeConfigAtomic(stateDir, {
         schemaVersion: 2,
         nodeId: "node-tampered-runtime",
-        defaultHubUrl: hubA,
-        hubs: {
-          [hubA]: {
-            ingestToken: tokenA,
-            updatedAt: new Date().toISOString(),
-          },
+        hub: {
+          url: hubA,
+          ingestToken: tokenA,
+          updatedAt: new Date().toISOString(),
         },
+        paused: false,
         updatedAt: new Date().toISOString(),
       });
       const runtimeNodeConflictClean = await postCreate(runtime.app, {
@@ -574,7 +620,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
         "NODE_CONFIG_CORRUPT",
       );
 
-      // Corrupt config.json -> 409 NODE_CONFIG_CORRUPT on default create/invoke, bypassed by `localOnly: true`.
+      // Corrupt config.json -> 409 NODE_CONFIG_CORRUPT (and removed `localOnly` is rejected).
       writeFileSync(path.join(stateDir, "config.json"), "{broken json", "utf8");
       const corruptInvoke = await runtime.app.request("/v1/sessions/invoke", {
         method: "POST",
@@ -610,20 +656,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           }),
         },
       );
-      assert.equal(corruptLocalOnlyInvoke.status, 201);
-      const localInvokeBody = (await corruptLocalOnlyInvoke.json()) as {
-        readonly session: {
-          readonly sessionId: string;
-          readonly archiveMode: string;
-        };
-        readonly turn: { readonly turnId: string };
-      };
-      assert.equal(localInvokeBody.session.archiveMode, "local_only");
-      await waitForTurnTerminal(
-        runtime.app,
-        localInvokeBody.session.sessionId,
-        localInvokeBody.turn.turnId,
-      );
+      assert.equal(corruptLocalOnlyInvoke.status >= 400, true);
 
       // Cold-start with valid JSON/schema config.json specifying a conflicting nodeId -> 409 NODE_CONFIG_CORRUPT
       // (never masked by UNAPPLIED_NODE_CONFIG or single-env INCOMPLETE_HUB_ENV_PAIR).
@@ -632,13 +665,12 @@ void describe("Archive intent adjudication and local-only isolation", () => {
       writeNodeConfigAtomic(stateDir, {
         schemaVersion: 2,
         nodeId: "node-tampered-cold-boot",
-        defaultHubUrl: hubA,
-        hubs: {
-          [hubA]: {
-            ingestToken: tokenA,
-            updatedAt: new Date().toISOString(),
-          },
+        hub: {
+          url: hubA,
+          ingestToken: tokenA,
+          updatedAt: new Date().toISOString(),
         },
+        paused: false,
         updatedAt: new Date().toISOString(),
       });
       runtime = bootCoordinator({});
@@ -667,15 +699,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
         localOnly: true,
         callerArchiveIntent: buildCallerArchiveIntent({}),
       });
-      assert.equal(coldNodeConflictLocalOnly.status, 201);
-      assert.equal(
-        (
-          (await coldNodeConflictLocalOnly.json()) as {
-            session: { archiveMode: string };
-          }
-        ).session.archiveMode,
-        "local_only",
-      );
+      assert.equal(coldNodeConflictLocalOnly.status >= 400, true);
 
       await runtime.coordinator.shutdown();
       coord = undefined;
@@ -688,24 +712,44 @@ void describe("Archive intent adjudication and local-only isolation", () => {
       });
       coord = runtime.coordinator;
 
-      // Direction A: clean caller fails with ARCHIVE_DESTINATION_CONFLICT.
+      // Direction A: clean caller degrades to local_only with archiveNotice (`queued: false`).
       const dirAClean = await postCreate(runtime.app, {
         callerArchiveIntent: buildCallerArchiveIntent({}),
       });
-      assert.equal(dirAClean.status, 409);
+      assert.equal(dirAClean.status, 201);
+      const dirACleanBody = (await dirAClean.json()) as {
+        readonly session: { readonly archiveMode: string };
+        readonly archiveNotice?: {
+          readonly code: string;
+          readonly queued: boolean;
+          readonly nodeHubUrl?: string;
+        };
+      };
+      assert.equal(dirACleanBody.session.archiveMode, "local_only");
       assert.equal(
-        ((await dirAClean.json()) as { code: string }).code,
+        dirACleanBody.archiveNotice?.code,
         "ARCHIVE_DESTINATION_CONFLICT",
       );
+      assert.equal(dirACleanBody.archiveNotice?.queued, false);
+      assert.equal(dirACleanBody.archiveNotice?.nodeHubUrl, hubA);
 
-      // Direction A via direct IPC omitting callerArchiveIntent MUST also reject on both create and invoke,
-      // while explicit `localOnly: true` without callerArchiveIntent still succeeds!
+      // Direction A via direct IPC omitting callerArchiveIntent also degrades cleanly on both create and invoke.
       const dirAOmittedCreate = await postCreate(runtime.app, {});
-      assert.equal(dirAOmittedCreate.status, 409);
+      assert.equal(dirAOmittedCreate.status, 201);
+      const dirAOmittedCreateBody = (await dirAOmittedCreate.json()) as {
+        readonly session: { readonly archiveMode: string };
+        readonly archiveNotice?: {
+          readonly code: string;
+          readonly queued: boolean;
+        };
+      };
+      assert.equal(dirAOmittedCreateBody.session.archiveMode, "local_only");
       assert.equal(
-        ((await dirAOmittedCreate.json()) as { code: string }).code,
+        dirAOmittedCreateBody.archiveNotice?.code,
         "ARCHIVE_DESTINATION_CONFLICT",
       );
+      assert.equal(dirAOmittedCreateBody.archiveNotice?.queued, false);
+
       const dirAOmittedInvoke = await runtime.app.request(
         "/v1/sessions/invoke",
         {
@@ -716,57 +760,55 @@ void describe("Archive intent adjudication and local-only isolation", () => {
             model: "acme/shared-model",
             workspace: "inherit",
             cwd: repoDir,
-            prompt: "should-reject-omitted-intent",
+            prompt: "degraded-omitted-intent",
           }),
         },
       );
-      assert.equal(dirAOmittedInvoke.status, 409);
-      assert.equal(
-        ((await dirAOmittedInvoke.json()) as { code: string }).code,
-        "ARCHIVE_DESTINATION_CONFLICT",
-      );
-      const dirAOmittedLocalOnly = await runtime.app.request(
-        "/v1/sessions/invoke",
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            harness: "mcode",
-            model: "acme/shared-model",
-            workspace: "inherit",
-            cwd: repoDir,
-            prompt: "omitted-intent-local-only-ok",
-            localOnly: true,
-          }),
-        },
-      );
-      assert.equal(dirAOmittedLocalOnly.status, 201);
-      const dirAOmittedLocalBody = (await dirAOmittedLocalOnly.json()) as {
+      assert.equal(dirAOmittedInvoke.status, 201);
+      const dirAOmittedInvokeBody = (await dirAOmittedInvoke.json()) as {
         readonly session: {
           readonly sessionId: string;
           readonly archiveMode: string;
         };
         readonly turn: { readonly turnId: string };
+        readonly archiveNotice?: {
+          readonly code: string;
+          readonly queued: boolean;
+        };
       };
-      assert.equal(dirAOmittedLocalBody.session.archiveMode, "local_only");
+      assert.equal(dirAOmittedInvokeBody.session.archiveMode, "local_only");
+      assert.equal(
+        dirAOmittedInvokeBody.archiveNotice?.code,
+        "ARCHIVE_DESTINATION_CONFLICT",
+      );
+      assert.equal(dirAOmittedInvokeBody.archiveNotice?.queued, false);
       await waitForTurnTerminal(
         runtime.app,
-        dirAOmittedLocalBody.session.sessionId,
-        dirAOmittedLocalBody.turn.turnId,
+        dirAOmittedInvokeBody.session.sessionId,
+        dirAOmittedInvokeBody.turn.turnId,
       );
 
-      // Ephemeral same URL + mismatched token -> ARCHIVE_DESTINATION_CONFLICT.
+      // Ephemeral same URL + mismatched token -> degrades to local_only with archiveNotice.
       const dirATokenMismatch = await postCreate(runtime.app, {
         callerArchiveIntent: buildCallerArchiveIntent({
           STAR_HUB_INGEST_URL: hubA,
           STAR_HUB_INGEST_TOKEN: tokenB,
         }),
       });
-      assert.equal(dirATokenMismatch.status, 409);
+      assert.equal(dirATokenMismatch.status, 201);
+      const dirATokenMismatchBody = (await dirATokenMismatch.json()) as {
+        readonly session: { readonly archiveMode: string };
+        readonly archiveNotice?: {
+          readonly code: string;
+          readonly queued: boolean;
+        };
+      };
+      assert.equal(dirATokenMismatchBody.session.archiveMode, "local_only");
       assert.equal(
-        ((await dirATokenMismatch.json()) as { code: string }).code,
+        dirATokenMismatchBody.archiveNotice?.code,
         "ARCHIVE_DESTINATION_CONFLICT",
       );
+      assert.equal(dirATokenMismatchBody.archiveNotice?.queued, false);
 
       // Ephemeral matching URL + token -> allowed (201) without creating config.json.
       const dirAMatch = await postCreate(runtime.app, {
@@ -818,15 +860,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
         localOnly: true,
         callerArchiveIntent: buildCallerArchiveIntent({}),
       });
-      assert.equal(badDaemonLocalOnly.status, 201);
-      assert.equal(
-        (
-          (await badDaemonLocalOnly.json()) as {
-            session: { archiveMode: string };
-          }
-        ).session.archiveMode,
-        "local_only",
-      );
+      assert.equal(badDaemonLocalOnly.status >= 400, true);
     } finally {
       if (coord !== undefined) {
         await coord.shutdown();
@@ -852,13 +886,12 @@ void describe("Archive intent adjudication and local-only isolation", () => {
       writeNodeConfigAtomic(stateDir, {
         schemaVersion: 2,
         nodeId: "node-quota-kern",
-        defaultHubUrl: hubA,
-        hubs: {
-          [hubA]: {
-            ingestToken: tokenA,
-            updatedAt: new Date().toISOString(),
-          },
+        hub: {
+          url: hubA,
+          ingestToken: tokenA,
+          updatedAt: new Date().toISOString(),
         },
+        paused: false,
         updatedAt: new Date().toISOString(),
       });
 
@@ -918,7 +951,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
       const probeRes = await app.request("/v1/quota?refresh=true");
       assert.equal(probeRes.status, 200);
 
-      // Run local-only invoke hitting 429 rate limit containing canary string.
+      // Run conflict-degraded local-only invoke hitting 429 rate limit containing canary string.
       const localRes = await app.request("/v1/sessions/invoke", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -928,15 +961,30 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           workspace: "inherit",
           cwd: repoDir,
           prompt: "trigger-local-429",
-          localOnly: true,
-          callerArchiveIntent: buildCallerArchiveIntent({}),
+          callerArchiveIntent: buildCallerArchiveIntent({
+            STAR_HUB_INGEST_URL: "http://127.0.0.1:4399",
+            STAR_HUB_INGEST_TOKEN: "conflicting_tok_4399",
+          }),
         }),
       });
       assert.equal(localRes.status, 201);
       const localData = (await localRes.json()) as {
-        readonly session: { readonly sessionId: string };
+        readonly session: {
+          readonly sessionId: string;
+          readonly archiveMode: string;
+        };
         readonly turn: { readonly turnId: string };
+        readonly archiveNotice?: {
+          readonly code: string;
+          readonly queued: boolean;
+        };
       };
+      assert.equal(localData.session.archiveMode, "local_only");
+      assert.equal(
+        localData.archiveNotice?.code,
+        "ARCHIVE_DESTINATION_CONFLICT",
+      );
+      assert.equal(localData.archiveNotice?.queued, false);
       const localTerm = await waitForTurnTerminal(
         app,
         localData.session.sessionId,
@@ -1110,15 +1158,15 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           });
           assert.equal(existingTurn.turn.status, "completed");
 
-          // Verify Step 0 idempotency precedence on SDK & CLI when `localOnly` is toggled.
+          // Verify Step 0 idempotency precedence on SDK & CLI when `model` differs,
+          // and runtime rejection of removed `localOnly` override.
           await assert.rejects(
             () =>
               sdkClean.createSession({
                 harness: "mcode",
-                model: "acme/shared-model",
+                model: "acme/other-model",
                 workspace: "inherit",
                 requestId: "req-existing",
-                localOnly: true,
               }),
             (err: unknown) =>
               isStarClientError(err) &&
@@ -1133,18 +1181,29 @@ void describe("Archive intent adjudication and local-only isolation", () => {
               "--harness",
               "mcode",
               "--model",
-              "acme/shared-model",
+              "acme/other-model",
               "--workspace",
               "inherit",
               "--request-id",
               "req-existing",
-              "--local-only",
             ],
           });
           assert.notEqual(cliToggleRes.exitCode, 0);
           assert.match(
             cliToggleRes.stdout + cliToggleRes.stderr,
             /IDEMPOTENCY_CONFLICT/u,
+          );
+          await assert.rejects(
+            () =>
+              sdkClean.createSession({
+                harness: "mcode",
+                model: "acme/shared-model",
+                workspace: "inherit",
+                localOnly: true,
+              } as unknown as Parameters<typeof sdkClean.createSession>[0]),
+            (err: unknown) =>
+              isStarClientError(err) &&
+              err.code === "ARCHIVE_OVERRIDE_FORBIDDEN",
           );
 
           // 2. Reject destination overrides on `sendTurn`, `createSession`, and `invoke`.
@@ -1304,15 +1363,6 @@ void describe("Archive intent adjudication and local-only isolation", () => {
               },
               code: "INVALID_HUB_INGEST_TOKEN",
             },
-            {
-              name: "Direction B paired caller vs local-only daemon",
-              env: {
-                ...ctx.env,
-                STAR_HUB_INGEST_URL: hubA,
-                STAR_HUB_INGEST_TOKEN: tokenA,
-              },
-              code: "ARCHIVE_DESTINATION_CONFLICT",
-            },
           ] as const;
 
           let expectedSessionsCount = sessionsBeforeConflicts;
@@ -1391,15 +1441,19 @@ void describe("Archive intent adjudication and local-only isolation", () => {
               existingCreated.session.sessionId,
             );
 
-            // Verify `localOnly: true` / `--local-only` succeeds for every invalid env combination.
-            const localBypassSdk = await badSdk.createSession({
-              harness: "mcode",
-              model: "acme/shared-model",
-              workspace: "inherit",
-              localOnly: true,
-            });
-            assert.equal(localBypassSdk.session.archiveMode, "local_only");
-            assert.equal(localBypassSdk.session.archiveHubUrl, undefined);
+            // Verify removed `localOnly` / `--local-only` is rejected even for invalid env combinations.
+            await assert.rejects(
+              () =>
+                badSdk.createSession({
+                  harness: "mcode",
+                  model: "acme/shared-model",
+                  workspace: "inherit",
+                  localOnly: true,
+                } as unknown as Parameters<typeof badSdk.createSession>[0]),
+              (err: unknown) =>
+                isStarClientError(err) &&
+                err.code === "ARCHIVE_OVERRIDE_FORBIDDEN",
+            );
 
             const localBypassCli = await runSourceCliCommand({
               cwd: ctx.repoDir,
@@ -1415,23 +1469,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
                 "--local-only",
               ],
             });
-            assert.equal(
-              localBypassCli.exitCode,
-              0,
-              `CLI --local-only failed for ${tc.name}: ${localBypassCli.stderr}`,
-            );
-            const localBypassData = (
-              JSON.parse(localBypassCli.stdout) as {
-                readonly data: {
-                  readonly archiveMode: string;
-                  readonly archiveHubUrl?: string;
-                };
-              }
-            ).data;
-            assert.equal(localBypassData.archiveMode, "local_only");
-            assert.equal(localBypassData.archiveHubUrl, undefined);
-
-            expectedSessionsCount += 2;
+            assert.equal(localBypassCli.exitCode, 2);
           }
 
           assert.equal(countWorktreeDirs(), worktreeBeforeConflicts);
@@ -1440,19 +1478,86 @@ void describe("Archive intent adjudication and local-only isolation", () => {
             expectedSessionsCount,
           );
 
+          // Direction B paired caller vs local-only daemon degrades to local_only with archiveNotice (`queued: false`).
+          const dirBEnv = {
+            ...ctx.env,
+            STAR_HUB_INGEST_URL: hubA,
+            STAR_HUB_INGEST_TOKEN: tokenA,
+          };
+          const dirBSdk = createStarClient({ cwd: ctx.repoDir, env: dirBEnv });
+          const dirBSession = await dirBSdk.createSession({
+            harness: "mcode",
+            model: "acme/shared-model",
+            workspace: "inherit",
+          });
+          assert.equal(dirBSession.session.archiveMode, "local_only");
+          assert.equal(
+            dirBSession.archiveNotice?.code,
+            "ARCHIVE_DESTINATION_CONFLICT",
+          );
+          assert.equal(dirBSession.archiveNotice?.queued, false);
+          assert.equal(dirBSession.archiveNotice?.callerHubUrl, hubA);
+          assert.equal(dirBSession.archiveNotice?.nodeHubUrl, undefined);
+          assert.equal(
+            dirBSession.archiveNotice?.message.includes(tokenA),
+            false,
+          );
+          const dirBCli = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: dirBEnv,
+            args: [
+              "invoke",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "--prompt",
+              "degraded-dir-b",
+            ],
+          });
+          assert.equal(dirBCli.exitCode, 0, dirBCli.stderr);
+          assert.equal(dirBCli.stdout.includes(tokenA), false);
+          assert.equal(dirBCli.stderr.includes(tokenA), false);
+          const dirBCliData = (
+            JSON.parse(dirBCli.stdout) as {
+              readonly data: {
+                readonly sessionId: string;
+                readonly archiveMode: string;
+                readonly archiveNotice?: {
+                  readonly code: string;
+                  readonly queued: boolean;
+                  readonly callerHubUrl?: string;
+                };
+              };
+            }
+          ).data;
+          assert.equal(dirBCliData.archiveMode, "local_only");
+          assert.equal(
+            dirBCliData.archiveNotice?.code,
+            "ARCHIVE_DESTINATION_CONFLICT",
+          );
+          assert.equal(dirBCliData.archiveNotice?.queued, false);
+          assert.equal(dirBCliData.archiveNotice?.callerHubUrl, hubA);
+          expectedSessionsCount += 2;
+          await dirBSdk.closeSession({
+            sessionId: dirBSession.session.sessionId,
+          });
+          await dirBSdk.closeSession({ sessionId: dirBCliData.sessionId });
+
           // 4. Write unapplied config.json on disk -> UNAPPLIED_NODE_CONFIG blocks new default session,
-          // while list/status/send/doctor/daemon-status/gc and `--local-only` continue working!
+          // while list/status/send/doctor/daemon-status/gc continue working!
           const actualNodeId = (await sdkClean.getDaemonStatus()).nodeId;
           writeNodeConfigAtomic(realpathSync(ctx.stateDir), {
             schemaVersion: 2,
             nodeId: actualNodeId,
-            defaultHubUrl: hubA,
-            hubs: {
-              [hubA]: {
-                ingestToken: tokenA,
-                updatedAt: new Date().toISOString(),
-              },
+            hub: {
+              url: hubA,
+              ingestToken: tokenA,
+              updatedAt: new Date().toISOString(),
             },
+            paused: false,
             updatedAt: new Date().toISOString(),
           });
 
@@ -1525,7 +1630,15 @@ void describe("Archive intent adjudication and local-only isolation", () => {
             /NODE_CONFIG_CORRUPT/u,
           );
 
-          // `--local-only` bypasses corrupt config AND Direction B env conflicts!
+          // Repair corrupt config via `star setup --no-hub`, then create a local_only worktree session
+          // and confirm conflicting caller env degrades cleanly to local_only with archiveNotice!
+          const noHubRepair = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: ctx.env,
+            args: ["setup", "--no-hub"],
+          });
+          assert.equal(noHubRepair.exitCode, 0, noHubRepair.stderr);
+
           const localCreateCli = await runSourceCliCommand({
             cwd: ctx.repoDir,
             env: {
@@ -1541,7 +1654,6 @@ void describe("Archive intent adjudication and local-only isolation", () => {
               "acme/shared-model",
               "--workspace",
               "worktree",
-              "--local-only",
               "--request-id",
               "req-cli-local-bypass",
             ],
@@ -1557,13 +1669,22 @@ void describe("Archive intent adjudication and local-only isolation", () => {
                 readonly sessionId: string;
                 readonly archiveMode: string;
                 readonly archiveHubUrl?: string;
+                readonly archiveNotice?: {
+                  readonly code: string;
+                  readonly queued: boolean;
+                };
               };
             }
           ).data;
           assert.equal(localCreatedPayload.archiveMode, "local_only");
           assert.equal(localCreatedPayload.archiveHubUrl, undefined);
+          assert.equal(
+            localCreatedPayload.archiveNotice?.code,
+            "ARCHIVE_DESTINATION_CONFLICT",
+          );
+          assert.equal(localCreatedPayload.archiveNotice?.queued, false);
 
-          // Subsequent `send` (WITHOUT `--local-only`) succeeds permanently in local_only mode.
+          // Subsequent `send` succeeds permanently in local_only mode.
           const localSendCli = await runSourceCliCommand({
             cwd: ctx.repoDir,
             env: ctx.env,
@@ -1581,21 +1702,28 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           );
           assert.match(localSendCli.stdout, /continued-local-reply/u);
 
-          // `--local-only` STILL enforces `INVALID_CWD`.
+          // Conflicting caller env STILL enforces `INVALID_CWD`.
+          const conflictSdkInvalidCwd = createStarClient({
+            cwd: ctx.repoDir,
+            env: {
+              ...ctx.env,
+              STAR_HUB_INGEST_URL: hubB,
+              STAR_HUB_INGEST_TOKEN: tokenB,
+            },
+          });
           await assert.rejects(
             () =>
-              sdkClean.createSession({
+              conflictSdkInvalidCwd.createSession({
                 harness: "mcode",
                 model: "acme/shared-model",
                 workspace: "inherit",
                 cwd: path.join(ctx.rootDir, "does-not-exist"),
-                localOnly: true,
               }),
             (err: unknown) =>
               isStarClientError(err) && err.code === "INVALID_CWD",
           );
 
-          // Repair corrupt config via `star setup --hub-url <offline> --apply`:
+          // Repair / configure `star setup --hub-url <offline>`:
           // Effective Hub offline & 401 MUST still accept local execution and enqueue outbox!
           for (const unreachableUrl of [offlineHubUrl, rejecting401Url]) {
             const setupRes = await runSourceCliCommand({
@@ -1616,7 +1744,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
             assert.equal(hubInvoke.session.archiveHubUrl, unreachableUrl);
             assert.equal(hubInvoke.turn.status, "completed");
 
-            // Mismatched token fingerprint for the SAME URL rejects with ARCHIVE_DESTINATION_CONFLICT!
+            // Mismatched token fingerprint for the SAME URL degrades to local_only with archiveNotice!
             const mismatchSdk = createStarClient({
               cwd: ctx.repoDir,
               env: {
@@ -1625,17 +1753,17 @@ void describe("Archive intent adjudication and local-only isolation", () => {
                 STAR_HUB_INGEST_TOKEN: tokenB,
               },
             });
-            await assert.rejects(
-              () =>
-                mismatchSdk.createSession({
-                  harness: "mcode",
-                  model: "acme/shared-model",
-                  workspace: "inherit",
-                }),
-              (err: unknown) =>
-                isStarClientError(err) &&
-                err.code === "ARCHIVE_DESTINATION_CONFLICT",
+            const mismatchCreated = await mismatchSdk.createSession({
+              harness: "mcode",
+              model: "acme/shared-model",
+              workspace: "inherit",
+            });
+            assert.equal(mismatchCreated.session.archiveMode, "local_only");
+            assert.equal(
+              mismatchCreated.archiveNotice?.code,
+              "ARCHIVE_DESTINATION_CONFLICT",
             );
+            assert.equal(mismatchCreated.archiveNotice?.queued, false);
           }
 
           // Close existing session cleanly, then test Direction A (`ephemeral_env` daemon + clean caller).
@@ -1666,45 +1794,36 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           const diskAfterEphem = readNodeConfig(realpathSync(ctx.stateDir));
           assert.equal(diskAfterEphem.kind, "ok");
           if (diskAfterEphem.kind === "ok") {
-            assert.equal(diskAfterEphem.config.defaultHubUrl, null);
-            assert.deepStrictEqual(diskAfterEphem.config.hubs, {});
+            assert.equal(diskAfterEphem.config.hub, null);
+            assert.equal(diskAfterEphem.config.paused, false);
           }
 
-          // Direction A: Clean caller (`ctx.env`) against `ephemeral_env` daemon MUST fail with ARCHIVE_DESTINATION_CONFLICT!
-          await assert.rejects(
-            () =>
-              sdkClean.createSession({
-                harness: "mcode",
-                model: "acme/shared-model",
-                workspace: "inherit",
-              }),
-            (err: unknown) =>
-              isStarClientError(err) &&
-              err.code === "ARCHIVE_DESTINATION_CONFLICT",
-          );
-          // `--local-only` bypasses Direction A!
+          // Direction A: Clean caller (`ctx.env`) against `ephemeral_env` daemon degrades to local_only with archiveNotice!
           const dirALocalSdk = await sdkClean.createSession({
             harness: "mcode",
             model: "acme/shared-model",
             workspace: "inherit",
-            localOnly: true,
           });
           assert.equal(dirALocalSdk.session.archiveMode, "local_only");
+          assert.equal(
+            dirALocalSdk.archiveNotice?.code,
+            "ARCHIVE_DESTINATION_CONFLICT",
+          );
+          assert.equal(dirALocalSdk.archiveNotice?.queued, false);
 
-          // Cold-start CLI/SDK node_id_conflict on config.json -> 409 NODE_CONFIG_CORRUPT (even with single-env var), bypassed by --local-only, repaired by setup.
+          // Cold-start CLI/SDK node_id_conflict on config.json -> 409 NODE_CONFIG_CORRUPT (even with single-env var), repaired by setup.
           const daemonInfo = await sdkClean.getDaemonStatus();
           assert.notEqual(daemonInfo.nodeId, "node-conflicting-cold-cli");
           await ctx.stopDaemonGracefully();
           writeNodeConfigAtomic(realpathSync(ctx.stateDir), {
             schemaVersion: 2,
             nodeId: "node-conflicting-cold-cli",
-            defaultHubUrl: hubA,
-            hubs: {
-              [hubA]: {
-                ingestToken: tokenA,
-                updatedAt: new Date().toISOString(),
-              },
+            hub: {
+              url: hubA,
+              ingestToken: tokenA,
+              updatedAt: new Date().toISOString(),
             },
+            paused: false,
             updatedAt: new Date().toISOString(),
           });
           await assert.rejects(
@@ -1736,13 +1855,6 @@ void describe("Archive intent adjudication and local-only isolation", () => {
               err.category === "config_conflict" &&
               err.code === "NODE_CONFIG_CORRUPT",
           );
-          const coldConflictLocalRes = await sdkClean.createSession({
-            harness: "mcode",
-            model: "acme/shared-model",
-            workspace: "inherit",
-            localOnly: true,
-          });
-          assert.equal(coldConflictLocalRes.session.archiveMode, "local_only");
 
           const repairConflictSetup = await runSourceCliCommand({
             cwd: ctx.repoDir,
@@ -1763,8 +1875,9 @@ void describe("Archive intent adjudication and local-only isolation", () => {
             }
           }
           // Daemon started with invalid STAR_HUB_INGEST_TOKEN -> `doctor` stays leak-free,
-          // default `create` rejects with INVALID_HUB_INGEST_TOKEN, and `invoke --local-only` succeeds.
+          // default `create` rejects with INVALID_HUB_INGEST_TOKEN.
           await ctx.stopDaemonGracefully();
+          rmSync(path.join(ctx.stateDir, "config.json"), { force: true });
           const badTok1 = `${tokenA}_cli_bad_1`;
           const badTok2 = `${tokenA}_cli_bad_2`;
           const badDaemonCliEnv = {
@@ -1800,40 +1913,6 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           assert.match(badDaemonCreateCombined, /INVALID_HUB_INGEST_TOKEN/u);
           assert.equal(badDaemonCreateCombined.includes(badTok1), false);
           assert.equal(badDaemonCreateCombined.includes(badTok2), false);
-
-          const badDaemonLocalInvokeCli = await runSourceCliCommand({
-            cwd: ctx.repoDir,
-            env: badDaemonCliEnv,
-            args: [
-              "invoke",
-              "--harness",
-              "mcode",
-              "--model",
-              "acme/shared-model",
-              "--workspace",
-              "inherit",
-              "--local-only",
-              "--prompt",
-              "bad-daemon-token-local-only-ok",
-            ],
-          });
-          assert.equal(
-            badDaemonLocalInvokeCli.exitCode,
-            0,
-            badDaemonLocalInvokeCli.stderr || badDaemonLocalInvokeCli.stdout,
-          );
-          const badDaemonLocalData = (
-            JSON.parse(badDaemonLocalInvokeCli.stdout) as {
-              readonly data: {
-                readonly sessionId: string;
-                readonly archiveMode: string;
-              };
-            }
-          ).data;
-          assert.equal(badDaemonLocalData.archiveMode, "local_only");
-          await sdkClean.closeSession({
-            sessionId: badDaemonLocalData.sessionId,
-          });
         } finally {
           await new Promise<void>((resolve) =>
             rejecting401Server.close(() => resolve()),
@@ -2084,7 +2163,15 @@ void describe("Archive intent adjudication and local-only isolation", () => {
             }
           ).data;
 
-          // 2. Run --local-only session with canary prompt/reply/tool/attachment + follow-up failure canary!
+          // 2. Pause node reporting (`star setup --no-hub`) to run local-only canary session
+          // with canary prompt/reply/tool/attachment + follow-up failure canary!
+          const pauseSetup = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: ctx.env,
+            args: ["setup", "--no-hub"],
+          });
+          assert.equal(pauseSetup.exitCode, 0, pauseSetup.stderr);
+
           const localInvokeRes = await runSourceCliCommand({
             cwd: ctx.repoDir,
             env: ctx.env,
@@ -2096,7 +2183,6 @@ void describe("Archive intent adjudication and local-only isolation", () => {
               "acme/shared-model",
               "--workspace",
               "worktree",
-              "--local-only",
               "--prompt",
               canaries.prompt1,
             ],
@@ -2115,7 +2201,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           });
           assert.notEqual(localSendFailRes.exitCode, 0);
 
-          // 3. Run second --local-only session triggering 429 quota error canary!
+          // 3. Run second local-only session triggering 429 quota error canary!
           const local429Res = await runSourceCliCommand({
             cwd: ctx.repoDir,
             env: ctx.env,
@@ -2127,12 +2213,20 @@ void describe("Archive intent adjudication and local-only isolation", () => {
               "acme/shared-model",
               "--workspace",
               "inherit",
-              "--local-only",
               "--prompt",
               "trigger-local-429-canary",
             ],
           });
           assert.notEqual(local429Res.exitCode, 0);
+
+          // Re-enable Hub A reporting: existing local-only sessions MUST remain strictly local and never backfill.
+          const resumeSetup = await runSourceCliCommand({
+            cwd: ctx.repoDir,
+            env: ctx.env,
+            stdin: `${hubA.ingestToken}\n`,
+            args: ["setup", "--hub-url", hubA.proxyUrl, "--token-stdin"],
+          });
+          assert.equal(resumeSetup.exitCode, 0, resumeSetup.stderr);
 
           // Verify local `quota`, `ledger`, `transcript`, and `doctor` all see local data before refresh.
           const localQuotaBeforeRefresh = await runSourceCliCommand({
@@ -2959,7 +3053,6 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           prompt: "local-with-read-env",
         });
         assert.equal(unconfiguredSend.turn.status, "completed");
-        await readSdk.closeSession({ sessionId: unconfiguredSid.sessionId });
         assert.equal(hubA.observedRequests.length, 0);
         assert.equal(hubB.observedRequests.length, 0);
 
@@ -3012,10 +3105,16 @@ void describe("Archive intent adjudication and local-only isolation", () => {
         assert.equal(sdkInvoke.session.archiveHubUrl, hubA.proxyUrl);
         assert.equal(sdkInvoke.turn.status, "completed");
 
-        // Also create an explicit `--local-only` session without disturbing Hub A sessions.
-        const localOnlyCli = await runSourceCliCommand({
+        // Also verify conflicting STAR_HUB_INGEST_* targeting Hub B degrades cleanly to local_only
+        // with archiveNotice (`queued: false`), neither Hub A nor Hub B receives it, and subsequent
+        // follow-up after restoring matching env stays local_only (never backfilled).
+        const conflictCli = await runSourceCliCommand({
           cwd: ctx.repoDir,
-          env: sameTerminalReadEnv,
+          env: {
+            ...sameTerminalReadEnv,
+            STAR_HUB_INGEST_URL: hubB.proxyUrl,
+            STAR_HUB_INGEST_TOKEN: hubB.ingestToken,
+          },
           args: [
             "create",
             "--harness",
@@ -3024,23 +3123,56 @@ void describe("Archive intent adjudication and local-only isolation", () => {
             "acme/shared-model",
             "--workspace",
             "inherit",
-            "--local-only",
           ],
         });
-        assert.equal(localOnlyCli.exitCode, 0, localOnlyCli.stderr);
+        assert.equal(conflictCli.exitCode, 0, conflictCli.stderr);
         const localOnlyData = (
-          JSON.parse(localOnlyCli.stdout) as {
+          JSON.parse(conflictCli.stdout) as {
             readonly data: {
               readonly sessionId: string;
               readonly archiveMode: string;
+              readonly archiveNotice?: {
+                readonly code: string;
+                readonly queued: boolean;
+                readonly callerHubUrl?: string;
+                readonly nodeHubUrl?: string;
+              };
             };
           }
         ).data;
         assert.equal(localOnlyData.archiveMode, "local_only");
+        assert.equal(
+          localOnlyData.archiveNotice?.code,
+          "ARCHIVE_DESTINATION_CONFLICT",
+        );
+        assert.equal(localOnlyData.archiveNotice?.queued, false);
+        assert.equal(localOnlyData.archiveNotice?.callerHubUrl, hubB.proxyUrl);
+        assert.equal(localOnlyData.archiveNotice?.nodeHubUrl, hubA.proxyUrl);
+
+        // Restoring matching env (or clean env) must keep the conflict-degraded session local_only.
+        const followUpLocal = await readSdk.sendTurnAndWait({
+          sessionId: localOnlyData.sessionId,
+          prompt: "follow-up-after-conflict-aligned",
+        });
+        assert.equal(followUpLocal.turn.status, "completed");
+        assert.equal(followUpLocal.session.archiveMode, "local_only");
+        const followUpStatus = await readSdk.getSessionStatus({
+          sessionId: localOnlyData.sessionId,
+        });
+        assert.equal(followUpStatus.archiveSync?.state, "local_only");
+
+        // Follow-up on the earlier unconfigured local_only session also remains strictly local_only.
+        const earlierLocalFollowUp = await readSdk.sendTurnAndWait({
+          sessionId: unconfiguredSid.sessionId,
+          prompt: "follow-up-on-earlier-local-session",
+        });
+        assert.equal(earlierLocalFollowUp.turn.status, "completed");
+        assert.equal(earlierLocalFollowUp.session.archiveMode, "local_only");
 
         await readSdk.closeSession({ sessionId: cliData.sessionId });
         await readSdk.closeSession({ sessionId: sdkInvoke.session.sessionId });
         await readSdk.closeSession({ sessionId: localOnlyData.sessionId });
+        await readSdk.closeSession({ sessionId: unconfiguredSid.sessionId });
 
         // Wait for Hub A to confirm both CLI and SDK sessions.
         const confirmDeadline = Date.now() + 8000;

@@ -7541,75 +7541,87 @@ export class StarStorage {
   }
 
   /**
-   * Returns whether `targetHubUrl` still has any open Hub-archived session,
-   * closed session retaining a managed worktree, queued outbox item, or
-   * deferred write requiring its credentials.
-   */
-  isHubReferencedByOpenSessionOrOutbox(targetHubUrl: string): boolean {
-    const canonical = canonicalizeRequiredHubUrl(targetHubUrl);
-    if (this.#getDeferredHubUrls().has(canonical)) {
-      return true;
-    }
-    const activeSession = this.#db
-      .prepare(
-        `SELECT 1 AS present
-         FROM sessions
-         WHERE archive_mode = 'hub'
-           AND archive_hub_url = ?
-           AND (
-             lifecycle = 'open'
-             OR (workspace_mode = 'worktree' AND worktree_retained = 1)
-           )
-         LIMIT 1`,
-      )
-      .get(canonical);
-    if (activeSession !== undefined) {
-      return true;
-    }
-    const pendingOutbox = this.#db
-      .prepare(
-        `SELECT 1 AS present
-         FROM outbox
-         WHERE target_hub_url = ?
-         LIMIT 1`,
-      )
-      .get(canonical);
-    return pendingOutbox !== undefined;
-  }
-
-  /**
-   * Lists per-hub outbox backlog, acknowledgement timestamps, heartbeat contact time,
+   * Returns outbox backlog, acknowledgement timestamps, heartbeat contact time,
    * auth state, latest sync/conflict errors, and open-session/deferred-write flags
-   * strictly isolated by `target_hub_url`.
+   * for the single active (or oldest lingering) Hub target.
    */
-  listHubSyncContexts(): readonly HubSyncContext[] {
-    const outboxRows = this.#db
-      .prepare(
-        `SELECT
-          o.target_hub_url,
-          COUNT(*) AS pending_count,
-          COALESCE(SUM(LENGTH(o.payload_json) + COALESCE(b.byte_length, 0)), 0) AS pending_bytes,
-          MIN(o.outbox_seq) AS first_seq,
-          (
-            SELECT o2.conflict_error
-            FROM outbox o2
-            WHERE o2.target_hub_url = o.target_hub_url AND o2.conflict_error IS NOT NULL
-            ORDER BY o2.outbox_seq DESC
-            LIMIT 1
-          ) AS latest_conflict_error
-         FROM outbox o
-         LEFT JOIN transcript_blobs b
-           ON o.fact_kind = 'blob' AND b.blob_hash = o.fact_id
-         GROUP BY o.target_hub_url
-         ORDER BY first_seq ASC`,
-      )
-      .all()
-      .map(asPlainRow);
+  getHubSyncContext(preferredHubUrl?: string): HubSyncContext | undefined {
+    let targetHubUrl =
+      preferredHubUrl !== undefined
+        ? canonicalizeRequiredHubUrl(preferredHubUrl)
+        : undefined;
+    const deferredHubUrls = this.#getDeferredHubUrls();
 
-    const stateRows = this.#db
+    if (targetHubUrl === undefined) {
+      const oldestPending = this.#db
+        .prepare(
+          `SELECT target_hub_url
+           FROM outbox
+           ORDER BY outbox_seq ASC
+           LIMIT 1`,
+        )
+        .get();
+      if (oldestPending !== undefined) {
+        targetHubUrl = reqStr(asPlainRow(oldestPending), "target_hub_url");
+      } else {
+        const openSession = this.#db
+          .prepare(
+            `SELECT archive_hub_url
+             FROM sessions
+             WHERE archive_mode = 'hub'
+               AND archive_hub_url IS NOT NULL
+               AND lifecycle = 'open'
+             ORDER BY created_at ASC
+             LIMIT 1`,
+          )
+          .get();
+        if (openSession !== undefined) {
+          targetHubUrl = reqStr(asPlainRow(openSession), "archive_hub_url");
+        } else {
+          const lastState = this.#db
+            .prepare(
+              `SELECT target_hub_url
+               FROM hub_sync_state
+               ORDER BY COALESCE(last_sync_at, '') DESC, target_hub_url ASC
+               LIMIT 1`,
+            )
+            .get();
+          if (lastState !== undefined) {
+            targetHubUrl = reqStr(asPlainRow(lastState), "target_hub_url");
+          } else {
+            targetHubUrl = deferredHubUrls.values().next().value;
+          }
+        }
+      }
+    }
+
+    if (targetHubUrl === undefined) {
+      return undefined;
+    }
+
+    const outboxRow = asPlainRow(
+      this.#db
+        .prepare(
+          `SELECT
+            COUNT(*) AS pending_count,
+            COALESCE(SUM(LENGTH(o.payload_json) + COALESCE(b.byte_length, 0)), 0) AS pending_bytes,
+            (
+              SELECT o2.conflict_error
+              FROM outbox o2
+              WHERE o2.target_hub_url = ? AND o2.conflict_error IS NOT NULL
+              ORDER BY o2.outbox_seq DESC
+              LIMIT 1
+            ) AS latest_conflict_error
+           FROM outbox o
+           LEFT JOIN transcript_blobs b
+             ON o.fact_kind = 'blob' AND b.blob_hash = o.fact_id
+           WHERE o.target_hub_url = ?`,
+        )
+        .get(targetHubUrl, targetHubUrl),
+    );
+    const stateRaw = this.#db
       .prepare(
         `SELECT
-          target_hub_url,
           acked_count,
           last_sync_at,
           last_sync_error,
@@ -7617,142 +7629,84 @@ export class StarStorage {
           last_heartbeat_at,
           auth_state
          FROM hub_sync_state
-         ORDER BY target_hub_url ASC`,
+         WHERE target_hub_url = ?`,
       )
-      .all()
-      .map(asPlainRow);
-
-    const openSessionHubRows = this.#db
+      .get(targetHubUrl);
+    const stateRow = stateRaw !== undefined ? asPlainRow(stateRaw) : undefined;
+    const openSessionRow = this.#db
       .prepare(
-        `SELECT DISTINCT archive_hub_url
+        `SELECT 1 AS present
          FROM sessions
          WHERE archive_mode = 'hub'
-           AND archive_hub_url IS NOT NULL
-           AND lifecycle = 'open'`,
+           AND archive_hub_url = ?
+           AND lifecycle = 'open'
+         LIMIT 1`,
       )
-      .all()
-      .map(asPlainRow);
-    const openSessionHubUrls = new Set<string>(
-      openSessionHubRows.map((row) => reqStr(row, "archive_hub_url")),
-    );
-    const deferredHubUrls = this.#getDeferredHubUrls();
+      .get(targetHubUrl);
 
-    const stateByUrl = new Map<
-      string,
-      {
-        readonly ackedCount: number;
-        readonly lastSyncAt?: string;
-        readonly lastSyncError?: string;
-        readonly lastFactAckAt?: string;
-        readonly lastHeartbeatAt?: string;
-        readonly authState: HubOutboxAuthState;
-      }
-    >();
-    for (const row of stateRows) {
-      const hubUrl = reqStr(row, "target_hub_url");
-      const lastSyncAt = optStr(row, "last_sync_at");
-      const lastSyncError = optStr(row, "last_sync_error");
-      const lastFactAckAt = optStr(row, "last_fact_ack_at");
-      const lastHeartbeatAt = optStr(row, "last_heartbeat_at");
-      stateByUrl.set(hubUrl, {
-        ackedCount: reqNum(row, "acked_count"),
-        ...(lastSyncAt !== undefined ? { lastSyncAt } : {}),
-        ...(lastSyncError !== undefined ? { lastSyncError } : {}),
+    const pendingCount = reqNum(outboxRow, "pending_count");
+    const pendingBytes = reqNum(outboxRow, "pending_bytes");
+    const latestConflictError = optStr(outboxRow, "latest_conflict_error");
+    const ackedCount =
+      stateRow !== undefined ? reqNum(stateRow, "acked_count") : 0;
+    const lastSyncAt =
+      stateRow !== undefined ? optStr(stateRow, "last_sync_at") : undefined;
+    const hubSyncError =
+      stateRow !== undefined ? optStr(stateRow, "last_sync_error") : undefined;
+    const lastFactAckAt =
+      stateRow !== undefined ? optStr(stateRow, "last_fact_ack_at") : undefined;
+    const lastHeartbeatAt =
+      stateRow !== undefined
+        ? optStr(stateRow, "last_heartbeat_at")
+        : undefined;
+    const authState =
+      stateRow !== undefined
+        ? parseHubAuthState(optStr(stateRow, "auth_state"))
+        : "ok";
+    const lastSyncError = latestConflictError ?? hubSyncError;
+    const hasOpenSession = openSessionRow !== undefined;
+    const hasDeferred = deferredHubUrls.has(targetHubUrl);
+
+    if (
+      preferredHubUrl === undefined &&
+      pendingCount === 0 &&
+      stateRow === undefined &&
+      !hasOpenSession &&
+      !hasDeferred
+    ) {
+      return undefined;
+    }
+
+    return {
+      status: {
+        hubUrl: targetHubUrl,
+        authState,
+        pendingCount,
+        pendingBytes,
+        ackedCount,
         ...(lastFactAckAt !== undefined ? { lastFactAckAt } : {}),
         ...(lastHeartbeatAt !== undefined ? { lastHeartbeatAt } : {}),
-        authState: parseHubAuthState(optStr(row, "auth_state")),
-      });
-    }
-
-    const outboxByUrl = new Map<
-      string,
-      {
-        readonly pendingCount: number;
-        readonly pendingBytes: number;
-        readonly latestConflictError?: string;
-      }
-    >();
-    const seenUrls = new Set<string>();
-    const orderedUrls: string[] = [];
-    const pushUrl = (hubUrl: string): void => {
-      if (!seenUrls.has(hubUrl)) {
-        seenUrls.add(hubUrl);
-        orderedUrls.push(hubUrl);
-      }
+        ...(lastSyncAt !== undefined ? { lastSyncAt } : {}),
+        ...(lastSyncError !== undefined ? { lastSyncError } : {}),
+      },
+      hasOpenSession,
+      hasDeferred,
+      ...(latestConflictError !== undefined
+        ? { conflictError: latestConflictError }
+        : {}),
+      ...(hubSyncError !== undefined ? { hubSyncError } : {}),
     };
-    for (const row of outboxRows) {
-      const hubUrl = reqStr(row, "target_hub_url");
-      const latestConflictError = optStr(row, "latest_conflict_error");
-      outboxByUrl.set(hubUrl, {
-        pendingCount: reqNum(row, "pending_count"),
-        pendingBytes: reqNum(row, "pending_bytes"),
-        ...(latestConflictError !== undefined ? { latestConflictError } : {}),
-      });
-      pushUrl(hubUrl);
-    }
-    for (const hubUrl of stateByUrl.keys()) {
-      pushUrl(hubUrl);
-    }
-    for (const hubUrl of openSessionHubUrls) {
-      pushUrl(hubUrl);
-    }
-    for (const hubUrl of deferredHubUrls) {
-      pushUrl(hubUrl);
-    }
-
-    return orderedUrls.map((hubUrl) => {
-      const outbox = outboxByUrl.get(hubUrl);
-      const state = stateByUrl.get(hubUrl);
-      const lastSyncError = outbox?.latestConflictError ?? state?.lastSyncError;
-      return {
-        status: {
-          hubUrl,
-          authState: state?.authState ?? "ok",
-          pendingCount: outbox?.pendingCount ?? 0,
-          pendingBytes: outbox?.pendingBytes ?? 0,
-          ackedCount: state?.ackedCount ?? 0,
-          ...(state?.lastFactAckAt !== undefined
-            ? { lastFactAckAt: state.lastFactAckAt }
-            : {}),
-          ...(state?.lastHeartbeatAt !== undefined
-            ? { lastHeartbeatAt: state.lastHeartbeatAt }
-            : {}),
-          ...(state?.lastSyncAt !== undefined
-            ? { lastSyncAt: state.lastSyncAt }
-            : {}),
-          ...(lastSyncError !== undefined ? { lastSyncError } : {}),
-        },
-        hasOpenSession: openSessionHubUrls.has(hubUrl),
-        hasDeferred: deferredHubUrls.has(hubUrl),
-        ...(outbox?.latestConflictError !== undefined
-          ? { conflictError: outbox.latestConflictError }
-          : {}),
-        ...(state?.lastSyncError !== undefined
-          ? { hubSyncError: state.lastSyncError }
-          : {}),
-      };
-    });
   }
 
-  /**
-   * Lists per-hub outbox backlog, acknowledgement timestamps, heartbeat contact time,
-   * auth state, and latest sync/conflict errors strictly isolated by `target_hub_url`.
-   */
-  listHubSyncStates(): readonly HubOutboxSyncStatus[] {
-    return this.listHubSyncContexts().map((ctx) => ctx.status);
-  }
-
-  listPendingHubUrls(): readonly string[] {
-    return this.#db
-      .prepare(
-        `SELECT target_hub_url
-         FROM outbox
-         WHERE conflict_error IS NULL
-         GROUP BY target_hub_url
-         ORDER BY MIN(outbox_seq) ASC`,
-      )
-      .all()
-      .map((row) => reqStr(asPlainRow(row), "target_hub_url"));
+  hasPendingOutboxForHub(targetHubUrl: string): boolean {
+    const canonical = canonicalizeRequiredHubUrl(targetHubUrl);
+    return (
+      this.#db
+        .prepare(
+          "SELECT 1 FROM outbox WHERE target_hub_url = ? AND conflict_error IS NULL LIMIT 1",
+        )
+        .get(canonical) !== undefined
+    );
   }
 
   readPendingOutboxBatch(options: {

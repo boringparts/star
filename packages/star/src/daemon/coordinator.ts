@@ -108,7 +108,6 @@ import {
   readNodeConfig,
   readNodeIdentityAnchor,
   summarizeDaemonConfig,
-  writeNodeConfigAtomic,
   writePersistedDiagnosticsSnapshotAtomic,
   type EffectiveArchiveSnapshot,
 } from "../shared/node-config.ts";
@@ -459,8 +458,8 @@ export class DaemonCoordinator {
   #configState: "ok" | "corrupt";
   #configError: string | undefined;
   #loadedConfigDigest: string | null;
-  #persistedDefaultHubUrl: string | null;
-  #persistedHubTokens: Readonly<Record<string, string>>;
+  #persistedHub: { readonly url: string; readonly ingestToken: string } | null;
+  #persistedPaused: boolean;
   #ephemeralDefaultSuppressed = false;
   readonly #defaultIdleWorkerMaxAgeMs: number;
   readonly #pool: StdioWorkerPool;
@@ -493,7 +492,6 @@ export class DaemonCoordinator {
   readonly #inFlightStorageOps = new Set<Promise<void>>();
   readonly #closingSessionIds = new Set<string>();
   readonly #creatingSessionIds = new Set<string>();
-  readonly #inFlightArchiveHubCounts = new Map<string, number>();
   readonly #ephemeralHubTokens = new Map<string, string>();
   readonly #resolvePersistedHubAuth: HubAuthResolver | undefined;
   readonly #syncer: OutboxSyncer;
@@ -532,8 +530,11 @@ export class DaemonCoordinator {
     readonly configState?: "ok" | "corrupt" | undefined;
     readonly configError?: string | undefined;
     readonly loadedConfigDigest?: string | null | undefined;
-    readonly persistedDefaultHubUrl?: string | null | undefined;
-    readonly persistedHubTokens?: Readonly<Record<string, string>> | undefined;
+    readonly persistedHub?:
+      | { readonly url: string; readonly ingestToken: string }
+      | null
+      | undefined;
+    readonly persistedPaused?: boolean | undefined;
     readonly resolvePersistedHubAuth?: HubAuthResolver | undefined;
     readonly dispatchAckTimeoutMs?: number | undefined;
     readonly sseDisconnectGraceMs?: number | undefined;
@@ -557,8 +558,8 @@ export class DaemonCoordinator {
       this.#configState = options.configState;
       this.#configError = options.configError;
       this.#loadedConfigDigest = options.loadedConfigDigest ?? null;
-      this.#persistedDefaultHubUrl = options.persistedDefaultHubUrl ?? null;
-      this.#persistedHubTokens = options.persistedHubTokens ?? {};
+      this.#persistedHub = options.persistedHub ?? null;
+      this.#persistedPaused = options.persistedPaused ?? false;
     } else {
       const diskConfig = readNodeConfig(this.#stateDirRealpath, {
         expectedNodeId: options.storage.nodeId,
@@ -567,25 +568,30 @@ export class DaemonCoordinator {
         this.#configState = "corrupt";
         this.#configError = diskConfig.error;
         this.#loadedConfigDigest = null;
-        this.#persistedDefaultHubUrl = null;
-        this.#persistedHubTokens = {};
+        this.#persistedHub = null;
+        this.#persistedPaused = false;
       } else if (diskConfig.kind === "ok") {
         this.#configState = "ok";
         this.#configError = undefined;
         this.#loadedConfigDigest = diskConfig.digest;
-        this.#persistedDefaultHubUrl = diskConfig.config.defaultHubUrl;
-        const tokens: Record<string, string> = {};
-        for (const [url, cred] of Object.entries(diskConfig.config.hubs)) {
-          tokens[url] = cred.ingestToken;
-        }
-        this.#persistedHubTokens = tokens;
+        this.#persistedHub =
+          diskConfig.config.hub !== null
+            ? {
+                url: diskConfig.config.hub.url,
+                ingestToken: diskConfig.config.hub.ingestToken,
+              }
+            : null;
+        this.#persistedPaused = diskConfig.config.paused;
       } else {
         this.#configState = "ok";
         this.#configError = undefined;
         this.#loadedConfigDigest = null;
-        this.#persistedDefaultHubUrl = null;
-        this.#persistedHubTokens = {};
+        this.#persistedHub = null;
+        this.#persistedPaused = false;
       }
+    }
+    if (this.#persistedPaused) {
+      this.#ephemeralDefaultSuppressed = true;
     }
 
     this.#resolvePersistedHubAuth = options.resolvePersistedHubAuth;
@@ -718,12 +724,13 @@ export class DaemonCoordinator {
     this.#syncer = new OutboxSyncer({
       storage: this.#storage,
       getArchiveConfig: () => this.getArchiveConfig(),
-      getDefaultHubUrl: () => {
+      getTargetHubUrl: () => {
         const archive = this.getArchiveConfig();
         return archive.ok && archive.archiveMode === "hub"
           ? archive.archiveHubUrl
           : undefined;
       },
+      isPaused: () => this.#persistedPaused,
       resolveHubAuth: (hubUrl) => this.resolveHubAuth(hubUrl),
       getTelemetrySnapshot: () => this.#collectCachedSyncTelemetry(),
       warmTelemetry: async () => {
@@ -793,13 +800,16 @@ export class DaemonCoordinator {
       heartbeatIntervalMs,
       retryBaseDelayMs,
       retryMaxDelayMs,
-      onBatchSynced: ({ targetHubUrl }) => {
+      onBatchSynced: () => {
         this.#recordTrace("hub_sync", "batch_acked");
-        this.#pruneRetiredHubIfUnreferenced(targetHubUrl);
       },
     });
     this.#storage.setOnOutboxEnqueued(() => {
-      if (!this.#shuttingDown && this.#configState === "ok") {
+      if (
+        !this.#shuttingDown &&
+        this.#configState === "ok" &&
+        !this.#persistedPaused
+      ) {
         const archive = this.getArchiveConfig();
         this.#syncer.kick({
           telemetryDirty: archive.ok && archive.archiveMode === "hub",
@@ -808,12 +818,6 @@ export class DaemonCoordinator {
     });
     if (this.#configState === "ok") {
       this.#reconcileStaleMissingTokenStates(this.getArchiveConfig());
-      const retiredStartupHubs = Object.keys(this.#persistedHubTokens).filter(
-        (url) => url !== this.#persistedDefaultHubUrl,
-      );
-      if (retiredStartupHubs.length > 0) {
-        this.#pruneRetiredHubsIfUnreferenced(retiredStartupHubs);
-      }
       this.#syncer.start();
     }
     if (options.enableBackgroundTelemetry === true) {
@@ -836,27 +840,29 @@ export class DaemonCoordinator {
   }
 
   #reconcileStaleMissingTokenStates(archive: ResolvedArchiveConfig): void {
-    const defaultHubUrl =
+    const targetHubUrl =
       archive.ok && archive.archiveMode === "hub"
         ? archive.archiveHubUrl
         : undefined;
-    for (const ctx of this.#storage.listHubSyncContexts()) {
-      if (ctx.status.authState !== "missing_token") {
-        continue;
-      }
-      const isDefault =
-        defaultHubUrl !== undefined && ctx.status.hubUrl === defaultHubUrl;
-      const requiresAuth =
-        isDefault ||
+    const ctx = this.#storage.getHubSyncContext(targetHubUrl);
+    if (ctx === undefined || ctx.status.authState !== "missing_token") {
+      return;
+    }
+    const isActive =
+      !this.#persistedPaused &&
+      targetHubUrl !== undefined &&
+      ctx.status.hubUrl === targetHubUrl;
+    const requiresAuth =
+      !this.#persistedPaused &&
+      (isActive ||
         ctx.status.pendingCount > 0 ||
         ctx.hasDeferred ||
-        ctx.hasOpenSession;
-      if (
-        this.resolveHubAuth(ctx.status.hubUrl).token !== null ||
-        !requiresAuth
-      ) {
-        this.#storage.clearMissingTokenState(ctx.status.hubUrl);
-      }
+        ctx.hasOpenSession);
+    if (
+      this.resolveHubAuth(ctx.status.hubUrl).token !== null ||
+      !requiresAuth
+    ) {
+      this.#storage.clearMissingTokenState(ctx.status.hubUrl);
     }
   }
 
@@ -1257,53 +1263,49 @@ export class DaemonCoordinator {
       managedProcesses.push(...adapterStats.managedProcesses);
     }
     const archive = this.getArchiveConfig();
-    const defaultHubUrl =
+    const configuredHubUrl =
       archive.ok && archive.archiveMode === "hub"
         ? archive.archiveHubUrl
         : undefined;
-    const hubMap = new Map<string, HubOutboxSyncStatus>();
-    let hasConflictError = false;
-    for (const ctx of this.#storage.listHubSyncContexts()) {
-      const entry = ctx.status;
-      const isDefault =
-        defaultHubUrl !== undefined && entry.hubUrl === defaultHubUrl;
+    const syncCtx = this.#storage.getHubSyncContext(configuredHubUrl);
+    let sync: HubOutboxSyncStatus | undefined;
+    if (syncCtx !== undefined) {
+      const entry = syncCtx.status;
+      const isActive =
+        !this.#persistedPaused &&
+        configuredHubUrl !== undefined &&
+        entry.hubUrl === configuredHubUrl;
       const auth = this.resolveHubAuth(entry.hubUrl);
       const authAvailable = auth.token !== null;
       const requiresAuth =
-        isDefault ||
-        entry.pendingCount > 0 ||
-        ctx.hasDeferred ||
-        ctx.hasOpenSession;
+        !this.#persistedPaused &&
+        (isActive ||
+          entry.pendingCount > 0 ||
+          syncCtx.hasDeferred ||
+          syncCtx.hasOpenSession);
       const resolvedAuth = resolveEffectiveHubAuthStatus({
         hubUrl: entry.hubUrl,
         storedAuthState: entry.authState,
-        storedHubError: ctx.hubSyncError,
+        storedHubError: syncCtx.hubSyncError,
         authAvailable,
         requiresAuth,
       });
-
-      const effectiveError = ctx.conflictError ?? resolvedAuth.hubError;
-      if (ctx.conflictError !== undefined) {
-        hasConflictError = true;
-      }
+      const effectiveError = syncCtx.conflictError ?? resolvedAuth.hubError;
       const { lastSyncError: _ignoredLastSyncError, ...entryBase } = entry;
-      hubMap.set(entry.hubUrl, {
+      sync = {
         ...entryBase,
-        isDefault,
         authState: resolvedAuth.authState,
         authAvailable,
         authSource: auth.source,
         ...(effectiveError !== undefined
           ? { lastSyncError: effectiveError }
           : {}),
-      });
-    }
-    if (defaultHubUrl !== undefined && !hubMap.has(defaultHubUrl)) {
-      const auth = this.resolveHubAuth(defaultHubUrl);
+      };
+    } else if (configuredHubUrl !== undefined) {
+      const auth = this.resolveHubAuth(configuredHubUrl);
       const authAvailable = auth.token !== null;
-      hubMap.set(defaultHubUrl, {
-        hubUrl: defaultHubUrl,
-        isDefault: true,
+      sync = {
+        hubUrl: configuredHubUrl,
         authState: authAvailable ? "ok" : "missing_token",
         authAvailable,
         authSource: auth.source,
@@ -1312,54 +1314,26 @@ export class DaemonCoordinator {
         ackedCount: 0,
         ...(!authAvailable
           ? {
-              lastSyncError: formatMissingHubTokenError(defaultHubUrl),
+              lastSyncError: formatMissingHubTokenError(configuredHubUrl),
             }
           : {}),
-      });
+      };
     }
-    const hubs = [...hubMap.values()];
-    const defaultHubState =
-      defaultHubUrl !== undefined ? hubMap.get(defaultHubUrl) : undefined;
+
     const scopedLastFactAckAt =
-      defaultHubState !== undefined
-        ? defaultHubState.lastFactAckAt
-        : defaultHubUrl === undefined
-          ? storageStats.outbox.lastFactAckAt
-          : undefined;
+      sync !== undefined
+        ? sync.lastFactAckAt
+        : storageStats.outbox.lastFactAckAt;
     const scopedLastHeartbeatAt =
-      defaultHubState !== undefined
-        ? defaultHubState.lastHeartbeatAt
-        : defaultHubUrl === undefined
-          ? storageStats.outbox.lastHeartbeatAt
-          : undefined;
+      sync !== undefined
+        ? sync.lastHeartbeatAt
+        : storageStats.outbox.lastHeartbeatAt;
     const scopedLastSyncAt =
-      defaultHubState !== undefined
-        ? defaultHubState.lastSyncAt
-        : defaultHubUrl === undefined
-          ? storageStats.outbox.lastSyncAt
-          : undefined;
-    const resolveLocalModeLastSyncError = (): string | undefined => {
-      if (hasConflictError) {
-        return storageStats.outbox.lastSyncError;
-      }
-      let bestError: string | undefined;
-      let bestSyncAt = "";
-      for (const hub of hubs) {
-        if (hub.lastSyncError === undefined) {
-          continue;
-        }
-        const syncAt = hub.lastSyncAt ?? "";
-        if (bestError === undefined || syncAt > bestSyncAt) {
-          bestError = hub.lastSyncError;
-          bestSyncAt = syncAt;
-        }
-      }
-      return bestError;
-    };
+      sync !== undefined ? sync.lastSyncAt : storageStats.outbox.lastSyncAt;
     const scopedLastSyncError =
-      defaultHubState !== undefined
-        ? defaultHubState.lastSyncError
-        : resolveLocalModeLastSyncError();
+      sync !== undefined
+        ? sync.lastSyncError
+        : storageStats.outbox.lastSyncError;
     const lastSyncError = !archive.ok
       ? scopedLastSyncError !== undefined
         ? `${archive.message}; ${scopedLastSyncError}`
@@ -1389,9 +1363,8 @@ export class DaemonCoordinator {
         pendingCount: storageStats.outbox.pendingCount,
         pendingBytes: storageStats.outbox.pendingBytes,
         ackedCount: storageStats.outbox.ackedCount,
-        ...(defaultHubUrl !== undefined
-          ? { configuredHubUrl: defaultHubUrl }
-          : {}),
+        ...(configuredHubUrl !== undefined ? { configuredHubUrl } : {}),
+        paused: this.#persistedPaused,
         ...(scopedLastFactAckAt !== undefined
           ? { lastFactAckAt: scopedLastFactAckAt }
           : {}),
@@ -1402,7 +1375,7 @@ export class DaemonCoordinator {
           ? { lastSyncAt: scopedLastSyncAt }
           : {}),
         ...(lastSyncError !== undefined ? { lastSyncError } : {}),
-        hubs,
+        ...(sync !== undefined ? { sync } : {}),
       },
       harnesses: [...catalog.harnesses],
       transcriptGapsCount: storageStats.transcriptGapsCount,
@@ -1494,11 +1467,17 @@ export class DaemonCoordinator {
           "Node configuration file is corrupt; repair it with `star setup`.",
       };
     }
-    if (this.#persistedDefaultHubUrl !== null) {
+    if (this.#persistedPaused) {
+      return {
+        ok: true,
+        archiveMode: "local_only",
+      };
+    }
+    if (this.#persistedHub !== null) {
       return {
         ok: true,
         archiveMode: "hub",
-        archiveHubUrl: this.#persistedDefaultHubUrl,
+        archiveHubUrl: this.#persistedHub.url,
       };
     }
     if (this.#ephemeralDefaultSuppressed) {
@@ -1512,13 +1491,13 @@ export class DaemonCoordinator {
 
   /**
    * Returns a read-only snapshot of the currently active in-memory archive
-   * destination and persisted credentials for runtime diagnostics and reuse.
+   * destination for runtime diagnostics and reuse.
    */
   getEffectiveArchiveSnapshot(): EffectiveArchiveSnapshot {
     const configPath = path.join(this.#stateDirRealpath, "config.json");
     const effectiveArchive = this.getArchiveConfig();
     const effectiveSource: "persisted" | "ephemeral_env" | "none" =
-      this.#persistedDefaultHubUrl !== null
+      !this.#persistedPaused && this.#persistedHub !== null
         ? "persisted"
         : effectiveArchive.ok && effectiveArchive.archiveMode === "hub"
           ? "ephemeral_env"
@@ -1542,13 +1521,12 @@ export class DaemonCoordinator {
       ...(effectiveArchive.ok && effectiveArchive.archiveMode === "hub"
         ? { archiveHubUrl: effectiveArchive.archiveHubUrl }
         : {}),
+      paused: this.#persistedPaused,
       effectiveSource,
-      configuredHubUrls: Object.keys(this.#persistedHubTokens).toSorted(),
     };
   }
 
   #resolveArchiveIntentForRequest(input: {
-    readonly localOnly?: boolean | undefined;
     readonly callerArchiveIntent?: CallerArchiveIntent | undefined;
   }): SessionArchiveIntentResolution {
     const disk = readNodeConfig(this.#stateDirRealpath, {
@@ -1583,12 +1561,15 @@ export class DaemonCoordinator {
       | "NODE_CONFIG_CORRUPT"
       | undefined;
 
-    if (this.#persistedDefaultHubUrl !== null) {
+    if (this.#persistedPaused) {
+      effectiveSource = "none";
+    } else if (this.#persistedHub !== null) {
       effectiveSource = "persisted";
-      effectiveHubUrl = this.#persistedDefaultHubUrl;
-      const persistedToken = this.#persistedHubTokens[effectiveHubUrl];
-      if (persistedToken !== undefined && persistedToken.length > 0) {
-        effectiveTokenFingerprint = fingerprintToken(persistedToken);
+      effectiveHubUrl = this.#persistedHub.url;
+      if (this.#persistedHub.ingestToken.length > 0) {
+        effectiveTokenFingerprint = fingerprintToken(
+          this.#persistedHub.ingestToken,
+        );
       }
     } else if (!this.#ephemeralDefaultSuppressed) {
       if (!envArchive.ok) {
@@ -1605,7 +1586,6 @@ export class DaemonCoordinator {
     }
 
     return resolveSessionArchiveIntent({
-      ...(input.localOnly !== undefined ? { localOnly: input.localOnly } : {}),
       ...(input.callerArchiveIntent !== undefined
         ? { callerArchiveIntent: input.callerArchiveIntent }
         : {}),
@@ -1624,125 +1604,6 @@ export class DaemonCoordinator {
           : {}),
       },
     });
-  }
-
-  #retainInFlightArchiveHub(
-    archiveConfig: SessionArchiveIntentResolution | ResolvedArchiveConfig,
-  ): () => void {
-    if (
-      !archiveConfig.ok ||
-      archiveConfig.archiveMode !== "hub" ||
-      archiveConfig.archiveHubUrl === undefined
-    ) {
-      return () => {};
-    }
-    const url = archiveConfig.archiveHubUrl;
-    this.#inFlightArchiveHubCounts.set(
-      url,
-      (this.#inFlightArchiveHubCounts.get(url) ?? 0) + 1,
-    );
-    let released = false;
-    return () => {
-      if (released) {
-        return;
-      }
-      released = true;
-      const next = (this.#inFlightArchiveHubCounts.get(url) ?? 0) - 1;
-      if (next <= 0) {
-        this.#inFlightArchiveHubCounts.delete(url);
-      } else {
-        this.#inFlightArchiveHubCounts.set(url, next);
-      }
-    };
-  }
-
-  #isHubReferencedForPrune(
-    hubUrl: string,
-    activeDefaultHubUrl: string | null,
-  ): boolean {
-    if (activeDefaultHubUrl === hubUrl) {
-      return true;
-    }
-    if ((this.#inFlightArchiveHubCounts.get(hubUrl) ?? 0) > 0) {
-      return true;
-    }
-    return this.#storage.isHubReferencedByOpenSessionOrOutbox(hubUrl);
-  }
-
-  #pruneRetiredHubsIfUnreferenced(targetHubUrls: readonly string[]): void {
-    if (
-      this.#shuttingDown ||
-      this.#configState !== "ok" ||
-      targetHubUrls.length === 0
-    ) {
-      return;
-    }
-    const candidates = new Set<string>();
-    for (const rawUrl of targetHubUrls) {
-      const normalized = normalizeHubUrl(rawUrl);
-      if (!normalized.ok) {
-        continue;
-      }
-      if (
-        !this.#isHubReferencedForPrune(
-          normalized.hubUrl,
-          this.#persistedDefaultHubUrl,
-        )
-      ) {
-        candidates.add(normalized.hubUrl);
-      }
-    }
-    if (candidates.size === 0) {
-      return;
-    }
-    const disk = readNodeConfig(this.#stateDirRealpath, {
-      expectedNodeId: this.#storage.nodeId,
-    });
-    if (disk.kind !== "ok" || disk.digest !== this.#loadedConfigDigest) {
-      return;
-    }
-    const toRemove = new Set<string>();
-    for (const hubUrl of candidates) {
-      if (
-        disk.config.defaultHubUrl !== hubUrl &&
-        disk.config.hubs[hubUrl] !== undefined &&
-        !this.#isHubReferencedForPrune(hubUrl, disk.config.defaultHubUrl)
-      ) {
-        toRemove.add(hubUrl);
-      }
-    }
-    if (toRemove.size === 0) {
-      return;
-    }
-    const remainingHubs = Object.fromEntries(
-      Object.entries(disk.config.hubs).filter(([url]) => !toRemove.has(url)),
-    );
-    const updatedConfig = {
-      ...disk.config,
-      hubs: remainingHubs,
-      updatedAt: new Date().toISOString(),
-    };
-    try {
-      const saved = writeNodeConfigAtomic(
-        this.#stateDirRealpath,
-        updatedConfig,
-      );
-      this.#loadedConfigDigest = saved.digest;
-    } catch {
-      // Best-effort retired credential cleanup; ignore read-only or concurrent write failures.
-      return;
-    }
-    const nextTokens: Record<string, string> = {};
-    for (const [url, cred] of Object.entries(updatedConfig.hubs)) {
-      nextTokens[url] = cred.ingestToken;
-    }
-    this.#persistedHubTokens = nextTokens;
-    const effectiveArchive = this.getArchiveConfig();
-    this.#reconcileStaleMissingTokenStates(effectiveArchive);
-  }
-
-  #pruneRetiredHubIfUnreferenced(targetHubUrl: string): void {
-    this.#pruneRetiredHubsIfUnreferenced([targetHubUrl]);
   }
 
   /**
@@ -1797,169 +1658,59 @@ export class DaemonCoordinator {
       };
     }
 
-    let persistedConfig = diskConfig.config;
-    let persistedDigest = diskConfig.digest;
-    let diskNeedsWrite = false;
-    const nowIso = new Date().toISOString();
-
-    if (
-      request?.preserveInMemoryDefaultHub === true &&
-      persistedConfig.defaultHubUrl === null &&
-      this.#persistedDefaultHubUrl !== null
-    ) {
-      const priorDefaultUrl = this.#persistedDefaultHubUrl;
-      const hasDiskToken = persistedConfig.hubs[priorDefaultUrl] !== undefined;
-      const priorToken = this.#persistedHubTokens[priorDefaultUrl];
-      if (
-        hasDiskToken ||
-        (priorToken !== undefined && priorToken.trim().length > 0)
-      ) {
-        const mergedHubs = { ...persistedConfig.hubs };
-        if (!hasDiskToken && priorToken !== undefined) {
-          mergedHubs[priorDefaultUrl] = {
-            ingestToken: priorToken,
-            updatedAt: nowIso,
-          };
-        }
-        persistedConfig = {
-          ...persistedConfig,
-          defaultHubUrl: priorDefaultUrl,
-          hubs: mergedHubs,
-          updatedAt: nowIso,
-        };
-        diskNeedsWrite = true;
-      }
-    }
-
-    if (request?.mergeReferencedInMemoryHubs === true) {
-      const mergedHubs = { ...persistedConfig.hubs };
-      let addedAny = false;
-      for (const [rawUrl, rawToken] of Object.entries(
-        this.#persistedHubTokens,
-      )) {
-        const normalized = normalizeHubUrl(rawUrl);
-        const url = normalized.ok ? normalized.hubUrl : rawUrl.trim();
-        const token = rawToken.trim();
-        if (token.length === 0 || mergedHubs[url] !== undefined) {
-          continue;
-        }
-        if (
-          url === persistedConfig.defaultHubUrl ||
-          this.#isHubReferencedForPrune(url, persistedConfig.defaultHubUrl)
-        ) {
-          mergedHubs[url] = {
-            ingestToken: token,
-            updatedAt: nowIso,
-          };
-          addedAny = true;
-        }
-      }
-      if (addedAny) {
-        persistedConfig = {
-          ...persistedConfig,
-          hubs: mergedHubs,
-          updatedAt: nowIso,
-        };
-        diskNeedsWrite = true;
-      }
-    }
-
-    const preserveSet = new Set<string>();
-    for (const rawUrl of request?.preserveHubUrls ?? []) {
-      const normalized = normalizeHubUrl(rawUrl);
-      preserveSet.add(normalized.ok ? normalized.hubUrl : rawUrl.trim());
-    }
-
-    const prunedHubUrls: string[] = [];
-
-    if (request?.pruneUnreferencedHubs === true) {
-      const retainedHubs: Record<
-        string,
-        (typeof persistedConfig.hubs)[string]
-      > = {};
-      for (const [url, cred] of Object.entries(persistedConfig.hubs)) {
-        if (
-          url !== persistedConfig.defaultHubUrl &&
-          !preserveSet.has(url) &&
-          !this.#isHubReferencedForPrune(url, persistedConfig.defaultHubUrl)
-        ) {
-          prunedHubUrls.push(url);
-        } else {
-          retainedHubs[url] = cred;
-        }
-      }
-      if (prunedHubUrls.length > 0) {
-        persistedConfig = {
-          ...persistedConfig,
-          hubs: retainedHubs,
-          updatedAt: nowIso,
-        };
-        diskNeedsWrite = true;
-      }
-    }
-
-    if (diskNeedsWrite) {
-      const saved = writeNodeConfigAtomic(
-        this.#stateDirRealpath,
-        persistedConfig,
-      );
-      persistedDigest = saved.digest;
-    }
-
-    const previousTokens = this.#persistedHubTokens;
-    const nextTokens: Record<string, string> = {};
-    for (const [url, cred] of Object.entries(persistedConfig.hubs)) {
-      nextTokens[url] = cred.ingestToken;
-    }
+    const persistedConfig = diskConfig.config;
+    const previousHub = this.#persistedHub;
+    const previousPaused = this.#persistedPaused;
+    const nextHub =
+      persistedConfig.hub !== null
+        ? {
+            url: persistedConfig.hub.url,
+            ingestToken: persistedConfig.hub.ingestToken,
+          }
+        : null;
 
     const wasConfigCorrupt = this.#configState === "corrupt";
     this.#configState = "ok";
     this.#configError = undefined;
-    this.#loadedConfigDigest = persistedDigest;
-    this.#persistedDefaultHubUrl = persistedConfig.defaultHubUrl;
-    this.#persistedHubTokens = nextTokens;
-    if (persistedConfig.defaultHubUrl !== null) {
+    this.#loadedConfigDigest = diskConfig.digest;
+    this.#persistedHub = nextHub;
+    this.#persistedPaused = persistedConfig.paused;
+
+    if (persistedConfig.paused) {
+      this.#ephemeralDefaultSuppressed = true;
+    } else if (nextHub !== null) {
       this.#ephemeralDefaultSuppressed = false;
     } else if (request?.clearEphemeralDefault === true) {
       this.#ephemeralDefaultSuppressed = true;
-    }
-    if (
-      this.#persistedDefaultHubUrl === null &&
-      !this.#ephemeralDefaultSuppressed
-    ) {
+    } else {
+      this.#ephemeralDefaultSuppressed = false;
       this.#loadStartupEphemeralTokenFromEnv();
     }
 
     const effectiveArchive = this.getArchiveConfig();
     this.#reconcileStaleMissingTokenStates(effectiveArchive);
-    if (wasConfigCorrupt) {
-      this.#syncer.start();
-    }
 
-    const urlsToNotify = new Set<string>();
-    for (const [url, token] of Object.entries(nextTokens)) {
-      if (previousTokens[url] !== token) {
-        urlsToNotify.add(url);
+    if (this.#persistedPaused) {
+      this.#syncer.pause();
+    } else {
+      if (wasConfigCorrupt) {
+        this.#syncer.start();
       }
-    }
-    for (const url of preserveSet) {
-      if (
-        nextTokens[url] !== undefined ||
-        this.resolveHubAuth(url).token !== null
-      ) {
-        urlsToNotify.add(url);
+      const authOrTargetChanged =
+        previousPaused ||
+        previousHub?.url !== nextHub?.url ||
+        previousHub?.ingestToken !== nextHub?.ingestToken;
+      if (authOrTargetChanged) {
+        this.#syncer.notifyAuthUpdated();
       }
+      this.#syncer.kick({
+        telemetryDirty:
+          effectiveArchive.ok && effectiveArchive.archiveMode === "hub",
+      });
     }
-    for (const url of urlsToNotify) {
-      this.#syncer.notifyAuthUpdated(url);
-    }
-    this.#syncer.kick({
-      telemetryDirty:
-        effectiveArchive.ok && effectiveArchive.archiveMode === "hub",
-    });
 
     const effectiveSource: "persisted" | "ephemeral_env" | "none" =
-      this.#persistedDefaultHubUrl !== null
+      !this.#persistedPaused && this.#persistedHub !== null
         ? "persisted"
         : effectiveArchive.ok && effectiveArchive.archiveMode === "hub"
           ? "ephemeral_env"
@@ -1973,7 +1724,7 @@ export class DaemonCoordinator {
         daemonInstanceId: this.#daemonInstanceId,
         pid: process.pid,
         configPath: diskConfig.configPath,
-        configDigest: persistedDigest,
+        configDigest: diskConfig.digest,
         archiveMode:
           effectiveArchive.ok && effectiveArchive.archiveMode === "hub"
             ? "hub"
@@ -1982,8 +1733,7 @@ export class DaemonCoordinator {
           ? { archiveHubUrl: effectiveArchive.archiveHubUrl }
           : {}),
         effectiveSource,
-        configuredHubUrls: Object.keys(nextTokens).toSorted(),
-        prunedHubUrls: prunedHubUrls.toSorted(),
+        paused: this.#persistedPaused,
       },
     };
   }
@@ -2125,7 +1875,7 @@ export class DaemonCoordinator {
     });
     const effectiveArchive = this.getArchiveConfig();
     const effectiveSource: "persisted" | "ephemeral_env" | "none" =
-      this.#persistedDefaultHubUrl !== null
+      !this.#persistedPaused && this.#persistedHub !== null
         ? "persisted"
         : effectiveArchive.ok && effectiveArchive.archiveMode === "hub"
           ? "ephemeral_env"
@@ -2134,6 +1884,7 @@ export class DaemonCoordinator {
     const {
       archiveHubUrl: _ignoredBaseHubUrl,
       archiveConfigError: _ignoredBaseConfigError,
+      paused: _ignoredBasePaused,
       ...baseSummaryWithoutArchive
     } = baseSummary;
 
@@ -2168,6 +1919,7 @@ export class DaemonCoordinator {
         ...(effectiveArchive.ok && effectiveArchive.archiveMode === "hub"
           ? { archiveHubUrl: effectiveArchive.archiveHubUrl }
           : {}),
+        paused: this.#persistedPaused,
         ...(!effectiveArchive.ok
           ? { archiveConfigError: effectiveArchive.message }
           : {}),
@@ -2203,7 +1955,10 @@ export class DaemonCoordinator {
     ) {
       return { token: injected.token.trim(), source: injected.source };
     }
-    const persisted = this.#persistedHubTokens[key];
+    const persisted =
+      this.#persistedHub !== null && this.#persistedHub.url === key
+        ? this.#persistedHub.ingestToken
+        : undefined;
     if (persisted !== undefined && persisted.trim().length > 0) {
       return { token: persisted.trim(), source: "persisted" };
     }
@@ -2230,7 +1985,7 @@ export class DaemonCoordinator {
       this.#ephemeralHubTokens.set(normalized.hubUrl, validated.token);
     }
     if (!this.#shuttingDown && this.#configState === "ok") {
-      this.#syncer.notifyAuthUpdated(normalized.hubUrl);
+      this.#syncer.notifyAuthUpdated();
     }
   }
 
@@ -2687,14 +2442,14 @@ export class DaemonCoordinator {
         : diskConfig.kind === "corrupt"
           ? true
           : this.#loadedConfigDigest !== null;
-    const defaultHubUrl = diagnostics.outbox.configuredHubUrl;
-    const defaultAuth =
-      defaultHubUrl !== undefined
-        ? this.resolveHubAuth(defaultHubUrl)
+    const configuredHubUrl = diagnostics.outbox.configuredHubUrl;
+    const configuredAuth =
+      configuredHubUrl !== undefined
+        ? this.resolveHubAuth(configuredHubUrl)
         : undefined;
     const effectiveIngestTokenFingerprint =
-      defaultAuth?.token !== null && defaultAuth?.token !== undefined
-        ? fingerprintToken(defaultAuth.token)
+      configuredAuth?.token !== null && configuredAuth?.token !== undefined
+        ? fingerprintToken(configuredAuth.token)
         : undefined;
     const configResult = buildDoctorConfigReport({
       diskConfig,
@@ -2706,7 +2461,7 @@ export class DaemonCoordinator {
         ...(effective.archiveHubUrl !== undefined
           ? { archiveHubUrl: effective.archiveHubUrl }
           : {}),
-        configuredHubUrls: [...effective.configuredHubUrls],
+        paused: effective.paused,
         digest: this.#loadedConfigDigest,
       },
       effectiveNodeId: this.#storage.nodeId,
@@ -2822,10 +2577,17 @@ export class DaemonCoordinator {
         storageCheck,
         configReport: configResult.configReport,
         archiveSummary: {
-          ...(defaultHubUrl !== undefined ? { defaultHubUrl } : {}),
-          hubs: [...(diagnostics.outbox.hubs ?? [])],
+          ...(configuredHubUrl !== undefined
+            ? { hubUrl: configuredHubUrl }
+            : diagnostics.outbox.sync !== undefined
+              ? { hubUrl: diagnostics.outbox.sync.hubUrl }
+              : {}),
+          paused: this.#persistedPaused,
+          ...(diagnostics.outbox.sync !== undefined
+            ? { sync: diagnostics.outbox.sync }
+            : {}),
           scopeNote:
-            "hubs reflect per-hub session archive outbox sync and node heartbeat contact; turn outcomes are scoped per turn.",
+            "sync reflects single-hub session archive outbox delivery and node heartbeat contact; turn outcomes are scoped per turn.",
         },
         diagnostics,
       },
@@ -3658,7 +3420,6 @@ export class DaemonCoordinator {
           effort: input.effort,
           workspace: input.workspace,
           cwd: input.cwd,
-          localOnly: input.localOnly,
         });
 
         if (requestId !== undefined) {
@@ -3697,7 +3458,6 @@ export class DaemonCoordinator {
         }
 
         const archiveResolution = this.#resolveArchiveIntentForRequest({
-          localOnly: input.localOnly,
           callerArchiveIntent: input.callerArchiveIntent,
         });
         if (!archiveResolution.ok) {
@@ -3713,59 +3473,106 @@ export class DaemonCoordinator {
           };
         }
 
-        const releaseInFlightHub =
-          this.#retainInFlightArchiveHub(archiveResolution);
+        const preparedGuard =
+          await this.#acquireInheritedWorktreeAndCheckCapacity({
+            workspace: input.workspace,
+            requestedCwd: input.cwd,
+            effectiveCwd,
+            harness: input.harness,
+            model: input.model,
+            effort: input.effort,
+          });
+        if (!preparedGuard.ok) {
+          return preparedGuard;
+        }
+        if (this.#shuttingDown) {
+          preparedGuard.releaseRef?.();
+          return { ok: false, error: this.#shuttingDownError() };
+        }
+        const inheritedWorktreePath = preparedGuard.inheritedWorktreePath;
+
+        const sessionId = this.#storage.allocateSessionId();
+        this.#creatingSessionIds.add(sessionId);
+        let preparedWorkspace: Workspace | undefined;
+        let committedSession = false;
         try {
-          const preparedGuard =
-            await this.#acquireInheritedWorktreeAndCheckCapacity({
-              workspace: input.workspace,
-              requestedCwd: input.cwd,
-              effectiveCwd,
-              harness: input.harness,
-              model: input.model,
-              effort: input.effort,
-            });
-          if (!preparedGuard.ok) {
-            return preparedGuard;
-          }
-          if (this.#shuttingDown) {
-            preparedGuard.releaseRef?.();
-            return { ok: false, error: this.#shuttingDownError() };
-          }
-          const inheritedWorktreePath = preparedGuard.inheritedWorktreePath;
-
-          const sessionId = this.#storage.allocateSessionId();
-          this.#creatingSessionIds.add(sessionId);
-          let preparedWorkspace: Workspace | undefined;
-          let committedSession = false;
-          try {
-            const ownership = this.#worktreesOwnership();
-            const prepared = await prepareWorkspace({
-              mode: input.workspace,
-              requestedCwd: input.cwd,
-              sessionId,
-              worktreesDir: this.#worktreesDir,
-              ownership,
-            });
-            if (!prepared.ok) {
-              return {
-                ok: false,
-                error: {
-                  status:
-                    prepared.code === "WORKTREES_DIR_OWNED_BY_OTHER_NODE" ||
-                    prepared.code === "LEGACY_STATE_DIR_UNSUPPORTED"
-                      ? 409
-                      : 422,
-                  body: {
-                    code: prepared.code,
-                    message: prepared.message,
-                  },
+          const ownership = this.#worktreesOwnership();
+          const prepared = await prepareWorkspace({
+            mode: input.workspace,
+            requestedCwd: input.cwd,
+            sessionId,
+            worktreesDir: this.#worktreesDir,
+            ownership,
+          });
+          if (!prepared.ok) {
+            return {
+              ok: false,
+              error: {
+                status:
+                  prepared.code === "WORKTREES_DIR_OWNED_BY_OTHER_NODE" ||
+                  prepared.code === "LEGACY_STATE_DIR_UNSUPPORTED"
+                    ? 409
+                    : 422,
+                body: {
+                  code: prepared.code,
+                  message: prepared.message,
                 },
-              };
-            }
-            preparedWorkspace = prepared.workspace;
+              },
+            };
+          }
+          preparedWorkspace = prepared.workspace;
 
+          if (this.#shuttingDown) {
+            return {
+              ok: false,
+              error: await this.#reclaimWorktreeWithErrorNote(
+                sessionId,
+                prepared.workspace,
+                this.#shuttingDownError(),
+              ),
+            };
+          }
+
+          const effortSelection =
+            input.effort !== undefined
+              ? ("explicit" as const)
+              : ("harness_default" as const);
+          const acceptInDb = () => {
             if (this.#shuttingDown) {
+              return { kind: "shutting_down" as const };
+            }
+            return this.#storage.acceptCreate({
+              sessionId,
+              ...(requestId !== undefined ? { requestId } : {}),
+              requestHash,
+              requestedTarget: {
+                harness: input.harness,
+                model: input.model,
+                ...(input.effort !== undefined ? { effort: input.effort } : {}),
+              },
+              effortSelection,
+              workspace: prepared.workspace,
+              ...(inheritedWorktreePath !== undefined
+                ? { inheritedWorktreePath }
+                : {}),
+              archiveMode: archiveResolution.archiveMode,
+              ...(archiveResolution.archiveMode === "hub" &&
+              archiveResolution.archiveHubUrl !== undefined
+                ? { archiveHubUrl: archiveResolution.archiveHubUrl }
+                : {}),
+            });
+          };
+
+          const accepted =
+            inheritedWorktreePath !== undefined
+              ? await this.#withWorktreePathLock(
+                  inheritedWorktreePath,
+                  async () => acceptInDb(),
+                )
+              : acceptInDb();
+
+          if (accepted.kind !== "accepted") {
+            if (accepted.kind === "shutting_down") {
               return {
                 ok: false,
                 error: await this.#reclaimWorktreeWithErrorNote(
@@ -3775,130 +3582,77 @@ export class DaemonCoordinator {
                 ),
               };
             }
-
-            const effortSelection =
-              input.effort !== undefined
-                ? ("explicit" as const)
-                : ("harness_default" as const);
-            const acceptInDb = () => {
-              if (this.#shuttingDown) {
-                return { kind: "shutting_down" as const };
-              }
-              return this.#storage.acceptCreate({
-                sessionId,
-                ...(requestId !== undefined ? { requestId } : {}),
-                requestHash,
-                requestedTarget: {
-                  harness: input.harness,
-                  model: input.model,
-                  ...(input.effort !== undefined
-                    ? { effort: input.effort }
-                    : {}),
-                },
-                effortSelection,
-                workspace: prepared.workspace,
-                ...(inheritedWorktreePath !== undefined
-                  ? { inheritedWorktreePath }
-                  : {}),
-                archiveMode: archiveResolution.archiveMode,
-                ...(archiveResolution.archiveMode === "hub" &&
-                archiveResolution.archiveHubUrl !== undefined
-                  ? { archiveHubUrl: archiveResolution.archiveHubUrl }
-                  : {}),
-              });
-            };
-
-            const accepted =
-              inheritedWorktreePath !== undefined
-                ? await this.#withWorktreePathLock(
-                    inheritedWorktreePath,
-                    async () => acceptInDb(),
-                  )
-                : acceptInDb();
-
-            if (accepted.kind !== "accepted") {
-              if (accepted.kind === "shutting_down") {
-                return {
-                  ok: false,
-                  error: await this.#reclaimWorktreeWithErrorNote(
-                    sessionId,
-                    prepared.workspace,
-                    this.#shuttingDownError(),
-                  ),
-                };
-              }
-              const cleanup = await this.#reclaimWorktreeOnCreateFailure(
-                sessionId,
-                prepared.workspace,
-              );
-              const retentionNote =
-                cleanup?.worktreeRetained &&
-                cleanup.retentionDetail !== undefined
-                  ? ` ${cleanup.retentionDetail}`
-                  : "";
-              if (accepted.kind === "insufficient_disk") {
-                return {
-                  ok: false,
-                  error: {
-                    status: 507,
-                    body: {
-                      code: "CAPACITY_EXCEEDED",
-                      message: `Insufficient free disk space (${String(accepted.availableDiskBytes)} bytes available).${retentionNote}`,
-                    },
-                  },
-                };
-              }
-              if (accepted.kind === "conflict") {
-                return {
-                  ok: false,
-                  error: buildIdempotencyConflictError({
-                    existingSessionId: accepted.existingSessionId,
-                    existingTurnId: accepted.existingTurnId,
-                    retentionNote,
-                  }),
-                };
-              }
+            const cleanup = await this.#reclaimWorktreeOnCreateFailure(
+              sessionId,
+              prepared.workspace,
+            );
+            const retentionNote =
+              cleanup?.worktreeRetained && cleanup.retentionDetail !== undefined
+                ? ` ${cleanup.retentionDetail}`
+                : "";
+            if (accepted.kind === "insufficient_disk") {
               return {
-                ok: true,
-                status: 200,
-                body: {
-                  session: accepted.session,
-                  idempotentReplay: true,
-                  reused: true,
+                ok: false,
+                error: {
+                  status: 507,
+                  body: {
+                    code: "CAPACITY_EXCEEDED",
+                    message: `Insufficient free disk space (${String(accepted.availableDiskBytes)} bytes available).${retentionNote}`,
+                  },
                 },
               };
             }
-            committedSession = true;
-
-            this.#notifySessionMilestones(accepted.session.sessionId);
-
+            if (accepted.kind === "conflict") {
+              return {
+                ok: false,
+                error: buildIdempotencyConflictError({
+                  existingSessionId: accepted.existingSessionId,
+                  existingTurnId: accepted.existingTurnId,
+                  retentionNote,
+                }),
+              };
+            }
             return {
               ok: true,
-              status: 201,
+              status: 200,
               body: {
                 session: accepted.session,
-                idempotentReplay: false,
-                reused: false,
+                idempotentReplay: true,
+                reused: true,
               },
             };
-          } catch (error) {
-            if (!committedSession && preparedWorkspace !== undefined) {
-              try {
-                await this.#reclaimWorktreeOnCreateFailure(
-                  sessionId,
-                  preparedWorkspace,
-                );
-              } catch {
-                // Preserve the original failure while attempting best-effort safe cleanup.
-              }
-            }
-            throw error;
-          } finally {
-            this.#creatingSessionIds.delete(sessionId);
-            preparedGuard.releaseRef?.();
           }
+          committedSession = true;
+
+          this.#notifySessionMilestones(accepted.session.sessionId);
+
+          return {
+            ok: true,
+            status: 201,
+            body: {
+              session: accepted.session,
+              idempotentReplay: false,
+              reused: false,
+              ...(archiveResolution.archiveNotice !== undefined
+                ? { archiveNotice: archiveResolution.archiveNotice }
+                : {}),
+            },
+          };
+        } catch (error) {
+          if (!committedSession && preparedWorkspace !== undefined) {
+            try {
+              await this.#reclaimWorktreeOnCreateFailure(
+                sessionId,
+                preparedWorkspace,
+              );
+            } catch {
+              // Preserve the original failure while attempting best-effort safe cleanup.
+            }
+          }
+          throw error;
         } finally {
-          releaseInFlightHub();
+          this.#creatingSessionIds.delete(sessionId);
+          preparedGuard.releaseRef?.();
         }
       });
     });
@@ -4210,9 +3964,6 @@ export class DaemonCoordinator {
           workspace: input.workspace,
           cwd: input.cwd,
           prompt: input.prompt,
-          ...(input.localOnly !== undefined
-            ? { localOnly: input.localOnly }
-            : {}),
         });
 
         const effortSelection =
@@ -4257,7 +4008,6 @@ export class DaemonCoordinator {
         }
 
         const archiveResolution = this.#resolveArchiveIntentForRequest({
-          localOnly: input.localOnly,
           callerArchiveIntent: input.callerArchiveIntent,
         });
         if (!archiveResolution.ok) {
@@ -4273,242 +4023,237 @@ export class DaemonCoordinator {
           };
         }
 
-        const releaseInFlightHub =
-          this.#retainInFlightArchiveHub(archiveResolution);
+        // Defer target validation until `prepareWorkspace` resolves the actual execution
+        // directory (`worktree` checkout or `inherit` cwd), while still acquiring any
+        // inherited-worktree reference and verifying disk capacity upfront.
+        const preparedGuard =
+          await this.#acquireInheritedWorktreeAndCheckCapacity({
+            workspace: input.workspace,
+            requestedCwd: input.cwd,
+            effectiveCwd,
+            harness: input.harness,
+            model: input.model,
+            effort: input.effort,
+            skipTargetValidation: true,
+          });
+        if (!preparedGuard.ok) {
+          return preparedGuard;
+        }
+        if (this.#shuttingDown) {
+          preparedGuard.releaseRef?.();
+          return { ok: false, error: this.#shuttingDownError() };
+        }
+        const inheritedWorktreePath = preparedGuard.inheritedWorktreePath;
+
+        const sessionId = this.#storage.allocateSessionId();
+        this.#creatingSessionIds.add(sessionId);
+        let preparedWorkspace: Workspace | undefined;
+        let committedSession = false;
         try {
-          // Defer target validation until `prepareWorkspace` resolves the actual execution
-          // directory (`worktree` checkout or `inherit` cwd), while still acquiring any
-          // inherited-worktree reference and verifying disk capacity upfront.
-          const preparedGuard =
-            await this.#acquireInheritedWorktreeAndCheckCapacity({
-              workspace: input.workspace,
-              requestedCwd: input.cwd,
-              effectiveCwd,
-              harness: input.harness,
-              model: input.model,
-              effort: input.effort,
-              skipTargetValidation: true,
-            });
-          if (!preparedGuard.ok) {
-            return preparedGuard;
-          }
-          if (this.#shuttingDown) {
-            preparedGuard.releaseRef?.();
-            return { ok: false, error: this.#shuttingDownError() };
-          }
-          const inheritedWorktreePath = preparedGuard.inheritedWorktreePath;
-
-          const sessionId = this.#storage.allocateSessionId();
-          this.#creatingSessionIds.add(sessionId);
-          let preparedWorkspace: Workspace | undefined;
-          let committedSession = false;
-          try {
-            const ownership = this.#worktreesOwnership();
-            const prepared = await prepareWorkspace({
-              mode: input.workspace,
-              requestedCwd: input.cwd,
-              sessionId,
-              worktreesDir: this.#worktreesDir,
-              ownership,
-            });
-            if (!prepared.ok) {
-              return {
-                ok: false,
-                error: {
-                  status:
-                    prepared.code === "WORKTREES_DIR_OWNED_BY_OTHER_NODE" ||
-                    prepared.code === "LEGACY_STATE_DIR_UNSUPPORTED"
-                      ? 409
-                      : 422,
-                  body: {
-                    code: prepared.code,
-                    message: prepared.message,
-                  },
-                },
-              };
-            }
-            preparedWorkspace = prepared.workspace;
-
-            if (this.#shuttingDown) {
-              return {
-                ok: false,
-                error: await this.#reclaimWorktreeWithErrorNote(
-                  sessionId,
-                  prepared.workspace,
-                  this.#shuttingDownError(),
-                ),
-              };
-            }
-
-            // Verify the execution target against the actual execution directory
-            // (checked-out worktree for `worktree` mode, caller cwd for `inherit`),
-            // rolling back the clean temporary worktree if validation fails.
-            const validTarget = await this.#validateTargetForDirectory({
-              harness: input.harness,
-              model: input.model,
-              effort: input.effort,
-              cwd: prepared.workspace.effectiveCwd,
-            });
-            if (!validTarget.ok) {
-              return {
-                ok: false,
-                error: await this.#reclaimWorktreeWithErrorNote(
-                  sessionId,
-                  prepared.workspace,
-                  validTarget.error,
-                ),
-              };
-            }
-
-            if (this.#shuttingDown) {
-              return {
-                ok: false,
-                error: await this.#reclaimWorktreeWithErrorNote(
-                  sessionId,
-                  prepared.workspace,
-                  this.#shuttingDownError(),
-                ),
-              };
-            }
-
-            const acceptInDb = () => {
-              if (this.#shuttingDown) {
-                return { kind: "shutting_down" as const };
-              }
-              return this.#storage.acceptInvoke({
-                sessionId,
-                ...(requestId !== undefined ? { requestId } : {}),
-                requestHash,
-                requestedTarget: {
-                  harness: input.harness,
-                  model: input.model,
-                  ...(input.effort !== undefined
-                    ? { effort: input.effort }
-                    : {}),
-                },
-                effortSelection,
-                workspace: prepared.workspace,
-                ...(inheritedWorktreePath !== undefined
-                  ? { inheritedWorktreePath }
-                  : {}),
-                prompt: input.prompt,
-                archiveMode: archiveResolution.archiveMode,
-                ...(archiveResolution.archiveMode === "hub" &&
-                archiveResolution.archiveHubUrl !== undefined
-                  ? { archiveHubUrl: archiveResolution.archiveHubUrl }
-                  : {}),
-              });
-            };
-
-            const accepted =
-              inheritedWorktreePath !== undefined
-                ? await this.#withWorktreePathLock(
-                    inheritedWorktreePath,
-                    async () => acceptInDb(),
-                  )
-                : acceptInDb();
-
-            this.#phaseTimingsMs.lastInvokeAcceptMs = Number(
-              (performance.now() - start).toFixed(2),
-            );
-            this.#recordTrace("invoke_accept", accepted.kind);
-
-            if (accepted.kind === "shutting_down") {
-              return {
-                ok: false,
-                error: await this.#reclaimWorktreeWithErrorNote(
-                  sessionId,
-                  prepared.workspace,
-                  this.#shuttingDownError(),
-                ),
-              };
-            }
-
-            const cleanup =
-              accepted.kind !== "accepted"
-                ? await this.#reclaimWorktreeOnCreateFailure(
-                    sessionId,
-                    prepared.workspace,
-                  )
-                : undefined;
-            const retentionNote =
-              cleanup?.worktreeRetained && cleanup.retentionDetail !== undefined
-                ? ` ${cleanup.retentionDetail}`
-                : "";
-
-            if (accepted.kind === "insufficient_disk") {
-              return {
-                ok: false,
-                error: {
-                  status: 507,
-                  body: {
-                    code: "CAPACITY_EXCEEDED",
-                    message: `Insufficient free disk space (${String(accepted.availableDiskBytes)} bytes available).${retentionNote}`,
-                  },
-                },
-              };
-            }
-            if (accepted.kind === "conflict") {
-              return {
-                ok: false,
-                error: buildIdempotencyConflictError({
-                  existingSessionId: accepted.existingSessionId,
-                  existingTurnId: accepted.existingTurnId,
-                  retentionNote,
-                }),
-              };
-            }
-            if (accepted.kind === "replay") {
-              return {
-                ok: true,
-                status: 200,
+          const ownership = this.#worktreesOwnership();
+          const prepared = await prepareWorkspace({
+            mode: input.workspace,
+            requestedCwd: input.cwd,
+            sessionId,
+            worktreesDir: this.#worktreesDir,
+            ownership,
+          });
+          if (!prepared.ok) {
+            return {
+              ok: false,
+              error: {
+                status:
+                  prepared.code === "WORKTREES_DIR_OWNED_BY_OTHER_NODE" ||
+                  prepared.code === "LEGACY_STATE_DIR_UNSUPPORTED"
+                    ? 409
+                    : 422,
                 body: {
-                  session: accepted.session,
-                  turn: accepted.turn,
-                  idempotentReplay: true,
-                  reused: true,
+                  code: prepared.code,
+                  message: prepared.message,
                 },
-              };
+              },
+            };
+          }
+          preparedWorkspace = prepared.workspace;
+
+          if (this.#shuttingDown) {
+            return {
+              ok: false,
+              error: await this.#reclaimWorktreeWithErrorNote(
+                sessionId,
+                prepared.workspace,
+                this.#shuttingDownError(),
+              ),
+            };
+          }
+
+          // Verify the execution target against the actual execution directory
+          // (checked-out worktree for `worktree` mode, caller cwd for `inherit`),
+          // rolling back the clean temporary worktree if validation fails.
+          const validTarget = await this.#validateTargetForDirectory({
+            harness: input.harness,
+            model: input.model,
+            effort: input.effort,
+            cwd: prepared.workspace.effectiveCwd,
+          });
+          if (!validTarget.ok) {
+            return {
+              ok: false,
+              error: await this.#reclaimWorktreeWithErrorNote(
+                sessionId,
+                prepared.workspace,
+                validTarget.error,
+              ),
+            };
+          }
+
+          if (this.#shuttingDown) {
+            return {
+              ok: false,
+              error: await this.#reclaimWorktreeWithErrorNote(
+                sessionId,
+                prepared.workspace,
+                this.#shuttingDownError(),
+              ),
+            };
+          }
+
+          const acceptInDb = () => {
+            if (this.#shuttingDown) {
+              return { kind: "shutting_down" as const };
             }
-            committedSession = true;
+            return this.#storage.acceptInvoke({
+              sessionId,
+              ...(requestId !== undefined ? { requestId } : {}),
+              requestHash,
+              requestedTarget: {
+                harness: input.harness,
+                model: input.model,
+                ...(input.effort !== undefined ? { effort: input.effort } : {}),
+              },
+              effortSelection,
+              workspace: prepared.workspace,
+              ...(inheritedWorktreePath !== undefined
+                ? { inheritedWorktreePath }
+                : {}),
+              prompt: input.prompt,
+              archiveMode: archiveResolution.archiveMode,
+              ...(archiveResolution.archiveMode === "hub" &&
+              archiveResolution.archiveHubUrl !== undefined
+                ? { archiveHubUrl: archiveResolution.archiveHubUrl }
+                : {}),
+            });
+          };
 
-            this.#notifySessionMilestones(accepted.session.sessionId);
+          const accepted =
+            inheritedWorktreePath !== undefined
+              ? await this.#withWorktreePathLock(
+                  inheritedWorktreePath,
+                  async () => acceptInDb(),
+                )
+              : acceptInDb();
 
-            // Dispatch asynchronously so HTTP 201 returns immediately with durable IDs.
-            this.#dispatchTurnAsync(
-              accepted.session,
-              accepted.turn,
-              input.prompt,
-            );
+          this.#phaseTimingsMs.lastInvokeAcceptMs = Number(
+            (performance.now() - start).toFixed(2),
+          );
+          this.#recordTrace("invoke_accept", accepted.kind);
 
+          if (accepted.kind === "shutting_down") {
+            return {
+              ok: false,
+              error: await this.#reclaimWorktreeWithErrorNote(
+                sessionId,
+                prepared.workspace,
+                this.#shuttingDownError(),
+              ),
+            };
+          }
+
+          const cleanup =
+            accepted.kind !== "accepted"
+              ? await this.#reclaimWorktreeOnCreateFailure(
+                  sessionId,
+                  prepared.workspace,
+                )
+              : undefined;
+          const retentionNote =
+            cleanup?.worktreeRetained && cleanup.retentionDetail !== undefined
+              ? ` ${cleanup.retentionDetail}`
+              : "";
+
+          if (accepted.kind === "insufficient_disk") {
+            return {
+              ok: false,
+              error: {
+                status: 507,
+                body: {
+                  code: "CAPACITY_EXCEEDED",
+                  message: `Insufficient free disk space (${String(accepted.availableDiskBytes)} bytes available).${retentionNote}`,
+                },
+              },
+            };
+          }
+          if (accepted.kind === "conflict") {
+            return {
+              ok: false,
+              error: buildIdempotencyConflictError({
+                existingSessionId: accepted.existingSessionId,
+                existingTurnId: accepted.existingTurnId,
+                retentionNote,
+              }),
+            };
+          }
+          if (accepted.kind === "replay") {
             return {
               ok: true,
-              status: 201,
+              status: 200,
               body: {
                 session: accepted.session,
                 turn: accepted.turn,
-                idempotentReplay: false,
-                reused: false,
+                idempotentReplay: true,
+                reused: true,
               },
             };
-          } catch (error) {
-            if (!committedSession && preparedWorkspace !== undefined) {
-              try {
-                await this.#reclaimWorktreeOnCreateFailure(
-                  sessionId,
-                  preparedWorkspace,
-                );
-              } catch {
-                // Preserve the original failure while attempting best-effort safe cleanup.
-              }
-            }
-            throw error;
-          } finally {
-            this.#creatingSessionIds.delete(sessionId);
-            preparedGuard.releaseRef?.();
           }
+          committedSession = true;
+
+          this.#notifySessionMilestones(accepted.session.sessionId);
+
+          // Dispatch asynchronously so HTTP 201 returns immediately with durable IDs.
+          this.#dispatchTurnAsync(
+            accepted.session,
+            accepted.turn,
+            input.prompt,
+          );
+
+          return {
+            ok: true,
+            status: 201,
+            body: {
+              session: accepted.session,
+              turn: accepted.turn,
+              idempotentReplay: false,
+              reused: false,
+              ...(archiveResolution.archiveNotice !== undefined
+                ? { archiveNotice: archiveResolution.archiveNotice }
+                : {}),
+            },
+          };
+        } catch (error) {
+          if (!committedSession && preparedWorkspace !== undefined) {
+            try {
+              await this.#reclaimWorktreeOnCreateFailure(
+                sessionId,
+                preparedWorkspace,
+              );
+            } catch {
+              // Preserve the original failure while attempting best-effort safe cleanup.
+            }
+          }
+          throw error;
         } finally {
-          releaseInFlightHub();
+          this.#creatingSessionIds.delete(sessionId);
+          preparedGuard.releaseRef?.();
         }
       });
     });
@@ -7414,17 +7159,6 @@ export class DaemonCoordinator {
             },
           };
         }
-      }
-
-      if (
-        finalOutcome.ok &&
-        finalOutcome.body.session.lifecycle !== "open" &&
-        finalOutcome.body.session.archiveMode === "hub" &&
-        finalOutcome.body.session.archiveHubUrl !== undefined
-      ) {
-        this.#pruneRetiredHubIfUnreferenced(
-          finalOutcome.body.session.archiveHubUrl,
-        );
       }
 
       return finalOutcome;

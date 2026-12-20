@@ -2,6 +2,7 @@ import {
   transcriptAttachmentRefSchema,
   type AgentSession,
   type AgentSessionSummaryStatus,
+  type ArchiveNotice,
   type DaemonStatusResult,
   type DaemonStopResult,
   type DoctorResponse,
@@ -189,6 +190,7 @@ export type CreateCommandResult =
       readonly kind: "created";
       readonly session: AgentSession;
       readonly idempotentReplay: boolean;
+      readonly archiveNotice?: ArchiveNotice;
     }
   | RejectionResult;
 
@@ -201,7 +203,6 @@ export async function executeCreateCommand(
     readonly workspace: "worktree" | "inherit";
     readonly cwd?: string | undefined;
     readonly requestId?: string | undefined;
-    readonly localOnly?: boolean | undefined;
   },
 ): Promise<CreateCommandResult> {
   try {
@@ -216,9 +217,6 @@ export async function executeCreateCommand(
         ...(input.requestId !== undefined
           ? { requestId: input.requestId }
           : {}),
-        ...(input.localOnly !== undefined
-          ? { localOnly: input.localOnly }
-          : {}),
       },
       deps.signal !== undefined ? { signal: deps.signal } : undefined,
     );
@@ -226,6 +224,9 @@ export async function executeCreateCommand(
       kind: "created",
       session: created.session,
       idempotentReplay: created.reused,
+      ...(created.archiveNotice !== undefined
+        ? { archiveNotice: created.archiveNotice }
+        : {}),
     };
   } catch (error) {
     if (isStarClientError(error)) {
@@ -241,12 +242,14 @@ export type InvokeCommandResult =
       readonly session: AgentSession;
       readonly turn: Turn;
       readonly idempotentReplay: boolean;
+      readonly archiveNotice?: ArchiveNotice;
     }
   | {
       readonly kind: "completed";
       readonly session: AgentSession;
       readonly turn: Turn;
       readonly idempotentReplay: boolean;
+      readonly archiveNotice?: ArchiveNotice;
     }
   | RejectionResult
   | AbortedCommandResult
@@ -254,6 +257,7 @@ export type InvokeCommandResult =
       readonly kind: "turn_not_completed";
       readonly session: AgentSession;
       readonly turn: Turn;
+      readonly archiveNotice?: ArchiveNotice;
     };
 
 async function runDispatchCommand(options: {
@@ -264,11 +268,13 @@ async function runDispatchCommand(options: {
     readonly session: AgentSession;
     readonly turn: Turn;
     readonly reused: boolean;
+    readonly archiveNotice?: ArchiveNotice;
   }>;
   readonly onWait: (client: ReturnType<typeof createStarClient>) => Promise<{
     readonly session: AgentSession;
     readonly turn: Turn;
     readonly reused: boolean;
+    readonly archiveNotice?: ArchiveNotice;
   }>;
 }): Promise<InvokeCommandResult> {
   try {
@@ -285,6 +291,9 @@ async function runDispatchCommand(options: {
         session: accepted.session,
         turn: accepted.turn,
         idempotentReplay: accepted.reused,
+        ...(accepted.archiveNotice !== undefined
+          ? { archiveNotice: accepted.archiveNotice }
+          : {}),
       };
     }
     const settled = await options.onWait(client);
@@ -294,12 +303,18 @@ async function runDispatchCommand(options: {
         session: settled.session,
         turn: settled.turn,
         idempotentReplay: settled.reused,
+        ...(settled.archiveNotice !== undefined
+          ? { archiveNotice: settled.archiveNotice }
+          : {}),
       };
     }
     return {
       kind: "turn_not_completed",
       session: settled.session,
       turn: settled.turn,
+      ...(settled.archiveNotice !== undefined
+        ? { archiveNotice: settled.archiveNotice }
+        : {}),
     };
   } catch (error) {
     if (isStarClientError(error)) {
@@ -446,7 +461,6 @@ export async function executeInvokeCommand(
     readonly promptStdin?: boolean | undefined;
     readonly detach: boolean;
     readonly requestId?: string | undefined;
-    readonly localOnly?: boolean | undefined;
   },
 ): Promise<InvokeCommandResult> {
   const resolved = await resolveDispatchPrompt(deps, input);
@@ -461,7 +475,6 @@ export async function executeInvokeCommand(
     ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
     prompt: resolved.prompt,
     ...(input.requestId !== undefined ? { requestId: input.requestId } : {}),
-    ...(input.localOnly !== undefined ? { localOnly: input.localOnly } : {}),
   };
   return await runDispatchCommand({
     deps,
@@ -1386,7 +1399,6 @@ export async function executeSetupCommand(
     readonly hubUrl?: string | undefined;
     readonly tokenStdin: boolean;
     readonly noHub: boolean;
-    readonly authOnly: boolean;
     readonly apply: boolean;
   },
 ): Promise<SetupCommandResult> {
@@ -1411,7 +1423,6 @@ export async function executeSetupCommand(
         ...(input.hubUrl !== undefined ? { hubUrl: input.hubUrl } : {}),
         ...(ingestToken !== undefined ? { ingestToken } : {}),
         noHub: input.noHub,
-        authOnly: input.authOnly,
         applyOnly: input.apply,
       },
       deps.signal !== undefined ? { signal: deps.signal } : undefined,

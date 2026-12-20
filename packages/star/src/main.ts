@@ -17,6 +17,7 @@ import {
   isTerminalTurnStatus,
   MAX_MILESTONES_TAIL,
   type AgentSession,
+  type ArchiveNotice,
   type DaemonStatusResult,
   type DaemonStopBlocker,
   type DaemonStopResult,
@@ -286,8 +287,6 @@ const STAR_FAILURE_NEXT_STEPS: Readonly<Record<string, string>> = {
     "Pass '--hub-url <url> --token-stdin', '--no-hub', '--node-name <name>', or '--apply' (run 'star setup --help' for examples).",
   CONFLICTING_SETUP_OPTIONS:
     "Run 'star setup --help' and separate mutually exclusive flags (`--apply`, `--no-hub`, `--hub-url`).",
-  INVALID_AUTH_ONLY_USAGE:
-    "Pass '--auth-only' together with '--hub-url <url> --token-stdin'.",
   MISSING_HUB_AUTH_PAIR: "Pass '--hub-url <url>' and '--token-stdin' together.",
   INCOMPLETE_HUB_ENV_PAIR:
     "Export both STAR_HUB_INGEST_URL and STAR_HUB_INGEST_TOKEN together (or unset both to use persisted config / local_only).",
@@ -298,7 +297,7 @@ const STAR_FAILURE_NEXT_STEPS: Readonly<Record<string, string>> = {
   INVALID_HUB_INGEST_TOKEN:
     "Provide a valid non-empty ingest token in STAR_HUB_INGEST_TOKEN.",
   ARCHIVE_DESTINATION_CONFLICT:
-    "Align or unset conflicting STAR_HUB_INGEST_URL / STAR_HUB_INGEST_TOKEN, pass '--local-only' for an isolated session, or run 'star setup' and 'star setup --apply'.",
+    "Align or unset conflicting STAR_HUB_INGEST_URL / STAR_HUB_INGEST_TOKEN, or run 'star setup' and 'star setup --apply'.",
   HARNESS_NOT_FOUND:
     "Run 'star doctor' and 'star models' to inspect installed harnesses on this node.",
   MODEL_NOT_FOUND:
@@ -431,12 +430,22 @@ function createStarNotFoundTextFormatter(hint: string) {
   };
 }
 
+function formatArchiveNoticeLines(archiveNotice?: ArchiveNotice): string[] {
+  if (archiveNotice === undefined) {
+    return [];
+  }
+  return [
+    `ArchiveNotice: [${archiveNotice.code}] queued=${String(archiveNotice.queued)} ${toSingleSafeLine(archiveNotice.message, archiveNotice.message)}`,
+  ];
+}
+
 function formatTurnOutcomeFailureText(payload: {
   readonly sessionId?: string | undefined;
   readonly turnId?: string | undefined;
   readonly status?: string | undefined;
   readonly observedTarget?: ObservedTarget | undefined;
   readonly targetDivergence?: TargetDivergence | undefined;
+  readonly archiveNotice?: ArchiveNotice | undefined;
   readonly message: string;
 }) {
   const turnTarget = payload.turnId ?? "<turnId>";
@@ -447,6 +456,7 @@ function formatTurnOutcomeFailureText(payload: {
       `Turn ${payload.turnId ?? ""} (${payload.status ?? "failed"}): ${payload.message}`,
       "Turn failed.",
     ),
+    ...formatArchiveNoticeLines(payload.archiveNotice),
     ...formatTargetObservationLines({
       observedTarget: payload.observedTarget,
       targetDivergence: payload.targetDivergence,
@@ -1023,7 +1033,7 @@ function formatSetupResultText(result: NodeSetupResult) {
       ? `hub (${result.archiveHubUrl ?? "configured"})`
       : "local_only";
   const lines: [string, ...string[]] = [
-    `Node setup ${result.action} (archive=${archiveSummary}, source=${result.effectiveSource}).`,
+    `Node setup ${result.action} (archive=${archiveSummary}, source=${result.effectiveSource}, paused=${String(result.paused)}).`,
     `Config: ${result.configPath} (saved=${String(result.saved)}, applied=${String(result.appliedToDaemon)})`,
   ];
   if (result.nodeId !== undefined) {
@@ -1036,12 +1046,6 @@ function formatSetupResultText(result: NodeSetupResult) {
       ? `Daemon: running (pid=${String(result.pid ?? "")})`
       : "Daemon: not running (not started)",
   );
-  lines.push(
-    `Configured Hubs (${String(result.configuredHubUrls.length)}): ${result.configuredHubUrls.join(", ") || "none"}`,
-  );
-  if ((result.prunedHubUrls?.length ?? 0) > 0) {
-    lines.push(`Pruned Retired Hubs: ${result.prunedHubUrls!.join(", ")}`);
-  }
   return text.lines(lines);
 }
 
@@ -1055,7 +1059,7 @@ function formatDaemonStatusText(payload: DaemonStatusResult) {
       `Daemon: not running`,
       `Node: ${payload.nodeId ?? "(uninitialized)"}`,
       `StateDir: ${payload.stateDirRealpath}`,
-      `Config: state=${payload.config.configState} archive=${archiveLabel} source=${payload.config.effectiveSource}`,
+      `Config: state=${payload.config.configState} archive=${archiveLabel} paused=${String(payload.config.paused ?? false)} source=${payload.config.effectiveSource}`,
     ];
     if (payload.config.configError !== undefined) {
       lines.push(
@@ -1082,7 +1086,7 @@ function formatDaemonStatusText(payload: DaemonStatusResult) {
     `Daemon: ${startState} pid=${String(payload.pid ?? "unknown")} instance=${payload.daemonInstanceId ?? "unknown"} protocol=${String(payload.protocolVersion ?? "unknown")}`,
     `Node: ${payload.nodeId ?? "unknown"}`,
     `StateDir: ${payload.stateDirRealpath}`,
-    `Config: state=${payload.config.configState} archive=${archiveLabel} source=${payload.config.effectiveSource} pendingChanges=${String(payload.config.hasPendingConfigChanges)}`,
+    `Config: state=${payload.config.configState} archive=${archiveLabel} paused=${String(payload.config.paused ?? false)} source=${payload.config.effectiveSource} pendingChanges=${String(payload.config.hasPendingConfigChanges)}`,
   ];
   if (payload.config.configError !== undefined) {
     lines.push(
@@ -1201,10 +1205,12 @@ function buildAcceptedTurnText(payload: {
   readonly targetDivergence?: TargetDivergence | undefined;
   readonly archiveMode: string;
   readonly archiveHubUrl?: string | undefined;
+  readonly archiveNotice?: ArchiveNotice | undefined;
 }) {
   return text.lines([
     `Session: ${payload.sessionId} | Turn: ${payload.turnId} | Status: ${payload.status}`,
     `RequestedTarget: ${formatRequestedTargetSummary(payload.executionTarget, payload.effortSelection)} | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)}`,
+    ...formatArchiveNoticeLines(payload.archiveNotice),
     ...formatTargetObservationLines({
       observedTarget: payload.observedTarget,
       targetDivergence: payload.targetDivergence,
@@ -1224,6 +1230,7 @@ function buildCompletedTurnText(payload: {
   readonly resultText?: string | undefined;
   readonly archiveMode: string;
   readonly archiveHubUrl?: string | undefined;
+  readonly archiveNotice?: ArchiveNotice | undefined;
 }) {
   const header = `Session: ${payload.sessionId} | Turn: ${payload.turnId} | Status: completed | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)}`;
   const requestedLine =
@@ -1232,6 +1239,7 @@ function buildCompletedTurnText(payload: {
           `RequestedTarget: ${formatRequestedTargetSummary(payload.executionTarget, payload.effortSelection)}`,
         ]
       : [];
+  const noticeLines = formatArchiveNoticeLines(payload.archiveNotice);
   const observationLines = formatTargetObservationLines({
     observedTarget: payload.observedTarget,
     targetDivergence: payload.targetDivergence,
@@ -1243,6 +1251,7 @@ function buildCompletedTurnText(payload: {
   );
   return text.lines([
     header,
+    ...noticeLines,
     ...requestedLine,
     ...observationLines,
     ...workspaceLines,
@@ -1273,6 +1282,7 @@ function presentInvokeOrSendResult<
         readonly targetDivergence?: TargetDivergence;
         readonly archiveMode: AgentSession["archiveMode"];
         readonly archiveHubUrl?: string;
+        readonly archiveNotice?: ArchiveNotice;
         readonly idempotentReplay: boolean;
         readonly reused: boolean;
       }) => TAccepted;
@@ -1288,6 +1298,7 @@ function presentInvokeOrSendResult<
         readonly resultText?: string;
         readonly archiveMode: AgentSession["archiveMode"];
         readonly archiveHubUrl?: string;
+        readonly archiveNotice?: ArchiveNotice;
         readonly idempotentReplay: boolean;
         readonly reused: boolean;
       }) => TCompleted;
@@ -1323,6 +1334,7 @@ function presentInvokeOrSendResult<
         readonly status: TurnStatus;
         readonly observedTarget?: ObservedTarget;
         readonly targetDivergence?: TargetDivergence;
+        readonly archiveNotice?: ArchiveNotice;
         readonly error?: TurnError;
       }) => TTurnFailed;
     };
@@ -1404,6 +1416,9 @@ function presentInvokeOrSendResult<
       ...(result.session.archiveHubUrl !== undefined
         ? { archiveHubUrl: result.session.archiveHubUrl }
         : {}),
+      ...(result.archiveNotice !== undefined
+        ? { archiveNotice: result.archiveNotice }
+        : {}),
       idempotentReplay: result.idempotentReplay,
       reused: result.idempotentReplay,
     });
@@ -1430,6 +1445,9 @@ function presentInvokeOrSendResult<
       ...(result.session.archiveHubUrl !== undefined
         ? { archiveHubUrl: result.session.archiveHubUrl }
         : {}),
+      ...(result.archiveNotice !== undefined
+        ? { archiveNotice: result.archiveNotice }
+        : {}),
       idempotentReplay: result.idempotentReplay,
       reused: result.idempotentReplay,
     });
@@ -1453,6 +1471,9 @@ function presentInvokeOrSendResult<
       : {}),
     ...(result.turn.targetDivergence !== undefined
       ? { targetDivergence: result.turn.targetDivergence }
+      : {}),
+    ...(result.archiveNotice !== undefined
+      ? { archiveNotice: result.archiveNotice }
       : {}),
     ...(result.turn.error !== undefined ? { error: result.turn.error } : {}),
   });
@@ -1532,7 +1553,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "",
           "Environment, output & error layering:",
           "  Node path/identity overrides: `STAR_STATE_DIR`, `STAR_WORKTREES_DIR`, `STAR_SOCKET_PATH`, `STAR_NODE_NAME`.",
-          "  Archive precedence & env: persisted Hub URL configured via `star setup` takes precedence over env vars. Without a persisted Hub, starting the daemon with paired `STAR_HUB_INGEST_URL` + `STAR_HUB_INGEST_TOKEN` enables ephemeral env archiving; with neither set, sessions default to `local_only`. Caller env vars never override a running daemon or persisted Hub—they must appear as a valid pair matching the daemon's active archive config or fail with conflict (`INCOMPLETE_HUB_ENV_PAIR` / `ARCHIVE_DESTINATION_CONFLICT`); `--local-only` is the sole per-session switch for local retention.",
+          "  Archive precedence & env: each node configures at most one ingest Hub via `star setup --hub-url <url> --token-stdin` (or pauses reporting with `star setup --no-hub`). Without a persisted Hub or pause flag, starting the daemon with paired `STAR_HUB_INGEST_URL` + `STAR_HUB_INGEST_TOKEN` enables ephemeral env archiving; with neither set, new sessions stay `local_only`. `STAR_HUB_READ_URL` / `STAR_HUB_READ_TOKEN` are completely isolated for `star-hub` queries and never affect node reporting. When caller `STAR_HUB_INGEST_*` env conflicts with the active node setting, new sessions proceed as `local_only` with an explicit `archiveNotice` (`queued: false`, never backfilled).",
           '  Output & errors: defaults to structured JSON (`--output structured`); pass `--output text` for human-readable output (business errors follow the active `--output` mode on stderr and exit 1, with actionable `Next:` steps in text mode). Invalid flags/arguments emit structured `usageFailure` JSON (`schemaVersion: "3"`) on stderr and exit 2 even when `--output text` is passed.',
           "  Schema discovery: root `star --schema` (or group `star daemon --schema`) returns a command directory; `star <cmd> --schema` returns a command summary; pass `--schema=input`, `--schema=success:structured`, `--schema=failures:structured`, or `--schema=wire:structured` to inspect exact JSON schemas. For streaming `logs`, `--schema=success:structured` describes stream delivery only—use `--schema=records:structured` for record items and `--schema=wire:structured` for full line-delimited JSON stream frames.",
         ]),
@@ -1660,13 +1681,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             longOption: "--request-id",
             placeholder: "id",
             description:
-              "Optional idempotency key retained across restarts, close, and gc; canonically scoped to {harness, model, effort, workspace, resolved cwd, localOnly}.",
-          },
-          localOnly: {
-            kind: "flag",
-            longOption: "--local-only",
-            description:
-              "Sole per-session switch to keep this session strictly local (`local_only`), overriding persisted/env Hub settings and archival conflicts.",
+              "Optional idempotency key retained across restarts, close, and gc; canonically scoped to {harness, model, effort, workspace, resolved cwd}.",
           },
         },
         helpSupplement: text.lines([
@@ -1674,11 +1689,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "  'worktree' checks out committed HEAD into a managed worktree (excluding uncommitted files; any `--cwd` subdirectory inside the repository must exist in HEAD). 'inherit' shares the directory in place and is never deleted by close, kill, or gc.",
           "",
           "Archive destination & configuration:",
-          "  Binds an immutable archive destination at creation (later `star setup` changes never alter existing sessions). Precedence: persisted Hub configuration from `star setup` > paired `STAR_HUB_INGEST_URL` + `STAR_HUB_INGEST_TOKEN` active at daemon startup (ephemeral env archiving) > `local_only` when neither is configured.",
-          "  Caller env vars never override a running daemon or persisted Hub: they must be paired and match the running daemon's active archive config or fail with conflict (`INCOMPLETE_HUB_ENV_PAIR` / `ARCHIVE_DESTINATION_CONFLICT`), or fail on unapplied/corrupt config. `--local-only` is the sole per-session switch for `local_only`.",
+          "  Binds an immutable archive destination at creation from the node's single ingest setting (later `star setup` changes never alter existing sessions). Precedence: persisted node configuration from `star setup` (`--hub-url` or `--no-hub` pause) > paired `STAR_HUB_INGEST_URL` + `STAR_HUB_INGEST_TOKEN` active at daemon startup (ephemeral env archiving) > `local_only` when neither is configured. `STAR_HUB_READ_*` query variables never affect reporting.",
+          "  When a caller's valid `STAR_HUB_INGEST_*` pair conflicts with the active node setting (or is omitted against an ephemeral-env daemon), session creation proceeds strictly as `local_only` with an explicit `archiveNotice` (`queued: false`, never backfilled). Invalid/incomplete pairs or unapplied/corrupt config still fail.",
           "",
           "Idempotency & boundary:",
-          "  `--request-id` receipts are preserved permanently on the node across restarts, `close`, and `gc`, fingerprinted by `{harness, model, effort, workspace, resolved cwd, localOnly}` (excluding Git `HEAD` and caller env). Replays matching that tuple return the existing session (`reused: true`), whereas cross-operation reuse or mismatched tuple arguments fail with `IDEMPOTENCY_CONFLICT`. Rejected under `STAR_MANAGED`.",
+          "  `--request-id` receipts are preserved permanently on the node across restarts, `close`, and `gc`, fingerprinted by `{harness, model, effort, workspace, resolved cwd}` (excluding Git `HEAD` and caller env). Replays matching that tuple return the existing session (`reused: true`), whereas cross-operation reuse or mismatched tuple arguments fail with `IDEMPOTENCY_CONFLICT`. Rejected under `STAR_MANAGED`.",
         ]),
         examples: [
           {
@@ -1695,7 +1710,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
               harness: "agy",
               model: "gemini-2.5-pro",
               workspace: "inherit",
-              localOnly: true,
             },
           },
         ],
@@ -1768,6 +1782,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 ...(res.session.archiveHubUrl !== undefined
                   ? { archiveHubUrl: res.session.archiveHubUrl }
                   : {}),
+                ...(res.archiveNotice !== undefined
+                  ? { archiveNotice: res.archiveNotice }
+                  : {}),
                 turnCount: res.session.turnCount,
                 idempotentReplay: res.idempotentReplay,
                 reused: res.idempotentReplay,
@@ -1787,6 +1804,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   created: (payload) =>
                     text.lines([
                       `Session: ${payload.sessionId} | Status: ${payload.summaryStatus} | Archive: ${formatArchiveLabel(payload.archiveMode, payload.archiveHubUrl)}`,
+                      ...formatArchiveNoticeLines(payload.archiveNotice),
                       `RequestedTarget: ${formatRequestedTargetSummary(payload.executionTarget, payload.effortSelection)}`,
                       ...buildWorkspaceStatusLines(payload.workspace),
                     ]),
@@ -2023,13 +2041,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             longOption: "--request-id",
             placeholder: "id",
             description:
-              "Optional idempotency key retained across restarts, close, and gc; canonically scoped to {harness, model, effort, workspace, resolved cwd, prompt, localOnly} (excludes --detach and HEAD).",
-          },
-          localOnly: {
-            kind: "flag",
-            longOption: "--local-only",
-            description:
-              "Sole per-session switch to keep this session strictly local (`local_only`), overriding persisted/env Hub settings and archival conflicts.",
+              "Optional idempotency key retained across restarts, close, and gc; canonically scoped to {harness, model, effort, workspace, resolved cwd, prompt} (excludes --detach and HEAD).",
           },
         },
         usageConstraints: [
@@ -2043,12 +2055,12 @@ function createStarCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Workspace & archive destination:",
           "  'worktree' checks out committed HEAD into a managed worktree (excluding uncommitted files; any `--cwd` subdirectory inside the repository must exist in HEAD). 'inherit' shares the directory in place and is never deleted by close, kill, or gc.",
-          "  Binds an immutable archive destination at creation (later `star setup` changes never alter existing sessions). Precedence: persisted Hub configuration from `star setup` > paired `STAR_HUB_INGEST_URL` + `STAR_HUB_INGEST_TOKEN` active at daemon startup (ephemeral env archiving) > `local_only` when neither is configured. Caller env vars never override a running daemon or persisted Hub: they must be paired and match the daemon's active archive config or fail with conflict (`INCOMPLETE_HUB_ENV_PAIR` / `ARCHIVE_DESTINATION_CONFLICT`), or fail on unapplied/corrupt config; `--local-only` is the sole per-session switch for `local_only`.",
+          "  Binds an immutable archive destination at creation from the node's single ingest setting (later `star setup` changes never alter existing sessions). Precedence: persisted node configuration from `star setup` (`--hub-url` or `--no-hub` pause) > paired `STAR_HUB_INGEST_URL` + `STAR_HUB_INGEST_TOKEN` active at daemon startup (ephemeral env archiving) > `local_only` when neither is configured. `STAR_HUB_READ_*` query variables never affect reporting. When caller `STAR_HUB_INGEST_*` env conflicts with the active node setting (or is omitted against an ephemeral-env daemon), the session proceeds strictly as `local_only` with an explicit `archiveNotice` (`queued: false`, never backfilled); invalid/incomplete pairs or unapplied/corrupt config still fail.",
           "",
           "Prompt input, acceptance & idempotency:",
           "  Specify exactly one of `--prompt`/`-p` or `--prompt-stdin`. `--prompt-stdin` reads raw UTF-8 text verbatim (preserving leading/trailing whitespace and trailing newlines) and rejects empty or interactive TTY stdin.",
           "  Without `--detach`, waits in the foreground and exits 0 only when the turn reaches `completed` (failing on non-completed settlement or local abort signal). With `--detach`, exits 0 on durable dispatch acceptance (`sessionId`, `turnId`); retrieve settlement via `star wait <turnId>` or `star status <turnId>`.",
-          "  `--request-id` receipts are preserved permanently on the node across restarts, `close`, and `gc`, fingerprinted by `{harness, model, effort, workspace, resolved cwd, prompt, localOnly}` (excluding `--detach`, Git `HEAD`, caller env, and input source). If a foreground `invoke` loses its receipt, replaying the exact same `--request-id` and canonical tuple WITH `--detach` (switching freely between `--prompt` and `--prompt-stdin`) safely retrieves the existing `{sessionId, turnId, status}` (`reused: true`) without starting a duplicate turn; mismatched tuple fields or cross-operation reuse fail with `IDEMPOTENCY_CONFLICT`. Rejected under `STAR_MANAGED`.",
+          "  `--request-id` receipts are preserved permanently on the node across restarts, `close`, and `gc`, fingerprinted by `{harness, model, effort, workspace, resolved cwd, prompt}` (excluding `--detach`, Git `HEAD`, caller env, and input source). If a foreground `invoke` loses its receipt, replaying the exact same `--request-id` and canonical tuple WITH `--detach` (switching freely between `--prompt` and `--prompt-stdin`) safely retrieves the existing `{sessionId, turnId, status}` (`reused: true`) without starting a duplicate turn; mismatched tuple fields or cross-operation reuse fail with `IDEMPOTENCY_CONFLICT`. Rejected under `STAR_MANAGED`.",
         ]),
         examples: [
           {
@@ -2068,7 +2080,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
               model: "gemini-2.5-pro",
               workspace: "inherit",
               prompt: "Summarize repository layout",
-              localOnly: true,
             },
           },
           {
@@ -5280,20 +5291,13 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "Save, validate, or hot-apply non-interactive node settings.",
         helpSupplement: text.lines([
           "Passive node configuration:",
-          "  Atomically updates node configuration on disk and hot-reloads an already-running daemon without ever starting a stopped daemon.",
-          "  `--no-hub` clears the default Hub for NEW sessions (and suppresses startup env defaults on a running daemon) while preserving each existing session's immutable archive destination; when hot-applied to a running daemon, it retains stored credentials only for Hubs still needed by open sessions, retained worktrees, or pending Hub archive uploads and prunes unreferenced retired Hub credentials.",
+          "  Atomically updates single-hub node configuration on disk and hot-reloads an already-running daemon without ever starting a stopped daemon.",
+          "  `--no-hub` immediately pauses reporting for the node (new sessions stay `local_only` and pending archive uploads stop) while keeping queued archive uploads intact and preserving each existing session's immutable archive destination until reporting to the original Hub resumes.",
           "  `--apply` validates on-disk config.json and applies it if a daemon is running (validating silently on disk when stopped). Rejected under `STAR_MANAGED`.",
         ]),
         examples: [
           {
             input: {
-              hubUrl: "https://hub.example.com",
-              tokenStdin: true,
-            },
-          },
-          {
-            input: {
-              authOnly: true,
               hubUrl: "https://hub.example.com",
               tokenStdin: true,
             },
@@ -5334,13 +5338,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             kind: "flag",
             longOption: "--no-hub",
             description:
-              "Clear the default archive hub for new sessions, retaining credentials only where still needed by open sessions or pending Hub archive uploads and pruning unreferenced retired credentials when hot-applied.",
-          },
-          authOnly: {
-            kind: "flag",
-            longOption: "--auth-only",
-            description:
-              "Update credentials for --hub-url without changing the default archive hub.",
+              "Pause node reporting so new sessions stay `local_only` and pending archive uploads stop, while keeping queued uploads until reporting resumes.",
           },
           apply: {
             kind: "flag",
@@ -5352,14 +5350,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         usageConstraints: [
           {
             kind: "count",
-            fields: [
-              "nodeName",
-              "hubUrl",
-              "tokenStdin",
-              "noHub",
-              "authOnly",
-              "apply",
-            ],
+            fields: ["nodeName", "hubUrl", "tokenStdin", "noHub", "apply"],
             min: 1,
           },
           {
@@ -5374,19 +5365,14 @@ function createStarCliContract(identity: CliCommandIdentity) {
           },
           {
             kind: "when",
-            all: [{ kind: "present", field: "authOnly" }],
-            onMatch: { require: ["hubUrl", "tokenStdin"] },
-          },
-          {
-            kind: "when",
             all: [{ kind: "present", field: "noHub" }],
-            onMatch: { forbid: ["hubUrl", "tokenStdin", "authOnly"] },
+            onMatch: { forbid: ["hubUrl", "tokenStdin"] },
           },
           {
             kind: "when",
             all: [{ kind: "present", field: "apply" }],
             onMatch: {
-              forbid: ["nodeName", "hubUrl", "tokenStdin", "noHub", "authOnly"],
+              forbid: ["nodeName", "hubUrl", "tokenStdin", "noHub"],
             },
           },
         ],

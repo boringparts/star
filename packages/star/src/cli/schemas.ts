@@ -3,6 +3,7 @@ import {
   agentSessionSchema,
   agentSessionSummaryStatusSchema,
   archiveModeSchema,
+  archiveNoticeSchema,
   attachmentIdSchema,
   checkTicketGraphResultSchema,
   createTicketResultSchema,
@@ -78,7 +79,6 @@ export const createInputSchema = z.object({
   workspace: workspaceModeSchema,
   cwd: z.string().min(1).optional(),
   requestId: requestIdSchema.optional(),
-  localOnly: z.boolean().default(false),
 });
 
 export const createOutputSchema = z.object({
@@ -90,6 +90,7 @@ export const createOutputSchema = z.object({
   workspace: workspaceSchema,
   archiveMode: archiveModeSchema,
   archiveHubUrl: z.string().min(1).optional(),
+  archiveNotice: archiveNoticeSchema.optional(),
   turnCount: z.number().int().nonnegative(),
   idempotentReplay: z.boolean(),
   reused: z.boolean(),
@@ -113,7 +114,6 @@ export const invokeInputSchema = z.object({
   promptStdin: z.boolean().default(false),
   detach: z.boolean().default(false),
   requestId: requestIdSchema.optional(),
-  localOnly: z.boolean().default(false),
 });
 
 export const invokeAcceptedOutputSchema = z.object({
@@ -127,6 +127,7 @@ export const invokeAcceptedOutputSchema = z.object({
   targetDivergence: targetDivergenceSchema.optional(),
   archiveMode: archiveModeSchema,
   archiveHubUrl: z.string().min(1).optional(),
+  archiveNotice: archiveNoticeSchema.optional(),
   idempotentReplay: z.boolean(),
   reused: z.boolean(),
 });
@@ -143,6 +144,7 @@ export const invokeCompletedOutputSchema = z.object({
   resultText: z.string().optional(),
   archiveMode: archiveModeSchema,
   archiveHubUrl: z.string().min(1).optional(),
+  archiveNotice: archiveNoticeSchema.optional(),
   idempotentReplay: z.boolean(),
   reused: z.boolean(),
 });
@@ -323,6 +325,7 @@ export const cliFailurePayloadSchema = z.object({
   status: turnStatusSchema.optional(),
   observedTarget: observedTargetSchema.optional(),
   targetDivergence: targetDivergenceSchema.optional(),
+  archiveNotice: archiveNoticeSchema.optional(),
   error: turnErrorSchema.optional(),
 });
 
@@ -361,7 +364,6 @@ export const setupInputSchema = z.object({
   hubUrl: z.string().min(1).optional(),
   tokenStdin: z.boolean().default(false),
   noHub: z.boolean().default(false),
-  authOnly: z.boolean().default(false),
   apply: z.boolean().default(false),
 });
 
