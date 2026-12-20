@@ -361,7 +361,7 @@ void describe("Hub API transcript pagination routes", () => {
         contentBase64: attBytes.toString("base64"),
       });
 
-      const ingestRes = await hub.app.request("/api/v1/ingest/batch", {
+      const ingestRes = await hub.app.request("/api/v2/ingest/batch", {
         method: "POST",
         headers: {
           ...authHeaders(INGEST_TOKEN),
@@ -410,13 +410,13 @@ void describe("Hub API transcript pagination routes", () => {
 
       // Auth checks on new transcript routes.
       assert.equal(
-        (await hub.app.request("/api/v1/sessions/ses_tx_page_1/transcript"))
+        (await hub.app.request("/api/v2/sessions/ses_tx_page_1/transcript"))
           .status,
         401,
       );
       assert.equal(
         (
-          await hub.app.request("/api/v1/turns/trn_tx_page_1/transcript", {
+          await hub.app.request("/api/v2/turns/trn_tx_page_1/transcript", {
             headers: authHeaders(INGEST_TOKEN),
           })
         ).status,
@@ -425,7 +425,7 @@ void describe("Hub API transcript pagination routes", () => {
 
       // Empty session & empty turn return empty items and no nextCursor.
       const emptySessionRes = await hub.app.request(
-        "/api/v1/sessions/ses_tx_empty/transcript",
+        "/api/v2/sessions/ses_tx_empty/transcript",
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(emptySessionRes.status, 200);
@@ -437,7 +437,7 @@ void describe("Hub API transcript pagination routes", () => {
         items: [],
       });
       const emptyTurnRes = await hub.app.request(
-        "/api/v1/turns/trn_tx_empty/transcript",
+        "/api/v2/turns/trn_tx_empty/transcript",
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(emptyTurnRes.status, 200);
@@ -452,7 +452,7 @@ void describe("Hub API transcript pagination routes", () => {
 
       // Default limit 50 -> page 1 has 50 entries, page 2 has remaining 8.
       const p1Res = await hub.app.request(
-        "/api/v1/sessions/ses_tx_page_1/transcript",
+        "/api/v2/sessions/ses_tx_page_1/transcript",
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(p1Res.status, 200);
@@ -480,7 +480,7 @@ void describe("Hub API transcript pagination routes", () => {
       }
 
       const p2Res = await hub.app.request(
-        `/api/v1/sessions/ses_tx_page_1/transcript?cursor=${encodeURIComponent(p1.nextCursor)}`,
+        `/api/v2/sessions/ses_tx_page_1/transcript?cursor=${encodeURIComponent(p1.nextCursor)}`,
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(p2Res.status, 200);
@@ -510,7 +510,7 @@ void describe("Hub API transcript pagination routes", () => {
 
       // Turn 2 query preserves non-contiguous sequence jumps [11, 13, 55, 56, 57, 58] without inventing gaps.
       const t2P1Res = await hub.app.request(
-        "/api/v1/turns/trn_tx_page_2/transcript?limit=3",
+        "/api/v2/turns/trn_tx_page_2/transcript?limit=3",
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(t2P1Res.status, 200);
@@ -521,7 +521,7 @@ void describe("Hub API transcript pagination routes", () => {
       );
       assert.ok(t2P1.nextCursor !== undefined);
       const t2P2Res = await hub.app.request(
-        `/api/v1/turns/trn_tx_page_2/transcript?limit=3&cursor=${encodeURIComponent(t2P1.nextCursor)}`,
+        `/api/v2/turns/trn_tx_page_2/transcript?limit=3&cursor=${encodeURIComponent(t2P1.nextCursor)}`,
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(t2P2Res.status, 200);
@@ -534,7 +534,7 @@ void describe("Hub API transcript pagination routes", () => {
 
       // Export JSONL parity check: paged entries match exported transcript entries 1:1.
       const exportRes = await hub.app.request(
-        "/api/v1/export/jsonl?sessionId=ses_tx_page_1",
+        "/api/v2/export/jsonl?sessionId=ses_tx_page_1",
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(exportRes.status, 200);
@@ -565,7 +565,7 @@ void describe("Hub API transcript pagination routes", () => {
 
       // Drill-down to entry & attachment works from paged item IDs.
       const finalEntryRes = await hub.app.request(
-        `/api/v1/transcript-entries/${allPagedItems[2].entryId}`,
+        `/api/v2/transcript-entries/${allPagedItems[2].entryId}`,
         { headers: authHeaders(READ_TOKEN) },
       );
       assert.equal(finalEntryRes.status, 200);
@@ -578,7 +578,7 @@ void describe("Hub API transcript pagination routes", () => {
       assert.equal(
         (
           await hub.app.request(
-            "/api/v1/sessions/ses_missing_404/transcript?cursor=not-valid!!!",
+            "/api/v2/sessions/ses_missing_404/transcript?cursor=not-valid!!!",
             { headers: authHeaders(READ_TOKEN) },
           )
         ).status,
@@ -587,7 +587,7 @@ void describe("Hub API transcript pagination routes", () => {
       assert.equal(
         (
           await hub.app.request(
-            "/api/v1/turns/trn_missing_404/transcript?cursor=not-valid!!!",
+            "/api/v2/turns/trn_missing_404/transcript?cursor=not-valid!!!",
             { headers: authHeaders(READ_TOKEN) },
           )
         ).status,
@@ -596,22 +596,22 @@ void describe("Hub API transcript pagination routes", () => {
 
       // Cross-scope, cross-session, cross-turn, non-canonical, and tools cursors => 400 VALIDATION_ERROR.
       const toolsPage = (await (
-        await hub.app.request("/api/v1/sessions/ses_tx_page_1/tools?limit=1", {
+        await hub.app.request("/api/v2/sessions/ses_tx_page_1/tools?limit=1", {
           headers: authHeaders(READ_TOKEN),
         })
       ).json()) as { readonly nextCursor?: string };
       assert.ok(toolsPage.nextCursor !== undefined);
       const nonCanonicalCursor = `${p1.nextCursor}=`;
       for (const badReq of [
-        `/api/v1/sessions/ses_tx_page_1/transcript?cursor=${encodeURIComponent(nonCanonicalCursor)}`,
-        "/api/v1/sessions/ses_tx_page_1/transcript?cursor=invalid-cursor",
-        `/api/v1/sessions/ses_tx_page_1/transcript?cursor=${encodeURIComponent(toolsPage.nextCursor)}`,
-        `/api/v1/sessions/ses_tx_empty/transcript?cursor=${encodeURIComponent(p1.nextCursor)}`,
-        `/api/v1/turns/trn_tx_page_2/transcript?cursor=${encodeURIComponent(p1.nextCursor)}`,
-        `/api/v1/sessions/ses_tx_page_1/transcript?cursor=${encodeURIComponent(t2P1.nextCursor)}`,
-        `/api/v1/turns/trn_tx_empty/transcript?cursor=${encodeURIComponent(t2P1.nextCursor)}`,
-        "/api/v1/sessions/ses_tx_page_1/transcript?limit=1001",
-        "/api/v1/turns/trn_tx_page_2/transcript?limit=0",
+        `/api/v2/sessions/ses_tx_page_1/transcript?cursor=${encodeURIComponent(nonCanonicalCursor)}`,
+        "/api/v2/sessions/ses_tx_page_1/transcript?cursor=invalid-cursor",
+        `/api/v2/sessions/ses_tx_page_1/transcript?cursor=${encodeURIComponent(toolsPage.nextCursor)}`,
+        `/api/v2/sessions/ses_tx_empty/transcript?cursor=${encodeURIComponent(p1.nextCursor)}`,
+        `/api/v2/turns/trn_tx_page_2/transcript?cursor=${encodeURIComponent(p1.nextCursor)}`,
+        `/api/v2/sessions/ses_tx_page_1/transcript?cursor=${encodeURIComponent(t2P1.nextCursor)}`,
+        `/api/v2/turns/trn_tx_empty/transcript?cursor=${encodeURIComponent(t2P1.nextCursor)}`,
+        "/api/v2/sessions/ses_tx_page_1/transcript?limit=1001",
+        "/api/v2/turns/trn_tx_page_2/transcript?limit=0",
       ]) {
         const res = await hub.app.request(badReq, {
           headers: authHeaders(READ_TOKEN),

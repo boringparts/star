@@ -9,6 +9,8 @@ import { describe, it } from "node:test";
 import type { HubApi } from "@star/api/rpc";
 import {
   configApplyResponseSchema,
+  HUB_ARCHIVE_PROTOCOL_HEADER,
+  HUB_ARCHIVE_PROTOCOL_VERSION,
   hubIngestBatchAckSchema,
   hubIngestBatchRequestSchema,
   type HubIngestBatchAck,
@@ -57,9 +59,9 @@ export function verifyHubRpcCompileContract(baseUrl: string): void {
     usageLedger: [],
     quotaSnapshots: [],
   };
-  void client.api.v1.ingest.batch.$post({ json: validPayload });
+  void client.api.v2.ingest.batch.$post({ json: validPayload });
 
-  void client.api.v1.ingest.batch.$post({
+  void client.api.v2.ingest.batch.$post({
     json: {
       ...validPayload,
       // @ts-expect-error -- blobs encoding must be strictly "base64"
@@ -67,13 +69,16 @@ export function verifyHubRpcCompileContract(baseUrl: string): void {
     },
   });
 
-  void client.api.v1.ingest.batch.$post({
+  void client.api.v2.ingest.batch.$post({
     json: {
       ...validPayload,
       // @ts-expect-error -- unknown fields must fail strict HubIngestBatchRequest typing
       unexpectedField: true,
     },
   });
+
+  // @ts-expect-error -- /api/v1 routes were removed in Hub archive protocol v2
+  void client.api.v1.ingest.batch.$post({ json: validPayload });
 }
 
 function createTempStorage(nodeId = "node-outbox-test"): {
@@ -376,7 +381,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
               : input instanceof URL
                 ? input.toString()
                 : input.url;
-          assert.equal(url, `${hubUrl}/api/v1/ingest/batch`);
+          assert.equal(url, `${hubUrl}/api/v2/ingest/batch`);
           const headers = new Headers(init?.headers);
           const payload = hubIngestBatchRequestSchema.parse(
             JSON.parse(typeof init?.body === "string" ? init.body : ""),
@@ -433,7 +438,10 @@ void describe("Outbox storage and OutboxSyncer", () => {
           };
           return new Response(JSON.stringify(ack), {
             status: 200,
-            headers: { "content-type": "application/json" },
+            headers: {
+              "content-type": "application/json",
+              [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+            },
           });
         },
       });
@@ -645,26 +653,46 @@ void describe("Outbox storage and OutboxSyncer", () => {
                 unconfirmed: [],
                 conflicts: [],
               } satisfies HubIngestBatchAck),
-              { status: 200, headers: { "content-type": "application/json" } },
+              {
+                status: 200,
+                headers: {
+                  "content-type": "application/json",
+                  [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+                },
+              },
             );
           }
 
-          assert.equal(url, `${hubOld}/api/v1/ingest/batch`);
+          assert.equal(url, `${hubOld}/api/v2/ingest/batch`);
           hubOldRequests += 1;
 
           if (mode === "401") {
             return new Response(
               JSON.stringify({ code: "UNAUTHORIZED", message: "bad token" }),
-              { status: 401, headers: { "content-type": "application/json" } },
+              {
+                status: 401,
+                headers: {
+                  "content-type": "application/json",
+                  [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+                },
+              },
             );
           }
           if (mode === "500") {
-            return new Response("internal fail", { status: 500 });
+            return new Response("internal fail", {
+              status: 500,
+              headers: {
+                [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+              },
+            });
           }
           if (mode === "malformed") {
             return new Response(JSON.stringify({ unexpected: true }), {
               status: 200,
-              headers: { "content-type": "application/json" },
+              headers: {
+                "content-type": "application/json",
+                [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+              },
             });
           }
           if (mode === "network_error") {
@@ -693,7 +721,13 @@ void describe("Outbox storage and OutboxSyncer", () => {
                 })),
                 conflicts: [],
               } satisfies HubIngestBatchAck),
-              { status: 200, headers: { "content-type": "application/json" } },
+              {
+                status: 200,
+                headers: {
+                  "content-type": "application/json",
+                  [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+                },
+              },
             );
           }
 
@@ -715,7 +749,13 @@ void describe("Outbox storage and OutboxSyncer", () => {
                   },
                 ],
               } satisfies HubIngestBatchAck),
-              { status: 409, headers: { "content-type": "application/json" } },
+              {
+                status: 409,
+                headers: {
+                  "content-type": "application/json",
+                  [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+                },
+              },
             );
           }
           return new Response(
@@ -750,7 +790,13 @@ void describe("Outbox storage and OutboxSyncer", () => {
               unconfirmed: [],
               conflicts: [],
             } satisfies HubIngestBatchAck),
-            { status: 200, headers: { "content-type": "application/json" } },
+            {
+              status: 200,
+              headers: {
+                "content-type": "application/json",
+                [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+              },
+            },
           );
         },
       });
@@ -970,7 +1016,13 @@ void describe("Outbox storage and OutboxSyncer", () => {
               unconfirmed,
               conflicts: [],
             } satisfies HubIngestBatchAck),
-            { status: 200, headers: { "content-type": "application/json" } },
+            {
+              status: 200,
+              headers: {
+                "content-type": "application/json",
+                [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+              },
+            },
           );
         },
       });
@@ -1091,7 +1143,13 @@ void describe("Outbox storage and OutboxSyncer", () => {
               unconfirmed,
               conflicts: [],
             } satisfies HubIngestBatchAck),
-            { status: 200, headers: { "content-type": "application/json" } },
+            {
+              status: 200,
+              headers: {
+                "content-type": "application/json",
+                [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+              },
+            },
           );
         },
       });
@@ -1205,7 +1263,10 @@ void describe("Outbox storage and OutboxSyncer", () => {
           if (mode === "html_409") {
             return new Response("<html><body>409 Conflict</body></html>", {
               status: 409,
-              headers: { "content-type": "text/html" },
+              headers: {
+                "content-type": "text/html",
+                [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+              },
             });
           }
           if (mode === "empty_conflicts_409") {
@@ -1217,7 +1278,10 @@ void describe("Outbox storage and OutboxSyncer", () => {
               } satisfies HubIngestBatchAck),
               {
                 status: 409,
-                headers: { "content-type": "application/json" },
+                headers: {
+                  "content-type": "application/json",
+                  [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+                },
               },
             );
           }
@@ -1257,7 +1321,13 @@ void describe("Outbox storage and OutboxSyncer", () => {
               unconfirmed: [],
               conflicts: [],
             } satisfies HubIngestBatchAck),
-            { status: 200, headers: { "content-type": "application/json" } },
+            {
+              status: 200,
+              headers: {
+                "content-type": "application/json",
+                [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+              },
+            },
           );
         },
       });
@@ -1362,7 +1432,10 @@ void describe("Outbox storage and OutboxSyncer", () => {
           };
           return new Response(JSON.stringify(ack), {
             status: 200,
-            headers: { "content-type": "application/json" },
+            headers: {
+              "content-type": "application/json",
+              [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+            },
           });
         },
       });
@@ -1798,7 +1871,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
               : input instanceof URL
                 ? input.toString()
                 : input.url;
-          const base = url.replace(/\/api\/v1\/ingest\/batch$/u, "");
+          const base = url.replace(/\/api\/v2\/ingest\/batch$/u, "");
           const authHeader = new Headers(init?.headers).get("authorization");
           const list = seenAuthByHub.get(base) ?? [];
           list.push(authHeader);
@@ -1820,13 +1893,25 @@ void describe("Outbox storage and OutboxSyncer", () => {
           ) {
             return new Response(
               JSON.stringify({ code: "UNAUTHORIZED", message: "bad token A" }),
-              { status: 401, headers: { "content-type": "application/json" } },
+              {
+                status: 401,
+                headers: {
+                  "content-type": "application/json",
+                  [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+                },
+              },
             );
           }
           if (base === hubB && authHeader !== `Bearer ${tokenB}`) {
             return new Response(
               JSON.stringify({ code: "UNAUTHORIZED", message: "bad token B" }),
-              { status: 401, headers: { "content-type": "application/json" } },
+              {
+                status: 401,
+                headers: {
+                  "content-type": "application/json",
+                  [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+                },
+              },
             );
           }
 
@@ -1862,7 +1947,13 @@ void describe("Outbox storage and OutboxSyncer", () => {
               unconfirmed: [],
               conflicts: [],
             } satisfies HubIngestBatchAck),
-            { status: 200, headers: { "content-type": "application/json" } },
+            {
+              status: 200,
+              headers: {
+                "content-type": "application/json",
+                [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+              },
+            },
           );
         },
       });
@@ -3018,7 +3109,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
         const chunks: Buffer[] = [];
         req.on("data", (c: Buffer) => chunks.push(c));
         req.on("end", () => {
-          if (req.url === "/api/v1/ingest/batch" && req.method === "POST") {
+          if (req.url === "/api/v2/ingest/batch" && req.method === "POST") {
             const body = hubIngestBatchRequestSchema.parse(
               JSON.parse(Buffer.concat(chunks).toString("utf8")),
             );
@@ -3073,7 +3164,10 @@ void describe("Outbox storage and OutboxSyncer", () => {
               unconfirmed: [],
               conflicts: [],
             });
-            res.writeHead(200, { "content-type": "application/json" });
+            res.writeHead(200, {
+              "content-type": "application/json",
+              [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+            });
             res.end(JSON.stringify(ack));
             return;
           }
@@ -3412,10 +3506,13 @@ void describe("Outbox storage and OutboxSyncer", () => {
         const chunks: Buffer[] = [];
         req.on("data", (c: Buffer) => chunks.push(c));
         req.on("end", () => {
-          if (req.url === "/api/v1/ingest/batch" && req.method === "POST") {
+          if (req.url === "/api/v2/ingest/batch" && req.method === "POST") {
             serverState.attemptCount += 1;
             if (serverState.rejectWithError) {
-              res.writeHead(503, { "content-type": "text/plain" });
+              res.writeHead(503, {
+                "content-type": "text/plain",
+                [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+              });
               res.end("temporarily unavailable");
               return;
             }
@@ -3441,7 +3538,10 @@ void describe("Outbox storage and OutboxSyncer", () => {
               unconfirmed: [],
               conflicts: [],
             });
-            res.writeHead(200, { "content-type": "application/json" });
+            res.writeHead(200, {
+              "content-type": "application/json",
+              [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+            });
             res.end(JSON.stringify(ack));
             return;
           }
@@ -3861,7 +3961,13 @@ void describe("Outbox storage and OutboxSyncer", () => {
                 unconfirmed: [],
                 conflicts: [],
               } satisfies HubIngestBatchAck),
-              { status: 200, headers: { "content-type": "application/json" } },
+              {
+                status: 200,
+                headers: {
+                  "content-type": "application/json",
+                  [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+                },
+              },
             );
           },
         });
@@ -3921,7 +4027,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
         const chunks: Buffer[] = [];
         req.on("data", (c: Buffer) => chunks.push(c));
         req.on("end", () => {
-          if (req.url === "/api/v1/ingest/batch" && req.method === "POST") {
+          if (req.url === "/api/v2/ingest/batch" && req.method === "POST") {
             ingestRequests += 1;
             const body = hubIngestBatchRequestSchema.parse(
               JSON.parse(Buffer.concat(chunks).toString("utf8")),
@@ -3962,7 +4068,10 @@ void describe("Outbox storage and OutboxSyncer", () => {
               unconfirmed: [],
               conflicts: [],
             });
-            res.writeHead(200, { "content-type": "application/json" });
+            res.writeHead(200, {
+              "content-type": "application/json",
+              [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+            });
             res.end(JSON.stringify(ack));
             return;
           }
@@ -4029,7 +4138,7 @@ void describe("Outbox storage and OutboxSyncer", () => {
         assert.equal(
           ingestRequests,
           0,
-          "Corrupt startup with ephemeral env must never POST /api/v1/ingest/batch",
+          "Corrupt startup with ephemeral env must never POST /api/v2/ingest/batch",
         );
         assert.ok(storage3a.getStorageAndOutboxStats().outbox.pendingCount > 0);
       } finally {
@@ -4159,6 +4268,9 @@ void describe("Outbox storage and OutboxSyncer", () => {
               {
                 status: 401,
                 statusText: `Unauthorized ${line1}`,
+                headers: {
+                  [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+                },
               },
             );
           }
@@ -4167,6 +4279,9 @@ void describe("Outbox storage and OutboxSyncer", () => {
             {
               status: 409,
               statusText: `Conflict ${line2}`,
+              headers: {
+                [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+              },
             },
           );
         },
@@ -4245,6 +4360,252 @@ void describe("Outbox storage and OutboxSyncer", () => {
         failureKind = "http_409_echo";
         await syncer.flushOnce();
         assertZeroTokenLeak("409 echoing token fragments");
+      } finally {
+        await syncer.stop();
+      }
+    } finally {
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  void it("preserves pending outbox items and cancels response bodies on missing or mismatched X-Star-Archive-Protocol headers, then syncs once upgraded to v2", async () => {
+    const { dir, storage } = createTempStorage("node-proto-check");
+    const hubUrl = "http://hub-compat.test";
+    try {
+      const created = storage.acceptInvoke({
+        sessionId: "ses_proto_v2_1",
+        requestHash: "req_proto_v2_create",
+        requestedTarget: { harness: "codex", model: "gpt-5-codex" },
+        effortSelection: "harness_default",
+        workspace: createWorkspace(dir),
+        prompt: "first hub prompt",
+        archiveMode: "hub",
+        archiveHubUrl: hubUrl,
+      });
+      assert.equal(created.kind, "accepted");
+      assert.equal(created.session.archiveMode, "hub");
+      const initialPending = storage.getSessionArchiveSyncStatus(
+        created.session.sessionId,
+      );
+      assert.equal(initialPending.state, "pending");
+      const initialPendingCount =
+        storage.listHubSyncStates().find((s) => s.hubUrl === hubUrl)
+          ?.pendingCount ?? 0;
+      assert.ok(initialPendingCount > 0);
+
+      let mode: "200_missing" | "200_v1" | "404_missing" | "200_v2" =
+        "200_missing";
+      const requestedUrls: string[] = [];
+      let cancelledBodies = 0;
+
+      const buildFullAck = (
+        body: HubIngestBatchRequest,
+      ): HubIngestBatchAck => ({
+        acked: [
+          ...body.blobs.map((b) => ({
+            factKind: "blob" as const,
+            factId: b.blobHash,
+            factHash: b.blobHash,
+          })),
+          ...body.attachments.map((a) => ({
+            factKind: "attachment" as const,
+            factId: a.attachmentId,
+            factHash: "att_hash",
+          })),
+          ...body.sessions.map((s) => ({
+            factKind: "session" as const,
+            factId: s.session.sessionId,
+            factHash: s.factHash,
+          })),
+          ...body.turns.map((t) => ({
+            factKind: "turn" as const,
+            factId: t.turn.turnId,
+            factHash: t.factHash,
+          })),
+          ...body.toolCalls.map((tc) => ({
+            factKind: "tool_call" as const,
+            factId: tc.toolCall.toolCallId,
+            factHash: tc.factHash,
+          })),
+          ...body.transcriptEntries.map((e) => ({
+            factKind: "transcript_entry" as const,
+            factId: e.entry.entryId,
+            factHash: e.factHash,
+          })),
+          ...body.milestones.map((m) => ({
+            factKind: "milestone" as const,
+            factId: m.milestone.milestoneId,
+            factHash: m.factHash,
+          })),
+          ...body.usageLedger.map((u) => ({
+            factKind: "usage_ledger" as const,
+            factId: u.entry.ledgerId,
+            factHash: u.factHash,
+          })),
+          ...body.quotaSnapshots.map((q) => ({
+            factKind: "quota_snapshot" as const,
+            factId: q.snapshotId,
+            factHash: q.snapshotId,
+          })),
+        ],
+        unconfirmed: [],
+        conflicts: [],
+      });
+
+      const makeTrackedStream = (
+        payload: string,
+      ): ReadableStream<Uint8Array> => {
+        const bytes = new TextEncoder().encode(payload);
+        return new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(bytes);
+          },
+          cancel() {
+            cancelledBodies += 1;
+          },
+        });
+      };
+
+      const syncer = new OutboxSyncer({
+        storage,
+        getArchiveConfig: () => ({
+          ok: true,
+          archiveMode: "hub",
+          archiveHubUrl: hubUrl,
+        }),
+        resolveHubAuth: () => ({
+          token: "ingest-tok-v2-check",
+          source: "ephemeral",
+        }),
+        fetchImpl: async (input, init) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.toString()
+                : input.url;
+          requestedUrls.push(url);
+          assert.equal(url, `${hubUrl}/api/v2/ingest/batch`);
+          const payload = hubIngestBatchRequestSchema.parse(
+            JSON.parse(typeof init?.body === "string" ? init.body : ""),
+          );
+          if (mode === "200_missing") {
+            return new Response(
+              makeTrackedStream(JSON.stringify(buildFullAck(payload))),
+              {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              },
+            );
+          }
+          if (mode === "200_v1") {
+            return new Response(
+              makeTrackedStream(JSON.stringify(buildFullAck(payload))),
+              {
+                status: 200,
+                headers: {
+                  "content-type": "application/json",
+                  [HUB_ARCHIVE_PROTOCOL_HEADER]: "1",
+                },
+              },
+            );
+          }
+          if (mode === "404_missing") {
+            return new Response(
+              makeTrackedStream(
+                JSON.stringify({ code: "NOT_FOUND", message: "Not Found" }),
+              ),
+              {
+                status: 404,
+                headers: { "content-type": "application/json" },
+              },
+            );
+          }
+          return new Response(JSON.stringify(buildFullAck(payload)), {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+              "x-star-hub-version": "9.9.9",
+            },
+          });
+        },
+      });
+
+      try {
+        // 1. Legacy Hub ignores fields and returns 200 ack without header.
+        await syncer.flushOnce();
+        assert.equal(cancelledBodies, 1);
+        let state = storage
+          .listHubSyncStates()
+          .find((s) => s.hubUrl === hubUrl);
+        assert.equal(state?.pendingCount, initialPendingCount);
+        assert.equal(state?.authState, "ok");
+        assert.match(
+          state?.lastSyncError ?? "",
+          /HUB_PROTOCOL_MISSING|Missing required/iu,
+        );
+        assert.match(state?.lastSyncError ?? "", /URL/iu);
+        assert.match(state?.lastSyncError ?? "", /upgrade/iu);
+
+        // 2. Legacy Hub returns 200 ack with X-Star-Archive-Protocol: 1.
+        mode = "200_v1";
+        await syncer.flushOnce();
+        assert.equal(cancelledBodies, 2);
+        state = storage.listHubSyncStates().find((s) => s.hubUrl === hubUrl);
+        assert.equal(state?.pendingCount, initialPendingCount);
+        assert.equal(state?.authState, "ok");
+        assert.match(
+          state?.lastSyncError ?? "",
+          /Unsupported|HUB_PROTOCOL_MISMATCH/iu,
+        );
+        assert.match(state?.lastSyncError ?? "", /upgrade/iu);
+
+        // 3. Wrong URL / legacy Hub returns headerless 404.
+        mode = "404_missing";
+        await syncer.flushOnce();
+        assert.equal(cancelledBodies, 3);
+        state = storage.listHubSyncStates().find((s) => s.hubUrl === hubUrl);
+        assert.equal(state?.pendingCount, initialPendingCount);
+        assert.match(state?.lastSyncError ?? "", /X-Star-Archive-Protocol: 2/u);
+        assert.match(state?.lastSyncError ?? "", /URL/iu);
+
+        // 4. Local work continues unblocked while Hub is incompatible.
+        const secondSession = storage.acceptInvoke({
+          sessionId: "ses_proto_v2_2",
+          requestHash: "req_proto_v2_local_work",
+          requestedTarget: { harness: "codex", model: "gpt-5-codex" },
+          effortSelection: "harness_default",
+          workspace: createWorkspace(dir),
+          prompt: "second hub prompt",
+          archiveMode: "hub",
+          archiveHubUrl: hubUrl,
+        });
+        assert.equal(secondSession.kind, "accepted");
+        assert.equal(secondSession.session.lifecycle, "open");
+
+        // 5. Hub upgrades to protocol v2 (different component version still interoperates).
+        mode = "200_v2";
+        await syncer.flushOnce();
+        state = storage.listHubSyncStates().find((s) => s.hubUrl === hubUrl);
+        assert.equal(state?.pendingCount, 0);
+        assert.equal(state?.lastSyncError, undefined);
+        assert.equal(
+          storage.getSessionArchiveSyncStatus(created.session.sessionId).state,
+          "confirmed",
+        );
+        assert.equal(
+          storage.getSessionArchiveSyncStatus(secondSession.session.sessionId)
+            .state,
+          "confirmed",
+        );
+
+        // Never downgraded to /api/v1.
+        assert.equal(requestedUrls.length, 4);
+        assert.ok(
+          requestedUrls.every((u) => u === `${hubUrl}/api/v2/ingest/batch`),
+        );
       } finally {
         await syncer.stop();
       }

@@ -5,6 +5,7 @@
 export const protocolBuildManifest = {
   entry: "index.js",
   modules: [
+    "archive-fact",
     "catalog",
     "diagnostics",
     "export",

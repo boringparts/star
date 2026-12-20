@@ -572,7 +572,7 @@ async function listHubSessionIds(
   baseUrl: string,
   readToken: string,
 ): Promise<readonly string[]> {
-  const res = await fetch(`${baseUrl}/api/v1/sessions?limit=100`, {
+  const res = await fetch(`${baseUrl}/api/v2/sessions?limit=100`, {
     headers: { authorization: `Bearer ${readToken}` },
   });
   assert.equal(res.status, 200);
@@ -1787,7 +1787,7 @@ void describe("Node setup SDK and configuration lifecycle", () => {
 
       const fetchHubSession = async (baseUrl: string, readToken: string) => {
         const res = await fetch(
-          `${baseUrl}/api/v1/sessions/${inv.session.sessionId}`,
+          `${baseUrl}/api/v2/sessions/${inv.session.sessionId}`,
           { headers: { authorization: `Bearer ${readToken}` } },
         );
         if (res.status !== 200) {
