@@ -62,6 +62,8 @@ import {
   providerSchema,
 } from "./target.ts";
 import {
+  toolCallSchema,
+  toolCallStatusSchema,
   transcriptAttachmentRefSchema,
   transcriptEntryIndexSchema,
   transcriptToolCallSchema,
@@ -267,6 +269,41 @@ export const toolDetailQuerySchema = z.object({
   toolCallId: toolCallIdSchema,
 });
 export type ToolDetailQuery = z.output<typeof toolDetailQuerySchema>;
+
+export const toolHistoryQuerySchema = z.object({
+  toolCallId: toolCallIdSchema,
+  limit: pageLimitQuerySchema,
+  cursor: z.string().min(1).optional(),
+});
+export type ToolHistoryQuery = z.output<typeof toolHistoryQuerySchema>;
+
+/** Single archived `tool_call_observation` record in chronological order. */
+export const hubToolCallHistoryItemSchema = z.strictObject({
+  factId: factIdSchema,
+  nodeId: nodeIdSchema,
+  sessionId: sessionIdSchema,
+  turnId: turnIdSchema,
+  toolCallId: toolCallIdSchema,
+  status: toolCallStatusSchema,
+  observedAt: isoTimestampSchema,
+  contentSha256: sha256HexSchema,
+  receivedAt: isoTimestampSchema,
+  toolCall: toolCallSchema,
+});
+export type HubToolCallHistoryItem = z.output<
+  typeof hubToolCallHistoryItemSchema
+>;
+
+export const hubToolCallHistoryPageResponseSchema = z.strictObject({
+  sessionId: sessionIdSchema,
+  turnId: turnIdSchema.optional(),
+  toolCallId: toolCallIdSchema,
+  items: z.array(hubToolCallHistoryItemSchema),
+  nextCursor: z.string().min(1).optional(),
+});
+export type HubToolCallHistoryPageResponse = z.output<
+  typeof hubToolCallHistoryPageResponseSchema
+>;
 
 export const turnsPageResponseSchema = z.object({
   sessionId: sessionIdSchema,

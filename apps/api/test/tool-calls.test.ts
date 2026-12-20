@@ -6,9 +6,14 @@ import { describe, it } from "node:test";
 
 import {
   canonicalSha256,
+  computeArchiveFactContentSha256,
+  HUB_ARCHIVE_PROTOCOL_HEADER,
+  HUB_ARCHIVE_PROTOCOL_VERSION,
+  hubToolCallHistoryPageResponseSchema,
   toolCallDetailResponseSchema,
   toolsPageResponseSchema,
   type AgentSession,
+  type ArchiveFact,
   type HubIngestBatchRequest,
   type ToolCall,
   type TranscriptRecord,
@@ -570,6 +575,642 @@ void describe("Hub API tool calls pagination and detail routes", () => {
       assert.equal(unlinked.input.state, "unlinked");
       assert.equal(unlinked.output.state, "unlinked");
       assert.deepStrictEqual(unlinked.transcriptEntryIds, []);
+    } finally {
+      hub.cleanup();
+    }
+  });
+
+  void it("records every tool_call_observation, preserves terminal state with COALESCE backfill on late started frames, rejects conflicting terminals, isolates same toolCallId across sessions, and paginates tool/history", async () => {
+    const hub = makeTempHub();
+    try {
+      const t0 = "2026-12-16T03:00:00.000Z";
+      const t1 = "2026-12-16T03:00:02.000Z";
+      const t2 = "2026-12-16T03:00:05.000Z";
+      const sesA = makeSession("ses_hist_a", t0);
+      const sesB = makeSession("ses_hist_b", t0);
+      const trnA1 = makeTurn("ses_hist_a", "trn_hist_a1", 1, t0);
+      const trnA2 = makeTurn("ses_hist_a", "trn_hist_a2", 2, t2);
+      const trnB1 = makeTurn("ses_hist_b", "trn_hist_b1", 1, t0);
+
+      const parentCallA: ToolCall = {
+        toolCallId: "parent_1",
+        sessionId: "ses_hist_a",
+        turnId: "trn_hist_a1",
+        toolName: "shell",
+        status: "completed",
+        startedAt: t0,
+        endedAt: t2,
+        durationMs: 5000,
+        completeness: "complete",
+      };
+      // Completed arrives FIRST and intentionally omits parentToolCallId and inputEntryId.
+      const completedFirst: ToolCall = {
+        toolCallId: "call_1",
+        sessionId: "ses_hist_a",
+        turnId: "trn_hist_a1",
+        toolName: "read_file",
+        status: "completed",
+        startedAt: t0,
+        endedAt: t2,
+        durationMs: 5000,
+        outputEntryId: "ent_hist_a_out",
+        completeness: "complete",
+      };
+      // Late started frame carries parentToolCallId and inputEntryId -> must backfill without regressing status.
+      const startedLate: ToolCall = {
+        toolCallId: "call_1",
+        sessionId: "ses_hist_a",
+        turnId: "trn_hist_a1",
+        parentToolCallId: "parent_1",
+        toolName: "read_file",
+        status: "started",
+        startedAt: t0,
+        inputEntryId: "ent_hist_a_in",
+        completeness: "unknown",
+      };
+      // Same session, middle observation arriving out of order with timezone offset.
+      const inProgressMiddle: ToolCall = {
+        toolCallId: "call_1",
+        sessionId: "ses_hist_a",
+        turnId: "trn_hist_a1",
+        parentToolCallId: "parent_1",
+        toolName: "read_file",
+        status: "in_progress",
+        startedAt: t0,
+        inputEntryId: "ent_hist_a_in",
+        completeness: "unknown",
+      };
+      // Conflicting second terminal state -> must yield OBJECT_INVARIANT_CONFLICT and stay out of history.
+      const conflictingTerminal: ToolCall = {
+        toolCallId: "call_1",
+        sessionId: "ses_hist_a",
+        turnId: "trn_hist_a1",
+        parentToolCallId: "parent_1",
+        toolName: "read_file",
+        status: "failed",
+        startedAt: t0,
+        endedAt: t2,
+        durationMs: 5000,
+        completeness: "partial_interrupted",
+      };
+      // Same toolCallId "call_1" in session B -> completely isolated.
+      const sesBCall: ToolCall = {
+        toolCallId: "call_1",
+        sessionId: "ses_hist_b",
+        turnId: "trn_hist_b1",
+        toolName: "write_file",
+        status: "failed",
+        startedAt: t0,
+        endedAt: t1,
+        durationMs: 2000,
+        inputEntryId: "ent_hist_b_in",
+        completeness: "partial_interrupted",
+      };
+
+      const entries: TranscriptRecord[] = [
+        {
+          entryId: "ent_hist_a_in",
+          sessionId: "ses_hist_a",
+          sequence: 1,
+          turnId: "trn_hist_a1",
+          observedAt: t0,
+          source: "harness",
+          kind: "tool_call",
+          toolCallId: "call_1",
+          parentToolCallId: "parent_1",
+          role: "standalone",
+          byteLength: 10,
+          completeness: "complete",
+          contentText: "a-input-ok",
+        },
+        {
+          entryId: "ent_hist_a_out",
+          sessionId: "ses_hist_a",
+          sequence: 2,
+          turnId: "trn_hist_a1",
+          observedAt: t2,
+          source: "harness",
+          kind: "tool_call",
+          toolCallId: "call_1",
+          parentToolCallId: "parent_1",
+          role: "final",
+          byteLength: 11,
+          completeness: "complete",
+          contentText: "a-output-ok",
+        },
+        {
+          entryId: "ent_hist_b_in",
+          sessionId: "ses_hist_b",
+          sequence: 1,
+          turnId: "trn_hist_b1",
+          observedAt: t0,
+          source: "harness",
+          kind: "tool_call",
+          toolCallId: "call_1",
+          role: "standalone",
+          byteLength: 10,
+          completeness: "complete",
+          contentText: "b-input-ok",
+        },
+      ];
+
+      const makeToolFact = (
+        factId: string,
+        observedAt: string,
+        toolCall: ToolCall,
+      ): ArchiveFact => {
+        const base = {
+          factId,
+          factType: "tool_call_observation" as const,
+          nodeId: "node-tools-test",
+          observedAt,
+          subject: {
+            sessionId: toolCall.sessionId,
+            turnId: toolCall.turnId,
+            toolCallId: toolCall.toolCallId,
+          },
+          payload: toolCall,
+        };
+        return {
+          ...base,
+          contentSha256: computeArchiveFactContentSha256(base),
+        };
+      };
+
+      const firstIngest = await hub.app.request("/api/v2/ingest/batch", {
+        method: "POST",
+        headers: {
+          ...authHeaders(INGEST_TOKEN),
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(
+          makeBatch({
+            sessions: [{ session: sesA }, { session: sesB }],
+            turns: [{ turn: trnA1 }, { turn: trnA2 }, { turn: trnB1 }],
+            transcriptEntries: entries.map((entry) => ({ entry })),
+            extraFacts: [
+              makeToolFact("fct_hist_parent_0000000001", t2, parentCallA),
+              makeToolFact("fct_hist_a_done_0000000001", t2, completedFirst),
+              makeToolFact("fct_hist_b_fail_0000000001", t1, sesBCall),
+            ],
+          }),
+        ),
+      });
+      assert.equal(firstIngest.status, 200);
+
+      // Second batch delivers late started + middle in_progress (+08:00 offset) + conflicting failed terminal.
+      const secondIngest = await hub.app.request("/api/v2/ingest/batch", {
+        method: "POST",
+        headers: {
+          ...authHeaders(INGEST_TOKEN),
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(
+          makeBatch({
+            extraFacts: [
+              makeToolFact("fct_hist_a_start_000000001", t0, startedLate),
+              makeToolFact(
+                "fct_hist_a_mid_00000000001",
+                "2026-12-16T11:00:02.000+08:00",
+                inProgressMiddle,
+              ),
+              makeToolFact(
+                "fct_hist_a_conflict_000001",
+                "2026-12-16T03:00:06.000Z",
+                conflictingTerminal,
+              ),
+            ],
+          }),
+        ),
+      });
+      assert.equal(secondIngest.status, 409);
+      const secondAck = (await secondIngest.json()) as {
+        readonly acked: readonly { readonly factId: string }[];
+        readonly conflicts: readonly {
+          readonly factId: string;
+          readonly reason: string;
+        }[];
+      };
+      assert.deepStrictEqual(
+        secondAck.acked.map((item) => item.factId).toSorted(),
+        ["fct_hist_a_mid_00000000001", "fct_hist_a_start_000000001"],
+      );
+      assert.deepStrictEqual(
+        secondAck.conflicts.map((c) => [c.factId, c.reason]),
+        [["fct_hist_a_conflict_000001", "OBJECT_INVARIANT_CONFLICT"]],
+      );
+
+      // Tool detail retains completed state while backfilling parentToolCallId and inputEntryId.
+      const detailARes = await hub.app.request(
+        "/api/v2/sessions/ses_hist_a/tool?toolCallId=call_1",
+        { headers: authHeaders(READ_TOKEN) },
+      );
+      assert.equal(detailARes.status, 200);
+      const detailA = toolCallDetailResponseSchema.parse(
+        await detailARes.json(),
+      );
+      assert.equal(detailA.observationsCount, 3);
+      assert.equal(detailA.result.status, "completed");
+      assert.equal(detailA.result.endedAt, t2);
+      assert.equal(detailA.result.durationMs, 5000);
+      assert.equal(detailA.toolCall.parentToolCallId, "parent_1");
+      assert.equal(detailA.input.state, "present");
+      assert.equal(detailA.input.contentText, "a-input-ok");
+      assert.equal(detailA.output.state, "present");
+      assert.equal(detailA.output.contentText, "a-output-ok");
+
+      // Parent's childToolCallIds updated strictly within session A.
+      const parentDetailRes = await hub.app.request(
+        "/api/v2/sessions/ses_hist_a/tool?toolCallId=parent_1",
+        { headers: authHeaders(READ_TOKEN) },
+      );
+      assert.equal(parentDetailRes.status, 200);
+      const parentDetail = (await parentDetailRes.json()) as {
+        readonly toolCall: { readonly childToolCallIds: string[] };
+      };
+      assert.deepStrictEqual(parentDetail.toolCall.childToolCallIds, [
+        "call_1",
+      ]);
+
+      // Paginate session tool/history in (observed_at_ms ASC, fact_id ASC) order.
+      const histP1Res = await hub.app.request(
+        "/api/v2/sessions/ses_hist_a/tool/history?toolCallId=call_1&limit=2",
+        { headers: authHeaders(READ_TOKEN) },
+      );
+      assert.equal(histP1Res.status, 200);
+      assert.equal(
+        histP1Res.headers.get(HUB_ARCHIVE_PROTOCOL_HEADER),
+        HUB_ARCHIVE_PROTOCOL_VERSION,
+      );
+      const histP1 = hubToolCallHistoryPageResponseSchema.parse(
+        await histP1Res.json(),
+      );
+      assert.equal(histP1.sessionId, "ses_hist_a");
+      assert.equal(histP1.toolCallId, "call_1");
+      assert.deepStrictEqual(
+        histP1.items.map((item) => [item.factId, item.status]),
+        [
+          ["fct_hist_a_start_000000001", "started"],
+          ["fct_hist_a_mid_00000000001", "in_progress"],
+        ],
+      );
+      assert.ok(histP1.nextCursor !== undefined);
+
+      const histP2Res = await hub.app.request(
+        `/api/v2/sessions/ses_hist_a/tool/history?toolCallId=call_1&limit=2&cursor=${encodeURIComponent(histP1.nextCursor)}`,
+        { headers: authHeaders(READ_TOKEN) },
+      );
+      assert.equal(histP2Res.status, 200);
+      const histP2 = hubToolCallHistoryPageResponseSchema.parse(
+        await histP2Res.json(),
+      );
+      assert.deepStrictEqual(
+        histP2.items.map((item) => [item.factId, item.status]),
+        [["fct_hist_a_done_0000000001", "completed"]],
+      );
+      assert.equal(histP2.nextCursor, undefined);
+
+      // Session B same toolCallId history is strictly isolated.
+      const histBRes = await hub.app.request(
+        "/api/v2/sessions/ses_hist_b/tool/history?toolCallId=call_1",
+        { headers: authHeaders(READ_TOKEN) },
+      );
+      assert.equal(histBRes.status, 200);
+      const histB = hubToolCallHistoryPageResponseSchema.parse(
+        await histBRes.json(),
+      );
+      assert.deepStrictEqual(
+        histB.items.map((item) => [item.factId, item.status]),
+        [["fct_hist_b_fail_0000000001", "failed"]],
+      );
+
+      // Turn endpoint works, mismatch returns 409 TOOL_CALL_TURN_MISMATCH, and cross-scope/cross-session/cross-tool cursors return 400.
+      const histTurnRes = await hub.app.request(
+        "/api/v2/turns/trn_hist_a1/tool/history?toolCallId=call_1",
+        { headers: authHeaders(READ_TOKEN) },
+      );
+      assert.equal(histTurnRes.status, 200);
+      assert.equal(
+        hubToolCallHistoryPageResponseSchema.parse(await histTurnRes.json())
+          .turnId,
+        "trn_hist_a1",
+      );
+
+      const mismatchHistRes = await hub.app.request(
+        "/api/v2/turns/trn_hist_a2/tool/history?toolCallId=call_1",
+        { headers: authHeaders(READ_TOKEN) },
+      );
+      assert.equal(mismatchHistRes.status, 409);
+      assert.equal(
+        ((await mismatchHistRes.json()) as { readonly code: string }).code,
+        "TOOL_CALL_TURN_MISMATCH",
+      );
+
+      for (const badPath of [
+        `/api/v2/sessions/ses_hist_b/tool/history?toolCallId=call_1&cursor=${encodeURIComponent(histP1.nextCursor)}`,
+        `/api/v2/sessions/ses_hist_a/tool/history?toolCallId=parent_1&cursor=${encodeURIComponent(histP1.nextCursor)}`,
+        `/api/v2/turns/trn_hist_a1/tool/history?toolCallId=call_1&cursor=${encodeURIComponent(histP1.nextCursor)}`,
+      ]) {
+        const badRes = await hub.app.request(badPath, {
+          headers: authHeaders(READ_TOKEN),
+        });
+        assert.equal(badRes.status, 400, `Expected 400 for ${badPath}`);
+      }
+
+      // Missing session/turn/toolCall returns 404.
+      assert.equal(
+        (
+          await hub.app.request(
+            "/api/v2/sessions/ses_missing/tool/history?toolCallId=call_1&cursor=bad",
+            { headers: authHeaders(READ_TOKEN) },
+          )
+        ).status,
+        404,
+      );
+      assert.equal(
+        (
+          await hub.app.request(
+            "/api/v2/turns/trn_missing/tool/history?toolCallId=call_1",
+            { headers: authHeaders(READ_TOKEN) },
+          )
+        ).status,
+        404,
+      );
+      assert.equal(
+        (
+          await hub.app.request(
+            "/api/v2/sessions/ses_hist_a/tool/history?toolCallId=missing_call",
+            { headers: authHeaders(READ_TOKEN) },
+          )
+        ).status,
+        404,
+      );
+
+      // Auth guards: missing token -> 401, ingest token -> 403.
+      assert.equal(
+        (
+          await hub.app.request(
+            "/api/v2/sessions/ses_hist_a/tool/history?toolCallId=call_1",
+          )
+        ).status,
+        401,
+      );
+      assert.equal(
+        (
+          await hub.app.request(
+            "/api/v2/turns/trn_hist_a1/tool/history?toolCallId=call_1",
+            { headers: authHeaders(INGEST_TOKEN) },
+          )
+        ).status,
+        403,
+      );
+
+      // Repeated read-only queries must never append facts or observations.
+      const beforeDiag = hub.storage.getDiagnostics();
+      const beforeObs = (await (
+        await hub.app.request(
+          "/api/v2/sessions/ses_hist_a/tool?toolCallId=call_1",
+          { headers: authHeaders(READ_TOKEN) },
+        )
+      ).json()) as { readonly observationsCount?: number };
+      assert.equal(beforeObs.observationsCount, 3);
+      await hub.app.request(
+        "/api/v2/sessions/ses_hist_a/tool/history?toolCallId=call_1",
+        { headers: authHeaders(READ_TOKEN) },
+      );
+      const afterDiag = hub.storage.getDiagnostics();
+      assert.equal(
+        afterDiag.storage.transcriptEntriesCount,
+        beforeDiag.storage.transcriptEntriesCount,
+      );
+      assert.equal(
+        afterDiag.storage.sessionsCount,
+        beforeDiag.storage.sessionsCount,
+      );
+    } finally {
+      hub.cleanup();
+    }
+  });
+
+  void it("keeps monotonic rank ordering for unknown/in_progress/started, rejects late parentToolCallId mismatch, and enforces node ownership via tool_call_observations", async () => {
+    const hub = makeTempHub();
+    try {
+      const t0 = "2026-12-16T04:00:00.000Z";
+      const t1 = "2026-12-16T04:00:01.000Z";
+      const t2 = "2026-12-16T04:00:02.000Z";
+      const t3 = "2026-12-16T04:00:03.000Z";
+      const makeToolFact = (
+        nodeId: string,
+        factId: string,
+        observedAt: string,
+        toolCall: ToolCall,
+      ): ArchiveFact => {
+        const base = {
+          factId,
+          factType: "tool_call_observation" as const,
+          nodeId,
+          observedAt,
+          subject: {
+            sessionId: toolCall.sessionId,
+            turnId: toolCall.turnId,
+            toolCallId: toolCall.toolCallId,
+          },
+          payload: toolCall,
+        };
+        return {
+          ...base,
+          contentSha256: computeArchiveFactContentSha256(base),
+        };
+      };
+
+      const ses = makeSession("ses_mono_1", t0);
+      const trn = makeTurn("ses_mono_1", "trn_mono_1", 1, t0);
+      const entryIn: TranscriptRecord = {
+        entryId: "ent_mono_in",
+        sessionId: "ses_mono_1",
+        sequence: 1,
+        turnId: "trn_mono_1",
+        observedAt: t0,
+        source: "harness",
+        kind: "tool_call",
+        toolCallId: "call_mono",
+        role: "standalone",
+        byteLength: 2,
+        completeness: "complete",
+        contentText: "in",
+      };
+
+      // First batch sends tool_call_observation BEFORE session_state: unknown (rank 3) arrives first.
+      const res1 = await hub.app.request("/api/v2/ingest/batch", {
+        method: "POST",
+        headers: {
+          ...authHeaders(INGEST_TOKEN),
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(
+          makeBatch({
+            extraFacts: [
+              makeToolFact("node-tools-test", "fct_mono_unk_00000000001", t2, {
+                toolCallId: "call_mono",
+                sessionId: "ses_mono_1",
+                turnId: "trn_mono_1",
+                toolName: "exec",
+                status: "unknown",
+                startedAt: t0,
+                completeness: "unknown",
+              }),
+            ],
+          }),
+        ),
+      });
+      assert.equal(res1.status, 200);
+
+      // Different node claiming same sessionId via tool_call_observation -> NODE_OWNERSHIP_CONFLICT.
+      const foreignRes = await hub.app.request("/api/v2/ingest/batch", {
+        method: "POST",
+        headers: {
+          ...authHeaders(INGEST_TOKEN),
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          nodeId: "node-foreign",
+          sentAt: t3,
+          blobs: [],
+          facts: [
+            makeToolFact("node-foreign", "fct_mono_foreign_0000001", t3, {
+              toolCallId: "call_other",
+              sessionId: "ses_mono_1",
+              turnId: "trn_mono_1",
+              toolName: "exec",
+              status: "started",
+              startedAt: t0,
+              completeness: "unknown",
+            }),
+          ],
+        }),
+      });
+      assert.equal(foreignRes.status, 409);
+      const foreignAck = (await foreignRes.json()) as {
+        readonly conflicts: readonly { readonly reason: string }[];
+      };
+      assert.equal(foreignAck.conflicts[0]?.reason, "NODE_OWNERSHIP_CONFLICT");
+
+      // Late started (rank 1) + in_progress (rank 2) keep status=unknown while backfilling inputEntryId & parentToolCallId.
+      const res2 = await hub.app.request("/api/v2/ingest/batch", {
+        method: "POST",
+        headers: {
+          ...authHeaders(INGEST_TOKEN),
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(
+          makeBatch({
+            sessions: [{ session: ses }],
+            turns: [{ turn: trn }],
+            transcriptEntries: [{ entry: entryIn }],
+            extraFacts: [
+              makeToolFact("node-tools-test", "fct_mono_start_000000001", t0, {
+                toolCallId: "call_mono",
+                sessionId: "ses_mono_1",
+                turnId: "trn_mono_1",
+                parentToolCallId: "parent_locked",
+                toolName: "exec",
+                status: "started",
+                startedAt: t0,
+                inputEntryId: "ent_mono_in",
+                completeness: "unknown",
+              }),
+              makeToolFact("node-tools-test", "fct_mono_prog_0000000001", t1, {
+                toolCallId: "call_mono",
+                sessionId: "ses_mono_1",
+                turnId: "trn_mono_1",
+                toolName: "exec",
+                status: "in_progress",
+                startedAt: t0,
+                completeness: "unknown",
+              }),
+            ],
+          }),
+        ),
+      });
+      assert.equal(res2.status, 200);
+
+      const midDet = toolCallDetailResponseSchema.parse(
+        await (
+          await hub.app.request(
+            "/api/v2/sessions/ses_mono_1/tool?toolCallId=call_mono",
+            { headers: authHeaders(READ_TOKEN) },
+          )
+        ).json(),
+      );
+      assert.equal(midDet.result.status, "unknown");
+      assert.equal(midDet.toolCall.parentToolCallId, "parent_locked");
+      assert.equal(midDet.input.entryId, "ent_mono_in");
+      assert.equal(midDet.observationsCount, 3);
+
+      // Completed (rank 4) advances status, while conflicting parentToolCallId is rejected.
+      const res3 = await hub.app.request("/api/v2/ingest/batch", {
+        method: "POST",
+        headers: {
+          ...authHeaders(INGEST_TOKEN),
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(
+          makeBatch({
+            extraFacts: [
+              makeToolFact("node-tools-test", "fct_mono_done_0000000001", t3, {
+                toolCallId: "call_mono",
+                sessionId: "ses_mono_1",
+                turnId: "trn_mono_1",
+                toolName: "exec",
+                status: "completed",
+                startedAt: t0,
+                endedAt: t3,
+                durationMs: 3000,
+                completeness: "complete",
+              }),
+              makeToolFact("node-tools-test", "fct_mono_bad_parent_0001", t0, {
+                toolCallId: "call_mono",
+                sessionId: "ses_mono_1",
+                turnId: "trn_mono_1",
+                parentToolCallId: "parent_other",
+                toolName: "exec",
+                status: "started",
+                startedAt: t0,
+                completeness: "unknown",
+              }),
+            ],
+          }),
+        ),
+      });
+      assert.equal(res3.status, 409);
+      const res3Ack = (await res3.json()) as {
+        readonly acked: readonly { readonly factId: string }[];
+        readonly conflicts: readonly {
+          readonly factId: string;
+          readonly reason: string;
+        }[];
+      };
+      assert.deepStrictEqual(
+        res3Ack.acked.map((item) => item.factId),
+        ["fct_mono_done_0000000001"],
+      );
+      assert.deepStrictEqual(
+        res3Ack.conflicts.map((item) => [item.factId, item.reason]),
+        [["fct_mono_bad_parent_0001", "OBJECT_INVARIANT_CONFLICT"]],
+      );
+
+      const finalHist = hubToolCallHistoryPageResponseSchema.parse(
+        await (
+          await hub.app.request(
+            "/api/v2/sessions/ses_mono_1/tool/history?toolCallId=call_mono",
+            { headers: authHeaders(READ_TOKEN) },
+          )
+        ).json(),
+      );
+      assert.deepStrictEqual(
+        finalHist.items.map((item) => item.status),
+        ["started", "in_progress", "unknown", "completed"],
+      );
     } finally {
       hub.cleanup();
     }

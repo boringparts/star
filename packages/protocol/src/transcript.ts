@@ -258,6 +258,7 @@ export const toolCallDetailResponseSchema = z.object({
   output: toolCallSectionSchema,
   transcriptEntryIds: z.array(entryIdSchema),
   relatedEntries: z.array(transcriptEntryIndexSchema),
+  observationsCount: z.number().int().nonnegative().optional(),
 });
 export type ToolCallDetailResponse = z.output<
   typeof toolCallDetailResponseSchema
