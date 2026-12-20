@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -1008,6 +1009,89 @@ void describe("E2E built @star/api/server restart persistence & @star/api/rpc", 
       assert.equal(exit2.code, 0);
       assert.equal(exit2.signal, null);
       activeStop = undefined;
+    },
+  );
+
+  void it(
+    "refuses to start on a legacy 0.2.0 Hub database without modifying its bytes or creating WAL sidecars",
+    { timeout: 15_000 },
+    async (t) => {
+      const tempDir = mkdtempSync(path.join(tmpdir(), "star-e2e-legacy-hub-"));
+      const legacyDbPath = path.join(tempDir, "hub.sqlite");
+      t.after(() => {
+        rmSync(tempDir, { recursive: true, force: true });
+      });
+
+      const legacyBytes = Buffer.from("legacy-0.2.0-inline-attachment-bytes");
+      const legacyHash = sha256Hex(legacyBytes);
+      const legacyDb = new DatabaseSync(legacyDbPath);
+      try {
+        legacyDb.exec(`
+          CREATE TABLE hub_blobs (
+            blob_hash TEXT PRIMARY KEY,
+            raw_sha256 TEXT NOT NULL,
+            raw_byte_length INTEGER NOT NULL,
+            compression TEXT NOT NULL,
+            encoding TEXT NOT NULL,
+            content BLOB NOT NULL
+          ) STRICT;
+          CREATE TABLE hub_attachments (
+            attachment_id TEXT PRIMARY KEY,
+            blob_hash TEXT REFERENCES hub_blobs(blob_hash)
+          ) STRICT;
+          CREATE TABLE hub_nodes (node_id TEXT PRIMARY KEY) STRICT;
+          CREATE TABLE hub_quota_snapshots (snapshot_id TEXT PRIMARY KEY) STRICT;
+          CREATE TABLE hub_sessions (session_id TEXT PRIMARY KEY) STRICT;
+          CREATE TABLE hub_turns (turn_id TEXT PRIMARY KEY) STRICT;
+          CREATE TABLE hub_tool_calls (
+            session_id TEXT NOT NULL,
+            tool_call_id TEXT NOT NULL,
+            PRIMARY KEY (session_id, tool_call_id)
+          ) STRICT;
+          CREATE TABLE hub_transcript_entries (entry_id TEXT PRIMARY KEY) STRICT;
+          CREATE TABLE hub_milestones (milestone_id TEXT PRIMARY KEY) STRICT;
+          CREATE TABLE hub_usage_ledger (ledger_id TEXT PRIMARY KEY) STRICT;
+        `);
+        legacyDb
+          .prepare(
+            `INSERT INTO hub_blobs (blob_hash, raw_sha256, raw_byte_length, compression, encoding, content)
+             VALUES (?, ?, ?, 'none', 'binary', ?)`,
+          )
+          .run(legacyHash, legacyHash, legacyBytes.byteLength, legacyBytes);
+        legacyDb
+          .prepare(
+            `INSERT INTO hub_attachments (attachment_id, blob_hash) VALUES (?, ?)`,
+          )
+          .run("att_legacy_e2e_1", legacyHash);
+      } finally {
+        legacyDb.close();
+      }
+
+      const beforeSha256 = sha256Hex(readFileSync(legacyDbPath));
+      const entry = fileURLToPath(import.meta.resolve("@star/api/server"));
+      const child = spawn(process.execPath, [entry], {
+        env: {
+          ...process.env,
+          PORT: "0",
+          HOST: "127.0.0.1",
+          STAR_HUB_DB_PATH: legacyDbPath,
+          STAR_HUB_INGEST_TOKEN: INGEST_TOKEN,
+          STAR_HUB_READ_TOKEN: READ_TOKEN,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stderr = "";
+      child.stderr?.setEncoding("utf8");
+      child.stderr?.on("data", (chunk: string) => {
+        stderr += chunk;
+      });
+      const exit = await waitForExit(child, 5000);
+      assert.equal(exit.code, 1);
+      assert.match(stderr, /LEGACY_HUB_STORAGE_UNSUPPORTED/u);
+      assert.equal(existsSync(`${legacyDbPath}-wal`), false);
+      assert.equal(existsSync(`${legacyDbPath}-shm`), false);
+      const afterSha256 = sha256Hex(readFileSync(legacyDbPath));
+      assert.equal(afterSha256, beforeSha256);
     },
   );
 

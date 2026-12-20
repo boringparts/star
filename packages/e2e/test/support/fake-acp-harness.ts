@@ -17,10 +17,109 @@ export const FAKE_ACP_MODEL = "minimax/MiniMax-M4";
 
 function buildFakeMcodeAcpScript(): string {
   return `#!${process.execPath}
+import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
+
+function extractJsonDirectives(prompt, tag) {
+  const prefix = "[" + tag + ":";
+  const specs = [];
+  let cursor = 0;
+  while (cursor < prompt.length) {
+    const start = prompt.indexOf(prefix, cursor);
+    if (start < 0) break;
+    // Only recognize top-level directives on their own line so nested child prompts
+    // serialized inside JSON stdin strings are never executed by the parent turn.
+    if (start > 0 && prompt[start - 1] !== "\\n") {
+      cursor = start + prefix.length;
+      continue;
+    }
+    const jsonStart = start + prefix.length;
+    if (prompt[jsonStart] !== "{") {
+      cursor = jsonStart;
+      continue;
+    }
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let jsonEnd = -1;
+    for (let i = jsonStart; i < prompt.length; i += 1) {
+      const ch = prompt[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === "\\\\") {
+          escaped = true;
+        } else if (ch === "\\"") {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === "\\"") {
+        inString = true;
+      } else if (ch === "{") {
+        depth += 1;
+      } else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          jsonEnd = i + 1;
+          break;
+        }
+      }
+    }
+    if (jsonEnd < 0 || prompt[jsonEnd] !== "]") {
+      cursor = jsonStart + 1;
+      continue;
+    }
+    specs.push(JSON.parse(prompt.slice(jsonStart, jsonEnd)));
+    cursor = jsonEnd + 1;
+  }
+  return specs;
+}
+
+function runPathCommand(command, args, options) {
+  return new Promise((resolve) => {
+    const child = spawn(command, args, {
+      cwd: options.cwd,
+      env: process.env,
+      stdio: [options.stdin !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
+    });
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    const timer = setTimeout(() => {
+      child.kill("SIGTERM");
+    }, options.timeoutMs || 30000);
+    timer.unref();
+    if (options.stdin !== undefined && child.stdin) {
+      child.stdin.on("error", () => {});
+      child.stdin.end(options.stdin, "utf8");
+    }
+    child.stdout?.on("data", (chunk) => stdoutChunks.push(chunk));
+    child.stderr?.on("data", (chunk) => stderrChunks.push(chunk));
+    child.once("error", (err) => {
+      clearTimeout(timer);
+      resolve({
+        command,
+        args,
+        exitCode: 127,
+        stdout: "",
+        stderr: String(err && err.message ? err.message : err),
+      });
+    });
+    child.once("close", (code) => {
+      clearTimeout(timer);
+      resolve({
+        command,
+        args,
+        exitCode: code === null ? 1 : code,
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+        stderr: Buffer.concat(stderrChunks).toString("utf8"),
+      });
+    });
+  });
+}
 
 const HARNESS_VERSION = ${JSON.stringify(FAKE_ACP_HARNESS_VERSION)};
 const MODEL_ID = ${JSON.stringify(FAKE_ACP_MODEL)};
@@ -225,7 +324,11 @@ rl.on("line", (line) => {
     turnSeq += 1;
     const nextTurnNumber = Math.max(turnSeq, priorHistory.length + 1);
     const turnTag = "t" + String(nextTurnNumber);
-    const toolCallId = "tc-" + sid + "-" + turnTag;
+    const toolCallIdMatch = /\\[TOOL_CALL_ID:([^\\]\\r\\n]+)\\]/u.exec(prompt);
+    const toolCallId =
+      toolCallIdMatch && toolCallIdMatch[1]
+        ? toolCallIdMatch[1].trim()
+        : "tc-" + sid + "-" + turnTag;
     const resumeMarker =
       priorHistory.length > 0
         ? " [resumed:" + String(priorHistory.length) + ":" + priorHistory.join("|") + "]"
@@ -347,6 +450,72 @@ rl.on("line", (line) => {
           return;
         }
 
+        const directiveResults = {
+          hubEnvKeys: Object.keys(process.env)
+            .filter((k) => k.startsWith("STAR_HUB_"))
+            .sort(),
+          tickets: [],
+          nested: [],
+        };
+        let hasDirective = false;
+
+        for (const spec of extractJsonDirectives(prompt, "RUN_STAR_TICKETS")) {
+          hasDirective = true;
+          const cmdCwd = spec.cwd || state.cwd;
+          const outputs = [];
+          for (const cmd of Array.isArray(spec.commands) ? spec.commands : []) {
+            outputs.push(
+              await runPathCommand("star", ["tickets", ...(cmd.args || [])], {
+                cwd: cmdCwd,
+                stdin: cmd.stdin,
+              }),
+            );
+          }
+          const entry = { cwd: cmdCwd, outputs };
+          directiveResults.tickets.push(entry);
+          if (spec.resultFile) {
+            mkdirSync(path.dirname(spec.resultFile), { recursive: true });
+            writeFileSync(spec.resultFile, JSON.stringify(entry), "utf8");
+          }
+        }
+
+        for (const spec of extractJsonDirectives(prompt, "RUN_NESTED_DISPATCH")) {
+          hasDirective = true;
+          const cmdCwd = spec.cwd || state.cwd;
+          let starHubResult = undefined;
+          if (Array.isArray(spec.starHubArgs)) {
+            starHubResult = await runPathCommand("star-hub", spec.starHubArgs, {
+              cwd: cmdCwd,
+            });
+          }
+          const outputs = [];
+          for (const cmd of Array.isArray(spec.commands) ? spec.commands : []) {
+            outputs.push(
+              await runPathCommand("star", cmd.args || [], {
+                cwd: cmdCwd,
+                stdin: cmd.stdin,
+              }),
+            );
+          }
+          const entry = {
+            cwd: cmdCwd,
+            hubEnvKeys: Object.keys(process.env)
+              .filter((k) => k.startsWith("STAR_HUB_"))
+              .sort(),
+            ...(starHubResult !== undefined ? { starHubResult } : {}),
+            outputs,
+          };
+          directiveResults.nested.push(entry);
+          if (spec.resultFile) {
+            mkdirSync(path.dirname(spec.resultFile), { recursive: true });
+            writeFileSync(spec.resultFile, JSON.stringify(entry), "utf8");
+          }
+        }
+
+        const directiveSuffix = hasDirective
+          ? " [DIRECTIVE_RESULTS:" + JSON.stringify(directiveResults) + "]"
+          : "";
+
         notify("session/update", {
           sessionId: sid,
           update: {
@@ -354,7 +523,13 @@ rl.on("line", (line) => {
             messageId: "msg-" + sid + "-" + turnTag,
             content: {
               type: "text",
-              text: "Fake ACP response (" + turnTag + "): " + prompt + resumeMarker,
+              text:
+                "Fake ACP response (" +
+                turnTag +
+                "): " +
+                prompt +
+                resumeMarker +
+                directiveSuffix,
             },
           },
         });
