@@ -1402,17 +1402,3 @@ export function presentTicketChangesText(
   }
   return text.lines(lines);
 }
-
-/** Formats a summary of a completed `star-hub tickets export` run. */
-export function presentTicketsExportText(payload: ArchiveExportOutput) {
-  const counts = Object.entries(payload.recordCountsByType)
-    .toSorted(([left], [right]) => left.localeCompare(right))
-    .map(([recordType, count]) => `${recordType}=${String(count)}`)
-    .join(", ");
-  const lines: [string, ...string[]] = [
-    `Ticket export completed: outDir=${toSingleSafeLine(payload.outDir, ".")}`,
-    `Archive: ${toSingleSafeLine(payload.archivePath, "archive.jsonl")} records=${String(payload.recordsCount)} gaps=${String(payload.gapsCount)} complete=${String(payload.complete)}`,
-    ...(counts.length > 0 ? [`RecordCounts: ${counts}`] : []),
-  ];
-  return text.lines(lines);
-}
