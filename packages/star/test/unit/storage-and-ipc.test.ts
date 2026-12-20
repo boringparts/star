@@ -680,7 +680,7 @@ void describe("IPC endpoint and SQLite storage", () => {
       const bareSyntaxSecret = "TOP_SECRET_BARE_SYNTAX_4411";
       writeFileSync(
         path.join(realTarget, "config.json"),
-        `{"schemaVersion":1,"defaultHubUrl":null,"hubs":{"http://127.0.0.1:4310":{"ingestToken":${bareSyntaxSecret},"updatedAt":"2026-01-01T00:00:00.000Z"}},"updatedAt":"2026-01-01T00:00:00.000Z"}`,
+        `{"schemaVersion":2,"defaultHubUrl":null,"hubs":{"http://127.0.0.1:4310":{"ingestToken":${bareSyntaxSecret},"updatedAt":"2026-01-01T00:00:00.000Z"}},"updatedAt":"2026-01-01T00:00:00.000Z"}`,
         "utf8",
       );
       const bareSyntaxCorrupt = readNodeConfig(realTarget);
@@ -714,7 +714,7 @@ void describe("IPC endpoint and SQLite storage", () => {
       ] as const;
       for (const badCase of badHubInputs) {
         const candidateCfg = {
-          schemaVersion: 1,
+          schemaVersion: 2,
           defaultHubUrl: null,
           hubs: {
             [badCase.url]: {
@@ -907,7 +907,7 @@ void describe("IPC endpoint and SQLite storage", () => {
       `);
       rawDb
         .prepare(
-          "INSERT INTO node_meta (key, value) VALUES ('node_id', 'v1-node')",
+          "INSERT INTO node_meta (key, value) VALUES ('storage_generation', '2'), ('schema_version', '2'), ('node_id', 'v1-node')",
         )
         .run();
 
@@ -1785,7 +1785,7 @@ void describe("IPC endpoint and SQLite storage", () => {
       mkdirSync(stateDir, { mode: 0o755 });
       chmodSync(stateDir, 0o755);
       const saved = writeNodeConfigAtomic(stateDir, {
-        schemaVersion: 1,
+        schemaVersion: 2,
         defaultHubUrl: "http://127.0.0.1:4310",
         hubs: {
           "http://127.0.0.1:4310": {
@@ -1803,7 +1803,7 @@ void describe("IPC endpoint and SQLite storage", () => {
       const symDir = mkdtempSync(path.join(dir, "sym-"));
       const extConfig = path.join(dir, "ext-config.json");
       const extBody = JSON.stringify({
-        schemaVersion: 1,
+        schemaVersion: 2,
         defaultHubUrl: null,
         hubs: {},
         updatedAt: new Date().toISOString(),
@@ -1814,7 +1814,7 @@ void describe("IPC endpoint and SQLite storage", () => {
       assert.equal(readNodeConfig(symDir).kind, "corrupt");
       assert.throws(() =>
         writeNodeConfigAtomic(symDir, {
-          schemaVersion: 1,
+          schemaVersion: 2,
           defaultHubUrl: null,
           hubs: {},
           updatedAt: new Date().toISOString(),
@@ -1829,7 +1829,7 @@ void describe("IPC endpoint and SQLite storage", () => {
       assert.equal(readNodeConfig(symDir).kind, "corrupt");
       assert.throws(() =>
         writeNodeConfigAtomic(symDir, {
-          schemaVersion: 1,
+          schemaVersion: 2,
           defaultHubUrl: null,
           hubs: {},
           updatedAt: new Date().toISOString(),
@@ -1852,7 +1852,7 @@ void describe("IPC endpoint and SQLite storage", () => {
         chmodSync(roDir, 0o500);
         assert.throws(() =>
           writeNodeConfigAtomic(roDir, {
-            schemaVersion: 1,
+            schemaVersion: 2,
             defaultHubUrl: null,
             hubs: {},
             updatedAt: new Date().toISOString(),
@@ -2085,9 +2085,11 @@ void describe("IPC endpoint and SQLite storage", () => {
       const dbPath = path.join(dir, "state.db");
       const hubA = "http://127.0.0.1:4310";
 
-      // Simulate a legacy DB lacking the `origin_scope` column on `quota_snapshots`.
+      // Simulate a generation-2 DB lacking the `origin_scope` column on `quota_snapshots`.
       const legacyDb = new DatabaseSync(dbPath);
       legacyDb.exec(`
+        CREATE TABLE node_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+        INSERT INTO node_meta (key, value) VALUES ('storage_generation', '2'), ('schema_version', '2');
         CREATE TABLE quota_snapshots (
           snapshot_id TEXT PRIMARY KEY,
           node_id TEXT NOT NULL,

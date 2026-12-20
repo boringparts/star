@@ -325,5 +325,34 @@ export default defineConfig({
         ],
       },
     },
+    {
+      // Dedicated read-only generation probe needs node:sqlite without creating side-effect files.
+      files: ["src/shared/state-generation.ts"],
+      rules: {
+        "no-restricted-imports": [
+          "error",
+          {
+            patterns: [
+              {
+                group: [
+                  "**/cli/**",
+                  "**/client/**",
+                  "**/rpc/**",
+                  "**/daemon/**",
+                  "**/storage/**",
+                  "**/worktree/**",
+                  "**/adapters/**",
+                  "**/sync/**",
+                  "**/cli.ts",
+                  "**/main.ts",
+                ],
+                message: "Shared leaf modules must not depend on upper layers.",
+              },
+              restrictApiRuntimeImport,
+            ],
+          },
+        ],
+      },
+    },
   ],
 });

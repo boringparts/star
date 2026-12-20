@@ -12,6 +12,10 @@ import {
   writeNodeConfigAtomic,
   type PersistedNodeConfig,
 } from "../shared/node-config.ts";
+import {
+  assertSupportedStateDirGeneration,
+  StateGenerationError,
+} from "../shared/state-generation.ts";
 import { isStarClientError, StarClientError } from "./errors.ts";
 import type {
   NodeSetupInput,
@@ -170,6 +174,24 @@ export async function executeConfigureNode(options: {
   }).catch((error: unknown) => {
     throw options.mapRpcError(error, signal);
   });
+
+  try {
+    assertSupportedStateDirGeneration(status.stateDirRealpath, {
+      worktreesDir: status.worktreesDir,
+    });
+  } catch (error) {
+    if (error instanceof StateGenerationError) {
+      throw new StarClientError({
+        category: error.category,
+        code: error.code,
+        message: error.message,
+        details: error.details,
+        retryable: false,
+        cause: error,
+      });
+    }
+    throw error;
+  }
 
   if (op.applyOnly) {
     if (!status.running) {
@@ -335,7 +357,7 @@ export async function executeConfigureNode(options: {
     existingDisk.kind === "ok"
       ? existingDisk.config
       : {
-          schemaVersion: 1,
+          schemaVersion: 2,
           defaultHubUrl: null,
           hubs: {},
           updatedAt: nowIso,
@@ -360,7 +382,7 @@ export async function executeConfigureNode(options: {
   }
 
   const nextConfig: PersistedNodeConfig = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     ...(nextNodeId !== undefined ? { nodeId: nextNodeId } : {}),
     defaultHubUrl: nextDefaultHubUrl,
     hubs: nextHubs,

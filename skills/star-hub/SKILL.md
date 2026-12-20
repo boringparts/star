@@ -35,3 +35,12 @@ Standalone read-only Hub client requiring no local `star` daemon, node config, o
 - Export offline bundles with `star-hub export (--session <id> | --node <id>) --out <dir> [--from <iso> --to <iso>] [--strict]`:
   - Never overwrites existing `transcript.jsonl` or `attachments` (`EXPORT_DESTINATION_EXISTS`), even on 0-record exports; unrelated sibling files stay intact. Only inline attachments are materialized.
   - `--from` and `--to` require explicit timezone offsets, are inclusive on `observedAt`, and should be reported alongside `recordsCount` (`0` matches still succeed). `--strict` checks completeness of matching archived records (`transcriptGapsCount`, `completeness`, `omittedBytes`).
+
+## Upgrading from Star 0.2.0
+
+New Hub deployments default to `/data/hub-v2.sqlite` and reject Star 0.2.0 Hub SQLite databases (`LEGACY_HUB_STORAGE_UNSUPPORTED`) without modifying existing data, WAL files, or inline attachments. Follow this order:
+
+1. Finish active turns, handle worktrees, and flush pending outbox entries with Star 0.2.0, then stop the old daemon and Hub.
+2. Deploy the new Hub with a fresh `STAR_HUB_DB_PATH` (default `/data/hub-v2.sqlite`).
+3. Start the new node with a fresh `STAR_STATE_DIR` (default `<xdgData>/star-v2`) and configure Hub reporting.
+4. Switch archive readers to the new `star-hub` client.

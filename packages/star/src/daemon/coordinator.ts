@@ -3683,7 +3683,8 @@ export class DaemonCoordinator {
                 ok: false,
                 error: {
                   status:
-                    prepared.code === "WORKTREES_DIR_OWNED_BY_OTHER_NODE"
+                    prepared.code === "WORKTREES_DIR_OWNED_BY_OTHER_NODE" ||
+                    prepared.code === "LEGACY_STATE_DIR_UNSUPPORTED"
                       ? 409
                       : 422,
                   body: {
@@ -4252,7 +4253,8 @@ export class DaemonCoordinator {
                 ok: false,
                 error: {
                   status:
-                    prepared.code === "WORKTREES_DIR_OWNED_BY_OTHER_NODE"
+                    prepared.code === "WORKTREES_DIR_OWNED_BY_OTHER_NODE" ||
+                    prepared.code === "LEGACY_STATE_DIR_UNSUPPORTED"
                       ? 409
                       : 422,
                   body: {

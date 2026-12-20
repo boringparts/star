@@ -1,7 +1,16 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, statSync } from "node:fs";
+import {
+  copyFileSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import { gunzipSync, gzipSync } from "node:zlib";
 
 import {
@@ -621,6 +630,260 @@ function safeStatSize(filePath: string): number {
   }
 }
 
+export type HubStorageErrorCode =
+  | "HUB_STORAGE_INVALID_PATH"
+  | "HUB_STORAGE_INCOMPLETE_WAL"
+  | "LEGACY_HUB_STORAGE_UNSUPPORTED"
+  | "HUB_STORAGE_GENERATION_MISMATCH";
+
+const HUB_UPGRADE_ORDER_HINT =
+  "Upgrade order: (1) finish active turns, handle worktrees, and flush pending outbox entries with Star 0.2.0, then stop the old daemon and Hub; (2) deploy the new Hub with a fresh STAR_HUB_DB_PATH (default /data/hub-v2.sqlite); (3) start the new node with a fresh STAR_STATE_DIR (default <xdgData>/star-v2) and configure reporting; (4) switch readers to the new star-hub client.";
+
+const legacyHubTableNames = new Set([
+  "hub_blobs",
+  "hub_attachments",
+  "hub_nodes",
+  "hub_quota_snapshots",
+  "hub_sessions",
+  "hub_turns",
+  "hub_tool_calls",
+  "hub_transcript_entries",
+  "hub_milestones",
+  "hub_usage_ledger",
+]);
+
+export class HubStorageError extends Error {
+  override readonly name = "HubStorageError";
+  readonly code: HubStorageErrorCode;
+
+  constructor(code: HubStorageErrorCode, message: string, cause?: unknown) {
+    super(message, cause !== undefined ? { cause } : undefined);
+    this.code = code;
+  }
+}
+
+export type HubStorageGenerationInspection =
+  | { readonly status: "fresh" }
+  | { readonly status: "current_v2" };
+
+function getFsErrnoCode(error: unknown): string | undefined {
+  return typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    typeof error.code === "string"
+    ? error.code
+    : undefined;
+}
+
+function pathExistsNoFollow(filePath: string): boolean {
+  try {
+    lstatSync(filePath);
+    return true;
+  } catch (error) {
+    const code = getFsErrnoCode(error);
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return false;
+    }
+    throw error;
+  }
+}
+
+function getRegularFileSize(filePath: string): number | undefined {
+  try {
+    const st = lstatSync(filePath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      return undefined;
+    }
+    return st.size;
+  } catch {
+    return undefined;
+  }
+}
+
+type HubSqliteProbeResult =
+  | { readonly status: "current_v2" }
+  | { readonly status: "inconclusive" };
+
+function classifyOpenedHubSqlite(
+  db: DatabaseSync,
+  dbPath: string,
+): HubSqliteProbeResult {
+  const tableRows = db
+    .prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+    )
+    .all() as readonly { readonly name?: unknown }[];
+  const tables = new Set(
+    tableRows
+      .map((row) => row.name)
+      .filter((name): name is string => typeof name === "string"),
+  );
+
+  if (tables.size === 0) {
+    return { status: "inconclusive" };
+  }
+
+  if (!tables.has("hub_meta")) {
+    for (const table of tables) {
+      if (legacyHubTableNames.has(table)) {
+        throw new HubStorageError(
+          "LEGACY_HUB_STORAGE_UNSUPPORTED",
+          `Refusing to open Star 0.2.0 (v1) Hub database '${dbPath}' (detected legacy table '${table}' without hub_meta). The existing database, WAL, and inline attachments were left untouched. ${HUB_UPGRADE_ORDER_HINT}`,
+        );
+      }
+    }
+    throw new HubStorageError(
+      "HUB_STORAGE_GENERATION_MISMATCH",
+      `Refusing to open Hub database '${dbPath}': database contains unrecognized tables without hub_meta. Use a fresh STAR_HUB_DB_PATH (default /data/hub-v2.sqlite).`,
+    );
+  }
+
+  const metaRows = db
+    .prepare(
+      "SELECT key, value FROM hub_meta WHERE key IN ('storage_generation', 'archive_protocol_version')",
+    )
+    .all() as readonly { readonly key?: unknown; readonly value?: unknown }[];
+  const meta = new Map<string, string>();
+  for (const row of metaRows) {
+    if (typeof row.key === "string" && typeof row.value === "string") {
+      meta.set(row.key, row.value);
+    }
+  }
+  const storageGeneration = meta.get("storage_generation");
+  const protocolVersion = meta.get("archive_protocol_version");
+  if (storageGeneration !== "2" || protocolVersion !== "2") {
+    throw new HubStorageError(
+      "HUB_STORAGE_GENERATION_MISMATCH",
+      `Refusing to open Hub database '${dbPath}': expected hub_meta storage_generation='2' and archive_protocol_version='2' (found storage_generation=${storageGeneration === undefined ? "missing" : `'${storageGeneration}'`}, archive_protocol_version=${protocolVersion === undefined ? "missing" : `'${protocolVersion}'`}). Existing files were left untouched.`,
+    );
+  }
+  return { status: "current_v2" };
+}
+
+/**
+ * Zero-write pre-open probe verifying whether `dbPath` is fresh or a supported
+ * generation-2 Hub archive database, rejecting symlinks, non-regular files,
+ * orphan WAL/SHM files, Star 0.2.0 databases, and mismatched generations without
+ * creating directories or modifying/creating `-wal`/`-shm` files.
+ */
+export function inspectHubStorageGeneration(
+  dbPath: string,
+): HubStorageGenerationInspection {
+  let dbStat;
+  let dbExists = true;
+  try {
+    dbStat = lstatSync(dbPath);
+  } catch (error) {
+    const code = getFsErrnoCode(error);
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      dbExists = false;
+    } else {
+      throw new HubStorageError(
+        "HUB_STORAGE_INVALID_PATH",
+        `Failed inspecting Hub database path '${dbPath}': ${error instanceof Error ? error.message : String(error)}`,
+        error,
+      );
+    }
+  }
+
+  const walPath = `${dbPath}-wal`;
+  const shmPath = `${dbPath}-shm`;
+
+  if (!dbExists) {
+    if (pathExistsNoFollow(walPath) || pathExistsNoFollow(shmPath)) {
+      throw new HubStorageError(
+        "HUB_STORAGE_INCOMPLETE_WAL",
+        `Refusing to initialize missing Hub database '${dbPath}' because orphan WAL/SHM files exist alongside it. Preserve or inspect those files and choose a fresh STAR_HUB_DB_PATH.`,
+      );
+    }
+    return { status: "fresh" };
+  }
+
+  if (dbStat!.isSymbolicLink() || !dbStat!.isFile()) {
+    throw new HubStorageError(
+      "HUB_STORAGE_INVALID_PATH",
+      `Refusing to open Hub database '${dbPath}': target must be a regular file (symbolic links and directories are not allowed).`,
+    );
+  }
+
+  if (dbStat!.size === 0) {
+    if (pathExistsNoFollow(walPath) || pathExistsNoFollow(shmPath)) {
+      throw new HubStorageError(
+        "HUB_STORAGE_INCOMPLETE_WAL",
+        `Refusing to initialize empty Hub database '${dbPath}' because WAL/SHM files exist alongside it. Preserve or inspect those files and choose a fresh STAR_HUB_DB_PATH.`,
+      );
+    }
+    return { status: "fresh" };
+  }
+
+  const walSize = getRegularFileSize(walPath) ?? 0;
+  const immutableUri = `${pathToFileURL(path.resolve(dbPath)).href}?mode=ro&immutable=1`;
+  let probeResult: HubSqliteProbeResult;
+  let immutableDb: DatabaseSync | undefined;
+  try {
+    immutableDb = new DatabaseSync(immutableUri, { readOnly: true });
+    probeResult = classifyOpenedHubSqlite(immutableDb, dbPath);
+  } catch (error) {
+    if (error instanceof HubStorageError) {
+      throw error;
+    }
+    if (walSize === 0) {
+      throw new HubStorageError(
+        "HUB_STORAGE_GENERATION_MISMATCH",
+        `Refusing to open Hub database '${dbPath}': file could not be inspected as a valid SQLite database (${error instanceof Error ? error.message : String(error)}).`,
+        error,
+      );
+    }
+    probeResult = { status: "inconclusive" };
+  } finally {
+    immutableDb?.close();
+  }
+
+  if (probeResult.status === "current_v2") {
+    return { status: "current_v2" };
+  }
+
+  if (walSize === 0) {
+    throw new HubStorageError(
+      "HUB_STORAGE_GENERATION_MISMATCH",
+      `Refusing to open Hub database '${dbPath}': file is non-empty but contains no hub_meta table.`,
+    );
+  }
+
+  // Uncheckpointed WAL may hold initial schema pages; replay in a disposable temp copy.
+  let probeDir: string | undefined;
+  let tempDb: DatabaseSync | undefined;
+  try {
+    probeDir = mkdtempSync(path.join(tmpdir(), "star-hub-probe-"));
+    const tempDbPath = path.join(probeDir, "hub.sqlite");
+    copyFileSync(dbPath, tempDbPath);
+    copyFileSync(walPath, `${tempDbPath}-wal`);
+    tempDb = new DatabaseSync(tempDbPath, { readOnly: true });
+    const walResult = classifyOpenedHubSqlite(tempDb, dbPath);
+    if (walResult.status === "current_v2") {
+      return { status: "current_v2" };
+    }
+    throw new HubStorageError(
+      "HUB_STORAGE_GENERATION_MISMATCH",
+      `Refusing to open Hub database '${dbPath}': database and WAL contain no hub_meta table.`,
+    );
+  } catch (error) {
+    if (error instanceof HubStorageError) {
+      throw error;
+    }
+    throw new HubStorageError(
+      "HUB_STORAGE_GENERATION_MISMATCH",
+      `Refusing to open Hub database '${dbPath}': database and WAL could not be inspected (${error instanceof Error ? error.message : String(error)}).`,
+      error,
+    );
+  } finally {
+    tempDb?.close();
+    if (probeDir !== undefined) {
+      rmSync(probeDir, { recursive: true, force: true });
+    }
+  }
+}
+
 /**
  * Persistent SQLite archive for `@star/api` Hub using the Node 24/26
  * `DatabaseSync` intersection (`WAL`, `STRICT` tables, gzip compression for
@@ -633,6 +896,7 @@ export class HubStorage {
 
   constructor(options: HubStorageOptions) {
     this.#dbPath = options.dbPath;
+    inspectHubStorageGeneration(this.#dbPath);
     mkdirSync(path.dirname(this.#dbPath), { recursive: true });
     this.#db = new DatabaseSync(this.#dbPath, {
       enableForeignKeyConstraints: true,
@@ -655,6 +919,11 @@ export class HubStorage {
 
   #initializeSchema(): void {
     this.#db.exec(`
+      CREATE TABLE IF NOT EXISTS hub_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      ) STRICT;
+
       CREATE TABLE IF NOT EXISTS hub_blobs (
         blob_hash TEXT PRIMARY KEY,
         raw_byte_length INTEGER NOT NULL,
@@ -891,6 +1160,16 @@ export class HubStorage {
       CREATE INDEX IF NOT EXISTS idx_hub_transcript_session_turn_tool_seq
         ON hub_transcript_entries (session_id, turn_id, tool_call_id, sequence ASC);
     `);
+
+    this.#inImmediateTransaction(() => {
+      const insertMeta = this.#db.prepare(
+        "INSERT OR IGNORE INTO hub_meta (key, value) VALUES (?, ?)",
+      );
+      insertMeta.run("storage_generation", "2");
+      insertMeta.run("archive_protocol_version", "2");
+      insertMeta.run("initialized_at", new Date().toISOString());
+      this.#db.exec("PRAGMA user_version = 2;");
+    });
   }
 
   #ensureColumn(table: string, column: string, columnDef: string): void {
