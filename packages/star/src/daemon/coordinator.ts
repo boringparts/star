@@ -99,7 +99,6 @@ import {
   formatMissingHubTokenError,
   isValidIngestToken,
   MANAGED_CALLER_HEADER,
-  MANAGED_NATIVE_SESSION_ID_HEADER,
   MANAGED_TOKEN_HEADER,
   MANAGED_WORKER_TOKEN_HEADER,
   normalizeHubUrl,
@@ -552,8 +551,6 @@ export class DaemonCoordinator {
     }
   >();
   readonly #workerTokenByWorkerId = new Map<string, string>();
-  readonly #nativeSessionToStarSession = new Map<string, string>();
-  readonly #nativeSessionsByStarSession = new Map<string, Set<string>>();
 
   readonly #cachedCatalogByCwd = new Map<
     string,
@@ -5091,13 +5088,6 @@ export class DaemonCoordinator {
     }
 
     if (event.kind === "observed_target") {
-      if (event.observedTarget.nativeSessionId !== undefined) {
-        this.#registerNativeSessionMapping(
-          session.executionTarget.harness,
-          event.observedTarget.nativeSessionId,
-          session.sessionId,
-        );
-      }
       turnRuntime.observedTarget = mergeObservedTarget(
         turnRuntime.observedTarget,
         event.observedTarget,
@@ -7204,35 +7194,11 @@ export class DaemonCoordinator {
     return token;
   }
 
-  #registerNativeSessionMapping(
-    harness: string,
-    nativeSessionId: string,
-    sessionId: string,
-  ): void {
-    const key = `${harness}\0${nativeSessionId}`;
-    this.#nativeSessionToStarSession.set(key, sessionId);
-    let keys = this.#nativeSessionsByStarSession.get(sessionId);
-    if (keys === undefined) {
-      keys = new Set();
-      this.#nativeSessionsByStarSession.set(sessionId, keys);
-    }
-    keys.add(key);
-  }
-
   #revokeSessionManagedAuth(sessionId: string): void {
     const callerToken = this.#callerTokenBySession.get(sessionId);
     if (callerToken !== undefined) {
       this.#callerTokenBySession.delete(sessionId);
       this.#sessionCallerTokens.delete(callerToken);
-    }
-    const keys = this.#nativeSessionsByStarSession.get(sessionId);
-    if (keys !== undefined) {
-      for (const key of keys) {
-        if (this.#nativeSessionToStarSession.get(key) === sessionId) {
-          this.#nativeSessionToStarSession.delete(key);
-        }
-      }
-      this.#nativeSessionsByStarSession.delete(sessionId);
     }
   }
 
@@ -7242,59 +7208,37 @@ export class DaemonCoordinator {
   ): string | undefined {
     const callerToken = headers.get(MANAGED_TOKEN_HEADER)?.trim();
     const workerToken = headers.get(MANAGED_WORKER_TOKEN_HEADER)?.trim();
-    const nativeSessionId = headers
-      .get(MANAGED_NATIVE_SESSION_ID_HEADER)
-      ?.trim();
 
-    let tokenSessionId: string | undefined;
     if (callerToken !== undefined && callerToken.length > 0) {
-      tokenSessionId = this.#sessionCallerTokens.get(callerToken);
+      const tokenSessionId = this.#sessionCallerTokens.get(callerToken);
       if (tokenSessionId === undefined) {
         return undefined;
       }
-    }
-
-    let nativeMatchedSessionId: string | undefined;
-    if (nativeSessionId !== undefined && nativeSessionId.length > 0) {
-      if (workerToken === undefined || workerToken.length === 0) {
-        if (tokenSessionId === undefined) {
-          return undefined;
-        }
-      } else {
+      if (workerToken !== undefined && workerToken.length > 0) {
         const worker = this.#managedWorkers.get(workerToken);
-        if (worker === undefined) {
-          return undefined;
-        }
-        nativeMatchedSessionId = this.#nativeSessionToStarSession.get(
-          `${worker.harness}\0${nativeSessionId}`,
-        );
-        if (nativeMatchedSessionId === undefined) {
+        if (
+          worker === undefined ||
+          worker.exclusiveSessionId !== tokenSessionId
+        ) {
           return undefined;
         }
       }
+      return tokenSessionId;
     }
 
     if (
-      tokenSessionId !== undefined &&
-      nativeMatchedSessionId !== undefined &&
-      tokenSessionId !== nativeMatchedSessionId
-    ) {
-      return undefined;
-    }
-    if (tokenSessionId !== undefined) {
-      return tokenSessionId;
-    }
-    if (nativeMatchedSessionId !== undefined) {
-      return nativeMatchedSessionId;
-    }
-    if (
       options.allowSingleSessionFallback &&
       workerToken !== undefined &&
-      workerToken.length > 0 &&
-      (nativeSessionId === undefined || nativeSessionId.length === 0)
+      workerToken.length > 0
     ) {
       const worker = this.#managedWorkers.get(workerToken);
-      if (worker !== undefined && worker.everServedSessionIds.size === 1) {
+      if (worker === undefined) {
+        return undefined;
+      }
+      if (worker.exclusiveSessionId !== undefined) {
+        return worker.exclusiveSessionId;
+      }
+      if (worker.everServedSessionIds.size === 1) {
         return [...worker.everServedSessionIds][0];
       }
     }
@@ -7302,9 +7246,10 @@ export class DaemonCoordinator {
   }
 
   /**
-   * Authorizes a managed caller for local session operations strictly from
-   * session-level credentials or worker token + native session identity.
-   * Never uses single-session worker fallback or timing/directory heuristics.
+   * Authorizes a managed caller for local session operations strictly from its
+   * session-level caller token (and, when a worker token is also present, the
+   * matching exclusive worker binding). Never falls back to single-session
+   * heuristics or native harness session environment variables.
    */
   authorizeManagedCaller(headers: Headers):
     | {

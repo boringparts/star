@@ -13,7 +13,6 @@ import {
   buildManagedCallerHeaders,
   inspectManagedCallerEnv,
   MANAGED_CALLER_HEADER,
-  MANAGED_NATIVE_SESSION_ID_HEADER,
   MANAGED_TOKEN_HEADER,
   MANAGED_WORKER_TOKEN_HEADER,
   stripParentAgentPollution,
@@ -228,13 +227,23 @@ void describe("nested dispatch primitives", () => {
       MCODE_SESSION_ID: "native_abc",
     });
     assert.equal(managedNative.isManaged, true);
-    assert.equal(managedNative.hasDaemonCredentials, true);
-    assert.equal(managedNative.nativeSessionId, "native_abc");
+    assert.equal(managedNative.hasDaemonCredentials, false);
     assert.equal(managedNative.nestedDispatchHint, false);
     assert.deepStrictEqual(buildManagedCallerHeaders(managedNative), {
       [MANAGED_CALLER_HEADER]: "1",
       [MANAGED_WORKER_TOKEN_HEADER]: "wtok_1",
-      [MANAGED_NATIVE_SESSION_ID_HEADER]: "native_abc",
+    });
+
+    const managedCodexNative = inspectManagedCallerEnv({
+      STAR_MANAGED: "1",
+      STAR_MANAGED_WORKER_TOKEN: "wtok_1",
+      CODEX_THREAD_ID: "thr_forged",
+    });
+    assert.equal(managedCodexNative.isManaged, true);
+    assert.equal(managedCodexNative.hasDaemonCredentials, false);
+    assert.deepStrictEqual(buildManagedCallerHeaders(managedCodexNative), {
+      [MANAGED_CALLER_HEADER]: "1",
+      [MANAGED_WORKER_TOKEN_HEADER]: "wtok_1",
     });
 
     const managedToken = inspectManagedCallerEnv({

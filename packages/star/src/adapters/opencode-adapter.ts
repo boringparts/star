@@ -470,6 +470,9 @@ class OpenCodeServerLease {
     const authHeader = `Basic ${Buffer.from(`opencode:${password}`, "utf8").toString("base64")}`;
     const lease = new OpenCodeServerLease({
       workerId: options.workerId,
+      ...(options.exclusiveSessionId !== undefined
+        ? { exclusiveSessionId: options.exclusiveSessionId }
+        : {}),
       harnessVersion: options.harnessVersion,
       command: options.command,
       baseUrl,

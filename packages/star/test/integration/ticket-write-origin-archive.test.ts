@@ -841,7 +841,6 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
           ctx.writeFakeConfig({
             harnessVersion: "0.8.8",
             authenticated: true,
-            perSessionEnvIdentity: true,
             models: [
               {
                 model: "acme/shared-model",
@@ -871,7 +870,6 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
                       "--config",
                       configPath,
                     ],
-                    injectNativeSessionEnv: true,
                     outputFile: localWriteOut,
                   },
                 ],
@@ -895,7 +893,6 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
                       "--config",
                       configPath,
                     ],
-                    injectNativeSessionEnv: true,
                     extraEnv: {
                       STAR_HUB_INGEST_URL: "http://127.0.0.1:19999",
                     },
@@ -922,7 +919,6 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
                       "--config",
                       configPath,
                     ],
-                    injectNativeSessionEnv: true,
                     outputFile: pausedHubWriteOut,
                   },
                 ],
@@ -954,12 +950,13 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
           assert.equal(localRun.turn.status, "completed");
           assert.equal(readCapturedStatus(localWriteOut).status, 0);
 
-          // 2. Create a hub session.
+          // 2. Create a hub session on an exclusive worker so its write origin remains unambiguous without shared-process identity extensions.
           const hubSession = await starClient.createSession({
             harness: "mcode",
             model: "acme/shared-model",
             workspace: "inherit",
             cwd: ctx.repoDir,
+            allowNestedDispatch: true,
           });
           assert.equal(hubSession.session.archiveMode, "hub");
 
