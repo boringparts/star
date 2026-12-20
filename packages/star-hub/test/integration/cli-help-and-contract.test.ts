@@ -400,6 +400,9 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
       assert.ok(logsWireDoc.wire.stream?.terminal !== undefined);
 
       const hub = await startBuiltHubServer();
+      t.after(async () => {
+        await hub.stop();
+      });
       let observedReadHits = 0;
       const echoingAuthServer = http.createServer((_req, res) => {
         observedReadHits += 1;
@@ -414,19 +417,20 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
           }),
         );
       });
+      t.after(async () => {
+        echoingAuthServer.closeAllConnections();
+        if (echoingAuthServer.listening) {
+          await new Promise<void>((resolve) =>
+            echoingAuthServer.close(() => resolve()),
+          );
+        }
+      });
       await new Promise<void>((resolve) =>
         echoingAuthServer.listen(0, "127.0.0.1", resolve),
       );
       const echoAddr = echoingAuthServer.address();
       assert.ok(echoAddr !== null && typeof echoAddr !== "string");
       const echoUrl = `http://127.0.0.1:${String(echoAddr.port)}`;
-
-      t.after(async () => {
-        await hub.stop();
-        await new Promise<void>((resolve) =>
-          echoingAuthServer.close(() => resolve()),
-        );
-      });
 
       const validEnv = {
         STAR_HUB_READ_URL: hub.baseUrl,

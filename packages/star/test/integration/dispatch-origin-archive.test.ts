@@ -89,7 +89,7 @@ async function startBuiltHubWithProxy(): Promise<{
   readonly close: () => Promise<void>;
 }> {
   const dir = mkdtempSync(path.join(tmpdir(), "star-do-hub-"));
-  const dbPath = path.join(dir, "hub-v2.sqlite");
+  const dbPath = path.join(dir, "hub-v3.sqlite");
   const entry = fileURLToPath(import.meta.resolve("@star/api/server"));
 
   const server: ChildProcess = spawn(
@@ -1312,7 +1312,7 @@ void describe("nested dispatch origin archive destination rules and dual-end fil
                 i.childSessionId === childData.sessionId &&
                 i.childTurnId === undefined &&
                 i.parentTurnId === parentTurn1.turn.turnId &&
-                i.childArchived === true,
+                i.childArchived,
             ),
           );
           assert.ok(
@@ -1321,7 +1321,7 @@ void describe("nested dispatch origin archive destination rules and dual-end fil
                 i.childSessionId === existingHubTarget.session.sessionId &&
                 i.childTurnId === hubSendData.turnId &&
                 i.parentTurnId === parentTurn2.turn.turnId &&
-                i.childArchived === true,
+                i.childArchived,
             ),
           );
           assert.ok(
@@ -1330,7 +1330,7 @@ void describe("nested dispatch origin archive destination rules and dual-end fil
                 i.childSessionId === sessionOnlyChild.sessionId &&
                 i.childTurnId === undefined &&
                 i.parentTurnId === undefined &&
-                i.childArchived === true,
+                i.childArchived,
             ),
           );
           assert.equal(

@@ -976,6 +976,11 @@ process.exit(res.status ?? 1);
               stdio: ["ignore", "pipe", "pipe"],
             },
           );
+          t.after(() => {
+            if (cliProc.exitCode === null) {
+              cliProc.kill("SIGKILL");
+            }
+          });
           let cliStdout = "";
           let cliStderr = "";
           cliProc.stdout.setEncoding("utf8");
@@ -992,17 +997,24 @@ process.exit(res.status ?? 1);
             cliProc.once("close", (code) => resolve(code ?? 1));
           });
 
-          const subDeadline = Date.now() + 4000;
-          while (Date.now() < subDeadline) {
-            const d = await envCtx.readDiagnostics();
-            if ((d?.activeLogSubscribers ?? 0) >= 1) {
-              break;
+          let exitCode: number;
+          try {
+            const subDeadline = Date.now() + 4000;
+            while (Date.now() < subDeadline) {
+              const d = await envCtx.readDiagnostics();
+              if ((d?.activeLogSubscribers ?? 0) >= 1) {
+                break;
+              }
+              await new Promise((r) => setTimeout(r, 20));
             }
-            await new Promise((r) => setTimeout(r, 20));
-          }
 
-          process.kill(diag.pid, "SIGTERM");
-          const exitCode = await cliExitPromise;
+            process.kill(diag.pid, "SIGTERM");
+            exitCode = await cliExitPromise;
+          } finally {
+            if (cliProc.exitCode === null) {
+              cliProc.kill("SIGKILL");
+            }
+          }
 
           // Wait for daemon PID exit so a subsequent call restarts cleanly.
           const exitDeadline = Date.now() + 3000;
@@ -1224,6 +1236,11 @@ process.exit(res.status ?? 1);
             stdio: ["ignore", "pipe", "pipe"],
           },
         );
+        t.after(() => {
+          if (cliProc.exitCode === null) {
+            cliProc.kill("SIGKILL");
+          }
+        });
         let cliStdout = "";
         let cliStderr = "";
         cliProc.stdout.setEncoding("utf8");

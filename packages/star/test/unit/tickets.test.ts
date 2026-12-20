@@ -1870,7 +1870,7 @@ void describe("local ticket graph SDK", () => {
           (issue) =>
             issue.code === "DEPENDENCY_CYCLE" &&
             issue.cyclePath?.includes("1") === true &&
-            issue.cyclePath?.includes("05") === true,
+            issue.cyclePath?.includes("05"),
         ),
       );
       assert.equal(
@@ -2982,7 +2982,7 @@ void describe("local ticket graph SDK", () => {
           completedStatuses: ["done"],
         });
 
-        // Hand-write ticket markdown files directly instead of calling createTicket.
+        // Hand-write ticket markdown files directly.
         const graphAIssuesDir = path.join(graphADir, "issues");
         const graphBIssuesDir = path.join(graphBDir, "issues");
         mkdirSync(graphAIssuesDir, { recursive: true });

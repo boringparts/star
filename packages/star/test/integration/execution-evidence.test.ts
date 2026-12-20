@@ -162,7 +162,7 @@ void describe("Node daemon execution evidence archival and Hub restart readback"
     { timeout: 60_000 },
     async (t) => {
       const hubDir = mkdtempSync(path.join(tmpdir(), "star-hub-ev19-"));
-      const hubDbPath = path.join(hubDir, "hub-v2.sqlite");
+      const hubDbPath = path.join(hubDir, "hub-v3.sqlite");
       const hubPort = await reserveEphemeralPort();
       let hub = await startHubServer({ dbPath: hubDbPath, port: hubPort });
 

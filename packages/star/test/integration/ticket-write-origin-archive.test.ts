@@ -253,7 +253,7 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
         const configPath = path.join(projectDir, "star-tickets.json");
 
         const hub = await startBuiltHubServer({
-          dbPath: path.join(ctx.rootDir, "hub-v2.sqlite"),
+          dbPath: path.join(ctx.rootDir, "hub-v3.sqlite"),
           ingestToken: INGEST_TOKEN,
           readToken: READ_TOKEN,
         });
@@ -672,7 +672,7 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
           const statusDetailRes = await hubRead.api.v2["ticket-observations"][
             ":factId"
           ].$get({
-            param: { factId: attributed07[0]!.obs.factId },
+            param: { factId: attributed07[0].obs.factId },
           });
           assertHubProtocolV2(statusDetailRes);
           assert.equal(statusDetailRes.status, 200);
@@ -765,7 +765,7 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
         const configPath = path.join(projectDir, "star-tickets.json");
 
         const hub = await startBuiltHubServer({
-          dbPath: path.join(ctx.rootDir, "hub-v2.sqlite"),
+          dbPath: path.join(ctx.rootDir, "hub-v3.sqlite"),
           ingestToken: INGEST_TOKEN,
           readToken: READ_TOKEN,
         });
@@ -1081,7 +1081,7 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
         const configPath = path.join(projectDir, "star-tickets.json");
 
         const hub = await startBuiltHubServer({
-          dbPath: path.join(ctx.rootDir, "hub-v2.sqlite"),
+          dbPath: path.join(ctx.rootDir, "hub-v3.sqlite"),
           ingestToken: INGEST_TOKEN,
           readToken: READ_TOKEN,
         });

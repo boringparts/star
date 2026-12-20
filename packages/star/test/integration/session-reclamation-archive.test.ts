@@ -384,7 +384,7 @@ void describe("Session close and independent worktree reclamation archive facts"
     { timeout: 120_000 },
     async (t) => {
       const hubRoot = mkdtempSync(path.join(tmpdir(), "star-wt-reclaim-hub-"));
-      const hubDbPath = path.join(hubRoot, "hub-v2.sqlite");
+      const hubDbPath = path.join(hubRoot, "hub-v3.sqlite");
       const replayHubDbPath = path.join(hubRoot, "hub-replay-v2.sqlite");
       let hub = await startHubServer({ dbPath: hubDbPath });
       let replayHub:
@@ -1061,7 +1061,7 @@ void describe("Session close and independent worktree reclamation archive facts"
             "explicit_keep",
           );
           assert.equal(finalReclaimFacts[0]?.payload.final, true);
-          assert.equal("reclamation" in finalReclaimFacts[0]!.payload, false);
+          assert.equal("reclamation" in finalReclaimFacts[0].payload, false);
 
           const hubASessionAfterAck = await fetchSessionDetail(
             hubA.baseUrl,

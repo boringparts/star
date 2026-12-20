@@ -208,7 +208,7 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
     mkdirSync(emptyBin, { recursive: true });
 
     const realHub = await startBuiltHubServer({
-      dbPath: path.join(root, "hub-v2.sqlite"),
+      dbPath: path.join(root, "hub-v3.sqlite"),
       ingestToken: INGEST_TOKEN,
       readToken: READ_TOKEN,
     });
@@ -835,7 +835,7 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
           const allFaultsArrived = faultFactIds.every((id) => obsIds.has(id));
           if (
             allFaultsArrived &&
-            obsIds.has(partialBatchFactId!) &&
+            obsIds.has(partialBatchFactId) &&
             gapRes.archiveStatus?.factId !== undefined &&
             obsIds.has(gapRes.archiveStatus.factId)
           ) {

@@ -480,7 +480,7 @@ void describe("Hub unified GET /api/v2/ticket-history API", () => {
 
       // Drill down via factId to recover full batch context (all 5 items).
       const detailRes = await hub.app.request(
-        `/api/v2/ticket-observations/${byTurn.items[0]!.factId}?includeContent=true`,
+        `/api/v2/ticket-observations/${byTurn.items[0].factId}?includeContent=true`,
         { headers: auth(READ_TOKEN) },
       );
       assert.equal(detailRes.status, 200);

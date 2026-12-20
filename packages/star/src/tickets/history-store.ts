@@ -1248,7 +1248,7 @@ export function listTicketHistory(
 
   return {
     ...(options.ticketGraphId !== undefined
-      ? { ticketGraphId: options.ticketGraphId as `tg_${string}` }
+      ? { ticketGraphId: options.ticketGraphId }
       : {}),
     ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
     ...(options.ticketId !== undefined ? { ticketId: options.ticketId } : {}),

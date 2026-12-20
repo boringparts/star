@@ -32,7 +32,7 @@ function authHeaders(token: string): Record<string, string> {
   return { authorization: `Bearer ${token}` };
 }
 
-function makeTempHub(dbFileName = "hub-v2.sqlite") {
+function makeTempHub(dbFileName = "hub-v3.sqlite") {
   const dir = mkdtempSync(path.join(tmpdir(), "star-api-exec-ev-"));
   const dbPath = path.join(dir, dbFileName);
   const open = () => {

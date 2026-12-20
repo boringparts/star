@@ -26,7 +26,7 @@ function sha256Hex(input: string | Uint8Array): string {
 
 function makeTempDbPath(): { readonly dir: string; readonly dbPath: string } {
   const dir = mkdtempSync(path.join(tmpdir(), "star-hub-turn-history-"));
-  return { dir, dbPath: path.join(dir, "hub-v2.sqlite") };
+  return { dir, dbPath: path.join(dir, "hub-v3.sqlite") };
 }
 
 function makeNormalizedFact(

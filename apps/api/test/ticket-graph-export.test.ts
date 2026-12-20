@@ -128,7 +128,7 @@ function parseArchiveNdjson(body: string): ArchiveExportRecord[] {
 void describe("GET /api/v2/export/tickets?includeWriteTurns=true", () => {
   void it("enforces auth, protocol header, query validation, 404 (including removed route), keeps multi-replica/gap/no-origin history, excludes non-write turns strictly, and deduplicates 1-turn-writes-4-tickets evidence", async (t) => {
     const dir = mkdtempSync(path.join(tmpdir(), "hub-tg-export-"));
-    const storage = new HubStorage({ dbPath: path.join(dir, "hub-v2.sqlite") });
+    const storage = new HubStorage({ dbPath: path.join(dir, "hub-v3.sqlite") });
     const app = createHubApp({
       storage,
       ingestToken: INGEST_TOKEN,
@@ -1243,7 +1243,7 @@ void describe("GET /api/v2/export/tickets?includeWriteTurns=true", () => {
       txRecords[2]?.attachment?.relativeExportPath,
       buildSafeAttachmentExportPath("att_write_inline", "proof.txt"),
     );
-    assert.equal("usageLedger" in txRecords[0]!, false);
+    assert.equal("usageLedger" in txRecords[0], false);
 
     // Exactly 1 sparse usage_ledger (not duplicated 4x) and 1 referenced quota_snapshot.
     const ledgers = records.filter((r) => r.recordType === "usage_ledger");
@@ -1291,7 +1291,7 @@ void describe("GET /api/v2/export/tickets?includeWriteTurns=true", () => {
 
   void it("orders multiple archived write turns by startedAt ASC then turnId ASC, deduplicates shared session context, and handles graphs with zero write turns", async (t) => {
     const dir = mkdtempSync(path.join(tmpdir(), "hub-tg-export-order-"));
-    const storage = new HubStorage({ dbPath: path.join(dir, "hub-v2.sqlite") });
+    const storage = new HubStorage({ dbPath: path.join(dir, "hub-v3.sqlite") });
     const app = createHubApp({
       storage,
       ingestToken: INGEST_TOKEN,
@@ -1544,7 +1544,7 @@ void describe("GET /api/v2/export/tickets?includeWriteTurns=true", () => {
 
   void it("includes only turns with written items using init/status/deps/sync facts and excludes unchanged, failed, not_attempted, and sync-only origins", async (t) => {
     const dir = mkdtempSync(path.join(tmpdir(), "hub-tg-export-scope-"));
-    const storage = new HubStorage({ dbPath: path.join(dir, "hub-v2.sqlite") });
+    const storage = new HubStorage({ dbPath: path.join(dir, "hub-v3.sqlite") });
     const app = createHubApp({
       storage,
       ingestToken: INGEST_TOKEN,

@@ -185,7 +185,7 @@ void describe("ticket 25: real node to offline star-hub tickets export --include
         }
 
         const hub = await startBuiltHubServer({
-          dbPath: path.join(ctx.rootDir, "hub-v2.sqlite"),
+          dbPath: path.join(ctx.rootDir, "hub-v3.sqlite"),
           ingestToken: INGEST_TOKEN,
           readToken: READ_TOKEN,
         });
