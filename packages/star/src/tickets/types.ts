@@ -2,14 +2,27 @@ import type {
   CheckTicketGraphResult,
   CreateTicketResult,
   InitTicketGraphResult,
+  ListTicketHistoryResult,
   ListTicketsResult,
   ShowTicketResult,
   TicketGraphConfig,
   TicketGraphId,
   TicketGraphIssue,
   TicketGraphIssueCode,
+  TicketHistoryError,
+  TicketHistoryFileState,
+  TicketHistoryGap,
+  TicketHistoryItem,
+  TicketHistoryItemMetadata,
+  TicketHistoryObservation,
+  TicketHistoryState,
   TicketId,
   TicketListFilter,
+  TicketObservationCompleteness,
+  TicketObservationDetails,
+  TicketObservationId,
+  TicketObservationOperation,
+  TicketObservationResultStatus,
   TicketRecord,
   TicketStatus,
   TicketSummary,
@@ -22,14 +35,27 @@ export type {
   CheckTicketGraphResult,
   CreateTicketResult,
   InitTicketGraphResult,
+  ListTicketHistoryResult,
   ListTicketsResult,
   ShowTicketResult,
   TicketGraphConfig,
   TicketGraphId,
   TicketGraphIssue,
   TicketGraphIssueCode,
+  TicketHistoryError,
+  TicketHistoryFileState,
+  TicketHistoryGap,
+  TicketHistoryItem,
+  TicketHistoryItemMetadata,
+  TicketHistoryObservation,
+  TicketHistoryState,
   TicketId,
   TicketListFilter,
+  TicketObservationCompleteness,
+  TicketObservationDetails,
+  TicketObservationId,
+  TicketObservationOperation,
+  TicketObservationResultStatus,
   TicketRecord,
   TicketStatus,
   TicketSummary,
@@ -86,6 +112,15 @@ export type UpdateTicketDepsInput = {
   readonly blockedBy: readonly string[];
 };
 
+export type ListTicketHistoryInput = {
+  readonly configPath?: string | undefined;
+  readonly graphId?: string | undefined;
+  readonly ticketId?: string | undefined;
+  readonly includeContent?: boolean | undefined;
+  readonly limit?: number | undefined;
+  readonly cursor?: string | undefined;
+};
+
 export interface StarTicketsClient {
   initGraph(input: InitTicketGraphInput): Promise<InitTicketGraphResult>;
   checkGraph(input?: CheckTicketGraphInput): Promise<CheckTicketGraphResult>;
@@ -98,4 +133,5 @@ export interface StarTicketsClient {
   updateTicketDeps(
     input: UpdateTicketDepsInput,
   ): Promise<UpdateTicketDepsResult>;
+  listHistory(input?: ListTicketHistoryInput): Promise<ListTicketHistoryResult>;
 }

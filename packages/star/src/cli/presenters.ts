@@ -6,6 +6,7 @@ import {
   type DoctorResponse,
   type InitTicketGraphResult,
   type LedgerPageResponse,
+  type ListTicketHistoryResult,
   type ListTicketsResult,
   type MilestoneEvent,
   type ModelsResponse,
@@ -13,6 +14,7 @@ import {
   type QuotaSnapshot,
   type QuotaWindow,
   type ShowTicketResult,
+  type TicketHistoryGap,
   type ToolCallDetailResponse,
   type ToolCallSection,
   type ToolsPageResponse,
@@ -918,13 +920,34 @@ export function presentLocalTurnsText(payload: TurnsPageResponse) {
   return text.lines(lines);
 }
 
+function appendTicketHistoryStatusLines(
+  lines: string[],
+  historyRecorded: boolean,
+  historyGap?: TicketHistoryGap,
+): void {
+  if (!historyRecorded || historyGap !== undefined) {
+    lines.push(`HistoryRecorded: ${String(historyRecorded)}`);
+  }
+  if (historyGap !== undefined) {
+    lines.push(
+      `HistoryGap: [${toSingleSafeLine(historyGap.code, "HISTORY_GAP")}] ${toSingleSafeLine(historyGap.message, "-")}`,
+    );
+  }
+}
+
 export function presentTicketsInitText(payload: InitTicketGraphResult) {
-  return text.lines([
+  const lines: [string, ...string[]] = [
     `TicketGraph: ${payload.ticketGraphId}`,
     `Config: ${toSingleSafeLine(payload.configPath, "star-tickets.json")}`,
     `TicketsDir: ${toSingleSafeLine(payload.ticketsDir, "issues")}`,
     `CompletedStatuses: ${payload.completedStatuses.map((status) => toSingleSafeLine(status, "-")).join(", ")}`,
-  ]);
+  ];
+  appendTicketHistoryStatusLines(
+    lines,
+    payload.historyRecorded,
+    payload.historyGap,
+  );
+  return text.lines(lines);
 }
 
 export function presentTicketsCreateText(payload: CreateTicketResult) {
@@ -932,12 +955,18 @@ export function presentTicketsCreateText(payload: CreateTicketResult) {
     payload.ticket.blockedBy.length > 0
       ? payload.ticket.blockedBy.join(", ")
       : "none";
-  return text.lines([
+  const lines: [string, ...string[]] = [
     `TicketGraph: ${payload.ticketGraphId}`,
     `Ticket: ${payload.ticket.id} status=${toSingleSafeLine(payload.ticket.status, "-")} completed=${String(payload.ticket.completed)}`,
     `BlockedBy: ${toSingleSafeLine(blocked, "none")}`,
     `File: ${toSingleSafeLine(payload.ticket.filePath, "-")}`,
-  ]);
+  ];
+  appendTicketHistoryStatusLines(
+    lines,
+    payload.historyRecorded,
+    payload.historyGap,
+  );
+  return text.lines(lines);
 }
 
 export function presentTicketsCheckText(payload: CheckTicketGraphResult) {
@@ -1032,10 +1061,19 @@ export function presentTicketsStatusText(payload: UpdateTicketStatusResult) {
     `TicketGraph: ${payload.ticketGraphId} status=${toSingleSafeLine(payload.status, "-")} count=${String(payload.items.length)}`,
   ];
   for (const item of payload.items) {
+    const gapSuffix =
+      item.historyGap !== undefined
+        ? `  historyGap=[${toSingleSafeLine(item.historyGap.code, "HISTORY_GAP")}]`
+        : "";
     lines.push(
-      `  ${item.ticketId}  ${toSingleSafeLine(item.beforeStatus, "-")} -> ${toSingleSafeLine(item.afterStatus, "-")}  completed=${String(item.completed)}  fileWritten=${String(item.fileWritten)}  file=${toSingleSafeLine(item.filePath, "-")}`,
+      `  ${item.ticketId}  ${toSingleSafeLine(item.beforeStatus, "-")} -> ${toSingleSafeLine(item.afterStatus, "-")}  completed=${String(item.completed)}  fileWritten=${String(item.fileWritten)}  fileState=${item.fileState}  historyState=${item.historyState}${gapSuffix}  file=${toSingleSafeLine(item.filePath, "-")}`,
     );
   }
+  appendTicketHistoryStatusLines(
+    lines,
+    payload.historyRecorded,
+    payload.historyGap,
+  );
   return text.lines(lines);
 }
 
@@ -1048,11 +1086,99 @@ export function presentTicketsDepsText(payload: UpdateTicketDepsResult) {
     payload.afterBlockedBy.length > 0
       ? payload.afterBlockedBy.join(", ")
       : "none";
-  return text.lines([
+  const lines: [string, ...string[]] = [
     `TicketGraph: ${payload.ticketGraphId}`,
     `Ticket: ${payload.ticketId} fileWritten=${String(payload.fileWritten)}`,
     `BeforeBlockedBy: ${toSingleSafeLine(before, "none")}`,
     `AfterBlockedBy: ${toSingleSafeLine(after, "none")}`,
     `File: ${toSingleSafeLine(payload.filePath, "-")}`,
-  ]);
+  ];
+  appendTicketHistoryStatusLines(
+    lines,
+    payload.historyRecorded,
+    payload.historyGap,
+  );
+  return text.lines(lines);
+}
+
+export function presentTicketsHistoryText(payload: ListTicketHistoryResult) {
+  const scopeParts: string[] = [];
+  if (payload.ticketGraphId !== undefined) {
+    scopeParts.push(`graph=${payload.ticketGraphId}`);
+  }
+  if (payload.ticketId !== undefined) {
+    scopeParts.push(`ticket=${toSingleSafeLine(payload.ticketId, "-")}`);
+  }
+  scopeParts.push(`count=${String(payload.items.length)}`);
+  const lines: [string, ...string[]] = [
+    `TicketHistory: ${scopeParts.join(" ")}`,
+  ];
+  if (payload.items.length === 0) {
+    lines.push("  No history observations found.");
+  } else {
+    for (const obs of payload.items) {
+      lines.push(
+        `  ${obs.observationId}  ${obs.observedAt}  op=${obs.operation}  result=${obs.resultStatus}  completeness=${obs.completeness}  archive=${obs.archiveMode}`,
+      );
+      lines.push(
+        `    CopyRoot: ${toSingleSafeLine(obs.copyRoot, "-")}  Config: ${toSingleSafeLine(obs.configPath, "-")}`,
+      );
+      if (obs.gaps !== undefined && obs.gaps.length > 0) {
+        for (const gap of obs.gaps) {
+          lines.push(
+            `    Gap: [${toSingleSafeLine(gap.code, "GAP")}] ${toSingleSafeLine(gap.message, "-")}`,
+          );
+        }
+      }
+      if (obs.details?.error !== undefined) {
+        lines.push(
+          `    Error: [${toSingleSafeLine(obs.details.error.code, "ERROR")}] ${toSingleSafeLine(obs.details.error.message, "-")}`,
+        );
+      }
+      for (const item of obs.items) {
+        const changes: string[] = [];
+        if (item.statusBefore !== undefined || item.statusAfter !== undefined) {
+          changes.push(
+            `status=${toSingleSafeLine(item.statusBefore ?? "none", "none")} -> ${toSingleSafeLine(item.statusAfter ?? "none", "none")}`,
+          );
+        }
+        if (
+          item.blockedByBefore !== undefined ||
+          item.blockedByAfter !== undefined
+        ) {
+          const before =
+            item.blockedByBefore !== undefined &&
+            item.blockedByBefore.length > 0
+              ? item.blockedByBefore.join(",")
+              : "none";
+          const after =
+            item.blockedByAfter !== undefined && item.blockedByAfter.length > 0
+              ? item.blockedByAfter.join(",")
+              : "none";
+          changes.push(
+            `blockedBy=${toSingleSafeLine(before, "none")} -> ${toSingleSafeLine(after, "none")}`,
+          );
+        }
+        const changeText = changes.length > 0 ? `  ${changes.join("  ")}` : "";
+        lines.push(
+          `    - ${item.ticketId}  fileState=${item.fileState}  historyState=${item.historyState}${changeText}`,
+        );
+        if (item.error !== undefined) {
+          lines.push(
+            `      Error: [${toSingleSafeLine(item.error.code, "ERROR")}] ${toSingleSafeLine(item.error.message, "-")}`,
+          );
+        }
+        if (item.content !== undefined && item.content.length > 0) {
+          lines.push("      ---");
+          for (const contentLine of toSafeTextLines(item.content, "")) {
+            lines.push(`      ${contentLine}`);
+          }
+        }
+      }
+    }
+  }
+  if (payload.nextCursor !== undefined) {
+    lines.push(`NextCursor: ${payload.nextCursor}`);
+  }
+  return text.lines(lines);
 }

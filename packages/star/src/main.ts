@@ -55,6 +55,7 @@ import {
   executeTicketsCheckCommand,
   executeTicketsCreateCommand,
   executeTicketsDepsCommand,
+  executeTicketsHistoryCommand,
   executeTicketsInitCommand,
   executeTicketsListCommand,
   executeTicketsShowCommand,
@@ -89,6 +90,7 @@ import {
   presentTicketsCheckText,
   presentTicketsCreateText,
   presentTicketsDepsText,
+  presentTicketsHistoryText,
   presentTicketsInitText,
   presentTicketsListText,
   presentTicketsShowText,
@@ -149,6 +151,8 @@ import {
   ticketsCreateOutputSchema,
   ticketsDepsInputSchema,
   ticketsDepsOutputSchema,
+  ticketsHistoryInputSchema,
+  ticketsHistoryOutputSchema,
   ticketsInitInputSchema,
   ticketsInitOutputSchema,
   ticketsListInputSchema,
@@ -549,6 +553,26 @@ function buildTicketFailurePayload(failure: {
     details.cyclePath.every((entry) => typeof entry === "string")
       ? { cyclePath: details.cyclePath }
       : {}),
+    ...(typeof details.fileWritten === "boolean"
+      ? { fileWritten: details.fileWritten }
+      : {}),
+    ...(typeof details.historyRecorded === "boolean"
+      ? { historyRecorded: details.historyRecorded }
+      : {}),
+    ...(typeof details.historyGap === "object" &&
+    details.historyGap !== null &&
+    "code" in details.historyGap &&
+    typeof details.historyGap.code === "string" &&
+    "message" in details.historyGap &&
+    typeof details.historyGap.message === "string"
+      ? {
+          historyGap: {
+            code: details.historyGap.code,
+            message: details.historyGap.message,
+          },
+        }
+      : {}),
+    ...(Array.isArray(details.items) ? { items: details.items } : {}),
   };
 }
 
@@ -5464,10 +5488,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
         parent: "star",
         name: "tickets",
         description:
-          "Initialize, check, create, inspect, list, and update local Markdown ticket graphs.",
+          "Initialize, check, create, inspect, list, update, and query local history for Markdown ticket graphs.",
         helpSupplement: text.lines([
           "Local-only operation:",
-          "  All `star tickets` subcommands read and write only the graph configuration (`star-tickets.json` by default) and Markdown ticket files inside `ticketsDir`. They never require node setup, a running daemon, harnesses, or a Hub.",
+          "  All `star tickets` subcommands read and write the graph configuration (`star-tickets.json` by default) and Markdown ticket files inside `ticketsDir`, storing local operation history outside the project in `<stateDir>/tickets.sqlite`. They never require node setup, a running daemon, harnesses, or a Hub.",
+          "  Queries (`check`, `list`, `show`, `history`) are strictly read-only and never add history observations.",
           "  Ticket IDs are preserved verbatim as strings (leading zeros matter: `01` and `1` are distinct tickets). References inside ticket bodies (paths, URLs, commit hashes) are preserved unchanged and never accessed.",
           "  Legacy Tickets 2.0 configurations and ticket files lacking `id` are rejected with `UNSUPPORTED_LEGACY_TICKET_FORMAT` without modifying original files.",
           "  Run `star tickets --schema` for this group directory or `star tickets <subcommand> --schema` for a command summary.",
@@ -6418,6 +6443,168 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 description: "Human-readable English text",
                 success: {
                   updated: presentTicketsDepsText,
+                },
+                failures: {
+                  managedForbidden: formatFailureTextLine,
+                  notFound: formatFailureTextLine,
+                  unsupportedFormat: formatFailureTextLine,
+                  conflict: formatFailureTextLine,
+                  storageError: formatFailureTextLine,
+                  rejected: formatFailureTextLine,
+                },
+              }),
+            },
+          };
+        },
+      }),
+
+      ...define.command("ticketsHistory")({
+        kind: "command",
+        parent: "tickets",
+        name: "history",
+        description:
+          "Query local ticket graph or single-ticket observation history without adding new records.",
+        helpSupplement: text.lines([
+          "Strictly read-only: reads `<stateDir>/tickets.sqlite` without starting a daemon or adding observations.",
+          "Use `--config <path>` (default: `star-tickets.json` in cwd) or `--graph-id <id>` (mutually exclusive) so history remains queryable even after moving or deleting the original worktree.",
+          "Pass `--ticket <ticketId>` to filter to one exact ticket ID (leading zeros preserved), `--include-content` to include saved Markdown snapshots, and `--limit`/`--cursor` for opaque cursor pagination.",
+        ]),
+        fields: {
+          config: {
+            kind: "valueOption",
+            longOption: "--config",
+            placeholder: "path",
+            description:
+              "Path to the ticket graph config file (mutually exclusive with --graph-id; default: star-tickets.json in cwd).",
+          },
+          graphId: {
+            kind: "valueOption",
+            longOption: "--graph-id",
+            placeholder: "ticketGraphId",
+            description:
+              "Stable ticket graph identifier `tg_*` (mutually exclusive with --config; works after worktree deletion).",
+          },
+          ticket: {
+            kind: "valueOption",
+            longOption: "--ticket",
+            placeholder: "ticketId",
+            description:
+              "Optional exact ticket ID filter (leading zeros preserved).",
+          },
+          includeContent: {
+            kind: "flag",
+            longOption: "--include-content",
+            description:
+              "Include full saved Markdown snapshots for returned items.",
+          },
+          limit: {
+            kind: "valueOption",
+            longOption: "--limit",
+            placeholder: "n",
+            description:
+              "Maximum observations to return per page (1-200, default: 50).",
+          },
+          cursor: {
+            kind: "valueOption",
+            longOption: "--cursor",
+            placeholder: "token",
+            description:
+              "Opaque pagination cursor returned by a previous history query.",
+          },
+        },
+        usageConstraints: [
+          {
+            kind: "forbiddenCombination",
+            all: [
+              { kind: "present", field: "config" },
+              { kind: "present", field: "graphId" },
+            ],
+          },
+        ],
+        examples: [
+          {
+            input: {},
+          },
+          {
+            input: {
+              graphId: "tg_0123456789abcdef01234567",
+              ticket: "01",
+              includeContent: true,
+              limit: "20",
+            },
+          },
+        ],
+        input: ticketsHistoryInputSchema,
+        outputs: (mode) => {
+          const execution = mode.atomic({
+            success: {
+              kind: "data",
+              variants: {
+                listed: {
+                  description: "Local ticket history page returned",
+                  exitCode: 0,
+                  schema: ticketsHistoryOutputSchema,
+                },
+              },
+            },
+            failures: {
+              managedForbidden: {
+                description: "Caller is forbidden from running this command",
+                exitCode: 1,
+                schema: cliFailurePayloadSchema,
+              },
+              notFound: {
+                description: "Ticket graph configuration was not found",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              unsupportedFormat: {
+                description:
+                  "Legacy Tickets 2.0 configuration file is unsupported",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              conflict: {
+                description:
+                  "State directory or history database generation is unsupported",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              storageError: {
+                description:
+                  "Local ticket history database could not be read or is corrupt",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+              rejected: {
+                description:
+                  "Invalid history query arguments, ticket ID, limit, or pagination cursor",
+                exitCode: 1,
+                schema: ticketFailurePayloadSchema,
+              },
+            },
+            handler: async ({ input, dependencies, outcome }) => {
+              const res = await executeTicketsHistoryCommand(
+                dependencies,
+                input,
+              );
+              if (res.kind === "failure") {
+                return mapTicketCommandFailure(res, outcome);
+              }
+              return outcome.data.listed(res.data);
+            },
+          });
+
+          return {
+            default: "structured",
+            modes: {
+              structured: execution.structured({
+                description: "Machine-readable structured result",
+              }),
+              text: execution.text({
+                description: "Human-readable English text",
+                success: {
+                  listed: presentTicketsHistoryText,
                 },
                 failures: {
                   managedForbidden: formatFailureTextLine,

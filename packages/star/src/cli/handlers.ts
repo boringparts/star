@@ -41,6 +41,7 @@ import {
   type CheckTicketGraphResult,
   type CreateTicketResult,
   type InitTicketGraphResult,
+  type ListTicketHistoryResult,
   type ListTicketsResult,
   type ShowTicketResult,
   type StarTicketsErrorCategory,
@@ -2163,6 +2164,33 @@ export function executeTicketsDepsCommand(
       ...(input.config !== undefined ? { configPath: input.config } : {}),
       ticketId: input.ticketId,
       blockedBy: input.clear ? [] : input.set,
+    }),
+  );
+}
+
+export function executeTicketsHistoryCommand(
+  deps: StarCliDependencies,
+  input: {
+    readonly config?: string | undefined;
+    readonly graphId?: string | undefined;
+    readonly ticket?: string | undefined;
+    readonly includeContent?: boolean | undefined;
+    readonly limit?: string | undefined;
+    readonly cursor?: string | undefined;
+  },
+): Promise<TicketsCliResult<ListTicketHistoryResult>> {
+  const limit =
+    input.limit !== undefined ? Number.parseInt(input.limit, 10) : undefined;
+  return runTicketsSdkCall(deps, (client) =>
+    client.listHistory({
+      ...(input.config !== undefined ? { configPath: input.config } : {}),
+      ...(input.graphId !== undefined ? { graphId: input.graphId } : {}),
+      ...(input.ticket !== undefined ? { ticketId: input.ticket } : {}),
+      ...(input.includeContent !== undefined
+        ? { includeContent: input.includeContent }
+        : {}),
+      ...(limit !== undefined ? { limit } : {}),
+      ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
     }),
   );
 }
