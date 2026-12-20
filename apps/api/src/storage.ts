@@ -2273,6 +2273,7 @@ export class HubStorage {
       ...(existingSession.archiveHubUrl !== undefined
         ? { archiveHubUrl: existingSession.archiveHubUrl }
         : {}),
+      allowNestedDispatch: existingSession.allowNestedDispatch,
       nativeContextRecoverable: nextRecoverable,
       turnCount: nextTurnCount,
       ...(nextLatestTurnId !== undefined
@@ -5015,6 +5016,7 @@ export class HubStorage {
       workspace,
       archiveMode: archiveModeSchema.parse(reqStr(row, "archive_mode")),
       ...(archiveHubUrl !== undefined ? { archiveHubUrl } : {}),
+      allowNestedDispatch: false,
       nativeContextRecoverable: reqBool(row, "native_context_recoverable"),
       turnCount: reportedTurnCount,
       ...(latestTurnId !== undefined ? { latestTurnId } : {}),
@@ -5137,6 +5139,7 @@ export class HubStorage {
       workspace,
       archiveMode: archiveModeSchema.parse(reqStr(row, "archive_mode")),
       ...(archiveHubUrl !== undefined ? { archiveHubUrl } : {}),
+      allowNestedDispatch: false,
       nativeContextRecoverable: reqBool(row, "native_context_recoverable"),
       turnCount,
       ...(latestTurnId !== undefined ? { latestTurnId } : {}),

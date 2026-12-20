@@ -10,6 +10,7 @@ import {
   daemonStatusResultSchema,
   daemonStopBlockerSchema,
   daemonStopResultSchema,
+  dispatchOriginSchema,
   doctorResponseSchema,
   effortSchema,
   effortSelectionSchema,
@@ -78,6 +79,7 @@ export const createInputSchema = z.object({
   effort: effortSchema.optional(),
   workspace: workspaceModeSchema,
   cwd: z.string().min(1).optional(),
+  allowNestedDispatch: z.boolean().default(false),
   requestId: requestIdSchema.optional(),
 });
 
@@ -91,6 +93,8 @@ export const createOutputSchema = z.object({
   archiveMode: archiveModeSchema,
   archiveHubUrl: z.string().min(1).optional(),
   archiveNotice: archiveNoticeSchema.optional(),
+  allowNestedDispatch: z.boolean(),
+  dispatchOrigin: dispatchOriginSchema.optional(),
   turnCount: z.number().int().nonnegative(),
   idempotentReplay: z.boolean(),
   reused: z.boolean(),
@@ -113,6 +117,7 @@ export const invokeInputSchema = z.object({
   prompt: z.string().min(1).optional(),
   promptStdin: z.boolean().default(false),
   detach: z.boolean().default(false),
+  allowNestedDispatch: z.boolean().default(false),
   requestId: requestIdSchema.optional(),
 });
 
@@ -128,6 +133,8 @@ export const invokeAcceptedOutputSchema = z.object({
   archiveMode: archiveModeSchema,
   archiveHubUrl: z.string().min(1).optional(),
   archiveNotice: archiveNoticeSchema.optional(),
+  allowNestedDispatch: z.boolean(),
+  dispatchOrigin: dispatchOriginSchema.optional(),
   idempotentReplay: z.boolean(),
   reused: z.boolean(),
 });
@@ -145,6 +152,8 @@ export const invokeCompletedOutputSchema = z.object({
   archiveMode: archiveModeSchema,
   archiveHubUrl: z.string().min(1).optional(),
   archiveNotice: archiveNoticeSchema.optional(),
+  allowNestedDispatch: z.boolean(),
+  dispatchOrigin: dispatchOriginSchema.optional(),
   idempotentReplay: z.boolean(),
   reused: z.boolean(),
 });

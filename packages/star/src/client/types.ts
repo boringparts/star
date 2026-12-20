@@ -14,6 +14,7 @@ import type {
   DaemonStopBlocker,
   DaemonStopBlockerReason,
   DaemonStopResult,
+  DispatchOrigin,
   DoctorArchiveSummary,
   DoctorCallerEnvSummary,
   DoctorConfigReport,
@@ -108,6 +109,7 @@ export type {
   DaemonStopBlocker,
   DaemonStopBlockerReason,
   DaemonStopResult,
+  DispatchOrigin,
   DoctorArchiveSummary,
   DoctorCallerEnvSummary,
   DoctorConfigReport,
@@ -392,6 +394,8 @@ export type CreateSessionInput = {
   readonly effort?: string;
   readonly workspace: WorkspaceMode;
   readonly cwd?: string;
+  /** Explicitly authorize this new session to perform nested Star dispatches (defaults to `false`). */
+  readonly allowNestedDispatch?: boolean;
   readonly requestId?: string;
 };
 
@@ -444,6 +448,8 @@ export type InvokeInput = {
   readonly workspace: WorkspaceMode;
   readonly cwd?: string;
   readonly prompt: string;
+  /** Explicitly authorize this new session to perform nested Star dispatches (defaults to `false`). */
+  readonly allowNestedDispatch?: boolean;
   readonly requestId?: string;
 };
 

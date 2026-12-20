@@ -24,6 +24,7 @@ export function computeCreateRequestFingerprint(input: {
   readonly effort?: string | undefined;
   readonly workspace: WorkspaceMode;
   readonly cwd: string;
+  readonly allowNestedDispatch?: boolean | undefined;
 }): string {
   return sha256Json({
     operation: "create",
@@ -32,6 +33,7 @@ export function computeCreateRequestFingerprint(input: {
     effort: input.effort ?? null,
     workspace: input.workspace,
     cwd: normalizeDispatchCwd(input.cwd),
+    allowNestedDispatch: input.allowNestedDispatch === true,
   });
 }
 
@@ -57,6 +59,7 @@ export function computeInvokeRequestFingerprint(input: {
   readonly workspace: WorkspaceMode;
   readonly cwd: string;
   readonly prompt: string;
+  readonly allowNestedDispatch?: boolean | undefined;
 }): string {
   return sha256Json({
     operation: "invoke",
@@ -66,6 +69,7 @@ export function computeInvokeRequestFingerprint(input: {
     workspace: input.workspace,
     cwd: normalizeDispatchCwd(input.cwd),
     prompt: input.prompt,
+    allowNestedDispatch: input.allowNestedDispatch === true,
   });
 }
 

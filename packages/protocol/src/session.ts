@@ -185,6 +185,12 @@ export const targetDivergenceSchema = z.object({
 });
 export type TargetDivergence = z.output<typeof targetDivergenceSchema>;
 
+export const dispatchOriginSchema = z.object({
+  sessionId: sessionIdSchema,
+  turnId: turnIdSchema.optional(),
+});
+export type DispatchOrigin = z.output<typeof dispatchOriginSchema>;
+
 export const turnSchema = z.object({
   turnId: turnIdSchema,
   sessionId: sessionIdSchema,
@@ -194,6 +200,7 @@ export const turnSchema = z.object({
   effortSelection: effortSelectionSchema,
   observedTarget: observedTargetSchema.optional(),
   targetDivergence: targetDivergenceSchema.optional(),
+  dispatchOrigin: dispatchOriginSchema.optional(),
   promptText: z.string().optional(),
   resultText: z.string().optional(),
   error: turnErrorSchema.optional(),
@@ -227,6 +234,9 @@ export function toTurnSummary(turn: Turn): TurnSummary {
     ...(turn.targetDivergence !== undefined
       ? { targetDivergence: turn.targetDivergence }
       : {}),
+    ...(turn.dispatchOrigin !== undefined
+      ? { dispatchOrigin: turn.dispatchOrigin }
+      : {}),
     ...(turn.error !== undefined ? { error: turn.error } : {}),
     hasTranscriptGap: turn.hasTranscriptGap,
     startedAt: turn.startedAt,
@@ -247,6 +257,8 @@ export const agentSessionSchema = z.object({
   workspace: workspaceSchema,
   archiveMode: archiveModeSchema,
   archiveHubUrl: z.string().min(1).optional(),
+  allowNestedDispatch: z.boolean().default(false),
+  dispatchOrigin: dispatchOriginSchema.optional(),
   nativeContextRecoverable: z.boolean(),
   turnCount: z.number().int().nonnegative(),
   latestTurnId: turnIdSchema.optional(),

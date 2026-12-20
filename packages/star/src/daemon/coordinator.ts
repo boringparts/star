@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -95,6 +96,10 @@ import {
 import {
   formatMissingHubTokenError,
   isValidIngestToken,
+  MANAGED_CALLER_HEADER,
+  MANAGED_NATIVE_SESSION_ID_HEADER,
+  MANAGED_TOKEN_HEADER,
+  MANAGED_WORKER_TOKEN_HEADER,
   normalizeHubUrl,
   resolveArchiveConfig,
   resolveEffectiveHubAuthStatus,
@@ -123,6 +128,7 @@ import {
   inspectWorkerProcessExecution,
   isDiskFullError,
   isLiveManagedWorkerAssessment,
+  type DispatchOriginRecordInput,
   type QuotaSnapshotOriginScope,
   type SettleTurnInput,
   StarStorage,
@@ -501,6 +507,21 @@ export class DaemonCoordinator {
   #stopEvaluationChain: Promise<void> = Promise.resolve();
   #acceptedStopResponse: DaemonStopHttpResponse | undefined;
 
+  readonly #sessionCallerTokens = new Map<string, string>();
+  readonly #callerTokenBySession = new Map<string, string>();
+  readonly #managedWorkers = new Map<
+    string,
+    {
+      readonly workerId: string;
+      readonly harness: string;
+      readonly exclusiveSessionId?: string;
+      readonly everServedSessionIds: Set<string>;
+    }
+  >();
+  readonly #workerTokenByWorkerId = new Map<string, string>();
+  readonly #nativeSessionToStarSession = new Map<string, string>();
+  readonly #nativeSessionsByStarSession = new Map<string, Set<string>>();
+
   readonly #cachedCatalogByCwd = new Map<
     string,
     {
@@ -610,12 +631,14 @@ export class DaemonCoordinator {
       options.daemonEnv.STAR_TRACE === "true";
     this.#phaseTimingsMs.dbInitMs = options.dbInitMs;
     this.#pool = new StdioWorkerPool();
+    const managedWorkerCallbacks = this.#createManagedWorkerCallbacks();
 
     this.#adapters.set(
       "codex",
       new CodexAdapter({
         daemonEnv: options.daemonEnv,
         pool: this.#pool,
+        managedWorkerCallbacks,
         ...(options.dispatchAckTimeoutMs !== undefined
           ? { dispatchAckTimeoutMs: options.dispatchAckTimeoutMs }
           : {}),
@@ -626,6 +649,7 @@ export class DaemonCoordinator {
       "opencode",
       new OpenCodeAdapter({
         daemonEnv: options.daemonEnv,
+        managedWorkerCallbacks,
         ...(options.dispatchAckTimeoutMs !== undefined
           ? { dispatchAckTimeoutMs: options.dispatchAckTimeoutMs }
           : {}),
@@ -640,6 +664,7 @@ export class DaemonCoordinator {
       createAgyAdapter({
         daemonEnv: options.daemonEnv,
         pool: this.#pool,
+        managedWorkerCallbacks,
         ...(options.dispatchAckTimeoutMs !== undefined
           ? { dispatchAckTimeoutMs: options.dispatchAckTimeoutMs }
           : {}),
@@ -689,6 +714,7 @@ export class DaemonCoordinator {
       createMcodeAdapter({
         daemonEnv: options.daemonEnv,
         pool: this.#pool,
+        managedWorkerCallbacks,
         ...(options.dispatchAckTimeoutMs !== undefined
           ? { dispatchAckTimeoutMs: options.dispatchAckTimeoutMs }
           : {}),
@@ -3398,7 +3424,12 @@ export class DaemonCoordinator {
     };
   }
 
-  async createSession(input: CreateSessionRequest): Promise<CreateOutcome> {
+  async createSession(
+    input: CreateSessionRequest,
+    context?: {
+      readonly dispatchOrigin?: DispatchOriginRecordInput | undefined;
+    },
+  ): Promise<CreateOutcome> {
     if (this.#shuttingDown) {
       return { ok: false, error: this.#shuttingDownError() };
     }
@@ -3420,6 +3451,7 @@ export class DaemonCoordinator {
           effort: input.effort,
           workspace: input.workspace,
           cwd: input.cwd,
+          allowNestedDispatch: input.allowNestedDispatch,
         });
 
         if (requestId !== undefined) {
@@ -3555,6 +3587,12 @@ export class DaemonCoordinator {
               ...(inheritedWorktreePath !== undefined
                 ? { inheritedWorktreePath }
                 : {}),
+              ...(input.allowNestedDispatch !== undefined
+                ? { allowNestedDispatch: input.allowNestedDispatch }
+                : {}),
+              ...(context?.dispatchOrigin !== undefined
+                ? { dispatchOrigin: context.dispatchOrigin }
+                : {}),
               archiveMode: archiveResolution.archiveMode,
               ...(archiveResolution.archiveMode === "hub" &&
               archiveResolution.archiveHubUrl !== undefined
@@ -3661,6 +3699,9 @@ export class DaemonCoordinator {
   async sendTurn(
     sessionId: string,
     input: SendTurnRequest,
+    context?: {
+      readonly dispatchOrigin?: DispatchOriginRecordInput | undefined;
+    },
   ): Promise<SendOutcome> {
     if (this.#shuttingDown) {
       return { ok: false, error: this.#shuttingDownError() };
@@ -3833,6 +3874,9 @@ export class DaemonCoordinator {
           ...(requestId !== undefined ? { requestId } : {}),
           requestHash,
           prompt: input.prompt,
+          ...(context?.dispatchOrigin !== undefined
+            ? { dispatchOrigin: context.dispatchOrigin }
+            : {}),
         });
 
         if (accepted.kind === "not_found") {
@@ -3939,7 +3983,12 @@ export class DaemonCoordinator {
     });
   }
 
-  async invoke(input: InvokeRequest): Promise<InvokeOutcome> {
+  async invoke(
+    input: InvokeRequest,
+    context?: {
+      readonly dispatchOrigin?: DispatchOriginRecordInput | undefined;
+    },
+  ): Promise<InvokeOutcome> {
     if (this.#shuttingDown) {
       return { ok: false, error: this.#shuttingDownError() };
     }
@@ -3964,6 +4013,7 @@ export class DaemonCoordinator {
           workspace: input.workspace,
           cwd: input.cwd,
           prompt: input.prompt,
+          allowNestedDispatch: input.allowNestedDispatch,
         });
 
         const effortSelection =
@@ -4137,6 +4187,12 @@ export class DaemonCoordinator {
                 ? { inheritedWorktreePath }
                 : {}),
               prompt: input.prompt,
+              ...(input.allowNestedDispatch !== undefined
+                ? { allowNestedDispatch: input.allowNestedDispatch }
+                : {}),
+              ...(context?.dispatchOrigin !== undefined
+                ? { dispatchOrigin: context.dispatchOrigin }
+                : {}),
               archiveMode: archiveResolution.archiveMode,
               ...(archiveResolution.archiveMode === "hub" &&
               archiveResolution.archiveHubUrl !== undefined
@@ -4301,6 +4357,14 @@ export class DaemonCoordinator {
       dispatchUncertain: false,
     };
 
+    const managedCallerEnv =
+      session.allowNestedDispatch === true
+        ? {
+            sessionId: session.sessionId,
+            callerToken: this.#getOrIssueSessionCallerToken(session.sessionId),
+          }
+        : undefined;
+
     const promise = adapter
       .runTurn(
         {
@@ -4313,6 +4377,8 @@ export class DaemonCoordinator {
           prompt,
           cwd: session.workspace.effectiveCwd,
           tracingEnabled: this.#tracingEnabled,
+          allowNestedDispatch: session.allowNestedDispatch,
+          ...(managedCallerEnv !== undefined ? { managedCallerEnv } : {}),
         },
         (event: HarnessStreamEvent) => {
           this.#handleHarnessEvent(
@@ -4672,6 +4738,13 @@ export class DaemonCoordinator {
     }
 
     if (event.kind === "observed_target") {
+      if (event.observedTarget.nativeSessionId !== undefined) {
+        this.#registerNativeSessionMapping(
+          session.executionTarget.harness,
+          event.observedTarget.nativeSessionId,
+          session.sessionId,
+        );
+      }
       turnRuntime.observedTarget = mergeObservedTarget(
         turnRuntime.observedTarget,
         event.observedTarget,
@@ -6668,7 +6741,274 @@ export class DaemonCoordinator {
     ]);
   }
 
+  #createManagedWorkerCallbacks() {
+    return {
+      onWorkerCreated: (info: {
+        readonly workerId: string;
+        readonly harness: string;
+        readonly exclusiveSessionId?: string | undefined;
+      }) => {
+        const workerToken = `wtok_${randomBytes(24).toString("base64url")}`;
+        this.#managedWorkers.set(workerToken, {
+          workerId: info.workerId,
+          harness: info.harness,
+          ...(info.exclusiveSessionId !== undefined
+            ? { exclusiveSessionId: info.exclusiveSessionId }
+            : {}),
+          everServedSessionIds: new Set(),
+        });
+        this.#workerTokenByWorkerId.set(info.workerId, workerToken);
+        return {
+          workerToken,
+          env: {
+            STAR_MANAGED_STATE_DIR: this.#stateDirRealpath,
+            STAR_MANAGED_WORKER_ID: info.workerId,
+            STAR_MANAGED_WORKER_TOKEN: workerToken,
+          },
+        };
+      },
+      onWorkerAttached: (info: {
+        readonly workerId: string;
+        readonly harness: string;
+        readonly sessionId: string;
+      }) => {
+        const workerToken = this.#workerTokenByWorkerId.get(info.workerId);
+        if (workerToken === undefined) {
+          return;
+        }
+        const worker = this.#managedWorkers.get(workerToken);
+        if (worker !== undefined) {
+          worker.everServedSessionIds.add(info.sessionId);
+        }
+      },
+      onWorkerClosed: (workerId: string) => {
+        const workerToken = this.#workerTokenByWorkerId.get(workerId);
+        if (workerToken !== undefined) {
+          this.#workerTokenByWorkerId.delete(workerId);
+          this.#managedWorkers.delete(workerToken);
+        }
+      },
+    };
+  }
+
+  #getOrIssueSessionCallerToken(sessionId: string): string {
+    const existing = this.#callerTokenBySession.get(sessionId);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const token = `ctok_${randomBytes(24).toString("base64url")}`;
+    this.#callerTokenBySession.set(sessionId, token);
+    this.#sessionCallerTokens.set(token, sessionId);
+    return token;
+  }
+
+  #registerNativeSessionMapping(
+    harness: string,
+    nativeSessionId: string,
+    sessionId: string,
+  ): void {
+    const key = `${harness}\0${nativeSessionId}`;
+    this.#nativeSessionToStarSession.set(key, sessionId);
+    let keys = this.#nativeSessionsByStarSession.get(sessionId);
+    if (keys === undefined) {
+      keys = new Set();
+      this.#nativeSessionsByStarSession.set(sessionId, keys);
+    }
+    keys.add(key);
+  }
+
+  #revokeSessionManagedAuth(sessionId: string): void {
+    const callerToken = this.#callerTokenBySession.get(sessionId);
+    if (callerToken !== undefined) {
+      this.#callerTokenBySession.delete(sessionId);
+      this.#sessionCallerTokens.delete(callerToken);
+    }
+    const keys = this.#nativeSessionsByStarSession.get(sessionId);
+    if (keys !== undefined) {
+      for (const key of keys) {
+        if (this.#nativeSessionToStarSession.get(key) === sessionId) {
+          this.#nativeSessionToStarSession.delete(key);
+        }
+      }
+      this.#nativeSessionsByStarSession.delete(sessionId);
+    }
+  }
+
+  #resolveManagedCallerSessionId(
+    headers: Headers,
+    options: { readonly allowSingleSessionFallback: boolean },
+  ): string | undefined {
+    const callerToken = headers.get(MANAGED_TOKEN_HEADER)?.trim();
+    const workerToken = headers.get(MANAGED_WORKER_TOKEN_HEADER)?.trim();
+    const nativeSessionId = headers
+      .get(MANAGED_NATIVE_SESSION_ID_HEADER)
+      ?.trim();
+
+    let tokenSessionId: string | undefined;
+    if (callerToken !== undefined && callerToken.length > 0) {
+      tokenSessionId = this.#sessionCallerTokens.get(callerToken);
+      if (tokenSessionId === undefined) {
+        return undefined;
+      }
+    }
+
+    let nativeMatchedSessionId: string | undefined;
+    if (nativeSessionId !== undefined && nativeSessionId.length > 0) {
+      if (workerToken === undefined || workerToken.length === 0) {
+        if (tokenSessionId === undefined) {
+          return undefined;
+        }
+      } else {
+        const worker = this.#managedWorkers.get(workerToken);
+        if (worker === undefined) {
+          return undefined;
+        }
+        nativeMatchedSessionId = this.#nativeSessionToStarSession.get(
+          `${worker.harness}\0${nativeSessionId}`,
+        );
+        if (nativeMatchedSessionId === undefined) {
+          return undefined;
+        }
+      }
+    }
+
+    if (
+      tokenSessionId !== undefined &&
+      nativeMatchedSessionId !== undefined &&
+      tokenSessionId !== nativeMatchedSessionId
+    ) {
+      return undefined;
+    }
+    if (tokenSessionId !== undefined) {
+      return tokenSessionId;
+    }
+    if (nativeMatchedSessionId !== undefined) {
+      return nativeMatchedSessionId;
+    }
+    if (
+      options.allowSingleSessionFallback &&
+      workerToken !== undefined &&
+      workerToken.length > 0 &&
+      (nativeSessionId === undefined || nativeSessionId.length === 0)
+    ) {
+      const worker = this.#managedWorkers.get(workerToken);
+      if (worker !== undefined && worker.everServedSessionIds.size === 1) {
+        return [...worker.everServedSessionIds][0];
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Authorizes a managed caller for local session operations strictly from
+   * session-level credentials or worker token + native session identity.
+   * Never uses single-session worker fallback or timing/directory heuristics.
+   */
+  authorizeManagedCaller(headers: Headers):
+    | {
+        readonly ok: true;
+        readonly dispatchOrigin: DispatchOriginRecordInput;
+      }
+    | {
+        readonly ok: false;
+        readonly message: string;
+      } {
+    const rawManaged = headers.get(MANAGED_CALLER_HEADER)?.trim().toLowerCase();
+    const isMarked =
+      rawManaged === "1" ||
+      rawManaged === "true" ||
+      (headers.get(MANAGED_TOKEN_HEADER)?.trim().length ?? 0) > 0 ||
+      (headers.get(MANAGED_WORKER_TOKEN_HEADER)?.trim().length ?? 0) > 0;
+    if (!isMarked) {
+      return {
+        ok: false,
+        message: "Managed caller marker missing.",
+      };
+    }
+
+    const sessionId = this.#resolveManagedCallerSessionId(headers, {
+      allowSingleSessionFallback: false,
+    });
+    if (sessionId === undefined) {
+      return {
+        ok: false,
+        message:
+          "Cannot verify managed caller session identity for nested dispatch.",
+      };
+    }
+
+    const session = this.#storage.getSession(sessionId);
+    if (session === undefined || session.lifecycle !== "open") {
+      return {
+        ok: false,
+        message: `Managed caller session '${sessionId}' is not open.`,
+      };
+    }
+    if (!session.allowNestedDispatch) {
+      return {
+        ok: false,
+        message: `Session '${sessionId}' is not authorized for nested Star dispatch.`,
+      };
+    }
+
+    const activeTurnId =
+      this.#storage.getRunningOrStoppingTurnIdForSession(sessionId);
+    return {
+      ok: true,
+      dispatchOrigin: {
+        sessionId,
+        ...(activeTurnId !== undefined ? { turnId: activeTurnId } : {}),
+        archiveMode: session.archiveMode,
+        ...(session.archiveHubUrl !== undefined
+          ? { archiveHubUrl: session.archiveHubUrl }
+          : {}),
+      },
+    };
+  }
+
+  /**
+   * Resolves only the caller's own ticket-write origin without requiring nested
+   * dispatch authorization; permits single-session worker fallback until a
+   * second session attaches to that worker.
+   */
+  resolveManagedWriteOrigin(headers: Headers):
+    | { readonly resolved: false }
+    | {
+        readonly resolved: true;
+        readonly origin: {
+          readonly sessionId: string;
+          readonly turnId?: string;
+          readonly archiveMode: "local_only" | "hub";
+          readonly archiveHubUrl?: string;
+        };
+      } {
+    const sessionId = this.#resolveManagedCallerSessionId(headers, {
+      allowSingleSessionFallback: true,
+    });
+    if (sessionId === undefined) {
+      return { resolved: false };
+    }
+    const session = this.#storage.getSession(sessionId);
+    if (session === undefined) {
+      return { resolved: false };
+    }
+    const activeTurnId =
+      this.#storage.getRunningOrStoppingTurnIdForSession(sessionId);
+    return {
+      resolved: true,
+      origin: {
+        sessionId,
+        ...(activeTurnId !== undefined ? { turnId: activeTurnId } : {}),
+        archiveMode: session.archiveMode,
+        ...(session.archiveHubUrl !== undefined
+          ? { archiveHubUrl: session.archiveHubUrl }
+          : {}),
+      },
+    };
+  }
+
   async #releaseSessionResources(session: AgentSession): Promise<void> {
+    this.#revokeSessionManagedAuth(session.sessionId);
     const adapter = this.#adapters.get(session.executionTarget.harness);
     if (adapter?.closeSession !== undefined) {
       await adapter.closeSession(session.sessionId);
