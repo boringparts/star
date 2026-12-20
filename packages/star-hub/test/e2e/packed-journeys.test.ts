@@ -879,7 +879,7 @@ void test(
         }
         res.writeHead(404, {
           "content-type": "application/json",
-          "x-star-archive-protocol": "2",
+          "x-star-archive-protocol": "3",
           "x-star-hub-version": "9.9.9",
         });
         res.end(

@@ -2334,8 +2334,8 @@ void describe("@star/protocol domain contracts", () => {
     );
   });
 
-  void it("enforces nodeId format constraints and v4 local IPC /healthz, owner, and status schemas", () => {
-    assert.equal(LOCAL_IPC_PROTOCOL_VERSION, 4);
+  void it("enforces nodeId format constraints and v5 local IPC /healthz, owner, and status schemas", () => {
+    assert.equal(LOCAL_IPC_PROTOCOL_VERSION, 5);
 
     assert.equal(nodeIdSchema.safeParse("devbox-9f3a1c").success, true);
     assert.equal(nodeIdSchema.safeParse("node_1.prod").success, true);
@@ -3897,32 +3897,32 @@ void describe("@star/protocol domain contracts", () => {
     assert.deepStrictEqual(summary.observationGaps, [gap]);
   });
 
-  void it("verifies the X-Star-Archive-Protocol v2 header strictly and distinguishes missing from mismatch", () => {
+  void it("verifies the X-Star-Archive-Protocol v3 header strictly and distinguishes missing from mismatch", () => {
     assert.equal(HUB_ARCHIVE_PROTOCOL_HEADER, "x-star-archive-protocol");
-    assert.equal(HUB_ARCHIVE_PROTOCOL_VERSION, "2");
+    assert.equal(HUB_ARCHIVE_PROTOCOL_VERSION, "3");
 
     assert.deepStrictEqual(
       verifyHubArchiveProtocolHeader(
-        new Headers({ "X-Star-Archive-Protocol": "2" }),
+        new Headers({ "X-Star-Archive-Protocol": "3" }),
       ),
-      { ok: true, version: "2" },
+      { ok: true, version: "3" },
     );
     assert.deepStrictEqual(
       verifyHubArchiveProtocolHeader(
-        new Headers({ "x-star-archive-protocol": "  2  " }),
+        new Headers({ "x-star-archive-protocol": "  3  " }),
       ),
-      { ok: true, version: "2" },
+      { ok: true, version: "3" },
     );
     assert.deepStrictEqual(
-      verifyHubArchiveProtocolHeader({ "X-Star-Archive-Protocol": "2" }),
-      { ok: true, version: "2" },
+      verifyHubArchiveProtocolHeader({ "X-Star-Archive-Protocol": "3" }),
+      { ok: true, version: "3" },
     );
     assert.deepStrictEqual(
       verifyHubArchiveProtocolHeader({
-        "X-Star-Archive-Protocol": "2",
+        "X-Star-Archive-Protocol": "3",
         "x-star-archive-protocol": undefined,
       }),
-      { ok: true, version: "2" },
+      { ok: true, version: "3" },
     );
 
     for (const missingHeaders of [
@@ -3938,7 +3938,7 @@ void describe("@star/protocol domain contracts", () => {
       if (!result.ok) {
         assert.equal(result.code, "HUB_PROTOCOL_MISSING");
         assert.equal(result.actualVersion, undefined);
-        assert.match(result.message, /X-Star-Archive-Protocol: 2/u);
+        assert.match(result.message, /X-Star-Archive-Protocol: 3/u);
         assert.match(result.message, /URL/iu);
         assert.match(result.message, /upgrade/iu);
       }
@@ -3946,14 +3946,15 @@ void describe("@star/protocol domain contracts", () => {
 
     for (const [headers, expectedActual] of [
       [new Headers({ "x-star-archive-protocol": "1" }), "1"],
-      [new Headers({ "x-star-archive-protocol": "3" }), "3"],
-      [new Headers({ "x-star-archive-protocol": "v2" }), "v2"],
-      [new Headers({ "x-star-archive-protocol": "2, 2" }), "2, 2"],
-      [new Headers({ "x-star-archive-protocol": "2, 1" }), "2, 1"],
-      [{ "x-star-archive-protocol": "1" }, "1"],
+      [new Headers({ "x-star-archive-protocol": "2" }), "2"],
+      [new Headers({ "x-star-archive-protocol": "4" }), "4"],
+      [new Headers({ "x-star-archive-protocol": "v3" }), "v3"],
+      [new Headers({ "x-star-archive-protocol": "3, 3" }), "3, 3"],
+      [new Headers({ "x-star-archive-protocol": "3, 2" }), "3, 2"],
+      [{ "x-star-archive-protocol": "2" }, "2"],
       [
-        { "X-Star-Archive-Protocol": "2", "x-star-archive-protocol": "1" },
-        "2, 1",
+        { "X-Star-Archive-Protocol": "3", "x-star-archive-protocol": "2" },
+        "3, 2",
       ],
     ] as const) {
       const result = verifyHubArchiveProtocolHeader(headers);
@@ -3961,7 +3962,7 @@ void describe("@star/protocol domain contracts", () => {
       if (!result.ok) {
         assert.equal(result.code, "HUB_PROTOCOL_MISMATCH");
         assert.equal(result.actualVersion, expectedActual);
-        assert.match(result.message, /expected '2'/iu);
+        assert.match(result.message, /expected '3'/iu);
         assert.match(result.message, /URL/iu);
         assert.match(result.message, /upgrade/iu);
       }

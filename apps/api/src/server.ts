@@ -5,7 +5,7 @@ import { HubStorage, HubStorageError } from "./storage.ts";
 
 const DEFAULT_PORT = 4310;
 const DEFAULT_HOST = "0.0.0.0";
-const DEFAULT_DB_PATH = "/data/hub-v2.sqlite";
+const DEFAULT_DB_PATH = "/data/hub-v3.sqlite";
 const SHUTDOWN_FORCE_CLOSE_MS = 1500;
 
 function parsePort(raw: string | undefined): number {

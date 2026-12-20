@@ -18,7 +18,7 @@ import {
 export const worktreeOwnerMarkerFileName = ".star-worktree-owner.json";
 
 export const worktreeOwnerFileSchema = z.object({
-  schemaVersion: z.literal(2),
+  schemaVersion: z.literal(3),
   stateDirRealpathHash: z.string().min(16),
   stateDirRealpath: z.string().min(1),
   nodeId: z.string().min(1),
@@ -92,8 +92,9 @@ function ownershipConflict(options: {
 /**
  * Inspects ownership of `worktreesDir` without modifying files on disk.
  * Resolves symlink aliases on both `worktreesDir` and `stateDir`, rejects
- * Star 0.2.0 (`schemaVersion: 1`) ownership markers and unmarked non-empty
- * worktrees directories, and never auto-adopts legacy worktrees.
+ * Star 0.2.0 (`schemaVersion: 1`) and development v2 (`schemaVersion: 2`)
+ * ownership markers and unmarked non-empty worktrees directories, and never
+ * auto-adopts legacy worktrees.
  */
 export function inspectWorktreesDirOwnership(options: {
   readonly worktreesDir: string;
@@ -165,10 +166,12 @@ export function inspectWorktreesDirOwnership(options: {
         raw !== null &&
         !Array.isArray(raw) &&
         "schemaVersion" in raw &&
-        raw.schemaVersion === 1
+        (raw.schemaVersion === 1 || raw.schemaVersion === 2)
       ) {
+        const genLabel =
+          raw.schemaVersion === 1 ? "Star 0.2.0" : "development v2";
         return conflict(
-          `Worktrees root '${realWorktreesDir}' uses a Star 0.2.0 ownership marker ('${worktreeOwnerMarkerFileName}' schemaVersion=1); refusing to adopt, modify, or reclaim legacy worktrees. ${UPGRADE_ORDER_HINT}`,
+          `Worktrees root '${realWorktreesDir}' uses a ${genLabel} ownership marker ('${worktreeOwnerMarkerFileName}' schemaVersion=${String(raw.schemaVersion)}); refusing to adopt, modify, or reclaim legacy worktrees. ${UPGRADE_ORDER_HINT}`,
           undefined,
           LEGACY_STATE_DIR_UNSUPPORTED,
         );
@@ -214,6 +217,6 @@ export function inspectWorktreesDirOwnership(options: {
   }
 
   return conflict(
-    `Worktrees root '${realWorktreesDir}' is non-empty and lacks a valid schemaVersion=2 ownership marker for stateDir '${realStateDir}'; refusing to adopt, access, or clean up legacy or unverified directories.`,
+    `Worktrees root '${realWorktreesDir}' is non-empty and lacks a valid schemaVersion=3 ownership marker for stateDir '${realStateDir}'; refusing to adopt, access, or clean up legacy or unverified directories.`,
   );
 }

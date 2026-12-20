@@ -11,7 +11,7 @@ import { archiveModeSchema, turnStatusSchema } from "./session.ts";
 import { harnessSchema } from "./target.ts";
 
 /** Local IPC protocol version checked during client/daemon `/healthz` handshake. */
-export const LOCAL_IPC_PROTOCOL_VERSION = 4 as const;
+export const LOCAL_IPC_PROTOCOL_VERSION = 5 as const;
 
 export const daemonHealthResponseSchema = z.object({
   status: z.literal("ok"),

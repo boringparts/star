@@ -548,7 +548,7 @@ void describe("star-hub tickets export command", () => {
       } finally {
         await legacyServer.close();
       }
-      assert.equal(HUB_ARCHIVE_PROTOCOL_VERSION, "2");
+      assert.equal(HUB_ARCHIVE_PROTOCOL_VERSION, "3");
     } finally {
       await hub.stop();
       rmSync(dir, { recursive: true, force: true });

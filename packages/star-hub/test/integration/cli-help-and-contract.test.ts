@@ -405,7 +405,7 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
         observedReadHits += 1;
         res.writeHead(401, {
           "content-type": "application/json",
-          "x-star-archive-protocol": "2",
+          "x-star-archive-protocol": "3",
         });
         res.end(
           JSON.stringify({

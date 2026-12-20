@@ -157,6 +157,23 @@ export function createHubApp(options: HubAppOptions) {
     .post(
       "/api/v2/ingest/batch",
       requireIngestAuth,
+      async (context, next) => {
+        const requestProtocol = context.req.header(HUB_ARCHIVE_PROTOCOL_HEADER);
+        if (
+          requestProtocol !== undefined &&
+          requestProtocol.trim() !== HUB_ARCHIVE_PROTOCOL_VERSION
+        ) {
+          return context.json(
+            {
+              code: "PROTOCOL_INCOMPATIBLE" as const,
+              message: `Unsupported '${HUB_ARCHIVE_PROTOCOL_HEADER}' request header value '${requestProtocol.trim()}' (expected '${HUB_ARCHIVE_PROTOCOL_VERSION}'). Upgrade the node or send archive protocol v${HUB_ARCHIVE_PROTOCOL_VERSION}.`,
+            },
+            400,
+          );
+        }
+        await next();
+        return undefined;
+      },
       zValidator("json", hubIngestBatchRequestSchema),
       (context) => {
         const body = context.req.valid("json");

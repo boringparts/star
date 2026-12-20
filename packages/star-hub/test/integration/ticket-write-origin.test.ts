@@ -10,6 +10,7 @@ import {
   archiveFactSchema,
   computeArchiveFactContentSha256,
   HUB_ARCHIVE_PROTOCOL_HEADER,
+  HUB_ARCHIVE_PROTOCOL_VERSION,
   hubOriginTicketChangesPageResponseSchema,
   type ArchiveFact,
 } from "@star/protocol";
@@ -407,7 +408,9 @@ void describe("star-hub ticket-changes reverse lookup CLI", () => {
       let managedHit = false;
       const trapServer = await listenNodeServer((_req, res) => {
         managedHit = true;
-        res.writeHead(200, { [HUB_ARCHIVE_PROTOCOL_HEADER]: "2" });
+        res.writeHead(200, {
+          [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
+        });
         res.end("{}");
       });
       try {

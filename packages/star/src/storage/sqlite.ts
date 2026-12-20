@@ -1434,14 +1434,15 @@ export class StarStorage {
     return this.#inImmediateTransaction(() => {
       this.#db
         .prepare(
-          "INSERT OR IGNORE INTO node_meta (key, value) VALUES ('storage_generation', '2')",
+          "INSERT OR IGNORE INTO node_meta (key, value) VALUES ('storage_generation', '3')",
         )
         .run();
       this.#db
         .prepare(
-          "INSERT OR IGNORE INTO node_meta (key, value) VALUES ('schema_version', '2')",
+          "INSERT OR IGNORE INTO node_meta (key, value) VALUES ('schema_version', '3')",
         )
         .run();
+      this.#db.exec("PRAGMA user_version = 3;");
       const row = this.#db
         .prepare("SELECT value FROM node_meta WHERE key = 'node_id'")
         .get();

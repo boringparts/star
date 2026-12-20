@@ -1807,7 +1807,7 @@ void describe("local ticket graph SDK", () => {
           error.code === "TICKET_HISTORY_CORRUPT",
       );
 
-      // 4. Legacy 0.2.0 state dir: never touched, write reports LEGACY_STATE_DIR_UNSUPPORTED gap, listHistory rejects.
+      // 4. Legacy 0.2.0 state dir: rejected upfront before modifying Markdown or touching legacy files.
       const legacyStateDir = path.join(root, "legacy-state");
       mkdirSync(legacyStateDir, { recursive: true });
       const legacyIdentityPath = path.join(
@@ -1824,19 +1824,20 @@ void describe("local ticket graph SDK", () => {
         cwd: projectDir,
         stateDir: legacyStateDir,
       });
-      const depsWithLegacyGap = await legacyClient.updateTicketDeps({
-        ticketId: "02",
-        blockedBy: ["01"],
-      });
-      assert.equal(depsWithLegacyGap.fileWritten, true);
-      assert.equal(depsWithLegacyGap.historyRecorded, false);
-      assert.equal(
-        depsWithLegacyGap.historyGap?.code,
-        "LEGACY_STATE_DIR_UNSUPPORTED",
+      await assert.rejects(
+        () =>
+          legacyClient.updateTicketDeps({
+            ticketId: "02",
+            blockedBy: ["01"],
+          }),
+        (error: unknown) =>
+          isStarTicketsError(error) &&
+          error.category === "state_conflict" &&
+          error.code === "LEGACY_STATE_DIR_UNSUPPORTED",
       );
       assert.deepStrictEqual(
         (await legacyClient.showTicket({ ticketId: "02" })).ticket.blockedBy,
-        ["01"],
+        [],
       );
       assert.deepStrictEqual(readdirSync(legacyStateDir), [
         "node-identity.json",

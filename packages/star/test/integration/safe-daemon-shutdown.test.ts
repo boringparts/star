@@ -206,7 +206,7 @@ async function startBuiltHubWithToggleProxy(options: {
       if (ingestUnavailable && req.url === "/api/v2/ingest/batch") {
         res.writeHead(503, {
           "content-type": "application/json",
-          "x-star-archive-protocol": "2",
+          "x-star-archive-protocol": "3",
         });
         res.end(
           JSON.stringify({
@@ -406,7 +406,7 @@ void describe("Safe daemon shutdown and restart integration", () => {
           configPath,
           JSON.stringify(
             {
-              schemaVersion: 2,
+              schemaVersion: 3,
               nodeId,
               hub: {
                 url: "http://127.0.0.1:4411",
@@ -505,7 +505,7 @@ void describe("Safe daemon shutdown and restart integration", () => {
           // Invalid schema
           writeFileSync(
             identityAnchorPath,
-            JSON.stringify({ schemaVersion: 2 }),
+            JSON.stringify({ schemaVersion: 3 }),
             "utf8",
           );
           await assert.rejects(
@@ -537,7 +537,7 @@ void describe("Safe daemon shutdown and restart integration", () => {
             identityAnchorPath,
             JSON.stringify(
               {
-                schemaVersion: 2,
+                schemaVersion: 3,
                 nodeId: "conflicting-anchor-node",
                 initializedAt: "2026-12-14T00:00:00Z",
               },

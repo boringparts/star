@@ -306,7 +306,7 @@ async function startFaultProxy(targetBaseUrl: string): Promise<{
       if (currentMode === "401") {
         res.writeHead(401, {
           "content-type": "application/json",
-          "x-star-archive-protocol": "2",
+          "x-star-archive-protocol": "3",
         });
         res.end(JSON.stringify({ code: "UNAUTHORIZED", message: "Bad token" }));
         return;
@@ -314,7 +314,7 @@ async function startFaultProxy(targetBaseUrl: string): Promise<{
       if (currentMode === "403") {
         res.writeHead(403, {
           "content-type": "application/json",
-          "x-star-archive-protocol": "2",
+          "x-star-archive-protocol": "3",
         });
         res.end(JSON.stringify({ code: "FORBIDDEN", message: "Scope denied" }));
         return;
@@ -322,7 +322,7 @@ async function startFaultProxy(targetBaseUrl: string): Promise<{
       if (currentMode === "500") {
         res.writeHead(500, {
           "content-type": "text/plain",
-          "x-star-archive-protocol": "2",
+          "x-star-archive-protocol": "3",
         });
         res.end("Transient server failure");
         return;
@@ -330,7 +330,7 @@ async function startFaultProxy(targetBaseUrl: string): Promise<{
       if (currentMode === "malformed_200") {
         res.writeHead(200, {
           "content-type": "application/json",
-          "x-star-archive-protocol": "2",
+          "x-star-archive-protocol": "3",
         });
         res.end(JSON.stringify({ broken: true }));
         return;

@@ -415,7 +415,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
 
       // Unapplied disk edit to config.json -> 409 UNAPPLIED_NODE_CONFIG, while Step 0 requestId replay still succeeds!
       writeNodeConfigAtomic(stateDir, {
-        schemaVersion: 2,
+        schemaVersion: 3,
         nodeId: "node-intent-kernel",
         hub: {
           url: hubA,
@@ -591,7 +591,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
 
       // Runtime config.json nodeId conflict -> 409 NODE_CONFIG_CORRUPT (never masked as UNAPPLIED_NODE_CONFIG or INCOMPLETE_HUB_ENV_PAIR).
       writeNodeConfigAtomic(stateDir, {
-        schemaVersion: 2,
+        schemaVersion: 3,
         nodeId: "node-tampered-runtime",
         hub: {
           url: hubA,
@@ -663,7 +663,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
       await runtime.coordinator.shutdown();
       coord = undefined;
       writeNodeConfigAtomic(stateDir, {
-        schemaVersion: 2,
+        schemaVersion: 3,
         nodeId: "node-tampered-cold-boot",
         hub: {
           url: hubA,
@@ -884,7 +884,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
       const canary429 = "CANARY_429_LOCAL_ONLY_LEAK_TOKEN_9876";
 
       writeNodeConfigAtomic(stateDir, {
-        schemaVersion: 2,
+        schemaVersion: 3,
         nodeId: "node-quota-kern",
         hub: {
           url: hubA,
@@ -1550,7 +1550,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           // while list/status/send/doctor/daemon-status/gc continue working!
           const actualNodeId = (await sdkClean.getDaemonStatus()).nodeId;
           writeNodeConfigAtomic(realpathSync(ctx.stateDir), {
-            schemaVersion: 2,
+            schemaVersion: 3,
             nodeId: actualNodeId,
             hub: {
               url: hubA,
@@ -1893,7 +1893,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           assert.notEqual(daemonInfo.nodeId, "node-conflicting-cold-cli");
           await ctx.stopDaemonGracefully();
           writeNodeConfigAtomic(realpathSync(ctx.stateDir), {
-            schemaVersion: 2,
+            schemaVersion: 3,
             nodeId: "node-conflicting-cold-cli",
             hub: {
               url: hubA,
@@ -2671,7 +2671,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           if (rejectWith503) {
             res.writeHead(503, {
               "content-type": "text/plain",
-              "x-star-archive-protocol": "2",
+              "x-star-archive-protocol": "3",
             });
             res.end("temporary maintenance");
             return;
@@ -2695,7 +2695,7 @@ void describe("Archive intent adjudication and local-only isolation", () => {
           }
           res.writeHead(200, {
             "content-type": "application/json",
-            "x-star-archive-protocol": "2",
+            "x-star-archive-protocol": "3",
           });
           res.end(
             JSON.stringify({

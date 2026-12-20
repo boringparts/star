@@ -1,5 +1,7 @@
 import type { HubApi } from "@star/api/rpc";
 import {
+  HUB_ARCHIVE_PROTOCOL_HEADER,
+  HUB_ARCHIVE_PROTOCOL_VERSION,
   hubIngestBatchAckSchema,
   verifyHubArchiveProtocolHeader,
   type DaemonDiagnostics,
@@ -653,6 +655,7 @@ export class OutboxSyncer {
         fetch: this.#fetch,
         headers: {
           authorization: `Bearer ${ingestToken}`,
+          [HUB_ARCHIVE_PROTOCOL_HEADER]: HUB_ARCHIVE_PROTOCOL_VERSION,
         },
       });
       const response = await client.api.v2.ingest.batch.$post(

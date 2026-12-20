@@ -52,7 +52,7 @@ export {
 };
 
 export const nodeIdentityAnchorSchema = z.strictObject({
-  schemaVersion: z.literal(2),
+  schemaVersion: z.literal(3),
   nodeId: nodeIdSchema,
   initializedAt: z.string().min(1),
 });
@@ -117,7 +117,7 @@ export const persistedHubConfigSchema = z
 export type PersistedHubConfig = z.output<typeof persistedHubConfigSchema>;
 
 export const persistedNodeConfigSchema = z.strictObject({
-  schemaVersion: z.literal(2),
+  schemaVersion: z.literal(3),
   nodeId: nodeIdSchema.optional(),
   hub: persistedHubConfigSchema.nullable(),
   paused: z.boolean(),
@@ -578,7 +578,7 @@ export function ensureNodeIdentityAnchor(
     };
   }
   const initial: NodeIdentityAnchor = nodeIdentityAnchorSchema.parse({
-    schemaVersion: 2,
+    schemaVersion: 3,
     nodeId,
     initializedAt: new Date().toISOString(),
   });
@@ -692,7 +692,7 @@ export function ensurePersistedNodeId(
   }
 
   const initial: PersistedNodeConfig = {
-    schemaVersion: 2,
+    schemaVersion: 3,
     nodeId,
     hub: null,
     paused: false,
@@ -774,7 +774,7 @@ export type PersistedDirectoryDiagnosticsEntry = z.output<
 >;
 
 export const persistedDiagnosticsStoreSchema = z.object({
-  schemaVersion: z.literal(2),
+  schemaVersion: z.literal(3),
   nodeId: nodeIdSchema,
   nodeReportedCwd: z.string().min(1).optional(),
   nodeReportedAt: isoTimestampSchema.optional(),
@@ -783,43 +783,6 @@ export const persistedDiagnosticsStoreSchema = z.object({
 export type PersistedDiagnosticsStore = z.output<
   typeof persistedDiagnosticsStoreSchema
 >;
-
-const persistedDiagnosticsFileSchema = z.union([
-  persistedDiagnosticsStoreSchema,
-  daemonDiagnosticsSchema,
-]);
-
-function normalizePersistedDiagnosticsStore(
-  parsed: z.output<typeof persistedDiagnosticsFileSchema>,
-): PersistedDiagnosticsStore {
-  if ("byCwd" in parsed) {
-    return parsed;
-  }
-  const legacyObservedCwd =
-    parsed.observedCwd !== undefined
-      ? canonicalizePath(parsed.observedCwd)
-      : undefined;
-  return {
-    schemaVersion: 2,
-    nodeId: parsed.nodeId,
-    ...(legacyObservedCwd !== undefined
-      ? {
-          nodeReportedCwd: legacyObservedCwd,
-          nodeReportedAt: parsed.observedAt,
-          byCwd: {
-            [legacyObservedCwd]: {
-              observedCwd: legacyObservedCwd,
-              observedAt: parsed.observedAt,
-              diagnostics: { ...parsed, observedCwd: legacyObservedCwd },
-            },
-          },
-        }
-      : {
-          nodeReportedAt: parsed.observedAt,
-          byCwd: {},
-        }),
-  };
-}
 
 function findDirectoryDiagnosticsEntry(
   store: PersistedDiagnosticsStore,
@@ -843,8 +806,7 @@ function findDirectoryDiagnosticsEntry(
 /**
  * Passively reads the directory-scoped sanitized diagnostics snapshot persisted
  * by the daemon, without creating directories, files, or SQLite state.
- * Compatible with legacy single-snapshot files while never attributing an unknown
- * or different directory's snapshot to the requested directory.
+ * Requires the current generation store format (`schemaVersion: 3`).
  */
 export function readPersistedDiagnosticsSnapshot(
   stateDirRealpath: string,
@@ -862,7 +824,7 @@ export function readPersistedDiagnosticsSnapshot(
   const result = readStrictJsonFile({
     filePath: path.join(stateDirRealpath, persistedDiagnosticsFileName),
     label: "persisted diagnostics snapshot",
-    schema: persistedDiagnosticsFileSchema,
+    schema: persistedDiagnosticsStoreSchema,
   });
   if (result.kind === "missing") {
     return { kind: "missing" };
@@ -870,7 +832,7 @@ export function readPersistedDiagnosticsSnapshot(
   if (result.kind === "corrupt") {
     return { kind: "corrupt", error: result.error };
   }
-  const store = normalizePersistedDiagnosticsStore(result.value);
+  const store = result.value;
   const canonicalCwd = canonicalizePath(observedCwd);
   const entry = findDirectoryDiagnosticsEntry(store, canonicalCwd);
   return {
@@ -910,12 +872,9 @@ export function writePersistedDiagnosticsSnapshotAtomic(
   const existing = readStrictJsonFile({
     filePath,
     label: "persisted diagnostics snapshot",
-    schema: persistedDiagnosticsFileSchema,
+    schema: persistedDiagnosticsStoreSchema,
   });
-  const existingStore =
-    existing.kind === "ok"
-      ? normalizePersistedDiagnosticsStore(existing.value)
-      : undefined;
+  const existingStore = existing.kind === "ok" ? existing.value : undefined;
   const sameNodeStore =
     existingStore !== undefined &&
     existingStore.nodeId === validatedDiagnostics.nodeId
@@ -941,7 +900,7 @@ export function writePersistedDiagnosticsSnapshotAtomic(
       : undefined);
 
   const store = persistedDiagnosticsStoreSchema.parse({
-    schemaVersion: 2,
+    schemaVersion: 3,
     nodeId: validatedDiagnostics.nodeId,
     ...(nextReportedCwd !== undefined
       ? { nodeReportedCwd: nextReportedCwd }
