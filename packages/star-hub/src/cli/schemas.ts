@@ -247,6 +247,7 @@ export const exportOutputSchema = archiveExportOutputSchema;
 export const hubFailurePayloadSchema = z.object({
   code: z.string().min(1),
   message: z.string().min(1),
+  recommendedAction: z.string().min(1).optional(),
   statusCode: z.number().int().positive().optional(),
 });
 
@@ -254,6 +255,7 @@ export const notFoundFailurePayloadSchema = z.object({
   id: z.string().min(1),
   code: z.string().min(1),
   message: z.string().min(1),
+  recommendedAction: z.string().min(1).optional(),
 });
 
 export const ticketsGraphsInputSchema = z.object({

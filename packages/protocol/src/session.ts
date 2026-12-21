@@ -25,9 +25,26 @@ export function isManagedSubagentEnv(
 }
 
 /**
+ * Returns the canonical recovery guidance for `MANAGED_RECURSION_FORBIDDEN`
+ * so pre-parse CLI rejections and runtime handlers stay in sync.
+ */
+export function resolveManagedSubagentRecommendedAction(
+  command: string,
+): string {
+  if (command === "star") {
+    return "Local 'star tickets' commands (including 'star tickets --help', except 'history --turn') are allowed by default under STAR_MANAGED=1. Nested session control requires creating the session with '--allow-nested-dispatch'; run 'setup' and 'daemon' commands from the outer unmanaged caller.";
+  }
+  if (command === "star-hub") {
+    return "Ask the outer unmanaged caller to run 'star-hub' archive queries; managed sub-agents cannot read the Hub directly.";
+  }
+  return "Do not invoke this CLI inside a managed sub-agent session; report results back to the outer unmanaged caller.";
+}
+
+/**
  * Formats a zero-side-effect CLI rejection payload for star-managed sub-agents.
- * Per ADR-0013 and CLI contract policy, managed sub-agent calls are rejected
- * before option parsing and always emit structured v3 `managedForbidden` output.
+ * Per ADR-0013, ADR-0018, ADR-0019, and CLI contract policy, managed sub-agent
+ * calls are rejected before option parsing and always emit structured v3
+ * `managedForbidden` output carrying `recommendedAction`.
  */
 export function formatManagedSubagentCliFailure(options: {
   readonly command: string;
@@ -36,6 +53,9 @@ export function formatManagedSubagentCliFailure(options: {
   readonly chunk: string;
 } {
   const message = `Managed sub-agents (STAR_MANAGED=1) are forbidden from invoking ${options.command}.`;
+  const recommendedAction = resolveManagedSubagentRecommendedAction(
+    options.command,
+  );
   return {
     destination: "stderr",
     chunk: `${JSON.stringify({
@@ -47,6 +67,7 @@ export function formatManagedSubagentCliFailure(options: {
       data: {
         code: "MANAGED_RECURSION_FORBIDDEN",
         message,
+        recommendedAction,
       },
     })}\n`,
   };

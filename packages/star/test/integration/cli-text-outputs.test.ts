@@ -14,9 +14,39 @@ function extractNextCursorLine(textOutput: string): string {
   return match[1]!;
 }
 
+function assertStructuredAndTextNextParity(
+  structuredStderr: string,
+  textStderr: string,
+  expectedPattern: RegExp,
+  label: string,
+): string {
+  const parsed = JSON.parse(structuredStderr) as {
+    readonly data: {
+      readonly code?: string;
+      readonly recommendedAction?: string;
+    };
+  };
+  assert.equal(
+    typeof parsed.data.recommendedAction,
+    "string",
+    `${label}: expected structured data.recommendedAction in ${structuredStderr}`,
+  );
+  const action = parsed.data.recommendedAction!;
+  assert.ok(
+    action.length > 0,
+    `${label}: expected non-empty recommendedAction`,
+  );
+  assert.match(action, expectedPattern, `${label}: unexpected action`);
+  assert.ok(
+    textStderr.includes(`Next: ${action}`),
+    `${label}: expected text stderr to include 'Next: ${action}', got:\n${textStderr}`,
+  );
+  return action;
+}
+
 void describe("star CLI --output text behavior and structured parity", () => {
   void it(
-    "emits actionable next steps for business errors in --output text while keeping usage and STAR_MANAGED errors structured",
+    "emits single-source recommendedAction matching Next: for business errors while keeping usage and STAR_MANAGED errors structured",
     { timeout: 60_000 },
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
@@ -49,19 +79,81 @@ void describe("star CLI --output text behavior and structured parity", () => {
           ],
         });
 
-        // 1. Config missing (`setup --apply` with no config.json) -> actionable Next step in text mode.
+        // 1. Config missing (`setup --apply` with no config.json) -> matching recommendedAction and Next:.
+        const missingCfgStruct = await runSourceCliCommand({
+          args: ["setup", "--apply"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
         const missingCfgRes = await runSourceCliCommand({
           args: ["setup", "--apply", "--output", "text"],
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
+        assert.equal(missingCfgStruct.exitCode, 1);
         assert.equal(missingCfgRes.exitCode, 1);
         assert.equal(missingCfgRes.stdout, "");
         assert.match(missingCfgRes.stderr, /NODE_CONFIG_MISSING/u);
-        assert.match(missingCfgRes.stderr, /Next:.*star setup/u);
+        assertStructuredAndTextNextParity(
+          missingCfgStruct.stderr,
+          missingCfgRes.stderr,
+          /star setup/u,
+          "NODE_CONFIG_MISSING",
+        );
 
-        // 2. Target unavailable (`MODEL_NOT_FOUND`, `EFFORT_UNSUPPORTED`) -> actionable Next step in text mode
+        // 2. Target unavailable (`HARNESS_NOT_FOUND`, `MODEL_NOT_FOUND`, `EFFORT_UNSUPPORTED`)
         // (runs before INCOMPLETE_HUB_ENV_PAIR so the daemon starts cleanly in local_only mode).
+        const badHarnessStruct = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "no-such-harness",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        const badHarnessRes = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "no-such-harness",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+            "--output",
+            "text",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(badHarnessStruct.exitCode, 1);
+        assert.equal(badHarnessRes.exitCode, 1);
+        assert.match(badHarnessRes.stderr, /HARNESS_NOT_FOUND/u);
+        assertStructuredAndTextNextParity(
+          badHarnessStruct.stderr,
+          badHarnessRes.stderr,
+          /star doctor.*star models/u,
+          "HARNESS_NOT_FOUND",
+        );
+
+        const badModelStruct = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/no-such-model",
+            "--workspace",
+            "inherit",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
         const badModelRes = await runSourceCliCommand({
           args: [
             "create",
@@ -77,10 +169,31 @@ void describe("star CLI --output text behavior and structured parity", () => {
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
+        assert.equal(badModelStruct.exitCode, 1);
         assert.equal(badModelRes.exitCode, 1);
         assert.match(badModelRes.stderr, /MODEL_NOT_FOUND/u);
-        assert.match(badModelRes.stderr, /Next:.*star models/u);
+        assertStructuredAndTextNextParity(
+          badModelStruct.stderr,
+          badModelRes.stderr,
+          /star models/u,
+          "MODEL_NOT_FOUND",
+        );
 
+        const badEffortStruct = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--effort",
+            "xhigh",
+            "--workspace",
+            "inherit",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
         const badEffortRes = await runSourceCliCommand({
           args: [
             "create",
@@ -98,11 +211,33 @@ void describe("star CLI --output text behavior and structured parity", () => {
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
+        assert.equal(badEffortStruct.exitCode, 1);
         assert.equal(badEffortRes.exitCode, 1);
         assert.match(badEffortRes.stderr, /EFFORT_UNSUPPORTED/u);
-        assert.match(badEffortRes.stderr, /Next:.*star models|--effort/u);
+        assertStructuredAndTextNextParity(
+          badEffortStruct.stderr,
+          badEffortRes.stderr,
+          /star models|--effort/u,
+          "EFFORT_UNSUPPORTED",
+        );
 
-        // 3. Config conflict (`INCOMPLETE_HUB_ENV_PAIR`) -> actionable Next step in text mode.
+        // 3. Config conflict (`INCOMPLETE_HUB_ENV_PAIR`) -> matching recommendedAction and Next:.
+        const incompleteEnvStruct = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "inherit",
+          ],
+          cwd: envCtx.repoDir,
+          env: {
+            ...envCtx.env,
+            STAR_HUB_INGEST_URL: "http://127.0.0.1:4310",
+          },
+        });
         const incompleteEnvRes = await runSourceCliCommand({
           args: [
             "create",
@@ -121,11 +256,17 @@ void describe("star CLI --output text behavior and structured parity", () => {
             STAR_HUB_INGEST_URL: "http://127.0.0.1:4310",
           },
         });
+        assert.equal(incompleteEnvStruct.exitCode, 1);
         assert.equal(incompleteEnvRes.exitCode, 1);
         assert.match(incompleteEnvRes.stderr, /INCOMPLETE_HUB_ENV_PAIR/u);
-        assert.match(incompleteEnvRes.stderr, /Next:.*STAR_HUB_INGEST_TOKEN/u);
+        assertStructuredAndTextNextParity(
+          incompleteEnvStruct.stderr,
+          incompleteEnvRes.stderr,
+          /STAR_HUB_INGEST_TOKEN/u,
+          "INCOMPLETE_HUB_ENV_PAIR",
+        );
 
-        // 4. Unrecoverable session (`CONTEXT_UNRECOVERABLE`) -> actionable Next step in text mode.
+        // 4. Unrecoverable session (`CONTEXT_UNRECOVERABLE`) -> matching recommendedAction and Next:.
         const failedInv = await runSourceCliCommand({
           args: [
             "invoke",
@@ -142,25 +283,44 @@ void describe("star CLI --output text behavior and structured parity", () => {
           env: envCtx.env,
         });
         assert.equal(failedInv.exitCode, 1);
-        const failedSid = (
-          JSON.parse(failedInv.stderr) as {
-            readonly data: { readonly sessionId: string };
-          }
-        ).data.sessionId;
+        const failedInvParsed = JSON.parse(failedInv.stderr) as {
+          readonly data: {
+            readonly sessionId: string;
+            readonly recommendedAction?: string;
+          };
+        };
+        const failedSid = failedInvParsed.data.sessionId;
+        assert.match(
+          failedInvParsed.data.recommendedAction ?? "",
+          /star status/u,
+        );
 
+        const unrecSendStruct = await runSourceCliCommand({
+          args: ["send", failedSid, "-p", "retry"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
         const unrecSendText = await runSourceCliCommand({
           args: ["send", failedSid, "-p", "retry", "--output", "text"],
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
+        assert.equal(unrecSendStruct.exitCode, 1);
         assert.equal(unrecSendText.exitCode, 1);
         assert.match(unrecSendText.stderr, /CONTEXT_UNRECOVERABLE/u);
-        assert.match(
+        assertStructuredAndTextNextParity(
+          unrecSendStruct.stderr,
           unrecSendText.stderr,
-          /Next:.*(?:star status|new session)/u,
+          /(?:star status|new session)/u,
+          "CONTEXT_UNRECOVERABLE",
         );
 
-        // 5. Invalid cursor (`INVALID_CURSOR`) -> actionable Next step in text mode.
+        // 5. Invalid cursor (`INVALID_CURSOR`) -> matching recommendedAction and Next:.
+        const badCursorStruct = await runSourceCliCommand({
+          args: ["turns", failedSid, "--cursor", "not-a-valid-cursor"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
         const badCursorText = await runSourceCliCommand({
           args: [
             "turns",
@@ -173,14 +333,25 @@ void describe("star CLI --output text behavior and structured parity", () => {
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
+        assert.equal(badCursorStruct.exitCode, 1);
         assert.equal(badCursorText.exitCode, 1);
         assert.match(badCursorText.stderr, /INVALID_CURSOR/u);
-        assert.match(badCursorText.stderr, /Next:.*--cursor/u);
+        assertStructuredAndTextNextParity(
+          badCursorStruct.stderr,
+          badCursorText.stderr,
+          /--cursor/u,
+          "INVALID_CURSOR",
+        );
 
-        // 6. Export conflict (`EXPORT_DESTINATION_EXISTS`) -> actionable Next step in text mode.
+        // 6. Export conflict (`EXPORT_DESTINATION_EXISTS`) -> matching recommendedAction and Next:.
         const exportOut = path.join(envCtx.rootDir, "existing-export");
         mkdirSync(exportOut, { recursive: true });
         writeFileSync(path.join(exportOut, "transcript.jsonl"), "", "utf8");
+        const exportConflictStruct = await runSourceCliCommand({
+          args: ["export", "--session", failedSid, "--out", exportOut],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
         const exportConflictText = await runSourceCliCommand({
           args: [
             "export",
@@ -194,21 +365,38 @@ void describe("star CLI --output text behavior and structured parity", () => {
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
+        assert.equal(exportConflictStruct.exitCode, 1);
         assert.equal(exportConflictText.exitCode, 1);
         assert.match(exportConflictText.stderr, /EXPORT_DESTINATION_EXISTS/u);
-        assert.match(exportConflictText.stderr, /Next:.*--out/u);
+        assertStructuredAndTextNextParity(
+          exportConflictStruct.stderr,
+          exportConflictText.stderr,
+          /--out/u,
+          "EXPORT_DESTINATION_EXISTS",
+        );
 
-        // 7. Not found (`status` / `tool` / `entry`) -> actionable Next step in text mode.
+        // 7. Not found (`status`) -> matching recommendedAction and Next:.
+        const notFoundStatusStruct = await runSourceCliCommand({
+          args: ["status", "ses_missing_999"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
         const notFoundStatusText = await runSourceCliCommand({
           args: ["status", "ses_missing_999", "--output", "text"],
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
+        assert.equal(notFoundStatusStruct.exitCode, 1);
         assert.equal(notFoundStatusText.exitCode, 1);
         assert.match(notFoundStatusText.stderr, /ses_missing_999/u);
-        assert.match(notFoundStatusText.stderr, /Next:.*star list/u);
+        assertStructuredAndTextNextParity(
+          notFoundStatusStruct.stderr,
+          notFoundStatusText.stderr,
+          /star list/u,
+          "status notFound",
+        );
 
-        // 8. Usage failure under `--output text` stays v3 JSON exit 2; `STAR_MANAGED=1` stays structured v3 JSON exit 1.
+        // 8. Usage failure under `--output text` stays v3 JSON exit 2; `STAR_MANAGED=1` stays structured v3 JSON exit 1 with guidance.
         const usageUnderText = await runSourceCliCommand({
           args: ["turns", failedSid, "--limit", "0", "--output", "text"],
           cwd: envCtx.repoDir,
@@ -220,26 +408,123 @@ void describe("star CLI --output text behavior and structured parity", () => {
           kind: "usageFailure",
         });
 
-        const managedUnderText = await runSourceCliCommand({
-          args: ["status", failedSid, "--output", "text"],
-          cwd: envCtx.repoDir,
-          env: { ...envCtx.env, STAR_MANAGED: "1" },
-        });
-        assert.equal(managedUnderText.exitCode, 1);
-        assert.partialDeepStrictEqual(JSON.parse(managedUnderText.stderr), {
-          schemaVersion: "3",
-          outputMode: "structured",
-          kind: "failure",
-          variant: "managedForbidden",
-        });
+        for (const args of [
+          ["--help"],
+          ["status", failedSid, "--output", "text"],
+        ] as const) {
+          const managedRes = await runSourceCliCommand({
+            args: [...args],
+            cwd: envCtx.repoDir,
+            env: { ...envCtx.env, STAR_MANAGED: "1" },
+          });
+          assert.equal(managedRes.exitCode, 1);
+          const managedJson = JSON.parse(managedRes.stderr) as {
+            readonly schemaVersion: string;
+            readonly outputMode: string;
+            readonly kind: string;
+            readonly variant: string;
+            readonly data: {
+              readonly code: string;
+              readonly recommendedAction?: string;
+            };
+          };
+          assert.partialDeepStrictEqual(managedJson, {
+            schemaVersion: "3",
+            outputMode: "structured",
+            kind: "failure",
+            variant: "managedForbidden",
+          });
+          assert.equal(managedJson.data.code, "MANAGED_RECURSION_FORBIDDEN");
+          assert.match(
+            managedJson.data.recommendedAction ?? "",
+            /star tickets.*--allow-nested-dispatch/iu,
+          );
+        }
 
+        // 9. Closed session (`SESSION_CLOSED`) -> matching recommendedAction and Next:.
         const closeRes = await runSourceCliCommand({
           args: ["close", failedSid],
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
         assert.equal(closeRes.exitCode, 0);
+
+        const closedSendStruct = await runSourceCliCommand({
+          args: ["send", failedSid, "-p", "after-close"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        const closedSendText = await runSourceCliCommand({
+          args: ["send", failedSid, "-p", "after-close", "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(closedSendStruct.exitCode, 1);
+        assert.equal(closedSendText.exitCode, 1);
+        assert.match(closedSendText.stderr, /SESSION_CLOSED/u);
+        assertStructuredAndTextNextParity(
+          closedSendStruct.stderr,
+          closedSendText.stderr,
+          new RegExp(`star status ${failedSid}`, "u"),
+          "SESSION_CLOSED",
+        );
       });
+    },
+  );
+
+  void it(
+    "emits matching recommendedAction and Next: for HARNESS_AUTH_FAILED",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(
+        t,
+        {
+          fakeConfig: {
+            harnessVersion: "0.8.8",
+            authenticated: false,
+            models: [],
+          },
+        },
+        async (envCtx) => {
+          const authStruct = await runSourceCliCommand({
+            args: [
+              "create",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          const authText = await runSourceCliCommand({
+            args: [
+              "create",
+              "--harness",
+              "mcode",
+              "--model",
+              "acme/shared-model",
+              "--workspace",
+              "inherit",
+              "--output",
+              "text",
+            ],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(authStruct.exitCode, 1);
+          assert.equal(authText.exitCode, 1);
+          assert.match(authText.stderr, /HARNESS_AUTH_FAILED/u);
+          assertStructuredAndTextNextParity(
+            authStruct.stderr,
+            authText.stderr,
+            /authenticate|login/iu,
+            "HARNESS_AUTH_FAILED",
+          );
+        },
+      );
     },
   );
 

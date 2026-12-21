@@ -69,6 +69,7 @@ import {
   presentTranscriptText,
   presentTurnDetailText,
   presentTurnsText,
+  resolveHubFailureNextStep,
 } from "./cli/presenters.ts";
 import {
   attachmentDownloadInputSchema,
@@ -158,22 +159,34 @@ function mapHubFailure<TRequestFailed, TNotFound, TConflict = never>(
       readonly requestFailed: (p: {
         readonly code: string;
         readonly message: string;
+        readonly recommendedAction?: string;
         readonly statusCode?: number;
       }) => TRequestFailed;
       readonly notFound?: (p: {
         readonly id: string;
         readonly code: string;
         readonly message: string;
+        readonly recommendedAction?: string;
       }) => TNotFound;
       readonly conflict?: (p: {
         readonly code: string;
         readonly message: string;
+        readonly recommendedAction?: string;
         readonly statusCode?: number;
       }) => TConflict;
     };
   },
   resourceId?: string,
+  commandName?: string,
 ): TRequestFailed | TNotFound | TConflict {
+  const recommendedAction = resolveHubFailureNextStep({
+    code: result.code,
+    message: result.message,
+    ...(result.serverCode !== undefined
+      ? { serverCode: result.serverCode }
+      : {}),
+    ...(commandName !== undefined ? { commandName } : {}),
+  });
   if (
     result.code === "NOT_FOUND" &&
     outcome.failure.notFound !== undefined &&
@@ -183,18 +196,21 @@ function mapHubFailure<TRequestFailed, TNotFound, TConflict = never>(
       id: resourceId,
       code: result.code,
       message: result.message,
+      recommendedAction,
     });
   }
   if (result.statusCode === 409 && outcome.failure.conflict !== undefined) {
     return outcome.failure.conflict({
       code: result.code,
       message: result.message,
+      recommendedAction,
       statusCode: result.statusCode,
     });
   }
   return outcome.failure.requestFailed({
     code: result.code,
     message: result.message,
+    recommendedAction,
     ...(result.statusCode !== undefined
       ? { statusCode: result.statusCode }
       : {}),
@@ -1938,7 +1954,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
                     ...res.data,
                     attachmentPaths: [...res.data.attachmentPaths],
                   })
-                : mapHubFailure(res, outcome);
+                : mapHubFailure(res, outcome, undefined, "export");
             },
           });
           return {
@@ -2320,7 +2336,12 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
               );
               return res.kind === "ok"
                 ? outcome.data.observation(res.data)
-                : mapHubFailure(res, outcome, input.factId);
+                : mapHubFailure(
+                    res,
+                    outcome,
+                    input.factId,
+                    "ticketsObservationDetail",
+                  );
             },
           });
           return {
@@ -2468,7 +2489,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
                     ...res.data,
                     attachmentPaths: [...res.data.attachmentPaths],
                   })
-                : mapHubFailure(res, outcome, input.graph);
+                : mapHubFailure(res, outcome, input.graph, "ticketsExport");
             },
           });
           return {
