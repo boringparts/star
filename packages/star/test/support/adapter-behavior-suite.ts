@@ -107,7 +107,26 @@ export async function runMinimalAdapterBehaviorSuite(options: {
   assert.ok(tx1.items.some((e) => e.kind === "user_prompt"));
   assert.ok(tx1.items.some((e) => e.kind === "assistant_message"));
 
-  // 4. Second invocation with explicit effort (when supported) reuses worker pool (hits >= 1) and can interrupt.
+  // 4. Follow-up send on session 1 reuses its exclusive worker (hits >= 1).
+  const send1FollowRes = await client.v1.sessions[":sessionId"].turns.$post({
+    param: { sessionId: accepted1.session.sessionId },
+    json: { prompt: target.simplePrompt },
+  });
+  assert.equal(send1FollowRes.status, 201);
+  const sent1Follow = await send1FollowRes.json();
+  const wait1FollowRes = await client.v1.turns.wait.$post({
+    json: {
+      targets: [sent1Follow.turn.turnId],
+      mode: "all",
+      timeoutMs: 15_000,
+    },
+  });
+  assert.equal(wait1FollowRes.status, 200);
+  const waited1Follow = await wait1FollowRes.json();
+  assert.equal(waited1Follow.satisfied, true);
+  assert.equal(waited1Follow.turns[0]?.status, "completed");
+
+  // 5. Second invocation gets its own exclusive worker and can be interrupted without affecting session 1.
   const invoke2Res = await client.v1.sessions.invoke.$post({
     json: {
       harness: target.harness,
@@ -144,6 +163,12 @@ export async function runMinimalAdapterBehaviorSuite(options: {
   assert.ok(
     diagBeforeClose.workerPool.hits >= 1,
     `Expected workerPool.hits >= 1, got ${String(diagBeforeClose.workerPool.hits)}`,
+  );
+  assert.equal(
+    diagBeforeClose.workerPool.managedProcesses.filter(
+      (proc) => proc.harness === target.harness,
+    ).length,
+    2,
   );
 
   // 5. Close both sessions and verify zero managed worker processes leak.

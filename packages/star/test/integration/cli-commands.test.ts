@@ -581,7 +581,13 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
         assert.equal(records.length, 2);
         assert.ok(records[0]!.data.sequence < records[1]!.data.sequence);
 
-        // 8. Check `star doctor` shows worker pool hits >= 1 before closing.
+        // 8. Check `star doctor` shows distinct exclusive workers and hits >= 1 after same-session follow-up.
+        const followUp1 = await runSourceCliCommand({
+          args: ["send", inv1Data.data.sessionId, "-p", "followup-acme"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(followUp1.exitCode, 0, followUp1.stderr);
         const docBeforeClose = await runSourceCliCommand({
           args: ["doctor"],
           cwd: envCtx.repoDir,
@@ -593,10 +599,15 @@ void describe("star CLI commands, managed guard, diagnostics, and tracing", () =
             readonly workerPool: {
               readonly hits: number;
               readonly misses: number;
+              readonly managedProcesses: readonly { readonly pid: number }[];
             };
           };
         }>(docBeforeClose.stdout).data;
         assert.ok(docBefore.diagnostics.workerPool.hits >= 1);
+        assert.equal(
+          docBefore.diagnostics.workerPool.managedProcesses.length,
+          3,
+        );
 
         // 9. `star close` marks closed, keeps turn/ledger readable via `status <turnId>` and `ledger`, and cleans up workers.
         for (const sid of [

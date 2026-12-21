@@ -243,7 +243,10 @@ function assertManagedCallerRoutable(
   env: Readonly<Record<string, string | undefined>>,
 ): ManagedCallerEnvInfo {
   const info = inspectManagedCallerEnv(env);
-  if (info.isManaged && !info.hasDaemonCredentials) {
+  if (
+    info.isManaged &&
+    (!info.hasDaemonCredentials || !info.nestedDispatchHint)
+  ) {
     throw new StarClientError({
       category: "managed_forbidden",
       code: "MANAGED_RECURSION_FORBIDDEN",

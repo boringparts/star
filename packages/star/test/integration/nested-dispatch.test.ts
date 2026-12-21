@@ -645,8 +645,8 @@ void describe("session-scoped nested dispatch integration", () => {
         assert.deepStrictEqual(authRes.hubVars, []);
         assert.equal(authRes.status, 0, authRes.stderr);
 
-        assert.equal(unauthRes.hasCallerToken, false);
-        assert.equal(unauthRes.hasSessionIdEnv, false);
+        assert.equal(unauthRes.hasCallerToken, true);
+        assert.equal(unauthRes.hasSessionIdEnv, true);
         assert.equal(unauthRes.hasNestedHintEnv, false);
         assert.equal(unauthRes.hasWorkerToken, true);
         assert.deepStrictEqual(unauthRes.hubVars, []);
@@ -671,7 +671,7 @@ void describe("session-scoped nested dispatch integration", () => {
     );
   });
 
-  void it("isolates concurrent authorized sessions into exclusive processes while reusing a shared process for ordinary sessions, and never cross-wires auth across spoofing, exits, gc, close, or restart", async (t) => {
+  void it("isolates all concurrent sessions into exclusive processes, gates nested dispatch strictly on allowNestedDispatch, and never cross-wires auth across spoofing, exits, gc, close, or restart", async (t) => {
     await withIsolatedTestEnv(t, {}, async (ctx) => {
       const envLogPath = path.join(ctx.rootDir, "out", "env-log.jsonl");
       const releaseAllFile = path.join(ctx.rootDir, "flags", "release-all");
@@ -975,8 +975,7 @@ void describe("session-scoped nested dispatch integration", () => {
         doctorPayload.diagnostics.workerPool.managedProcesses.filter(
           (proc) => proc.harness === "mcode",
         );
-      assert.equal(mcodeProcs.length, 3);
-      assert.ok(doctorPayload.diagnostics.workerPool.hits >= 1);
+      assert.equal(mcodeProcs.length, 4);
 
       const auth1Cmd = readCapturedResult(auth1StatusOut);
       const auth2Cmd = readCapturedResult(auth2StatusOut);
@@ -986,24 +985,15 @@ void describe("session-scoped nested dispatch integration", () => {
       const norm1InterruptCmd = readCapturedResult(norm1InterruptOut);
       const norm2StatusCmd = readCapturedResult(norm2StatusOut);
 
-      // Two ordinary sessions share one PID; two authorized sessions each own an exclusive PID.
-      assert.equal(norm1StatusCmd.workerPid, norm2StatusCmd.workerPid);
-      const pidShared = norm1StatusCmd.workerPid;
+      // Every session (ordinary and authorized) owns its own exclusive PID.
+      const pidNorm1 = norm1StatusCmd.workerPid;
+      const pidNorm2 = norm2StatusCmd.workerPid;
       const pidAuth1 = auth1Cmd.workerPid;
       const pidAuth2 = auth2Cmd.workerPid;
-      assert.equal(new Set([pidShared, pidAuth1, pidAuth2]).size, 3);
-      assert.equal(
-        mcodeProcs.find((p) => p.pid === pidShared)?.activeSessions,
-        2,
-      );
-      assert.equal(
-        mcodeProcs.find((p) => p.pid === pidAuth1)?.activeSessions,
-        1,
-      );
-      assert.equal(
-        mcodeProcs.find((p) => p.pid === pidAuth2)?.activeSessions,
-        1,
-      );
+      assert.equal(new Set([pidNorm1, pidNorm2, pidAuth1, pidAuth2]).size, 4);
+      for (const pid of [pidNorm1, pidNorm2, pidAuth1, pidAuth2]) {
+        assert.equal(mcodeProcs.find((p) => p.pid === pid)?.activeSessions, 1);
+      }
 
       for (const cmd of [auth1Cmd, auth2Cmd]) {
         assert.equal(cmd.hasCallerToken, true);
@@ -1026,8 +1016,8 @@ void describe("session-scoped nested dispatch integration", () => {
         norm1InterruptCmd,
         norm2StatusCmd,
       ]) {
-        assert.equal(denied.hasCallerToken, false);
-        assert.equal(denied.hasSessionIdEnv, false);
+        assert.equal(denied.hasCallerToken, true);
+        assert.equal(denied.hasSessionIdEnv, true);
         assert.equal(denied.hasNestedHintEnv, false);
         assert.equal(denied.hasWorkerToken, true);
         assert.equal(denied.status, 1);
@@ -1039,8 +1029,8 @@ void describe("session-scoped nested dispatch integration", () => {
       }
 
       const envEntries = readEnvLog(envLogPath);
-      const sharedWorkerEnv = envEntries.find(
-        (entry) => entry.pid === pidShared,
+      const norm1WorkerEnv = envEntries.find(
+        (entry) => entry.pid === pidNorm1,
       )?.env;
       const auth1WorkerEnv = envEntries.find(
         (entry) => entry.pid === pidAuth1,
@@ -1048,7 +1038,9 @@ void describe("session-scoped nested dispatch integration", () => {
       const auth2WorkerEnv = envEntries.find(
         (entry) => entry.pid === pidAuth2,
       )?.env;
-      assert.ok(sharedWorkerEnv?.STAR_MANAGED_WORKER_TOKEN);
+      assert.ok(norm1WorkerEnv?.STAR_MANAGED_CALLER_TOKEN);
+      assert.ok(norm1WorkerEnv?.STAR_MANAGED_WORKER_TOKEN);
+      assert.equal(norm1WorkerEnv?.STAR_MANAGED_NESTED_DISPATCH, undefined);
       assert.ok(auth1WorkerEnv?.STAR_MANAGED_CALLER_TOKEN);
       assert.ok(auth1WorkerEnv?.STAR_MANAGED_WORKER_TOKEN);
       assert.ok(auth2WorkerEnv?.STAR_MANAGED_CALLER_TOKEN);
@@ -1124,7 +1116,7 @@ void describe("session-scoped nested dispatch integration", () => {
 
       const ipcFetch = createIpcFetch(ctx.socketPath);
 
-      // Forging native session env vars on the shared worker is rejected by CLI and IPC.
+      // Forging native session env vars on an ordinary worker is rejected by CLI and IPC.
       for (const forgedEnv of [
         { MCODE_SESSION_ID: auth1Cmd.nativeSessionId },
         { CODEX_THREAD_ID: auth1Cmd.nativeSessionId },
@@ -1137,7 +1129,7 @@ void describe("session-scoped nested dispatch integration", () => {
               ...ctx.env,
               STAR_MANAGED: "1",
               STAR_MANAGED_WORKER_TOKEN:
-                sharedWorkerEnv.STAR_MANAGED_WORKER_TOKEN,
+                norm1WorkerEnv.STAR_MANAGED_WORKER_TOKEN,
               ...forgedEnv,
             },
           },
@@ -1156,13 +1148,13 @@ void describe("session-scoped nested dispatch integration", () => {
         {
           [MANAGED_CALLER_HEADER]: "1",
           [MANAGED_WORKER_TOKEN_HEADER]:
-            sharedWorkerEnv.STAR_MANAGED_WORKER_TOKEN,
+            norm1WorkerEnv.STAR_MANAGED_WORKER_TOKEN,
         },
         {
           [MANAGED_CALLER_HEADER]: "1",
           [MANAGED_TOKEN_HEADER]: auth1WorkerEnv.STAR_MANAGED_CALLER_TOKEN,
           [MANAGED_WORKER_TOKEN_HEADER]:
-            sharedWorkerEnv.STAR_MANAGED_WORKER_TOKEN,
+            norm1WorkerEnv.STAR_MANAGED_WORKER_TOKEN,
         },
         {
           [MANAGED_CALLER_HEADER]: "1",
@@ -1182,21 +1174,43 @@ void describe("session-scoped nested dispatch integration", () => {
         );
       }
 
-      // Single-session fallback is permanently disabled once 2 sessions shared the worker.
-      const originWithoutNative = await ipcFetch(
+      // Worker-only token without callerToken never resolves write origin.
+      const originWithoutCallerToken = await ipcFetch(
         "http://star.local/v1/managed/resolve-write-origin",
         {
           method: "POST",
           headers: {
             [MANAGED_CALLER_HEADER]: "1",
             [MANAGED_WORKER_TOKEN_HEADER]:
-              sharedWorkerEnv.STAR_MANAGED_WORKER_TOKEN,
+              norm1WorkerEnv.STAR_MANAGED_WORKER_TOKEN,
           },
         },
       );
-      assert.equal(originWithoutNative.status, 200);
-      assert.deepStrictEqual(await originWithoutNative.json(), {
+      assert.equal(originWithoutCallerToken.status, 200);
+      assert.deepStrictEqual(await originWithoutCallerToken.json(), {
         resolved: false,
+      });
+
+      // Ordinary session's callerToken + matching exclusive workerToken resolves write origin.
+      const originWithNormToken = await ipcFetch(
+        "http://star.local/v1/managed/resolve-write-origin",
+        {
+          method: "POST",
+          headers: {
+            [MANAGED_CALLER_HEADER]: "1",
+            [MANAGED_TOKEN_HEADER]: norm1WorkerEnv.STAR_MANAGED_CALLER_TOKEN,
+            [MANAGED_WORKER_TOKEN_HEADER]:
+              norm1WorkerEnv.STAR_MANAGED_WORKER_TOKEN,
+          },
+        },
+      );
+      assert.equal(originWithNormToken.status, 200);
+      assert.deepStrictEqual(await originWithNormToken.json(), {
+        resolved: true,
+        origin: {
+          sessionId: norm1.sessionId,
+          archiveMode: "local_only",
+        },
       });
 
       // resolve-write-origin rejects external sessionId in query or body.
@@ -1296,8 +1310,8 @@ void describe("session-scoped nested dispatch integration", () => {
       );
       assert.ok(newAuth1Env);
       assert.equal(
-        new Set([pidShared, pidAuth1, pidAuth2, newAuth1Env.pid]).size,
-        4,
+        new Set([pidNorm1, pidNorm2, pidAuth1, pidAuth2, newAuth1Env.pid]).size,
+        5,
       );
 
       // Restart daemon: pre-restart tokens are invalidated completely; fresh exclusive worker is spawned next turn.
@@ -1338,10 +1352,10 @@ void describe("session-scoped nested dispatch integration", () => {
         envCountBeforeDaemonStop,
       );
       const postRestartAuthEntry = postRestartEntries.find(
-        (entry) => entry.env.STAR_MANAGED_CALLER_TOKEN !== undefined,
+        (entry) => entry.env.STAR_MANAGED_NESTED_DISPATCH === "1",
       );
       const postRestartNormEntry = postRestartEntries.find(
-        (entry) => entry.env.STAR_MANAGED_CALLER_TOKEN === undefined,
+        (entry) => entry.env.STAR_MANAGED_NESTED_DISPATCH === undefined,
       );
       assert.ok(postRestartAuthEntry && postRestartNormEntry);
       assert.notEqual(postRestartAuthEntry.pid, postRestartNormEntry.pid);
@@ -1502,7 +1516,7 @@ void describe("session-scoped nested dispatch integration", () => {
     });
   });
 
-  void it("allows dispatch with omitted turnId when authorized session has no active turn, and restricts single-session fallback strictly to write-origin", async (t) => {
+  void it("allows dispatch with omitted turnId when authorized session has no active turn, and restricts unauthorized session callers strictly to write-origin", async (t) => {
     await withIsolatedTestEnv(t, {}, async (ctx) => {
       const envLogPath = path.join(ctx.rootDir, "out", "env-log.jsonl");
       ctx.writeFakeConfig({
@@ -1543,17 +1557,19 @@ void describe("session-scoped nested dispatch integration", () => {
 
       const envEntries = readEnvLog(envLogPath);
       const authEnv = envEntries.find(
-        (entry) => entry.env.STAR_MANAGED_CALLER_TOKEN !== undefined,
+        (entry) => entry.env.STAR_MANAGED_NESTED_DISPATCH === "1",
       )?.env;
       const unauthEnv = envEntries.find(
         (entry) =>
-          entry.env.STAR_MANAGED_CALLER_TOKEN === undefined &&
+          entry.env.STAR_MANAGED_NESTED_DISPATCH === undefined &&
+          entry.env.STAR_MANAGED_CALLER_TOKEN !== undefined &&
           entry.env.STAR_MANAGED_WORKER_TOKEN !== undefined,
       )?.env;
       assert.ok(authEnv?.STAR_MANAGED_CALLER_TOKEN);
+      assert.ok(unauthEnv?.STAR_MANAGED_CALLER_TOKEN);
       assert.ok(unauthEnv?.STAR_MANAGED_WORKER_TOKEN);
 
-      // Single-session unauthorized worker resolves write-origin ONLY (while only 1 session has ever attached).
+      // Unauthorized session resolves write-origin strictly via its session caller token + exclusive worker token.
       const ipcFetch = createIpcFetch(ctx.socketPath);
       const writeOriginRes = await ipcFetch(
         "http://star.local/v1/managed/resolve-write-origin",
@@ -1561,6 +1577,7 @@ void describe("session-scoped nested dispatch integration", () => {
           method: "POST",
           headers: {
             [MANAGED_CALLER_HEADER]: "1",
+            [MANAGED_TOKEN_HEADER]: unauthEnv.STAR_MANAGED_CALLER_TOKEN,
             [MANAGED_WORKER_TOKEN_HEADER]: unauthEnv.STAR_MANAGED_WORKER_TOKEN,
           },
         },
@@ -1574,12 +1591,29 @@ void describe("session-scoped nested dispatch integration", () => {
         },
       });
 
+      // Worker token alone (without callerToken) never resolves write origin.
+      const workerOnlyOriginRes = await ipcFetch(
+        "http://star.local/v1/managed/resolve-write-origin",
+        {
+          method: "POST",
+          headers: {
+            [MANAGED_CALLER_HEADER]: "1",
+            [MANAGED_WORKER_TOKEN_HEADER]: unauthEnv.STAR_MANAGED_WORKER_TOKEN,
+          },
+        },
+      );
+      assert.equal(workerOnlyOriginRes.status, 200);
+      assert.deepStrictEqual(await workerOnlyOriginRes.json(), {
+        resolved: false,
+      });
+
       const listDenied = await ipcFetch(
         "http://star.local/v1/sessions?allRepos=true",
         {
           method: "GET",
           headers: {
             [MANAGED_CALLER_HEADER]: "1",
+            [MANAGED_TOKEN_HEADER]: unauthEnv.STAR_MANAGED_CALLER_TOKEN,
             [MANAGED_WORKER_TOKEN_HEADER]: unauthEnv.STAR_MANAGED_WORKER_TOKEN,
           },
         },
@@ -1648,20 +1682,34 @@ void describe("session-scoped nested dispatch integration", () => {
         ),
       );
 
-      // Once the second default-off session reuses the shared worker, single-session fallback is permanently disabled.
-      const writeOriginAfterReuse = await ipcFetch(
+      // Even after a second unauthorized session runs concurrently/subsequently, the first session's
+      // exclusive callerToken + workerToken continues to resolve its own write origin.
+      const secondUnauth = await client.invokeAndWait({
+        harness: "mcode",
+        model: "acme/shared-model",
+        workspace: "inherit",
+        cwd: ctx.repoDir,
+        prompt: "RUN_UNAUTH_SECOND",
+      });
+      assert.equal(secondUnauth.turn.status, "completed");
+      const writeOriginAfterSecond = await ipcFetch(
         "http://star.local/v1/managed/resolve-write-origin",
         {
           method: "POST",
           headers: {
             [MANAGED_CALLER_HEADER]: "1",
+            [MANAGED_TOKEN_HEADER]: unauthEnv.STAR_MANAGED_CALLER_TOKEN,
             [MANAGED_WORKER_TOKEN_HEADER]: unauthEnv.STAR_MANAGED_WORKER_TOKEN,
           },
         },
       );
-      assert.equal(writeOriginAfterReuse.status, 200);
-      assert.deepStrictEqual(await writeOriginAfterReuse.json(), {
-        resolved: false,
+      assert.equal(writeOriginAfterSecond.status, 200);
+      assert.deepStrictEqual(await writeOriginAfterSecond.json(), {
+        resolved: true,
+        origin: {
+          sessionId: unauthSingle.session.sessionId,
+          archiveMode: "local_only",
+        },
       });
 
       await closeAllOpenSessions(client);
@@ -1850,14 +1898,16 @@ void describe("session-scoped nested dispatch integration", () => {
 
       const envEntries = readEnvLog(envLogPath);
       const authEnv = envEntries.find(
-        (entry) => entry.env.STAR_MANAGED_CALLER_TOKEN !== undefined,
+        (entry) => entry.env.STAR_MANAGED_NESTED_DISPATCH === "1",
       )?.env;
       const unauthEnv = envEntries.find(
         (entry) =>
-          entry.env.STAR_MANAGED_CALLER_TOKEN === undefined &&
+          entry.env.STAR_MANAGED_NESTED_DISPATCH === undefined &&
+          entry.env.STAR_MANAGED_CALLER_TOKEN !== undefined &&
           entry.env.STAR_MANAGED_WORKER_TOKEN !== undefined,
       )?.env;
       assert.ok(authEnv?.STAR_MANAGED_CALLER_TOKEN);
+      assert.ok(unauthEnv?.STAR_MANAGED_CALLER_TOKEN);
       assert.ok(unauthEnv?.STAR_MANAGED_WORKER_TOKEN);
 
       const daemonBefore = await client.getDaemonStatus();
@@ -1962,6 +2012,23 @@ void describe("session-scoped nested dispatch integration", () => {
       // Managed caller with credentials pointing at a non-running stateDir never spawns or creates stateDir.
       const untouchedStateDir = path.join(ctx.rootDir, "never-created-state");
       const untouchedSocket = path.join(ctx.rootDir, "never-created.sock");
+      assert.throws(
+        () =>
+          createStarClient({
+            cwd: ctx.repoDir,
+            stateDir: untouchedStateDir,
+            socketPath: untouchedSocket,
+            env: {
+              ...ctx.env,
+              STAR_MANAGED: "1",
+              STAR_MANAGED_CALLER_TOKEN: authEnv.STAR_MANAGED_CALLER_TOKEN,
+            },
+          }),
+        (err) =>
+          isStarClientError(err) &&
+          err.category === "managed_forbidden" &&
+          err.code === "MANAGED_RECURSION_FORBIDDEN",
+      );
       const stoppedManagedClient = createStarClient({
         cwd: ctx.repoDir,
         stateDir: untouchedStateDir,
@@ -1970,6 +2037,7 @@ void describe("session-scoped nested dispatch integration", () => {
           ...ctx.env,
           STAR_MANAGED: "1",
           STAR_MANAGED_CALLER_TOKEN: authEnv.STAR_MANAGED_CALLER_TOKEN,
+          STAR_MANAGED_NESTED_DISPATCH: "1",
         },
       });
       await assert.rejects(

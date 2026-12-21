@@ -939,13 +939,13 @@ export class OpenCodeAdapter implements HarnessAdapter {
     | ManagedWorkerLifecycleCallbacks
     | undefined;
 
-  #residentLease: OpenCodeServerLease | undefined;
-  #spawnInFlight: Promise<OpenCodeServerLease> | undefined;
-  readonly #isolatedLeasesBySession = new Map<string, OpenCodeServerLease>();
-  readonly #isolatedSpawnInFlightBySession = new Map<
+  readonly #sessionLeasesBySession = new Map<string, OpenCodeServerLease>();
+  readonly #sessionSpawnInFlightBySession = new Map<
     string,
     Promise<OpenCodeServerLease>
   >();
+  readonly #probeLeases = new Set<OpenCodeServerLease>();
+  readonly #probeSpawns = new Set<Promise<OpenCodeServerLease>>();
   #shuttingDown = false;
   #workerSeq = 0;
   #hits = 0;
@@ -989,14 +989,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
   }
 
   #allActiveLeases(): OpenCodeServerLease[] {
-    const leases: OpenCodeServerLease[] = [];
-    if (this.#residentLease !== undefined) {
-      leases.push(this.#residentLease);
-    }
-    for (const lease of this.#isolatedLeasesBySession.values()) {
-      leases.push(lease);
-    }
-    return leases;
+    return [...this.#sessionLeasesBySession.values()];
   }
 
   #findLeaseForTurn(turnId: string): OpenCodeServerLease | undefined {
@@ -1020,7 +1013,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
   }
 
   isCatalogMonitored(): boolean {
-    return this.#residentLease?.isAlive === true;
+    return false;
   }
 
   getLastLeaseTermination(): OpenCodeLeaseTerminationInfo | undefined {
@@ -1073,7 +1066,11 @@ export class OpenCodeAdapter implements HarnessAdapter {
   }[] {
     const targets: { readonly pid: number; readonly pgid?: number }[] = [];
     const seen = new Set<number>();
-    const leases = [...this.#allActiveLeases(), ...this.#terminatingLeases];
+    const leases = [
+      ...this.#allActiveLeases(),
+      ...this.#probeLeases,
+      ...this.#terminatingLeases,
+    ];
     for (const lease of leases) {
       if (lease.isAlive && lease.pid !== undefined && !seen.has(lease.pid)) {
         seen.add(lease.pid);
@@ -1143,9 +1140,84 @@ export class OpenCodeAdapter implements HarnessAdapter {
     }
   }
 
-  async #acquireBorrowedLease(
+  async #acquireProbeLease(
     cwd: string,
-    mode: "session" | "ephemeral",
+    signal?: AbortSignal,
+  ): Promise<OpenCodeServerLease> {
+    throwIfAborted(signal);
+    if (this.#shuttingDown) {
+      throw new Error("OpenCode adapter is shutting down.");
+    }
+
+    const spawnPromise = (async () => {
+      const preflight = await this.#preflightBinary(signal);
+      if (preflight.kind !== "ok") {
+        throw new OpenCodeHttpError(
+          preflight.status === "not_found" ? 404 : 500,
+          preflight.message,
+        );
+      }
+
+      this.#workerSeq += 1;
+      const workerId = `oc_probe_${String(this.#workerSeq)}`;
+      let leaseRef: OpenCodeServerLease | undefined;
+      const lease = await OpenCodeServerLease.spawnNew({
+        workerId,
+        command: preflight.command,
+        harnessVersion: preflight.version,
+        cwd: resolvePooledWorkerCwd(this.#daemonEnv, cwd),
+        daemonEnv: this.#daemonEnv,
+        sseReconnectAttemptTimeoutMs: Math.max(
+          250,
+          Math.min(10_000, this.#sseDisconnectGraceMs),
+        ),
+        onCatalogEvent: (dir) => {
+          if (dir === undefined) {
+            leaseRef?.readyDirs.clear();
+          } else {
+            leaseRef?.readyDirs.delete(normalizeWorkspaceDir(dir));
+          }
+        },
+        onEventPayload: () => {},
+        onSseDisconnected: () => {
+          leaseRef?.readyDirs.clear();
+        },
+        onSseReconnected: async () => {},
+        onExitCallback: () => {
+          if (leaseRef !== undefined) {
+            this.#handleLeaseExit(leaseRef);
+          }
+        },
+      });
+      leaseRef = lease;
+      if (this.#shuttingDown) {
+        await this.#terminateAndRecord(lease);
+        throw new Error("OpenCode adapter is shutting down.");
+      }
+      this.#probeLeases.add(lease);
+      return lease;
+    })();
+
+    this.#probeSpawns.add(spawnPromise);
+    try {
+      return await raceWithAbort(spawnPromise, signal);
+    } finally {
+      this.#probeSpawns.delete(spawnPromise);
+    }
+  }
+
+  async #releaseProbeLease(lease: OpenCodeServerLease): Promise<void> {
+    this.#probeLeases.delete(lease);
+    await this.#terminateAndRecord(lease);
+  }
+
+  async #acquireSessionLease(
+    sessionId: string,
+    cwd: string,
+    managedCallerEnv:
+      | { readonly sessionId: string; readonly callerToken: string }
+      | undefined,
+    allowNestedDispatch: boolean,
     signal?: AbortSignal,
   ): Promise<{
     readonly lease: OpenCodeServerLease;
@@ -1158,17 +1230,16 @@ export class OpenCodeAdapter implements HarnessAdapter {
         throw new Error("OpenCode adapter is shutting down.");
       }
 
-      if (this.#residentLease?.isAlive) {
-        const lease = this.#residentLease;
-        lease.acquireBorrow();
-        if (mode === "session") {
-          this.#hits += 1;
-        }
-        return { lease, spawnedForCall: false, cacheHit: true };
+      const existing = this.#sessionLeasesBySession.get(sessionId);
+      if (existing?.isAlive) {
+        existing.acquireBorrow();
+        this.#hits += 1;
+        return { lease: existing, spawnedForCall: false, cacheHit: true };
       }
 
-      if (this.#spawnInFlight !== undefined) {
-        await raceWithAbort(this.#spawnInFlight, signal);
+      const inflight = this.#sessionSpawnInFlightBySession.get(sessionId);
+      if (inflight !== undefined) {
+        await raceWithAbort(inflight, signal);
         continue;
       }
 
@@ -1186,17 +1257,29 @@ export class OpenCodeAdapter implements HarnessAdapter {
         const workerReg = this.#managedWorkerCallbacks?.onWorkerCreated?.({
           workerId,
           harness: this.harness,
+          exclusiveSessionId: sessionId,
         });
+        const extraManagedEnv: Record<string, string> = {
+          ...workerReg?.env,
+          ...(managedCallerEnv !== undefined
+            ? {
+                STAR_MANAGED_SESSION_ID: managedCallerEnv.sessionId,
+                STAR_MANAGED_CALLER_TOKEN: managedCallerEnv.callerToken,
+              }
+            : {}),
+          ...(allowNestedDispatch ? { STAR_MANAGED_NESTED_DISPATCH: "1" } : {}),
+        };
         let leaseRef: OpenCodeServerLease | undefined;
         let lease: OpenCodeServerLease;
         try {
           lease = await OpenCodeServerLease.spawnNew({
             workerId,
+            exclusiveSessionId: sessionId,
             command: preflight.command,
             harnessVersion: preflight.version,
             cwd: resolvePooledWorkerCwd(this.#daemonEnv, cwd),
             daemonEnv: this.#daemonEnv,
-            managedEnv: workerReg?.env,
+            managedEnv: extraManagedEnv,
             sseReconnectAttemptTimeoutMs: Math.max(
               250,
               Math.min(10_000, this.#sseDisconnectGraceMs),
@@ -1245,148 +1328,20 @@ export class OpenCodeAdapter implements HarnessAdapter {
           throw new Error("OpenCode adapter is shutting down.");
         }
         lease.acquireBorrow();
-        this.#residentLease = lease;
-        if (mode === "session") {
-          this.#misses += 1;
-        }
-        return lease;
-      })();
-
-      this.#spawnInFlight = spawnPromise;
-      try {
-        const lease = await spawnPromise;
-        return { lease, spawnedForCall: true, cacheHit: false };
-      } finally {
-        this.#spawnInFlight = undefined;
-      }
-    }
-  }
-
-  async #acquireIsolatedLease(
-    sessionId: string,
-    cwd: string,
-    managedCallerEnv:
-      | { readonly sessionId: string; readonly callerToken: string }
-      | undefined,
-    signal?: AbortSignal,
-  ): Promise<{
-    readonly lease: OpenCodeServerLease;
-    readonly spawnedForCall: boolean;
-    readonly cacheHit: boolean;
-  }> {
-    while (true) {
-      throwIfAborted(signal);
-      if (this.#shuttingDown) {
-        throw new Error("OpenCode adapter is shutting down.");
-      }
-
-      const existing = this.#isolatedLeasesBySession.get(sessionId);
-      if (existing?.isAlive) {
-        existing.acquireBorrow();
-        this.#hits += 1;
-        return { lease: existing, spawnedForCall: false, cacheHit: true };
-      }
-
-      const inflight = this.#isolatedSpawnInFlightBySession.get(sessionId);
-      if (inflight !== undefined) {
-        await raceWithAbort(inflight, signal);
-        continue;
-      }
-
-      const spawnPromise = (async () => {
-        const preflight = await this.#preflightBinary();
-        if (preflight.kind !== "ok") {
-          throw new OpenCodeHttpError(
-            preflight.status === "not_found" ? 404 : 500,
-            preflight.message,
-          );
-        }
-
-        this.#workerSeq += 1;
-        const workerId = `oc_wrk_${String(this.#workerSeq)}`;
-        const workerReg = this.#managedWorkerCallbacks?.onWorkerCreated?.({
-          workerId,
-          harness: this.harness,
-          exclusiveSessionId: sessionId,
-        });
-        const extraManagedEnv: Record<string, string> = {
-          ...workerReg?.env,
-          ...(managedCallerEnv !== undefined
-            ? {
-                STAR_MANAGED_SESSION_ID: managedCallerEnv.sessionId,
-                STAR_MANAGED_CALLER_TOKEN: managedCallerEnv.callerToken,
-                STAR_MANAGED_NESTED_DISPATCH: "1",
-              }
-            : {}),
-        };
-        let leaseRef: OpenCodeServerLease | undefined;
-        let lease: OpenCodeServerLease;
-        try {
-          lease = await OpenCodeServerLease.spawnNew({
-            workerId,
-            exclusiveSessionId: sessionId,
-            command: preflight.command,
-            harnessVersion: preflight.version,
-            cwd: resolvePooledWorkerCwd(this.#daemonEnv, cwd),
-            daemonEnv: this.#daemonEnv,
-            managedEnv: extraManagedEnv,
-            sseReconnectAttemptTimeoutMs: Math.max(
-              250,
-              Math.min(10_000, this.#sseDisconnectGraceMs),
-            ),
-            onCatalogEvent: (dir) => {
-              if (dir === undefined) {
-                leaseRef?.readyDirs.clear();
-              } else {
-                leaseRef?.readyDirs.delete(normalizeWorkspaceDir(dir));
-              }
-            },
-            onEventPayload: (envelope) => {
-              if (leaseRef !== undefined) {
-                this.#handleSseEvent(leaseRef, envelope);
-              }
-            },
-            onSseDisconnected: () => {
-              if (leaseRef !== undefined) {
-                leaseRef.readyDirs.clear();
-                this.#markActiveTurnTranscriptGaps(leaseRef);
-              }
-            },
-            onSseReconnected: async () => {
-              if (leaseRef !== undefined) {
-                await this.#reconcileActiveTurnsAfterReconnect(leaseRef);
-              }
-            },
-            onExitCallback: () => {
-              if (leaseRef !== undefined) {
-                this.#handleLeaseExit(leaseRef);
-              }
-            },
-          });
-        } catch (error) {
-          this.#managedWorkerCallbacks?.onWorkerClosed?.(workerId);
-          throw error;
-        }
-        leaseRef = lease;
-        if (this.#shuttingDown) {
-          await this.#terminateAndRecord(lease);
-          throw new Error("OpenCode adapter is shutting down.");
-        }
-        lease.acquireBorrow();
-        this.#isolatedLeasesBySession.set(sessionId, lease);
+        this.#sessionLeasesBySession.set(sessionId, lease);
         this.#misses += 1;
         return lease;
       })();
 
-      this.#isolatedSpawnInFlightBySession.set(sessionId, spawnPromise);
+      this.#sessionSpawnInFlightBySession.set(sessionId, spawnPromise);
       try {
         const lease = await spawnPromise;
         return { lease, spawnedForCall: true, cacheHit: false };
       } finally {
         if (
-          this.#isolatedSpawnInFlightBySession.get(sessionId) === spawnPromise
+          this.#sessionSpawnInFlightBySession.get(sessionId) === spawnPromise
         ) {
-          this.#isolatedSpawnInFlightBySession.delete(sessionId);
+          this.#sessionSpawnInFlightBySession.delete(sessionId);
         }
       }
     }
@@ -1396,15 +1351,12 @@ export class OpenCodeAdapter implements HarnessAdapter {
     this.#notifyLeaseClosed(lease);
     if (lease.exclusiveSessionId !== undefined) {
       if (
-        this.#isolatedLeasesBySession.get(lease.exclusiveSessionId) === lease
+        this.#sessionLeasesBySession.get(lease.exclusiveSessionId) === lease
       ) {
-        this.#isolatedLeasesBySession.delete(lease.exclusiveSessionId);
+        this.#sessionLeasesBySession.delete(lease.exclusiveSessionId);
       }
-    } else if (this.#residentLease === lease) {
-      this.#residentLease = undefined;
-      this.#invalidateCatalogCache();
-    } else if (!lease.terminating) {
-      this.#invalidateCatalogCache();
+    } else {
+      this.#probeLeases.delete(lease);
     }
     if (lease.exitInfo !== undefined) {
       this.#lastLeaseTermination = lease.exitInfo;
@@ -1583,34 +1535,9 @@ export class OpenCodeAdapter implements HarnessAdapter {
       };
     }
 
-    const cached = this.#catalogCacheByDir.get(resolvedDir);
-    if (
-      options?.refresh !== true &&
-      this.#residentLease?.isAlive === true &&
-      this.#residentLease.readyDirs.has(resolvedDir) &&
-      cached !== undefined &&
-      cached.revision === this.#catalogRevision
-    ) {
-      return {
-        health: {
-          harness: this.harness,
-          status: "ready",
-          version: preflight.version,
-          command: preflight.command,
-          observedAt,
-        },
-        models: cached.models,
-      };
-    }
-
     let lease: OpenCodeServerLease | undefined;
     try {
-      const acquired = await this.#acquireBorrowedLease(
-        resolvedDir,
-        "ephemeral",
-        options?.signal,
-      );
-      lease = acquired.lease;
+      lease = await this.#acquireProbeLease(resolvedDir, options?.signal);
       const catalog = await this.#fetchWorkspaceCatalogReady(
         lease,
         resolvedDir,
@@ -1647,8 +1574,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
       };
     } finally {
       if (lease !== undefined) {
-        lease.releaseBorrow();
-        await this.#releaseLeaseIfIdle(lease);
+        await this.#releaseProbeLease(lease);
       }
     }
   }
@@ -1685,12 +1611,10 @@ export class OpenCodeAdapter implements HarnessAdapter {
 
       let lease: OpenCodeServerLease | undefined;
       try {
-        const acquired = await this.#acquireBorrowedLease(
+        lease = await this.#acquireProbeLease(
           this.#daemonEnv.HOME ?? "/",
-          "ephemeral",
           options?.signal,
         );
-        lease = acquired.lease;
         const raw = await lease.getJson(
           "/api/experimental/usage/limits",
           openCodeUsageLimitsResponseSchema,
@@ -1765,8 +1689,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
         };
       } finally {
         if (lease !== undefined) {
-          lease.releaseBorrow();
-          await this.#releaseLeaseIfIdle(lease);
+          await this.#releaseProbeLease(lease);
         }
       }
     })();
@@ -1860,22 +1783,13 @@ export class OpenCodeAdapter implements HarnessAdapter {
     }
     if (lease.exclusiveSessionId !== undefined) {
       if (
-        this.#isolatedLeasesBySession.get(lease.exclusiveSessionId) === lease
+        this.#sessionLeasesBySession.get(lease.exclusiveSessionId) === lease
       ) {
         lease.draining = true;
-        this.#isolatedLeasesBySession.delete(lease.exclusiveSessionId);
+        this.#sessionLeasesBySession.delete(lease.exclusiveSessionId);
         await this.#terminateAndRecord(lease);
       }
       return;
-    }
-    if (
-      this.#pendingInterruptsByNativeSession.size === 0 &&
-      this.#residentLease === lease
-    ) {
-      lease.draining = true;
-      this.#residentLease = undefined;
-      this.#invalidateCatalogCache();
-      await this.#terminateAndRecord(lease);
     }
   }
 
@@ -3095,14 +3009,12 @@ export class OpenCodeAdapter implements HarnessAdapter {
     let lease: OpenCodeServerLease;
     let cacheHit = false;
     try {
-      const acquired =
-        request.allowNestedDispatch === true
-          ? await this.#acquireIsolatedLease(
-              request.sessionId,
-              resolvedDir,
-              request.managedCallerEnv,
-            )
-          : await this.#acquireBorrowedLease(resolvedDir, "session");
+      const acquired = await this.#acquireSessionLease(
+        request.sessionId,
+        resolvedDir,
+        request.managedCallerEnv,
+        request.allowNestedDispatch === true,
+      );
       lease = acquired.lease;
       cacheHit = acquired.cacheHit;
     } catch (error) {
@@ -3125,11 +3037,6 @@ export class OpenCodeAdapter implements HarnessAdapter {
 
     lease.activeTurnIds.add(request.turnId);
     lease.idleSince = undefined;
-    this.#managedWorkerCallbacks?.onWorkerAttached?.({
-      workerId: lease.workerId,
-      harness: this.harness,
-      sessionId: request.sessionId,
-    });
 
     const workerHandle = lease.toWorkerHandle();
     onWorkerAttached?.(workerHandle);
@@ -3799,26 +3706,13 @@ export class OpenCodeAdapter implements HarnessAdapter {
     if (lease === undefined) {
       return { kind: "not_found" };
     }
-    const blockingTurnIds = [...lease.activeTurnIds].filter(
-      (id) => id !== turnId,
-    );
-    if (blockingTurnIds.length > 0 || lease.activeBorrows > 1) {
-      return {
-        kind: "shared_refused",
-        blockingTurnIds,
-      };
-    }
 
     lease.draining = true;
-    if (lease.exclusiveSessionId !== undefined) {
-      if (
-        this.#isolatedLeasesBySession.get(lease.exclusiveSessionId) === lease
-      ) {
-        this.#isolatedLeasesBySession.delete(lease.exclusiveSessionId);
-      }
-    } else if (this.#residentLease === lease) {
-      this.#residentLease = undefined;
-      this.#invalidateCatalogCache();
+    if (
+      lease.exclusiveSessionId !== undefined &&
+      this.#sessionLeasesBySession.get(lease.exclusiveSessionId) === lease
+    ) {
+      this.#sessionLeasesBySession.delete(lease.exclusiveSessionId);
     }
     await this.#terminateAndRecord(lease);
 
@@ -3836,15 +3730,10 @@ export class OpenCodeAdapter implements HarnessAdapter {
 
   async closeSession(sessionId: string): Promise<void> {
     this.#sessionIdsOpen.delete(sessionId);
-    const isolated = this.#isolatedLeasesBySession.get(sessionId);
-    if (isolated !== undefined) {
-      isolated.openSessionIds.delete(sessionId);
-      await this.#releaseLeaseIfIdle(isolated);
-    }
-    const lease = this.#residentLease;
-    if (lease !== undefined) {
-      lease.openSessionIds.delete(sessionId);
-      await this.#releaseLeaseIfIdle(lease);
+    const sessionLease = this.#sessionLeasesBySession.get(sessionId);
+    if (sessionLease !== undefined) {
+      sessionLease.openSessionIds.delete(sessionId);
+      await this.#releaseLeaseIfIdle(sessionLease);
     }
   }
 
@@ -3859,9 +3748,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
         lease.draining ||
         lease.terminating ||
         lease.activeBorrows > 0 ||
-        lease.activeTurnIds.size > 0 ||
-        (lease.exclusiveSessionId === undefined &&
-          this.#pendingInterruptsByNativeSession.size > 0)
+        lease.activeTurnIds.size > 0
       ) {
         continue;
       }
@@ -3890,15 +3777,11 @@ export class OpenCodeAdapter implements HarnessAdapter {
       lease.draining = true;
       const pid = lease.pid;
       this.#evictions += 1;
-      if (lease.exclusiveSessionId !== undefined) {
-        if (
-          this.#isolatedLeasesBySession.get(lease.exclusiveSessionId) === lease
-        ) {
-          this.#isolatedLeasesBySession.delete(lease.exclusiveSessionId);
-        }
-      } else if (this.#residentLease === lease) {
-        this.#residentLease = undefined;
-        this.#invalidateCatalogCache();
+      if (
+        lease.exclusiveSessionId !== undefined &&
+        this.#sessionLeasesBySession.get(lease.exclusiveSessionId) === lease
+      ) {
+        this.#sessionLeasesBySession.delete(lease.exclusiveSessionId);
       }
       await this.#terminateAndRecord(lease);
       evictedCount += 1;
@@ -3917,22 +3800,22 @@ export class OpenCodeAdapter implements HarnessAdapter {
     this.#sessionIdsOpen.clear();
     this.#invalidateCatalogCache();
     while (
-      this.#residentLease !== undefined ||
-      this.#spawnInFlight !== undefined ||
-      this.#isolatedLeasesBySession.size > 0 ||
-      this.#isolatedSpawnInFlightBySession.size > 0
+      this.#sessionLeasesBySession.size > 0 ||
+      this.#sessionSpawnInFlightBySession.size > 0 ||
+      this.#probeLeases.size > 0 ||
+      this.#probeSpawns.size > 0
     ) {
-      const leases = this.#allActiveLeases();
-      this.#residentLease = undefined;
-      this.#isolatedLeasesBySession.clear();
+      const leases = [...this.#allActiveLeases(), ...this.#probeLeases];
+      this.#sessionLeasesBySession.clear();
+      this.#probeLeases.clear();
       if (leases.length > 0) {
         await Promise.all(
           leases.map((lease) => this.#terminateAndRecord(lease)),
         );
       }
       const pendingSpawns = [
-        ...(this.#spawnInFlight !== undefined ? [this.#spawnInFlight] : []),
-        ...this.#isolatedSpawnInFlightBySession.values(),
+        ...this.#sessionSpawnInFlightBySession.values(),
+        ...this.#probeSpawns,
       ];
       if (pendingSpawns.length > 0) {
         await Promise.allSettled(pendingSpawns);

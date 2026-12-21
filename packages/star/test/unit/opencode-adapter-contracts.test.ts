@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -1027,9 +1028,9 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
     },
   );
 
-  // Active plugin state partial catalog refresh, lease-exit cache invalidation, symlink normalization, and concurrent borrow safety.
+  // Active plugin state partial catalog refresh, lease-exit cache invalidation, symlink normalization, and isolated ephemeral probes.
   void it(
-    "invalidates catalog cache on lease termination, refreshes active-plugin partial catalogs, normalizes symlinks, and prevents concurrent ephemeral kills",
+    "invalidates catalog cache on lease termination, refreshes active-plugin partial catalogs, normalizes symlinks, and isolates concurrent ephemeral probes",
     { timeout: 30_000 },
     async () => {
       await withPackageTempDir("oc-lease-cache-", async (tmpDir) => {
@@ -1041,6 +1042,7 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
         symlinkSync(realRepo, linkRepo);
 
         const stateFile = path.join(tmpDir, "lease-state.json");
+        const spawnLogFile = path.join(tmpDir, "spawn-count.log");
         writeFileSync(
           stateFile,
           JSON.stringify({ spawnCount: 0, includeGo: false }),
@@ -1051,6 +1053,7 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           binDir,
           `${mockOpenCodeServerPreamble}
 const leaseStateFile = ${JSON.stringify(stateFile)};
+const spawnLogFile = ${JSON.stringify(spawnLogFile)};
 let pluginHits = 0;
 const server = http.createServer(async (req, res) => {
   if (req.headers.authorization !== expectedAuth) { res.statusCode = 401; return res.end(); }
@@ -1118,9 +1121,7 @@ const server = http.createServer(async (req, res) => {
   res.statusCode = 404;
   res.end();
 });
-const st = JSON.parse(fs.readFileSync(leaseStateFile, "utf8"));
-st.spawnCount += 1;
-fs.writeFileSync(leaseStateFile, JSON.stringify(st));
+fs.appendFileSync(spawnLogFile, "1\\n");
 server.listen(0, "127.0.0.1", () => {
   process.stdout.write(JSON.stringify({ url: "http://127.0.0.1:" + server.address().port }) + "\\n");
 });
@@ -1152,7 +1153,7 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
         });
 
         try {
-          // A. Concurrent ephemeral calls (probe + probe + probeQuota) must share one lease without killing each other.
+          // A. Concurrent ephemeral calls (probe + probe + probeQuota) run in isolated probe leases without interfering or leaking.
           const [p1, p2, q1] = await Promise.all([
             adapter.probe(linkRepo),
             adapter.probe(realRepo),
@@ -1161,14 +1162,14 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           assert.equal(p1.health.status, "ready");
           assert.equal(p2.health.status, "ready");
           assert.ok(q1 !== undefined && q1.windows.length === 3);
-          const stats1 = z
-            .object({ spawnCount: z.number() })
-            .parse(JSON.parse(readFileSync(stateFile, "utf8")));
-          assert.equal(
-            stats1.spawnCount,
-            1,
-            "Concurrent ephemeral probes must share a single resident lease without killing it mid-flight",
-          );
+          assert.equal(adapter.getWorkerPoolStats().managedProcesses.length, 0);
+          assert.equal(adapter.getManagedProcessTargets().length, 0);
+          const spawnCount = readFileSync(spawnLogFile, "utf8")
+            .trim()
+            .split("\n")
+            .filter(Boolean).length;
+          assert.equal(spawnCount, 3);
+          const stats1 = { spawnCount };
 
           // B. Now the idle lease terminated; backend later gains `opencode-go` while no SSE was active.
           //    Neither adapter.probe(realRepo) nor coordinator.getModelsChecked({ refresh: false }) may return frozen partial cache!
@@ -1259,7 +1260,7 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
   );
 
   void it(
-    "live resident lease with Plugin.State=active refreshes partial catalog on delayed SSE provider.updated event",
+    "live exclusive session lease with Plugin.State=active refreshes partial catalog on delayed SSE provider.updated event",
     { timeout: 30_000 },
     async () => {
       await withPackageTempDir("oc-live-catalog-", async (tmpDir) => {
@@ -1356,18 +1357,12 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
           );
           assert.equal(t1.status, "completed");
 
-          // Wait for delayed SSE provider.updated/model.updated event.
+          // Wait for delayed SSE provider.updated/model.updated event on the open session's lease.
           await new Promise((r) => setTimeout(r, 120));
-
-          const refreshedProbe = await adapter.probe(linkRepo);
-          assert.ok(
-            refreshedProbe.models.some((m) => m.model === "opencode-go/glm-5"),
-            "Live lease must refresh symlinked workspace catalog when SSE emits provider.updated/model.updated",
-          );
 
           const t2 = await adapter.runTurn(
             {
-              sessionId: "sess_live_go",
+              sessionId: "sess_live_cat",
               turnId: "turn_live_cat_2",
               target: {
                 harness: "opencode",
@@ -3444,7 +3439,7 @@ process.stdin.on("end", () => { server.closeAllConnections(); server.close(() =>
   );
 
   void it(
-    "protects concurrent probe borrows and draining OpenCode lease during force-close of in-flight unknown turns, and permits gentle cancel on shared server",
+    "keeps concurrent probes isolated from session force-close and drains OpenCode session lease before terminate",
     { timeout: 30_000 },
     async () => {
       await withPackageTempDir("oc-unk-close-cross-", async (tmpDir) => {
@@ -3730,7 +3725,8 @@ process.stdin.on("end", () => {
           )?.pid;
           assert.ok(pidA !== undefined && isPidAlive(pidA));
 
-          // Gate /api/plugin and launch concurrent probe (`getModelsChecked refresh`) holding `lease.activeBorrows > 1`.
+          // Ephemeral probes run on a separate process from session leases, so force-close
+          // of session A succeeds cleanly without interrupting the concurrent probe or leaking.
           writeFileSync(pluginGateEnablePath, "1", "utf8");
           const modelsPromise = coordinator.getModelsChecked({
             cwd: repoDir,
@@ -3741,37 +3737,10 @@ process.stdin.on("end", () => {
             await new Promise((r) => setTimeout(r, 15));
           }
           assert.equal(existsSync(pluginPausedPath), true);
+          // Disable the gate before launching session B so only the in-flight probe waits on pluginReleasePath.
+          rmSync(pluginGateEnablePath, { force: true });
 
-          const refusedClose = await coordinator.closeSession(sesA, {
-            force: true,
-          });
-          assert.equal(
-            refusedClose.ok,
-            false,
-            `Counter-example A1 failed: force-close must refuse while concurrent probe borrows resident lease, got ${JSON.stringify(refusedClose)}`,
-          );
-          if (!refusedClose.ok) {
-            assert.equal(
-              refusedClose.error.body.code,
-              "SHARED_WORKER_FORCE_CLOSE_REFUSED",
-            );
-          }
-          assert.equal(isPidAlive(pidA), true);
-
-          writeFileSync(pluginReleasePath, "go\n", "utf8");
-          const catalogOutcome = await modelsPromise;
-          assert.equal(catalogOutcome.ok, true);
-          if (!catalogOutcome.ok) return;
-          const ocProbe = catalogOutcome.data.harnesses.find(
-            (h) => h.harness === "opencode",
-          );
-          assert.equal(
-            ocProbe?.status,
-            "ready",
-            `Concurrent probe must finish ready without SIGKILL interruption: ${JSON.stringify(ocProbe)}`,
-          );
-
-          // A2: Now probe borrow released; `forceStopTurnWorker` must set `lease.draining = true` & clear resident lease BEFORE terminate() closes stdin / SIGKILLs.
+          // `forceStopTurnWorker` must set `lease.draining = true` & clear the session lease BEFORE terminate() closes stdin / SIGKILLs.
           const closeAPromise = coordinator.closeSession(sesA, { force: true });
           const termDl = Date.now() + 5000;
           while (Date.now() < termDl && !existsSync(terminateStartedPath)) {
@@ -3791,7 +3760,9 @@ process.stdin.on("end", () => {
           const sesB = invB.body.session.sessionId;
           const turnB = invB.body.turn.turnId;
 
-          const [closeADone, waitBDone] = await Promise.all([
+          writeFileSync(pluginReleasePath, "go\n", "utf8");
+          const [catalogOutcome, closeADone, waitBDone] = await Promise.all([
+            modelsPromise,
             closeAPromise,
             coordinator.waitForTurns({
               targets: [turnB],
@@ -3799,6 +3770,17 @@ process.stdin.on("end", () => {
               timeoutMs: 8000,
             }),
           ]);
+          assert.equal(catalogOutcome.ok, true);
+          if (!catalogOutcome.ok) return;
+          const ocProbe = catalogOutcome.data.harnesses.find(
+            (h) => h.harness === "opencode",
+          );
+          assert.equal(
+            ocProbe?.status,
+            "ready",
+            `Concurrent probe must finish ready without SIGKILL interruption: ${JSON.stringify(ocProbe)}`,
+          );
+
           assert.equal(closeADone.ok, true);
           if (!closeADone.ok) return;
           assert.equal(closeADone.body.session.lifecycle, "aborted");
@@ -3860,35 +3842,34 @@ process.stdin.on("end", () => {
           const sesD = invD.body.session.sessionId;
           const turnD = invD.body.turn.turnId;
 
-          let pidSharedOc: number | undefined;
+          let pidC: number | undefined;
+          let pidD: number | undefined;
           const shareOcDl = Date.now() + 5000;
           while (Date.now() < shareOcDl) {
             const detailD = await coordinator.getTurnStatusLive(turnD);
             const ownershipC = storage.getTurnOwnership(turnC);
             const ownershipD = storage.getTurnOwnership(turnD);
-            const diagOc = (
-              await coordinator.getDiagnostics()
-            ).workerPool.managedProcesses.find(
-              (p) => p.harness === "opencode" && p.activeSessions === 2,
-            );
             if (
               ownershipC?.workerPid !== undefined &&
-              ownershipC.workerPid === ownershipD?.workerPid &&
-              diagOc?.pid === ownershipC.workerPid &&
+              ownershipD?.workerPid !== undefined &&
+              ownershipC.workerPid !== ownershipD.workerPid &&
               detailD?.turn.status === "running"
             ) {
-              pidSharedOc = ownershipC.workerPid;
+              pidC = ownershipC.workerPid;
+              pidD = ownershipD.workerPid;
               break;
             }
             await new Promise((r) => setTimeout(r, 20));
           }
-          assert.ok(pidSharedOc !== undefined && isPidAlive(pidSharedOc));
+          assert.ok(pidC !== undefined && pidD !== undefined && pidC !== pidD);
+          assert.equal(isPidAlive(pidC), true);
+          assert.equal(isPidAlive(pidD), true);
 
           const closeC = await coordinator.closeSession(sesC, { force: true });
           assert.equal(
             closeC.ok,
             true,
-            `OpenCode Counter-example B failed: gentle /interrupt must close shared unknown session C cleanly, got ${JSON.stringify(closeC)}`,
+            `Gentle /interrupt must close exclusive unknown session C cleanly, got ${JSON.stringify(closeC)}`,
           );
           if (!closeC.ok) return;
           assert.equal(closeC.body.session.lifecycle, "aborted");
@@ -3896,7 +3877,7 @@ process.stdin.on("end", () => {
             (await coordinator.getTurnStatusLive(turnC))?.turn.status,
             "interrupted",
           );
-          assert.equal(isPidAlive(pidSharedOc), true);
+          assert.equal(isPidAlive(pidD), true);
 
           writeFileSync(gateBPath, "go\n", "utf8");
           const waitDDone = await coordinator.waitForTurns({
@@ -4131,53 +4112,66 @@ process.stdin.on("end", () => {
           const wAuth2 = workerBySession.get("ses_oc_auth_2");
           assert.ok(wNorm1 && wNorm2 && wAuth1 && wAuth2);
 
-          // Two ordinary sessions share one process; two authorized sessions each own an exclusive process.
-          assert.equal(wNorm1.pid, wNorm2.pid);
-          assert.equal(new Set([wNorm1.pid, wAuth1.pid, wAuth2.pid]).size, 3);
-          assert.equal(createdWorkers.get(wNorm1.workerId), undefined);
+          // Every OpenCode session (ordinary and nested-dispatch authorized) owns an exclusive process.
+          assert.equal(
+            new Set([wNorm1.pid, wNorm2.pid, wAuth1.pid, wAuth2.pid]).size,
+            4,
+          );
+          assert.equal(createdWorkers.get(wNorm1.workerId), "ses_oc_norm_1");
+          assert.equal(createdWorkers.get(wNorm2.workerId), "ses_oc_norm_2");
           assert.equal(createdWorkers.get(wAuth1.workerId), "ses_oc_auth_1");
           assert.equal(createdWorkers.get(wAuth2.workerId), "ses_oc_auth_2");
 
+          // Same-session follow-up turn reuses that session's exclusive lease and increments hits.
+          const norm1Follow = await adapter.runTurn(
+            {
+              sessionId: "ses_oc_norm_1",
+              turnId: "trn_oc_norm_1_b",
+              target: { harness: "opencode", model: "acme/shared-model" },
+              prompt: "normal 1b",
+              cwd: workDir,
+              tracingEnabled: false,
+            },
+            () => {},
+          );
+          assert.equal(norm1Follow.status, "completed");
+          assert.equal(norm1Follow.resultText, `pid=${String(wNorm1.pid)}`);
+
           const statsBefore = adapter.getWorkerPoolStats();
           assert.ok(statsBefore.hits >= 1);
-          assert.equal(statsBefore.managedProcesses.length, 3);
-          assert.equal(
-            statsBefore.managedProcesses.find((p) => p.pid === wNorm1.pid)
-              ?.activeSessions,
-            2,
-          );
-          assert.equal(
-            statsBefore.managedProcesses.find((p) => p.pid === wAuth1.pid)
-              ?.activeSessions,
-            1,
-          );
-          assert.equal(
-            statsBefore.managedProcesses.find((p) => p.pid === wAuth2.pid)
-              ?.activeSessions,
-            1,
-          );
+          assert.equal(statsBefore.managedProcesses.length, 4);
+          for (const w of [wNorm1, wNorm2, wAuth1, wAuth2]) {
+            assert.equal(
+              statsBefore.managedProcesses.find((p) => p.pid === w.pid)
+                ?.activeSessions,
+              1,
+            );
+          }
 
-          // Closing auth1 must immediately terminate and remove its isolated lease without affecting auth2 or shared.
+          // Closing auth1 must immediately terminate and remove only its exclusive lease.
           await adapter.closeSession("ses_oc_auth_1");
           assert.equal(isPidAlive(wAuth1.pid), false);
           assert.equal(closedWorkers.has(wAuth1.workerId), true);
           assert.equal(isPidAlive(wAuth2.pid), true);
           assert.equal(isPidAlive(wNorm1.pid), true);
+          assert.equal(isPidAlive(wNorm2.pid), true);
           assert.deepStrictEqual(
             adapter
               .getWorkerPoolStats()
               .managedProcesses.map((p) => p.pid)
               .sort((a, b) => a - b),
-            [wNorm1.pid, wAuth2.pid].sort((a, b) => a - b),
+            [wNorm1.pid, wNorm2.pid, wAuth2.pid].sort((a, b) => a - b),
           );
 
-          // Idle eviction must terminate and remove auth2's isolated lease and the shared lease cleanly.
+          // Idle eviction must terminate and remove all remaining exclusive leases cleanly.
           const evicted = await adapter.evictIdleWorkers(0);
-          assert.equal(evicted.evictedCount, 2);
+          assert.equal(evicted.evictedCount, 3);
           assert.equal(isPidAlive(wAuth2.pid), false);
           assert.equal(isPidAlive(wNorm1.pid), false);
+          assert.equal(isPidAlive(wNorm2.pid), false);
           assert.equal(closedWorkers.has(wAuth2.workerId), true);
           assert.equal(closedWorkers.has(wNorm1.workerId), true);
+          assert.equal(closedWorkers.has(wNorm2.workerId), true);
           assert.equal(adapter.getWorkerPoolStats().managedProcesses.length, 0);
         } finally {
           await adapter.shutdown();
