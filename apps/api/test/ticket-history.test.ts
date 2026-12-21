@@ -137,7 +137,6 @@ void describe("Hub unified GET /api/v2/ticket-history API", () => {
         observedAt: "2026-12-20T01:00:00.000Z",
         ticketGraphId: graphA,
         payload: {
-          observationId: "obs_110000000000000000000001",
           operation: "init",
           replica: { copyRoot: "/wt-a", configPath: "star-tickets.json" },
           graphConfig: {
@@ -157,7 +156,6 @@ void describe("Hub unified GET /api/v2/ticket-history API", () => {
         observedAt: "2026-12-20T01:01:00.000Z",
         ticketGraphId: graphB,
         payload: {
-          observationId: "obs_110000000000000000000002",
           operation: "sync",
           replica: { copyRoot: "/wt-empty", configPath: "star-tickets.json" },
           graphConfig: {
@@ -183,7 +181,6 @@ void describe("Hub unified GET /api/v2/ticket-history API", () => {
         observedAt: "2026-12-20T01:02:00.000Z",
         ticketGraphId: graphA,
         payload: {
-          observationId: "obs_110000000000000000000003",
           operation: "status",
           replica: { copyRoot: "/wt-a", configPath: "star-tickets.json" },
           completeness: "partial_write",
@@ -259,7 +256,6 @@ void describe("Hub unified GET /api/v2/ticket-history API", () => {
         observedAt: "2026-12-20T01:03:00.000Z",
         ticketGraphId: graphA,
         payload: {
-          observationId: "obs_110000000000000000000004",
           operation: "sync",
           replica: { copyRoot: "/wt-a", configPath: "star-tickets.json" },
           graphConfig: {
@@ -298,7 +294,6 @@ void describe("Hub unified GET /api/v2/ticket-history API", () => {
         observedAt: "2026-12-20T01:01:30.000Z",
         ticketGraphId: graphA,
         payload: {
-          observationId: "obs_110000000000000000000005",
           operation: "deps",
           replica: { copyRoot: "/wt-b", configPath: "star-tickets.json" },
           completeness: "partial_write",
@@ -356,7 +351,7 @@ void describe("Hub unified GET /api/v2/ticket-history API", () => {
         HUB_ARCHIVE_PROTOCOL_VERSION,
       );
 
-      // No item filter preserves 0-item init, empty sync, and gaps in original observedAt order.
+      // No item filter preserves 0-item init, empty sync, and gaps in descending original observedAt order.
       const page1Res = await hub.app.request("/api/v2/ticket-history?limit=2", {
         headers: auth(READ_TOKEN),
       });
@@ -367,13 +362,11 @@ void describe("Hub unified GET /api/v2/ticket-history API", () => {
       assert.equal(page1.totalCount, 5);
       assert.deepStrictEqual(
         page1.items.map((obs) => obs.factId),
-        [initFact.factId, emptySyncFact.factId],
+        [gapSyncFact.factId, mixedStatusFact.factId],
       );
-      assert.equal(page1.items[0]?.completeness, "partial_write");
-      assert.equal(page1.items[0]?.manifestTicketIdsCount, undefined);
-      assert.equal(page1.items[0]?.totalItemsCount, 0);
-      assert.equal(page1.items[1]?.manifestTicketIdsCount, 0);
-      assert.equal(page1.items[1]?.totalItemsCount, 0);
+      assert.equal(page1.items[0]?.gaps?.length, 1);
+      assert.equal(page1.items[0]?.gaps?.[0]?.code, "TICKET_READ_GAP");
+      assert.equal(page1.items[1]?.totalItemsCount, 5);
       assert.ok(page1.nextCursor !== undefined);
 
       // Reusing cursor with different filter fails with 400.
@@ -392,8 +385,10 @@ void describe("Hub unified GET /api/v2/ticket-history API", () => {
       );
       assert.deepStrictEqual(
         page2.items.map((obs) => obs.factId),
-        [nodeBDelayedDepsFact.factId, mixedStatusFact.factId],
+        [nodeBDelayedDepsFact.factId, emptySyncFact.factId],
       );
+      assert.equal(page2.items[1]?.manifestTicketIdsCount, 0);
+      assert.equal(page2.items[1]?.totalItemsCount, 0);
       assert.ok(page2.nextCursor !== undefined);
 
       const page3Res = await hub.app.request(
@@ -405,13 +400,14 @@ void describe("Hub unified GET /api/v2/ticket-history API", () => {
       );
       assert.deepStrictEqual(
         page3.items.map((obs) => obs.factId),
-        [gapSyncFact.factId],
+        [initFact.factId],
       );
-      assert.equal(page3.items[0]?.gaps?.length, 1);
-      assert.equal(page3.items[0]?.gaps?.[0]?.code, "TICKET_READ_GAP");
+      assert.equal(page3.items[0]?.completeness, "partial_write");
+      assert.equal(page3.items[0]?.manifestTicketIdsCount, undefined);
+      assert.equal(page3.items[0]?.totalItemsCount, 0);
       assert.equal(page3.nextCursor, undefined);
 
-      // Filter by ticketId="01" preserves leading zeros and returns only matching items across replicas with contents.
+      // Filter by ticketId="01" preserves leading zeros and returns only matching items descending across replicas with contents.
       const t01Res = await hub.app.request(
         `/api/v2/ticket-history?ticketId=01&includeContent=true`,
         { headers: auth(READ_TOKEN) },
@@ -421,12 +417,12 @@ void describe("Hub unified GET /api/v2/ticket-history API", () => {
       assert.deepStrictEqual(
         t01.items.map((obs) => obs.factId),
         [
-          nodeBDelayedDepsFact.factId,
-          mixedStatusFact.factId,
           gapSyncFact.factId,
+          mixedStatusFact.factId,
+          nodeBDelayedDepsFact.factId,
         ],
       );
-      assert.equal(t01.items[0]?.items[0]?.content, md01B);
+      assert.equal(t01.items[0]?.items[0]?.ticketChangeOrigin, undefined);
       assert.equal(t01.items[1]?.totalItemsCount, 5);
       assert.deepStrictEqual(
         t01.items[1]?.items.map((item) => item.ticketId),
@@ -437,7 +433,7 @@ void describe("Hub unified GET /api/v2/ticket-history API", () => {
         sessionId,
         turnId,
       });
-      assert.equal(t01.items[2]?.items[0]?.ticketChangeOrigin, undefined);
+      assert.equal(t01.items[2]?.items[0]?.content, md01B);
 
       // Filter by ticketId="02" returns the unchanged item with NO ticketChangeOrigin.
       const t02Res = await hub.app.request(
@@ -625,6 +621,96 @@ void describe("Hub unified GET /api/v2/ticket-history API", () => {
       );
       assert.equal(pollutedExport?.recordType, "ticket_change");
       assert.equal(pollutedExport?.ticketChangeOrigin, undefined);
+    } finally {
+      hub.cleanup();
+    }
+  });
+
+  void it("paginates descending with stable same-millisecond tie-breaking and idempotent retries", async () => {
+    const hub = createTestHub();
+    try {
+      const graphId = "tg_333333333333333333333333";
+      const sameTs = "2026-12-20T05:00:00.000Z";
+      const makeInitFact = (factId: string, observedAt: string) =>
+        makeTicketFact({
+          factId,
+          nodeId: "node_tie",
+          observedAt,
+          ticketGraphId: graphId,
+          payload: {
+            operation: "init",
+            replica: { copyRoot: "/wt-tie", configPath: "star-tickets.json" },
+            graphConfig: {
+              ticketGraphId: graphId,
+              ticketsDir: "issues",
+              completedStatuses: ["resolved"],
+            },
+            completeness: "partial_write",
+            items: [],
+          },
+        });
+
+      const factOlder = makeInitFact(
+        "fct_tie_older",
+        "2026-12-20T04:59:59.999Z",
+      );
+      const factSameA = makeInitFact("fct_tie_a", sameTs);
+      const factSameB = makeInitFact("fct_tie_b", sameTs);
+      const factSameC = makeInitFact("fct_tie_c", sameTs);
+      const factNewer = makeInitFact(
+        "fct_tie_newer",
+        "2026-12-20T05:00:00.001Z",
+      );
+
+      // Ingest out of order and retry factSameB with identical content.
+      const res1 = await ingest(hub.app, {
+        nodeId: "node_tie",
+        sentAt: "2026-12-20T05:01:00.000Z",
+        blobs: [],
+        facts: [factSameB, factOlder, factNewer, factSameA, factSameC],
+      });
+      assert.equal(res1.status, 200);
+      const retryRes = await ingest(hub.app, {
+        nodeId: "node_tie",
+        sentAt: "2026-12-20T05:01:05.000Z",
+        blobs: [],
+        facts: [factSameB],
+      });
+      assert.equal(retryRes.status, 200);
+      assert.equal(
+        hubIngestBatchAckSchema.parse(await retryRes.json()).acked[0]
+          ?.disposition,
+        "duplicate_same_content",
+      );
+
+      const collected: string[] = [];
+      let cursor: string | undefined;
+      do {
+        const qs = new URLSearchParams({
+          ticketGraphId: graphId,
+          limit: "2",
+          ...(cursor !== undefined ? { cursor } : {}),
+        });
+        const pageRes = await hub.app.request(
+          `/api/v2/ticket-history?${qs.toString()}`,
+          { headers: auth(READ_TOKEN) },
+        );
+        assert.equal(pageRes.status, 200);
+        const page = hubTicketHistoryPageResponseSchema.parse(
+          await pageRes.json(),
+        );
+        assert.equal(page.totalCount, 5);
+        collected.push(...page.items.map((obs) => obs.factId));
+        cursor = page.nextCursor;
+      } while (cursor !== undefined);
+
+      assert.deepStrictEqual(collected, [
+        "fct_tie_newer",
+        "fct_tie_c",
+        "fct_tie_b",
+        "fct_tie_a",
+        "fct_tie_older",
+      ]);
     } finally {
       hub.cleanup();
     }

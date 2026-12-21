@@ -576,19 +576,19 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
           assert.equal(byTurnItems.length, 2);
           assert.deepStrictEqual(
             byTurnItems.map((item) => item.ticketId),
-            ["07", "08"],
+            ["08", "07"],
           );
-          assert.match(byTurnItems[0]?.content ?? "", /Ticket 07 Initial/u);
-          assert.equal(byTurnItems[0]?.statusBefore, "open");
-          assert.equal(byTurnItems[0]?.statusAfter, "in_progress");
+          assert.match(
+            byTurnItems[0]?.content ?? "",
+            /Ticket 08 Written By Unauth Turn/u,
+          );
           assert.deepStrictEqual(byTurnItems[0]?.ticketChangeOrigin, {
             sessionId: writerSessionId,
             turnId: writerTurnId,
           });
-          assert.match(
-            byTurnItems[1]?.content ?? "",
-            /Ticket 08 Written By Unauth Turn/u,
-          );
+          assert.match(byTurnItems[1]?.content ?? "", /Ticket 07 Initial/u);
+          assert.equal(byTurnItems[1]?.statusBefore, "open");
+          assert.equal(byTurnItems[1]?.statusAfter, "in_progress");
           assert.deepStrictEqual(byTurnItems[1]?.ticketChangeOrigin, {
             sessionId: writerSessionId,
             turnId: writerTurnId,
@@ -606,7 +606,7 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
             bySession.items.flatMap((obs) =>
               obs.items.map((item) => item.ticketId),
             ),
-            ["07", "08"],
+            ["08", "07"],
           );
 
           // Code-only turn mentioning 04 has zero ticket changes.

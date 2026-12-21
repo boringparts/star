@@ -1913,7 +1913,6 @@ void describe("deliverTicketArchiveExport and ticket export schemas", () => {
       schemaVersion: 2,
       recordType: "ticket_graph_observation",
       factId: "obs_111111111111111111111111",
-      observationId: "obs_111111111111111111111111",
       nodeId: "node-a",
       ticketGraphId: "tg_111111111111111111111111",
       observedAt: "2026-12-20T04:00:00.000Z",
@@ -2083,7 +2082,6 @@ void describe("deliverTicketArchiveExport and ticket export schemas", () => {
     const gapObs: TicketExportRecord = {
       ...obsWithoutManifest,
       factId: "obs_222222222222222222222222",
-      observationId: "obs_222222222222222222222222",
       completeness: "incomplete_gap",
       gaps: [{ code: "TICKET_STORAGE_ERROR", message: "EACCES" }],
     };
@@ -2152,7 +2150,6 @@ void describe("deliverArchiveExportBundleToDirectory ticket_graph unification", 
       schemaVersion: 2,
       recordType: "ticket_graph_observation",
       factId: "obs_g_1",
-      observationId: "obs_g_1",
       nodeId: "node-a",
       ticketGraphId: graphId,
       observedAt: now,
@@ -2212,7 +2209,6 @@ void describe("deliverArchiveExportBundleToDirectory ticket_graph unification", 
     const gapObs = archiveExportRecordSchema.parse({
       ...gapObsBase,
       factId: "obs_g_gap",
-      observationId: "obs_g_gap",
       completeness: "incomplete_gap",
       gaps: [{ code: "READ_ERR", message: "boom" }],
     });

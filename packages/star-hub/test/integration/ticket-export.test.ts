@@ -137,7 +137,6 @@ void describe("star-hub tickets export command", () => {
         observedAt: "2026-12-20T04:00:00.000Z",
         subject: { ticketGraphId: graphId },
         payload: {
-          observationId: "obs_300000000000000000000001",
           operation: "sync",
           replica: { copyRoot: "/wt-x", configPath: "star-tickets.json" },
           graphConfig: {
@@ -170,7 +169,6 @@ void describe("star-hub tickets export command", () => {
         observedAt: "2026-12-20T04:05:00.000Z",
         subject: { ticketGraphId: graphId },
         payload: {
-          observationId: "obs_300000000000000000000002",
           operation: "sync",
           replica: { copyRoot: "/wt-x", configPath: "star-tickets.json" },
           graphConfig: {
@@ -328,7 +326,7 @@ void describe("star-hub tickets export command", () => {
       const page1 = hubTicketHistoryPageResponseSchema.parse(
         (JSON.parse(p1.stdout) as { data: unknown }).data,
       );
-      assert.equal(page1.items[0]?.factId, obsComplete.factId);
+      assert.equal(page1.items[0]?.factId, obsGap.factId);
       assert.ok(page1.nextCursor !== undefined);
 
       const p2 = await runStarHub({
@@ -357,7 +355,55 @@ void describe("star-hub tickets export command", () => {
       const page2 = hubTicketHistoryPageResponseSchema.parse(
         (JSON.parse(p2.stdout) as { data: unknown }).data,
       );
-      assert.equal(page2.items[0]?.factId, obsGap.factId);
+      assert.equal(page2.items[0]?.factId, obsComplete.factId);
+
+      // Verify observed snapshot items render direct status/blockedBy without "none ->"
+      const histObservedText = await runStarHub({
+        args: [
+          "tickets",
+          "history",
+          "--graph",
+          graphId,
+          "--ticket",
+          "07",
+          "--include-content",
+          "--output",
+          "text",
+        ],
+        env: readEnv,
+        cwd: dir,
+      });
+      assert.equal(histObservedText.exitCode, 0, histObservedText.stderr);
+      assert.match(
+        histObservedText.stdout,
+        /fileState=observed.*status=open  blockedBy=none/u,
+      );
+      assert.equal(histObservedText.stdout.includes("none ->"), false);
+      assert.match(histObservedText.stdout, /^ {6}Content:\n {8}---$/mu);
+
+      const obsDetailText = await runStarHub({
+        args: [
+          "tickets",
+          "observation",
+          obsComplete.factId,
+          "--include-content",
+          "--output",
+          "text",
+        ],
+        env: readEnv,
+        cwd: dir,
+      });
+      assert.equal(obsDetailText.exitCode, 0, obsDetailText.stderr);
+      assert.equal(
+        obsDetailText.stdout.split("\n")[0],
+        `TicketObservation: ${obsComplete.factId}`,
+      );
+      assert.match(
+        obsDetailText.stdout,
+        /fileState=observed.*status=open  blockedBy=none/u,
+      );
+      assert.equal(obsDetailText.stdout.includes("none ->"), false);
+      assert.match(obsDetailText.stdout, /^ {4}Content:\n {6}---$/mu);
 
       // Non-strict export including backfilled gap + unrelated sibling preserved
       const exportDir = path.join(dir, "exp-all");

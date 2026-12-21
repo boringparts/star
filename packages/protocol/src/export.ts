@@ -44,7 +44,6 @@ import {
   ticketHistoryStateSchema,
   ticketIdSchema,
   ticketObservationGraphConfigSchema,
-  ticketObservationIdSchema,
   ticketObservationOperationSchema,
   ticketObservationReplicaSchema,
 } from "./tickets.ts";
@@ -540,7 +539,6 @@ export const ticketGraphObservationExportRecordSchema = z
     schemaVersion: z.literal(2),
     recordType: z.literal("ticket_graph_observation"),
     factId: factIdSchema,
-    observationId: ticketObservationIdSchema,
     nodeId: nodeIdSchema,
     ticketGraphId: ticketGraphIdSchema,
     observedAt: isoTimestampSchema,

@@ -245,7 +245,13 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         default: "{usage} (default: {value})",
         choicesAndDefault: "{usage} (choices: {choices}, default: {value})",
         countAtMost: "Specify at most {max} of {fields}.",
+        effects: "{left}; {right}",
+        whenOnMatch: "When {facts}, {onMatch}.",
+        require: "require {fields}",
+        forbid: "forbid {fields}",
         list: "{left}, {right}",
+        facts: "{left} and {right}",
+        present: "{field}",
       },
     }),
     version: versionCapability({
@@ -269,7 +275,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
           "Standalone read-only query client: requires no local star daemon, local node configuration, or coding harnesses.",
           "Connection and token scope: --hub-url <url> overrides STAR_HUB_READ_URL (http:// or https:// base URL without credentials, query string, or fragment) and --token <token> overrides STAR_HUB_READ_TOKEN; explicit overrides never fall back to environment variables on invalid or unreachable values. Use a read-only token, not a node ingest token (STAR_HUB_INGEST_TOKEN returns HTTP 403 FORBIDDEN); active bearer tokens are redacted ([REDACTED]) in failure diagnostics.",
           'Managed sub-agent guard & error layering: when STAR_MANAGED=1 or true, every invocation (including --help, --version, and --schema) fails before option parsing with exit code 1 (MANAGED_RECURSION_FORBIDDEN, structured JSON on stderr). Invalid options/arguments emit structured usageFailure JSON (schemaVersion "3") on stderr and exit 2 even when --output text is set; runtime errors follow the selected --output mode (structured JSON or human-readable text with Next: guidance) on stderr and exit 1.',
-          "Snapshot freshness, output & schema discovery: queries return each node's last acknowledged archive/heartbeat snapshot rather than live daemon state (local_only sessions and pending archive uploads not yet acknowledged by this Hub are absent). Output defaults to structured JSON (--output structured); pass --output text for human-readable output. For contracts, root --schema returns the command directory, <cmd> --schema returns a command summary, and `--schema=input`, `--schema=success:structured`, `--schema=failures:structured`, or `--schema=wire:structured` inspects exact schemas (for streaming `logs`, use `--schema=records:structured` for milestone items and `--schema=wire:structured` for the full stream format).",
+          "Snapshot freshness, output & schema discovery: queries return each node's last acknowledged archive/heartbeat snapshot rather than live daemon state (local_only sessions and pending archive uploads not yet acknowledged by this Hub are absent). Output defaults to structured JSON (--output structured); pass --output text for human-readable output. For contracts, root --schema returns the command directory, <cmd> --schema returns a command summary, and `--schema=input`, `--schema=success:structured`, `--schema=failures:structured`, or `--schema=wire:structured` inspects exact schemas (for static archived milestone replay via `logs`, use `--schema=records:structured` for milestone items and `--schema=wire:structured` for the full output frame format).",
         ]),
       },
 
@@ -2124,7 +2130,7 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
         description:
           "Query archived ticket graph observations, per-ticket versions, and confirmed written changes by origin session or turn.",
         helpSupplement: text.lines([
-          "Unified read-only ticket history query ordered ascending by original observedAt then factId (server default limit=50, max 1000). No graph ID is required when searching by --session, --turn, --node, or time window.",
+          "Unified read-only ticket history query ordered descending by original observedAt then factId (newest observation first; server default limit=50, max 1000). No graph ID is required when searching by --session, --turn, --node, or time window.",
           'Item-level filters (--ticket, --session, --turn) intersect on the same archived item row. Origin filters (--session, --turn) match only confirmed written items (`fileState: "written"`) where both the turn/session and ticket write reported to this Hub at write time. Unmatched filters return an empty list (exit 0).',
           "Each returned observation includes factId and totalItemsCount; run `star-hub tickets observation <factId> [--include-content]` to recover all sibling items, manifestTicketIds, and gaps.",
         ]),
@@ -2424,6 +2430,16 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
           },
           ...connectionFields,
         },
+        usageConstraints: [
+          {
+            kind: "when",
+            all: [{ kind: "present", field: "includeWriteTurns" }],
+            onMatch: {
+              require: ["graph"],
+              forbid: ["node", "from", "to"],
+            },
+          },
+        ],
         input: ticketsExportInputSchema,
         outputs: (mode) => {
           const execution = mode.atomic({

@@ -2329,7 +2329,10 @@ void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
         STAR_HUB_READ_TOKEN: "tok_unused",
       },
     });
-    assert.equal(await runCli(missingGraphRes.runtime), 1);
-    assert.match(missingGraphRes.stderr(), /BAD_REQUEST/u);
+    assert.equal(await runCli(missingGraphRes.runtime), 2);
+    assert.equal(
+      (JSON.parse(missingGraphRes.stderr()) as { readonly kind: string }).kind,
+      "usageFailure",
+    );
   });
 });
