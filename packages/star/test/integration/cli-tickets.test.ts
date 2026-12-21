@@ -1039,6 +1039,27 @@ void describe("star tickets CLI", () => {
         });
         assert.equal(precheckRes.exitCode, 1);
         assert.equal(precheckRes.stderr.includes("TICKET_NOT_FOUND"), true);
+        const precheckStruct = await runSourceCliCommand({
+          args: ["tickets", "status", "01", "99", "--status", "resolved"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(precheckStruct.exitCode, 1);
+        const precheckErr = parseJson<{
+          readonly code: string;
+          readonly recommendedAction?: string;
+        }>(precheckStruct.stderr);
+        assert.equal(precheckErr.data.code, "TICKET_NOT_FOUND");
+        assert.match(
+          precheckErr.data.recommendedAction ?? "",
+          /star tickets list/u,
+        );
+        assert.equal(
+          precheckRes.stderr.includes(
+            `Next: ${precheckErr.data.recommendedAction}`,
+          ),
+          true,
+        );
         assert.equal(
           readFileSync(s1.ticket.filePath, "utf8"),
           raw01BeforePrecheck,
@@ -1856,9 +1877,55 @@ void describe("star tickets CLI", () => {
             1,
             `Expected ${args.join(" ")} to fail for missing ticketsDir`,
           );
-          const err = parseJson<{ readonly code: string }>(res.stderr);
+          const err = parseJson<{
+            readonly code: string;
+            readonly recommendedAction?: string;
+          }>(res.stderr);
           assert.equal(err.data.code, "TICKETS_DIR_NOT_FOUND");
+          assert.match(
+            err.data.recommendedAction ?? "",
+            /ticketsDir.*star tickets init/iu,
+          );
+          assert.doesNotMatch(err.data.recommendedAction ?? "", /star turns/u);
         }
+
+        const missingDirText = await runSourceCliCommand({
+          args: ["tickets", "list", "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(missingDirText.exitCode, 1);
+        assert.match(missingDirText.stderr, /Next:.*ticketsDir/iu);
+
+        const missingConfigDir = path.join(envCtx.rootDir, "no-ticket-graph");
+        mkdirSync(missingConfigDir, { recursive: true });
+        const missingConfigStruct = await runSourceCliCommand({
+          args: ["tickets", "list"],
+          cwd: missingConfigDir,
+          env: envCtx.env,
+        });
+        const missingConfigText = await runSourceCliCommand({
+          args: ["tickets", "list", "--output", "text"],
+          cwd: missingConfigDir,
+          env: envCtx.env,
+        });
+        assert.equal(missingConfigStruct.exitCode, 1);
+        assert.equal(missingConfigText.exitCode, 1);
+        const missingConfigErr = parseJson<{
+          readonly code: string;
+          readonly recommendedAction?: string;
+        }>(missingConfigStruct.stderr);
+        assert.equal(missingConfigErr.data.code, "GRAPH_CONFIG_NOT_FOUND");
+        assert.match(
+          missingConfigErr.data.recommendedAction ?? "",
+          /star tickets init --completed-status.*--config/u,
+        );
+        assert.equal(
+          missingConfigText.stderr.includes(
+            `Next: ${missingConfigErr.data.recommendedAction}`,
+          ),
+          true,
+        );
 
         // Non-directory ticketsDir fails loudly across check, list, sync, status, and deps.
         writeFileSync(issuesDir, "not a directory\n", "utf8");
@@ -1873,8 +1940,12 @@ void describe("star tickets CLI", () => {
             1,
             `Expected ${args.join(" ")} to fail for non-directory ticketsDir`,
           );
-          const err = parseJson<{ readonly code: string }>(res.stderr);
+          const err = parseJson<{
+            readonly code: string;
+            readonly recommendedAction?: string;
+          }>(res.stderr);
           assert.equal(err.data.code, "TICKETS_DIR_INVALID");
+          assert.match(err.data.recommendedAction ?? "", /ticketsDir/iu);
         }
       });
     },

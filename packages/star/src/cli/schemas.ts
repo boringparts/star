@@ -343,6 +343,7 @@ export const quotaOutputSchema = quotaResponseSchema;
 export const cliFailurePayloadSchema = z.object({
   code: z.string().min(1),
   message: z.string().min(1),
+  recommendedAction: z.string().min(1).optional(),
   sessionId: sessionIdSchema.optional(),
   turnId: turnIdSchema.optional(),
   status: turnStatusSchema.optional(),
@@ -359,6 +360,7 @@ export const cliFailurePayloadSchema = z.object({
 export const notFoundFailurePayloadSchema = z.object({
   id: z.string().min(1),
   message: z.string().min(1),
+  recommendedAction: z.string().min(1).optional(),
 });
 
 export const daemonStatusInputSchema = z.object({});
@@ -382,7 +384,6 @@ export const daemonFailurePayloadSchema = cliFailurePayloadSchema.extend({
   ipcEndpoint: z.string().min(1).optional(),
   ownerIpcEndpoint: z.string().min(1).optional(),
   configPath: z.string().min(1).optional(),
-  recommendedAction: z.string().min(1).optional(),
   blockingTurns: z.array(daemonStopBlockerSchema).optional(),
 });
 
@@ -549,6 +550,7 @@ export const ticketsSyncOutputSchema = syncTicketGraphResultSchema;
 export const ticketFailurePayloadSchema = z.object({
   code: z.string().min(1),
   message: z.string().min(1),
+  recommendedAction: z.string().min(1).optional(),
   configPath: z.string().min(1).optional(),
   ticketGraphId: z.string().min(1).optional(),
   ticketId: z.string().min(1).optional(),

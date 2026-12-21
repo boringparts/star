@@ -3022,22 +3022,36 @@ void describe("@star/protocol domain contracts", () => {
     assert.equal(isManagedSubagentEnv({ STAR_MANAGED: "0" }), false);
     assert.equal(isManagedSubagentEnv({}), false);
 
-    for (const command of ["star", "star-hub"] as const) {
+    for (const [command, expectedPattern] of [
+      ["star", /star tickets.*--allow-nested-dispatch.*setup.*daemon/iu],
+      ["star-hub", /outer unmanaged caller.*star-hub/iu],
+    ] as const) {
       const formatted = formatManagedSubagentCliFailure({ command });
       assert.equal(formatted.destination, "stderr");
       assert.ok(formatted.chunk.endsWith("\n"));
-      const parsed = JSON.parse(formatted.chunk) as Record<string, unknown>;
-      assert.deepStrictEqual(parsed, {
-        schemaVersion: "3",
-        command,
-        outputMode: "structured",
-        kind: "failure",
-        variant: "managedForbidden",
-        data: {
-          code: "MANAGED_RECURSION_FORBIDDEN",
-          message: `Managed sub-agents (STAR_MANAGED=1) are forbidden from invoking ${command}.`,
-        },
-      });
+      const parsed = JSON.parse(formatted.chunk) as {
+        readonly schemaVersion: string;
+        readonly command: string;
+        readonly outputMode: string;
+        readonly kind: string;
+        readonly variant: string;
+        readonly data: {
+          readonly code: string;
+          readonly message: string;
+          readonly recommendedAction?: string;
+        };
+      };
+      assert.equal(parsed.schemaVersion, "3");
+      assert.equal(parsed.command, command);
+      assert.equal(parsed.outputMode, "structured");
+      assert.equal(parsed.kind, "failure");
+      assert.equal(parsed.variant, "managedForbidden");
+      assert.equal(parsed.data.code, "MANAGED_RECURSION_FORBIDDEN");
+      assert.equal(
+        parsed.data.message,
+        `Managed sub-agents (STAR_MANAGED=1) are forbidden from invoking ${command}.`,
+      );
+      assert.match(parsed.data.recommendedAction ?? "", expectedPattern);
     }
   });
 

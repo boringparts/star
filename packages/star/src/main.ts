@@ -16,6 +16,7 @@ import {
   formatManagedSubagentCliFailure,
   isTerminalTurnStatus,
   MAX_MILESTONES_TAIL,
+  resolveManagedSubagentRecommendedAction,
   ticketArchiveStatusSchema,
   type AgentSession,
   type ArchiveNotice,
@@ -331,7 +332,7 @@ const STAR_FAILURE_NEXT_STEPS: Readonly<Record<string, string>> = {
   NODE_CONFIG_CORRUPT:
     "Fix or re-write config.json via 'star setup --hub-url <url> --token-stdin' (or '--no-hub'), then run 'star setup --apply'.",
   HUB_SWITCH_BLOCKED:
-    "Close all open archived sessions, reclaim retained archived worktrees, and resume/drain pending archive uploads to the original Hub before switching (or update the token for the original Hub directly).",
+    "Close open archived sessions, clean dirty worktrees and run 'star gc' (or close with 'star close <sessionId> --keep-worktree' and wait for active shared sessions to close), and drain pending outbox items to the original Hub before switching (or update the token for the original Hub directly).",
   UNAPPLIED_NODE_CONFIG:
     "Run 'star setup --apply' or 'star daemon restart' to activate the updated config.json.",
   NODE_ALREADY_INITIALIZED:
@@ -353,6 +354,12 @@ const STAR_FAILURE_NEXT_STEPS: Readonly<Record<string, string>> = {
     "Align or unset conflicting STAR_HUB_INGEST_URL / STAR_HUB_INGEST_TOKEN, or run 'star setup' and 'star setup --apply'.",
   HARNESS_NOT_FOUND:
     "Run 'star doctor' and 'star models' to inspect installed harnesses on this node.",
+  HARNESS_AUTH_FAILED:
+    "Authenticate the harness on this node (check 'star doctor' and harness login state), then retry.",
+  HARNESS_PROTOCOL_ERROR:
+    "Inspect 'star doctor' and verify the installed harness version is compatible with Star, then retry.",
+  HARNESS_SPAWN_FAILED:
+    "Inspect 'star doctor' and confirm the harness executable is installed, executable, and accessible in PATH.",
   MODEL_NOT_FOUND:
     "Run 'star models' (or 'star models --harness <harness>') to list enabled models.",
   EFFORT_UNSUPPORTED:
@@ -403,8 +410,17 @@ const STAR_FAILURE_NEXT_STEPS: Readonly<Record<string, string>> = {
     "Inspect incomplete turns or gaps with 'star status <sessionId>' / 'star turns <sessionId>', or re-run without '--strict'.",
   OPERATION_ABORTED:
     "Re-run 'star status <id>' to check current state and resume waiting if needed.",
-  MANAGED_RECURSION_FORBIDDEN:
-    "Do not invoke 'star' inside a managed sub-agent session; report results back to the outer caller.",
+  MANAGED_RECURSION_FORBIDDEN: resolveManagedSubagentRecommendedAction("star"),
+  GRAPH_CONFIG_NOT_FOUND:
+    "Run 'star tickets init --completed-status <status>' to initialize a ticket graph, or pass '--config <path>'.",
+  TICKETS_DIR_NOT_FOUND:
+    "Check 'ticketsDir' in 'star-tickets.json' (or run 'star tickets init --completed-status <status>' to initialize a ticket graph).",
+  TICKETS_DIR_INVALID:
+    "Update 'ticketsDir' in 'star-tickets.json' so it points to a directory, not a file or invalid path.",
+  TICKET_NOT_FOUND:
+    "Run 'star tickets list' (or 'star tickets check') to inspect valid ticket IDs in this graph.",
+  MISSING_PREREQUISITE:
+    "Run 'star tickets list' to inspect valid prerequisite ticket IDs before setting dependencies.",
   DAEMON_STOP_BLOCKED_ACTIVE_TURNS:
     "Settle running turns with 'star wait' or stop them with 'star interrupt' / 'star kill <sessionId>' before stopping the daemon.",
   DAEMON_STOP_BLOCKED_UNKNOWN_TURNS:
@@ -435,13 +451,16 @@ const STAR_FAILURE_NEXT_STEPS: Readonly<Record<string, string>> = {
     "Set 'STAR_STATE_DIR' to a writable, non-symlink directory owned by your user.",
 };
 
-function resolveStarFailureNextStep(payload: {
-  readonly code: string;
-  readonly message: string;
-  readonly recommendedAction?: string | undefined;
-  readonly sessionId?: string | undefined;
-  readonly turnId?: string | undefined;
-}): string | undefined {
+function resolveStarFailureNextStep(
+  payload: {
+    readonly code: string;
+    readonly message: string;
+    readonly recommendedAction?: string | undefined;
+    readonly sessionId?: string | undefined;
+    readonly turnId?: string | undefined;
+  },
+  fallbackHint?: string,
+): string | undefined {
   if (payload.recommendedAction !== undefined) {
     return payload.recommendedAction;
   }
@@ -460,7 +479,7 @@ function resolveStarFailureNextStep(payload: {
     return STAR_FAILURE_NEXT_STEPS[payload.code];
   }
   if (payload.code.endsWith("_NOT_FOUND")) {
-    return STAR_NOT_FOUND_HINTS.sessionOrTurn;
+    return fallbackHint ?? STAR_NOT_FOUND_HINTS.sessionOrTurn;
   }
   if (payload.code.includes("CURSOR")) {
     return STAR_FAILURE_NEXT_STEPS.INVALID_CURSOR;
@@ -468,17 +487,76 @@ function resolveStarFailureNextStep(payload: {
   if (payload.code.includes("SYMLINK")) {
     return "Choose a real, non-symlink destination path without symlink parent directories.";
   }
-  return undefined;
+  return fallbackHint;
 }
 
-function createStarNotFoundTextFormatter(hint: string) {
-  return (payload: { readonly id: string; readonly message: string }) => {
-    const base = toSingleSafeLine(payload.message, "Not found.");
-    const withId = base.includes(payload.id) ? base : `${base} (${payload.id})`;
-    return text.line(
-      toSingleSafeLine(`${withId} Next: ${hint}`, `${base} Next: ${hint}`),
-    );
+function withStarRecommendedAction<
+  T extends {
+    readonly code: string;
+    readonly message: string;
+    readonly recommendedAction?: string | undefined;
+    readonly sessionId?: string | undefined;
+    readonly turnId?: string | undefined;
+  },
+>(
+  payload: T,
+  fallbackHint?: string,
+): Omit<T, "recommendedAction"> & { readonly recommendedAction?: string } {
+  const recommendedAction = resolveStarFailureNextStep(payload, fallbackHint);
+  if (recommendedAction !== undefined) {
+    return { ...payload, recommendedAction };
+  }
+  const { recommendedAction: _omitted, ...rest } = payload;
+  return rest;
+}
+
+function buildNotFoundFailurePayload(
+  payload: { readonly id: string; readonly message: string },
+  hint: string,
+) {
+  return {
+    ...payload,
+    recommendedAction: hint,
   };
+}
+
+function buildManagedForbiddenPayload(payload: {
+  readonly code: string;
+  readonly message: string;
+}) {
+  return withStarRecommendedAction(payload);
+}
+
+function buildExternalAttachmentRecommendedAction(attachment?: {
+  readonly externalUri?: string | undefined;
+}): string {
+  return attachment?.externalUri !== undefined
+    ? `Fetch the referenced resource from '${attachment.externalUri}' directly if accessible, or inspect the parent entry via 'star transcript <id>' and 'star entry <entryId>'.`
+    : "Inspect the parent entry via 'star transcript <id>' and 'star entry <entryId>' to check attachment metadata.";
+}
+
+function buildTurnFailureRecommendedAction(
+  turnId?: string,
+  sessionId?: string,
+): string {
+  const turnTarget = turnId ?? "<turnId>";
+  const sessionSuffix =
+    sessionId !== undefined ? ` (session ${sessionId})` : "";
+  return `Inspect diagnostics with 'star status ${turnTarget}' or 'star logs ${turnTarget}'${sessionSuffix}.`;
+}
+
+function formatNotFoundText(payload: {
+  readonly id: string;
+  readonly message: string;
+  readonly recommendedAction?: string | undefined;
+}) {
+  const base = toSingleSafeLine(payload.message, "Not found.");
+  const withId = base.includes(payload.id) ? base : `${base} (${payload.id})`;
+  const suffix =
+    payload.recommendedAction !== undefined
+      ? ` Next: ${payload.recommendedAction}`
+      : "";
+  return text.line(toSingleSafeLine(`${withId}${suffix}`, `${base}${suffix}`));
 }
 
 function formatReplyDeliveryLine(
@@ -529,6 +607,7 @@ function formatTurnOutcomeFailureText(payload: {
   readonly sessionId?: string | undefined;
   readonly turnId?: string | undefined;
   readonly status?: string | undefined;
+  readonly recommendedAction?: string | undefined;
   readonly replyDeliveryStatus?: ReplyDeliveryStatus | undefined;
   readonly replyDeliveryDetail?: string | undefined;
   readonly hasTranscriptGap?: boolean | undefined;
@@ -538,9 +617,6 @@ function formatTurnOutcomeFailureText(payload: {
   readonly archiveNotice?: ArchiveNotice | undefined;
   readonly message: string;
 }) {
-  const turnTarget = payload.turnId ?? "<turnId>";
-  const sessionSuffix =
-    payload.sessionId !== undefined ? ` (session ${payload.sessionId})` : "";
   const lines: [string, ...string[]] = [
     toSingleSafeLine(
       `Turn ${payload.turnId ?? ""} (${payload.status ?? "failed"}): ${payload.message}`,
@@ -569,8 +645,10 @@ function formatTurnOutcomeFailureText(payload: {
       observedTarget: payload.observedTarget,
       targetDivergence: payload.targetDivergence,
     }),
-    `Next: Inspect diagnostics with 'star status ${turnTarget}' or 'star logs ${turnTarget}'${sessionSuffix}.`,
   );
+  if (payload.recommendedAction !== undefined) {
+    lines.push(`Next: ${payload.recommendedAction}`);
+  }
   return text.lines(lines);
 }
 
@@ -652,11 +730,11 @@ function formatFailureTextString(payload: {
   readonly code: string;
   readonly message: string;
   readonly recommendedAction?: string | undefined;
-  readonly sessionId?: string | undefined;
-  readonly turnId?: string | undefined;
 }): string {
-  const nextStep = resolveStarFailureNextStep(payload);
-  const actionSuffix = nextStep !== undefined ? ` Next: ${nextStep}` : "";
+  const actionSuffix =
+    payload.recommendedAction !== undefined
+      ? ` Next: ${payload.recommendedAction}`
+      : "";
   return toSingleSafeLine(
     `[${payload.code}] ${payload.message}${actionSuffix}`,
     "Request failed.",
@@ -675,7 +753,7 @@ function buildTicketFailurePayload(failure: {
   const archiveNoticeParsed = archiveNoticeSchema.safeParse(
     details.archiveNotice,
   );
-  return {
+  return withStarRecommendedAction({
     code: failure.code,
     message: failure.message,
     ...(typeof details.configPath === "string"
@@ -722,7 +800,7 @@ function buildTicketFailurePayload(failure: {
         }
       : {}),
     ...(Array.isArray(details.items) ? { items: details.items } : {}),
-  };
+  });
 }
 
 function mapTicketCommandFailure<
@@ -739,6 +817,7 @@ function mapTicketCommandFailure<
       readonly managedForbidden: (payload: {
         readonly code: string;
         readonly message: string;
+        readonly recommendedAction?: string;
       }) => TManaged;
       readonly notFound?: (
         payload: ReturnType<typeof buildTicketFailurePayload>,
@@ -761,10 +840,12 @@ function mapTicketCommandFailure<
   const payload = buildTicketFailurePayload(failure);
   switch (failure.category) {
     case "managed_forbidden":
-      return outcome.failure.managedForbidden({
-        code: failure.code,
-        message: failure.message,
-      });
+      return outcome.failure.managedForbidden(
+        buildManagedForbiddenPayload({
+          code: failure.code,
+          message: failure.message,
+        }),
+      );
     case "not_found":
       return outcome.failure.notFound !== undefined
         ? outcome.failure.notFound(payload)
@@ -845,7 +926,7 @@ function buildDaemonFailurePayload(
     ? (details.blockingTurns as DaemonStopBlocker[])
     : undefined;
 
-  return {
+  return withStarRecommendedAction({
     code: failure.code,
     message: failure.message,
     ...(pid !== undefined ? { pid } : {}),
@@ -860,7 +941,7 @@ function buildDaemonFailurePayload(
     ...(configPath !== undefined ? { configPath } : {}),
     ...(recommendedAction !== undefined ? { recommendedAction } : {}),
     ...(blockingTurns !== undefined ? { blockingTurns } : {}),
-  };
+  });
 }
 
 function formatDaemonFailureText(payload: {
@@ -952,6 +1033,7 @@ function mapDaemonCommandFailure<
       readonly managedForbidden: (p: {
         readonly code: string;
         readonly message: string;
+        readonly recommendedAction?: string;
       }) => TManaged;
       readonly unresponsive: (
         p: ReturnType<typeof buildDaemonFailurePayload>,
@@ -987,10 +1069,12 @@ function mapDaemonCommandFailure<
   | TRejected {
   const variant = classifyDaemonFailureVariant(failure);
   if (variant === "managedForbidden") {
-    return outcome.failure.managedForbidden({
-      code: failure.code,
-      message: failure.message,
-    });
+    return outcome.failure.managedForbidden(
+      buildManagedForbiddenPayload({
+        code: failure.code,
+        message: failure.message,
+      }),
+    );
   }
   const payload = buildDaemonFailurePayload(failure);
   if (variant === "protocolIncompatible") {
@@ -1087,6 +1171,7 @@ function mapDaemonQueryFailure<
       readonly managedForbidden: (p: {
         readonly code: string;
         readonly message: string;
+        readonly recommendedAction?: string;
       }) => TManaged;
       readonly aborted: (
         p: ReturnType<typeof buildDaemonFailurePayload>,
@@ -1177,6 +1262,7 @@ function mapSetupCommandFailure<
       readonly managedForbidden: (p: {
         readonly code: string;
         readonly message: string;
+        readonly recommendedAction?: string;
       }) => TManaged;
       readonly nodeConflict: (
         p: ReturnType<typeof buildSetupFailurePayload>,
@@ -1194,10 +1280,12 @@ function mapSetupCommandFailure<
   },
 ): TManaged | TNodeConflict | TConfigConflict | TUnresponsive | TRejected {
   if (failure.category === "managed_forbidden") {
-    return outcome.failure.managedForbidden({
-      code: failure.code,
-      message: failure.message,
-    });
+    return outcome.failure.managedForbidden(
+      buildManagedForbiddenPayload({
+        code: failure.code,
+        message: failure.message,
+      }),
+    );
   }
   const payload = buildSetupFailurePayload(failure);
   if (failure.category === "node_conflict") {
@@ -1559,28 +1647,33 @@ function presentInvokeOrSendResult<
       readonly managedForbidden?: (p: {
         readonly code: string;
         readonly message: string;
+        readonly recommendedAction?: string;
       }) => TManaged;
       readonly aborted?: (p: {
         readonly code: string;
         readonly message: string;
+        readonly recommendedAction?: string;
         readonly sessionId?: string;
         readonly turnId?: string;
       }) => TAborted;
       readonly conflict: (p: {
         readonly code: string;
         readonly message: string;
+        readonly recommendedAction?: string;
         readonly sessionId?: string;
         readonly turnId?: string;
       }) => TConflict;
       readonly rejected: (p: {
         readonly code: string;
         readonly message: string;
+        readonly recommendedAction?: string;
         readonly sessionId?: string;
         readonly turnId?: string;
       }) => TRejected;
       readonly turnFailed: (p: {
         readonly code: string;
         readonly message: string;
+        readonly recommendedAction?: string;
         readonly sessionId: string;
         readonly turnId: string;
         readonly status: TurnStatus;
@@ -1604,17 +1697,7 @@ function presentInvokeOrSendResult<
   | TManaged
   | TAborted {
   if (result.kind === "aborted") {
-    if (outcome.failure.aborted) {
-      return outcome.failure.aborted({
-        code: result.code,
-        message: result.message,
-        ...(result.sessionId !== undefined
-          ? { sessionId: result.sessionId }
-          : {}),
-        ...(result.turnId !== undefined ? { turnId: result.turnId } : {}),
-      });
-    }
-    return outcome.failure.rejected({
+    const abortedPayload = withStarRecommendedAction({
       code: result.code,
       message: result.message,
       ...(result.sessionId !== undefined
@@ -1622,16 +1705,36 @@ function presentInvokeOrSendResult<
         : {}),
       ...(result.turnId !== undefined ? { turnId: result.turnId } : {}),
     });
+    if (outcome.failure.aborted) {
+      return outcome.failure.aborted(abortedPayload);
+    }
+    return outcome.failure.rejected(abortedPayload);
   }
   if (result.kind === "rejected") {
     if (result.statusCode === 403 && outcome.failure.managedForbidden) {
-      return outcome.failure.managedForbidden({
-        code: result.code,
-        message: result.message,
-      });
+      return outcome.failure.managedForbidden(
+        buildManagedForbiddenPayload({
+          code: result.code,
+          message: result.message,
+        }),
+      );
     }
     if (result.statusCode === 409) {
-      return outcome.failure.conflict({
+      return outcome.failure.conflict(
+        withStarRecommendedAction({
+          code: result.code,
+          message: result.message,
+          ...(result.existingSessionId !== undefined
+            ? { sessionId: result.existingSessionId }
+            : {}),
+          ...(result.existingTurnId !== undefined
+            ? { turnId: result.existingTurnId }
+            : {}),
+        }),
+      );
+    }
+    return outcome.failure.rejected(
+      withStarRecommendedAction({
         code: result.code,
         message: result.message,
         ...(result.existingSessionId !== undefined
@@ -1640,18 +1743,8 @@ function presentInvokeOrSendResult<
         ...(result.existingTurnId !== undefined
           ? { turnId: result.existingTurnId }
           : {}),
-      });
-    }
-    return outcome.failure.rejected({
-      code: result.code,
-      message: result.message,
-      ...(result.existingSessionId !== undefined
-        ? { sessionId: result.existingSessionId }
-        : {}),
-      ...(result.existingTurnId !== undefined
-        ? { turnId: result.existingTurnId }
-        : {}),
-    });
+      }),
+    );
   }
 
   if (result.kind === "accepted_detached") {
@@ -1743,6 +1836,10 @@ function presentInvokeOrSendResult<
   return outcome.failure.turnFailed({
     code: result.turn.error?.code ?? result.turn.status,
     message: result.turn.error?.message ?? fallbackMessage,
+    recommendedAction: buildTurnFailureRecommendedAction(
+      result.turn.turnId,
+      result.session.sessionId,
+    ),
     sessionId: result.session.sessionId,
     turnId: result.turn.turnId,
     status: result.turn.status,
@@ -2044,27 +2141,33 @@ function createStarCliContract(identity: CliCommandIdentity) {
               const res = await executeCreateCommand(dependencies, input);
               if (res.kind === "rejected") {
                 if (res.statusCode === 403) {
-                  return outcome.failure.managedForbidden({
-                    code: res.code,
-                    message: res.message,
-                  });
+                  return outcome.failure.managedForbidden(
+                    buildManagedForbiddenPayload({
+                      code: res.code,
+                      message: res.message,
+                    }),
+                  );
                 }
                 if (res.statusCode === 409) {
-                  return outcome.failure.conflict({
+                  return outcome.failure.conflict(
+                    withStarRecommendedAction({
+                      code: res.code,
+                      message: res.message,
+                      ...(res.existingSessionId !== undefined
+                        ? { sessionId: res.existingSessionId }
+                        : {}),
+                      ...(res.existingTurnId !== undefined
+                        ? { turnId: res.existingTurnId }
+                        : {}),
+                    }),
+                  );
+                }
+                return outcome.failure.rejected(
+                  withStarRecommendedAction({
                     code: res.code,
                     message: res.message,
-                    ...(res.existingSessionId !== undefined
-                      ? { sessionId: res.existingSessionId }
-                      : {}),
-                    ...(res.existingTurnId !== undefined
-                      ? { turnId: res.existingTurnId }
-                      : {}),
-                  });
-                }
-                return outcome.failure.rejected({
-                  code: res.code,
-                  message: res.message,
-                });
+                  }),
+                );
               }
               return outcome.data.created({
                 sessionId: res.session.sessionId,
@@ -2548,32 +2651,40 @@ function createStarCliContract(identity: CliCommandIdentity) {
             handler: async ({ input, dependencies, outcome }) => {
               const res = await executeInterruptCommand(dependencies, input);
               if (res.kind === "not_found") {
-                return outcome.failure.notFound({
-                  id: res.id,
-                  message: res.message,
-                });
+                return outcome.failure.notFound(
+                  buildNotFoundFailurePayload(
+                    { id: res.id, message: res.message },
+                    STAR_NOT_FOUND_HINTS.sessionOrTurn,
+                  ),
+                );
               }
               if (res.kind === "conflict") {
-                return outcome.failure.conflict({
-                  code: res.code,
-                  message: res.message,
-                  ...(res.sessionId !== undefined
-                    ? { sessionId: res.sessionId }
-                    : {}),
-                  ...(res.turnId !== undefined ? { turnId: res.turnId } : {}),
-                });
+                return outcome.failure.conflict(
+                  withStarRecommendedAction({
+                    code: res.code,
+                    message: res.message,
+                    ...(res.sessionId !== undefined
+                      ? { sessionId: res.sessionId }
+                      : {}),
+                    ...(res.turnId !== undefined ? { turnId: res.turnId } : {}),
+                  }),
+                );
               }
               if (res.kind === "failure") {
                 if (res.category === "managed_forbidden") {
-                  return outcome.failure.managedForbidden({
+                  return outcome.failure.managedForbidden(
+                    buildManagedForbiddenPayload({
+                      code: res.code,
+                      message: res.message,
+                    }),
+                  );
+                }
+                return outcome.failure.requestFailed(
+                  withStarRecommendedAction({
                     code: res.code,
                     message: res.message,
-                  });
-                }
-                return outcome.failure.requestFailed({
-                  code: res.code,
-                  message: res.message,
-                });
+                  }),
+                );
               }
               return outcome.data.interrupted(res.result);
             },
@@ -2605,9 +2716,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   },
                 },
                 failures: {
-                  notFound: createStarNotFoundTextFormatter(
-                    STAR_NOT_FOUND_HINTS.sessionOrTurn,
-                  ),
+                  notFound: formatNotFoundText,
                   conflict: formatFailureTextLine,
                   managedForbidden: formatFailureTextLine,
                   requestFailed: formatFailureTextLine,
@@ -2715,37 +2824,47 @@ function createStarCliContract(identity: CliCommandIdentity) {
             handler: async ({ input, dependencies, outcome }) => {
               const res = await executeWaitCommand(dependencies, input);
               if (res.kind === "not_found") {
-                return outcome.failure.notFound({
-                  id: input.targets.join(","),
-                  message: res.message,
-                });
+                return outcome.failure.notFound(
+                  buildNotFoundFailurePayload(
+                    { id: input.targets.join(","), message: res.message },
+                    STAR_NOT_FOUND_HINTS.sessionOrTurn,
+                  ),
+                );
               }
               if (res.kind === "conflict") {
-                return outcome.failure.conflict({
-                  code: res.code,
-                  message: res.message,
-                  ...(res.sessionId !== undefined
-                    ? { sessionId: res.sessionId }
-                    : {}),
-                });
+                return outcome.failure.conflict(
+                  withStarRecommendedAction({
+                    code: res.code,
+                    message: res.message,
+                    ...(res.sessionId !== undefined
+                      ? { sessionId: res.sessionId }
+                      : {}),
+                  }),
+                );
               }
               if (res.kind === "aborted") {
-                return outcome.failure.aborted({
-                  code: res.code,
-                  message: res.message,
-                });
+                return outcome.failure.aborted(
+                  withStarRecommendedAction({
+                    code: res.code,
+                    message: res.message,
+                  }),
+                );
               }
               if (res.kind === "failure") {
                 if (res.category === "managed_forbidden") {
-                  return outcome.failure.managedForbidden({
+                  return outcome.failure.managedForbidden(
+                    buildManagedForbiddenPayload({
+                      code: res.code,
+                      message: res.message,
+                    }),
+                  );
+                }
+                return outcome.failure.requestFailed(
+                  withStarRecommendedAction({
                     code: res.code,
                     message: res.message,
-                  });
-                }
-                return outcome.failure.requestFailed({
-                  code: res.code,
-                  message: res.message,
-                });
+                  }),
+                );
               }
               if (res.kind === "unsettled") {
                 return outcome.failure.unsettled(res.result);
@@ -2868,9 +2987,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   waited: formatWaitLines,
                 },
                 failures: {
-                  notFound: createStarNotFoundTextFormatter(
-                    STAR_NOT_FOUND_HINTS.sessionOrTurn,
-                  ),
+                  notFound: formatNotFoundText,
                   conflict: formatFailureTextLine,
                   unsettled: formatWaitLines,
                   aborted: formatFailureTextLine,
@@ -2944,17 +3061,21 @@ function createStarCliContract(identity: CliCommandIdentity) {
             handler: async ({ input, dependencies, outcome }) => {
               const result = await executeStatusCommand(dependencies, input.id);
               if (result.kind === "not_found") {
-                return outcome.failure.notFound({
-                  id: input.id,
-                  message: result.message,
-                });
+                return outcome.failure.notFound(
+                  buildNotFoundFailurePayload(
+                    { id: input.id, message: result.message },
+                    STAR_NOT_FOUND_HINTS.sessionOrTurn,
+                  ),
+                );
               }
               if (result.kind === "failure") {
                 if (result.category === "managed_forbidden") {
-                  return outcome.failure.managedForbidden({
-                    code: result.code,
-                    message: result.message,
-                  });
+                  return outcome.failure.managedForbidden(
+                    buildManagedForbiddenPayload({
+                      code: result.code,
+                      message: result.message,
+                    }),
+                  );
                 }
                 return outcome.failure.requestFailed(
                   buildDaemonFailurePayload(result),
@@ -3148,9 +3269,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   },
                 },
                 failures: {
-                  notFound: createStarNotFoundTextFormatter(
-                    STAR_NOT_FOUND_HINTS.sessionOrTurn,
-                  ),
+                  notFound: formatNotFoundText,
                   managedForbidden: formatFailureTextLine,
                   requestFailed: formatFailureTextLine,
                 },
@@ -3291,10 +3410,12 @@ function createStarCliContract(identity: CliCommandIdentity) {
               const list = await executeListCommand(dependencies, input);
               if (list.kind === "failure") {
                 if (list.category === "managed_forbidden") {
-                  return outcome.failure.managedForbidden({
-                    code: list.code,
-                    message: list.message,
-                  });
+                  return outcome.failure.managedForbidden(
+                    buildManagedForbiddenPayload({
+                      code: list.code,
+                      message: list.message,
+                    }),
+                  );
                 }
                 const payload = buildDaemonFailurePayload(list);
                 if (
@@ -3450,17 +3571,21 @@ function createStarCliContract(identity: CliCommandIdentity) {
             handler: async ({ input, dependencies, outcome }) => {
               const res = await executeTurnsCommand(dependencies, input);
               if (res.kind === "not_found") {
-                return outcome.failure.notFound({
-                  id: input.sessionId,
-                  message: res.message,
-                });
+                return outcome.failure.notFound(
+                  buildNotFoundFailurePayload(
+                    { id: input.sessionId, message: res.message },
+                    STAR_NOT_FOUND_HINTS.session,
+                  ),
+                );
               }
               if (res.kind === "failure") {
                 if (res.category === "managed_forbidden") {
-                  return outcome.failure.managedForbidden({
-                    code: res.code,
-                    message: res.message,
-                  });
+                  return outcome.failure.managedForbidden(
+                    buildManagedForbiddenPayload({
+                      code: res.code,
+                      message: res.message,
+                    }),
+                  );
                 }
                 const payload = buildDaemonFailurePayload(res);
                 if (
@@ -3494,9 +3619,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   turns: presentLocalTurnsText,
                 },
                 failures: {
-                  notFound: createStarNotFoundTextFormatter(
-                    STAR_NOT_FOUND_HINTS.session,
-                  ),
+                  notFound: formatNotFoundText,
                   managedForbidden: formatFailureTextLine,
                   rejected: formatFailureTextLine,
                   requestFailed: formatFailureTextLine,
@@ -3604,23 +3727,29 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 follow: input.follow,
               })) {
                 if (item.kind === "not_found") {
-                  return outcome.failure.notFound({
-                    id: input.id,
-                    message: item.message,
-                  });
+                  return outcome.failure.notFound(
+                    buildNotFoundFailurePayload(
+                      { id: input.id, message: item.message },
+                      STAR_NOT_FOUND_HINTS.sessionOrTurn,
+                    ),
+                  );
                 }
                 if (item.kind === "failure") {
                   if (item.category === "managed_forbidden") {
-                    return outcome.failure.managedForbidden({
-                      code: item.code,
-                      message: item.message,
-                    });
+                    return outcome.failure.managedForbidden(
+                      buildManagedForbiddenPayload({
+                        code: item.code,
+                        message: item.message,
+                      }),
+                    );
                   }
                   if (item.category === "aborted") {
-                    return outcome.failure.aborted({
-                      code: item.code,
-                      message: item.message,
-                    });
+                    return outcome.failure.aborted(
+                      withStarRecommendedAction({
+                        code: item.code,
+                        message: item.message,
+                      }),
+                    );
                   }
                   if (
                     item.category === "invalid_argument" ||
@@ -3628,15 +3757,19 @@ function createStarCliContract(identity: CliCommandIdentity) {
                     item.category === "node_conflict" ||
                     item.category === "state_conflict"
                   ) {
-                    return outcome.failure.rejected({
+                    return outcome.failure.rejected(
+                      withStarRecommendedAction({
+                        code: item.code,
+                        message: item.message,
+                      }),
+                    );
+                  }
+                  return outcome.failure.requestFailed(
+                    withStarRecommendedAction({
                       code: item.code,
                       message: item.message,
-                    });
-                  }
-                  return outcome.failure.requestFailed({
-                    code: item.code,
-                    message: item.message,
-                  });
+                    }),
+                  );
                 }
                 if (item.kind === "control") {
                   yield outcome.record.control(item.control);
@@ -3667,9 +3800,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                     ),
                 },
                 failures: {
-                  notFound: createStarNotFoundTextFormatter(
-                    STAR_NOT_FOUND_HINTS.sessionOrTurn,
-                  ),
+                  notFound: formatNotFoundText,
                   managedForbidden: formatFailureTextLine,
                   rejected: formatFailureTextLine,
                   aborted: formatFailureTextLine,
@@ -3765,22 +3896,28 @@ function createStarCliContract(identity: CliCommandIdentity) {
             handler: async ({ input, dependencies, outcome }) => {
               const res = await executeToolsCommand(dependencies, input);
               if (res.kind === "not_found") {
-                return outcome.failure.notFound({
-                  id: input.id,
-                  message: res.message,
-                });
+                return outcome.failure.notFound(
+                  buildNotFoundFailurePayload(
+                    { id: input.id, message: res.message },
+                    STAR_NOT_FOUND_HINTS.sessionOrTurn,
+                  ),
+                );
               }
               if (res.kind === "failure") {
                 if (res.category === "managed_forbidden") {
-                  return outcome.failure.managedForbidden({
+                  return outcome.failure.managedForbidden(
+                    buildManagedForbiddenPayload({
+                      code: res.code,
+                      message: res.message,
+                    }),
+                  );
+                }
+                return outcome.failure.requestFailed(
+                  withStarRecommendedAction({
                     code: res.code,
                     message: res.message,
-                  });
-                }
-                return outcome.failure.requestFailed({
-                  code: res.code,
-                  message: res.message,
-                });
+                  }),
+                );
               }
               return outcome.data.tools(res.data);
             },
@@ -3798,9 +3935,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   tools: presentLocalToolsText,
                 },
                 failures: {
-                  notFound: createStarNotFoundTextFormatter(
-                    STAR_NOT_FOUND_HINTS.sessionOrTurn,
-                  ),
+                  notFound: formatNotFoundText,
                   managedForbidden: formatFailureTextLine,
                   requestFailed: formatFailureTextLine,
                 },
@@ -3893,35 +4028,46 @@ function createStarCliContract(identity: CliCommandIdentity) {
             handler: async ({ input, dependencies, outcome }) => {
               const res = await executeToolCommand(dependencies, input);
               if (res.kind === "not_found") {
-                return outcome.failure.notFound({
-                  id:
-                    res.code === "TOOL_CALL_NOT_FOUND"
-                      ? input.toolCallId
-                      : input.id,
-                  message: res.message,
-                });
+                return outcome.failure.notFound(
+                  buildNotFoundFailurePayload(
+                    {
+                      id:
+                        res.code === "TOOL_CALL_NOT_FOUND"
+                          ? input.toolCallId
+                          : input.id,
+                      message: res.message,
+                    },
+                    STAR_NOT_FOUND_HINTS.toolCall,
+                  ),
+                );
               }
               if (res.kind === "conflict") {
-                return outcome.failure.conflict({
-                  code: res.code,
-                  message: res.message,
-                  ...(res.sessionId !== undefined
-                    ? { sessionId: res.sessionId }
-                    : {}),
-                  ...(res.turnId !== undefined ? { turnId: res.turnId } : {}),
-                });
+                return outcome.failure.conflict(
+                  withStarRecommendedAction({
+                    code: res.code,
+                    message: res.message,
+                    ...(res.sessionId !== undefined
+                      ? { sessionId: res.sessionId }
+                      : {}),
+                    ...(res.turnId !== undefined ? { turnId: res.turnId } : {}),
+                  }),
+                );
               }
               if (res.kind === "failure") {
                 if (res.category === "managed_forbidden") {
-                  return outcome.failure.managedForbidden({
+                  return outcome.failure.managedForbidden(
+                    buildManagedForbiddenPayload({
+                      code: res.code,
+                      message: res.message,
+                    }),
+                  );
+                }
+                return outcome.failure.requestFailed(
+                  withStarRecommendedAction({
                     code: res.code,
                     message: res.message,
-                  });
-                }
-                return outcome.failure.requestFailed({
-                  code: res.code,
-                  message: res.message,
-                });
+                  }),
+                );
               }
               return outcome.data.tool(res.data);
             },
@@ -3939,9 +4085,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   tool: presentLocalToolDetailText,
                 },
                 failures: {
-                  notFound: createStarNotFoundTextFormatter(
-                    STAR_NOT_FOUND_HINTS.toolCall,
-                  ),
+                  notFound: formatNotFoundText,
                   conflict: formatFailureTextLine,
                   managedForbidden: formatFailureTextLine,
                   requestFailed: formatFailureTextLine,
@@ -4048,36 +4192,47 @@ function createStarCliContract(identity: CliCommandIdentity) {
             handler: async ({ input, dependencies, outcome }) => {
               const res = await executeTranscriptCommand(dependencies, input);
               if (res.kind === "not_found") {
-                return outcome.failure.notFound({
-                  id:
-                    res.code === "SESSION_NOT_FOUND" ||
-                    res.code === "TARGET_NOT_FOUND"
-                      ? input.id
-                      : (input.turn ?? input.id),
-                  message: res.message,
-                });
+                return outcome.failure.notFound(
+                  buildNotFoundFailurePayload(
+                    {
+                      id:
+                        res.code === "SESSION_NOT_FOUND" ||
+                        res.code === "TARGET_NOT_FOUND"
+                          ? input.id
+                          : (input.turn ?? input.id),
+                      message: res.message,
+                    },
+                    STAR_NOT_FOUND_HINTS.sessionOrTurn,
+                  ),
+                );
               }
               if (res.kind === "conflict") {
-                return outcome.failure.conflict({
-                  code: res.code,
-                  message: res.message,
-                  ...(res.sessionId !== undefined
-                    ? { sessionId: res.sessionId }
-                    : {}),
-                  ...(res.turnId !== undefined ? { turnId: res.turnId } : {}),
-                });
+                return outcome.failure.conflict(
+                  withStarRecommendedAction({
+                    code: res.code,
+                    message: res.message,
+                    ...(res.sessionId !== undefined
+                      ? { sessionId: res.sessionId }
+                      : {}),
+                    ...(res.turnId !== undefined ? { turnId: res.turnId } : {}),
+                  }),
+                );
               }
               if (res.kind === "failure") {
                 if (res.category === "managed_forbidden") {
-                  return outcome.failure.managedForbidden({
+                  return outcome.failure.managedForbidden(
+                    buildManagedForbiddenPayload({
+                      code: res.code,
+                      message: res.message,
+                    }),
+                  );
+                }
+                return outcome.failure.requestFailed(
+                  withStarRecommendedAction({
                     code: res.code,
                     message: res.message,
-                  });
-                }
-                return outcome.failure.requestFailed({
-                  code: res.code,
-                  message: res.message,
-                });
+                  }),
+                );
               }
               return outcome.data.transcript(res.data);
             },
@@ -4095,9 +4250,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   transcript: presentLocalTranscriptText,
                 },
                 failures: {
-                  notFound: createStarNotFoundTextFormatter(
-                    STAR_NOT_FOUND_HINTS.sessionOrTurn,
-                  ),
+                  notFound: formatNotFoundText,
                   conflict: formatFailureTextLine,
                   managedForbidden: formatFailureTextLine,
                   requestFailed: formatFailureTextLine,
@@ -4172,35 +4325,46 @@ function createStarCliContract(identity: CliCommandIdentity) {
             handler: async ({ input, dependencies, outcome }) => {
               const res = await executeEntryCommand(dependencies, input);
               if (res.kind === "not_found") {
-                return outcome.failure.notFound({
-                  id:
-                    res.code === "SESSION_NOT_FOUND" &&
-                    input.session !== undefined
-                      ? input.session
-                      : input.entryId,
-                  message: res.message,
-                });
+                return outcome.failure.notFound(
+                  buildNotFoundFailurePayload(
+                    {
+                      id:
+                        res.code === "SESSION_NOT_FOUND" &&
+                        input.session !== undefined
+                          ? input.session
+                          : input.entryId,
+                      message: res.message,
+                    },
+                    STAR_NOT_FOUND_HINTS.transcriptEntry,
+                  ),
+                );
               }
               if (res.kind === "conflict") {
-                return outcome.failure.conflict({
-                  code: res.code,
-                  message: res.message,
-                  ...(res.sessionId !== undefined
-                    ? { sessionId: res.sessionId }
-                    : {}),
-                });
+                return outcome.failure.conflict(
+                  withStarRecommendedAction({
+                    code: res.code,
+                    message: res.message,
+                    ...(res.sessionId !== undefined
+                      ? { sessionId: res.sessionId }
+                      : {}),
+                  }),
+                );
               }
               if (res.kind === "failure") {
                 if (res.category === "managed_forbidden") {
-                  return outcome.failure.managedForbidden({
+                  return outcome.failure.managedForbidden(
+                    buildManagedForbiddenPayload({
+                      code: res.code,
+                      message: res.message,
+                    }),
+                  );
+                }
+                return outcome.failure.requestFailed(
+                  withStarRecommendedAction({
                     code: res.code,
                     message: res.message,
-                  });
-                }
-                return outcome.failure.requestFailed({
-                  code: res.code,
-                  message: res.message,
-                });
+                  }),
+                );
               }
               return outcome.data.entry(res.data);
             },
@@ -4218,9 +4382,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   entry: presentLocalEntryText,
                 },
                 failures: {
-                  notFound: createStarNotFoundTextFormatter(
-                    STAR_NOT_FOUND_HINTS.transcriptEntry,
-                  ),
+                  notFound: formatNotFoundText,
                   conflict: formatFailureTextLine,
                   managedForbidden: formatFailureTextLine,
                   requestFailed: formatFailureTextLine,
@@ -4308,49 +4470,69 @@ function createStarCliContract(identity: CliCommandIdentity) {
             handler: async ({ input, dependencies, outcome }) => {
               const res = await executeAttachmentCommand(dependencies, input);
               if (res.kind === "not_found") {
-                return outcome.failure.notFound({
-                  id:
-                    res.code === "SESSION_NOT_FOUND" &&
-                    input.session !== undefined
-                      ? input.session
-                      : input.attachmentId,
-                  message: res.message,
-                });
+                return outcome.failure.notFound(
+                  buildNotFoundFailurePayload(
+                    {
+                      id:
+                        res.code === "SESSION_NOT_FOUND" &&
+                        input.session !== undefined
+                          ? input.session
+                          : input.attachmentId,
+                      message: res.message,
+                    },
+                    STAR_NOT_FOUND_HINTS.attachment,
+                  ),
+                );
               }
               if (res.kind === "external_reference") {
-                return outcome.failure.externalReference({
-                  code: res.code,
-                  message: res.message,
-                  ...(res.reason !== undefined ? { reason: res.reason } : {}),
-                  ...(res.attachment !== undefined
-                    ? { attachment: res.attachment }
-                    : {}),
-                  ...(res.sessionId !== undefined
-                    ? { sessionId: res.sessionId }
-                    : {}),
-                  ...(res.turnId !== undefined ? { turnId: res.turnId } : {}),
-                });
+                return outcome.failure.externalReference(
+                  withStarRecommendedAction(
+                    {
+                      code: res.code,
+                      message: res.message,
+                      ...(res.reason !== undefined
+                        ? { reason: res.reason }
+                        : {}),
+                      ...(res.attachment !== undefined
+                        ? { attachment: res.attachment }
+                        : {}),
+                      ...(res.sessionId !== undefined
+                        ? { sessionId: res.sessionId }
+                        : {}),
+                      ...(res.turnId !== undefined
+                        ? { turnId: res.turnId }
+                        : {}),
+                    },
+                    buildExternalAttachmentRecommendedAction(res.attachment),
+                  ),
+                );
               }
               if (res.kind === "conflict") {
-                return outcome.failure.conflict({
-                  code: res.code,
-                  message: res.message,
-                  ...(res.sessionId !== undefined
-                    ? { sessionId: res.sessionId }
-                    : {}),
-                });
+                return outcome.failure.conflict(
+                  withStarRecommendedAction({
+                    code: res.code,
+                    message: res.message,
+                    ...(res.sessionId !== undefined
+                      ? { sessionId: res.sessionId }
+                      : {}),
+                  }),
+                );
               }
               if (res.kind === "failure") {
                 if (res.category === "managed_forbidden") {
-                  return outcome.failure.managedForbidden({
+                  return outcome.failure.managedForbidden(
+                    buildManagedForbiddenPayload({
+                      code: res.code,
+                      message: res.message,
+                    }),
+                  );
+                }
+                return outcome.failure.requestFailed(
+                  withStarRecommendedAction({
                     code: res.code,
                     message: res.message,
-                  });
-                }
-                return outcome.failure.requestFailed({
-                  code: res.code,
-                  message: res.message,
-                });
+                  }),
+                );
               }
               return outcome.data.downloaded(res.data);
             },
@@ -4368,9 +4550,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   downloaded: presentLocalAttachmentText,
                 },
                 failures: {
-                  notFound: createStarNotFoundTextFormatter(
-                    STAR_NOT_FOUND_HINTS.attachment,
-                  ),
+                  notFound: formatNotFoundText,
                   externalReference: presentLocalAttachmentFailureText,
                   conflict: formatFailureTextLine,
                   managedForbidden: formatFailureTextLine,
@@ -4465,22 +4645,28 @@ function createStarCliContract(identity: CliCommandIdentity) {
             handler: async ({ input, dependencies, outcome }) => {
               const res = await executeLedgerCommand(dependencies, input);
               if (res.kind === "not_found") {
-                return outcome.failure.notFound({
-                  id: input.id,
-                  message: res.message,
-                });
+                return outcome.failure.notFound(
+                  buildNotFoundFailurePayload(
+                    { id: input.id, message: res.message },
+                    STAR_NOT_FOUND_HINTS.sessionOrTurn,
+                  ),
+                );
               }
               if (res.kind === "failure") {
                 if (res.category === "managed_forbidden") {
-                  return outcome.failure.managedForbidden({
+                  return outcome.failure.managedForbidden(
+                    buildManagedForbiddenPayload({
+                      code: res.code,
+                      message: res.message,
+                    }),
+                  );
+                }
+                return outcome.failure.requestFailed(
+                  withStarRecommendedAction({
                     code: res.code,
                     message: res.message,
-                  });
-                }
-                return outcome.failure.requestFailed({
-                  code: res.code,
-                  message: res.message,
-                });
+                  }),
+                );
               }
               return outcome.data.ledger(res.data);
             },
@@ -4498,9 +4684,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   ledger: presentLocalLedgerText,
                 },
                 failures: {
-                  notFound: createStarNotFoundTextFormatter(
-                    STAR_NOT_FOUND_HINTS.sessionOrTurn,
-                  ),
+                  notFound: formatNotFoundText,
                   managedForbidden: formatFailureTextLine,
                   requestFailed: formatFailureTextLine,
                 },
@@ -4602,28 +4786,36 @@ function createStarCliContract(identity: CliCommandIdentity) {
             handler: async ({ input, dependencies, outcome }) => {
               const res = await executeExportCommand(dependencies, input);
               if (res.kind === "not_found") {
-                return outcome.failure.notFound({
-                  id: input.session,
-                  message: res.message,
-                });
+                return outcome.failure.notFound(
+                  buildNotFoundFailurePayload(
+                    { id: input.session, message: res.message },
+                    STAR_NOT_FOUND_HINTS.session,
+                  ),
+                );
               }
               if (res.kind === "conflict") {
-                return outcome.failure.conflict({
-                  code: res.code,
-                  message: res.message,
-                });
+                return outcome.failure.conflict(
+                  withStarRecommendedAction({
+                    code: res.code,
+                    message: res.message,
+                  }),
+                );
               }
               if (res.kind === "failure") {
                 if (res.category === "managed_forbidden") {
-                  return outcome.failure.managedForbidden({
+                  return outcome.failure.managedForbidden(
+                    buildManagedForbiddenPayload({
+                      code: res.code,
+                      message: res.message,
+                    }),
+                  );
+                }
+                return outcome.failure.requestFailed(
+                  withStarRecommendedAction({
                     code: res.code,
                     message: res.message,
-                  });
-                }
-                return outcome.failure.requestFailed({
-                  code: res.code,
-                  message: res.message,
-                });
+                  }),
+                );
               }
               return outcome.data.exported({
                 ...res.data,
@@ -4644,9 +4836,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   exported: presentLocalExportText,
                 },
                 failures: {
-                  notFound: createStarNotFoundTextFormatter(
-                    STAR_NOT_FOUND_HINTS.session,
-                  ),
+                  notFound: formatNotFoundText,
                   conflict: formatFailureTextLine,
                   managedForbidden: formatFailureTextLine,
                   requestFailed: formatFailureTextLine,
@@ -4730,30 +4920,38 @@ function createStarCliContract(identity: CliCommandIdentity) {
             handler: async ({ input, dependencies, outcome }) => {
               const res = await executeCloseCommand(dependencies, input);
               if (res.kind === "not_found") {
-                return outcome.failure.notFound({
-                  id: input.id,
-                  message: res.message,
-                });
+                return outcome.failure.notFound(
+                  buildNotFoundFailurePayload(
+                    { id: input.id, message: res.message },
+                    STAR_NOT_FOUND_HINTS.session,
+                  ),
+                );
               }
               if (res.kind === "conflict") {
-                return outcome.failure.conflict({
-                  code: res.code,
-                  message: res.message,
-                  sessionId: input.id,
-                  ...(res.turnId !== undefined ? { turnId: res.turnId } : {}),
-                });
+                return outcome.failure.conflict(
+                  withStarRecommendedAction({
+                    code: res.code,
+                    message: res.message,
+                    sessionId: input.id,
+                    ...(res.turnId !== undefined ? { turnId: res.turnId } : {}),
+                  }),
+                );
               }
               if (res.kind === "failure") {
                 if (res.category === "managed_forbidden") {
-                  return outcome.failure.managedForbidden({
+                  return outcome.failure.managedForbidden(
+                    buildManagedForbiddenPayload({
+                      code: res.code,
+                      message: res.message,
+                    }),
+                  );
+                }
+                return outcome.failure.requestFailed(
+                  withStarRecommendedAction({
                     code: res.code,
                     message: res.message,
-                  });
-                }
-                return outcome.failure.requestFailed({
-                  code: res.code,
-                  message: res.message,
-                });
+                  }),
+                );
               }
               return outcome.data.closed({
                 session: res.session,
@@ -4789,9 +4987,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   closed: buildCloseSuccessText,
                 },
                 failures: {
-                  notFound: createStarNotFoundTextFormatter(
-                    STAR_NOT_FOUND_HINTS.session,
-                  ),
+                  notFound: formatNotFoundText,
                   conflict: formatFailureTextLine,
                   managedForbidden: formatFailureTextLine,
                   requestFailed: formatFailureTextLine,
@@ -4871,30 +5067,38 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 keepWorktree: input.keepWorktree,
               });
               if (res.kind === "not_found") {
-                return outcome.failure.notFound({
-                  id: input.id,
-                  message: res.message,
-                });
+                return outcome.failure.notFound(
+                  buildNotFoundFailurePayload(
+                    { id: input.id, message: res.message },
+                    STAR_NOT_FOUND_HINTS.session,
+                  ),
+                );
               }
               if (res.kind === "conflict") {
-                return outcome.failure.conflict({
-                  code: res.code,
-                  message: res.message,
-                  sessionId: input.id,
-                  ...(res.turnId !== undefined ? { turnId: res.turnId } : {}),
-                });
+                return outcome.failure.conflict(
+                  withStarRecommendedAction({
+                    code: res.code,
+                    message: res.message,
+                    sessionId: input.id,
+                    ...(res.turnId !== undefined ? { turnId: res.turnId } : {}),
+                  }),
+                );
               }
               if (res.kind === "failure") {
                 if (res.category === "managed_forbidden") {
-                  return outcome.failure.managedForbidden({
+                  return outcome.failure.managedForbidden(
+                    buildManagedForbiddenPayload({
+                      code: res.code,
+                      message: res.message,
+                    }),
+                  );
+                }
+                return outcome.failure.requestFailed(
+                  withStarRecommendedAction({
                     code: res.code,
                     message: res.message,
-                  });
-                }
-                return outcome.failure.requestFailed({
-                  code: res.code,
-                  message: res.message,
-                });
+                  }),
+                );
               }
               return outcome.data.closed({
                 session: res.session,
@@ -4930,9 +5134,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                   closed: buildCloseSuccessText,
                 },
                 failures: {
-                  notFound: createStarNotFoundTextFormatter(
-                    STAR_NOT_FOUND_HINTS.session,
-                  ),
+                  notFound: formatNotFoundText,
                   conflict: formatFailureTextLine,
                   managedForbidden: formatFailureTextLine,
                   requestFailed: formatFailureTextLine,
@@ -4999,22 +5201,28 @@ function createStarCliContract(identity: CliCommandIdentity) {
             handler: async ({ input, dependencies, outcome }) => {
               const result = await executeGcCommand(dependencies, input);
               if (result.kind === "conflict") {
-                return outcome.failure.conflict({
-                  code: result.code,
-                  message: result.message,
-                });
+                return outcome.failure.conflict(
+                  withStarRecommendedAction({
+                    code: result.code,
+                    message: result.message,
+                  }),
+                );
               }
               if (result.kind === "failure") {
                 if (result.category === "managed_forbidden") {
-                  return outcome.failure.managedForbidden({
+                  return outcome.failure.managedForbidden(
+                    buildManagedForbiddenPayload({
+                      code: result.code,
+                      message: result.message,
+                    }),
+                  );
+                }
+                return outcome.failure.requestFailed(
+                  withStarRecommendedAction({
                     code: result.code,
                     message: result.message,
-                  });
-                }
-                return outcome.failure.requestFailed({
-                  code: result.code,
-                  message: result.message,
-                });
+                  }),
+                );
               }
               return outcome.data.cleaned({
                 nodeId: result.nodeId,
