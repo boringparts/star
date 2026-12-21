@@ -104,7 +104,6 @@ void describe("Hub ticket_graph_observation ingest and read API", () => {
         observedAt: "2026-12-20T01:00:00.000Z",
         ticketGraphId: graphId,
         payload: {
-          observationId: "obs_000000000000000000000001",
           operation: "init",
           replica: { copyRoot: "/repo-a", configPath: "star-tickets.json" },
           graphConfig: {
@@ -123,7 +122,6 @@ void describe("Hub ticket_graph_observation ingest and read API", () => {
         observedAt: "2026-12-20T01:01:00.000Z",
         ticketGraphId: graphId,
         payload: {
-          observationId: "obs_000000000000000000000002",
           operation: "status",
           replica: { copyRoot: "/repo-a", configPath: "star-tickets.json" },
           graphConfig: {
@@ -188,7 +186,6 @@ void describe("Hub ticket_graph_observation ingest and read API", () => {
         observedAt: "2026-12-20T01:02:00.000Z",
         ticketGraphId: graphId,
         payload: {
-          observationId: "obs_000000000000000000000003",
           operation: "status",
           replica: { copyRoot: "/repo-a", configPath: "star-tickets.json" },
           graphConfig: {
@@ -243,7 +240,6 @@ void describe("Hub ticket_graph_observation ingest and read API", () => {
         observedAt: "2026-12-20T01:03:00.000Z",
         ticketGraphId: graphId,
         payload: {
-          observationId: "obs_000000000000000000000004",
           operation: "status",
           replica: { copyRoot: "/repo-a", configPath: "star-tickets.json" },
           graphConfig: {
@@ -375,7 +371,7 @@ void describe("Hub ticket_graph_observation ingest and read API", () => {
       assert.equal(ticketsP2.items[0]?.fileState, "not_attempted");
       assert.equal(ticketsP2.items[1]?.status, "open");
 
-      // 3. GET /api/v2/ticket-history?ticketGraphId=:id&ticketId=01&includeContent=true (paginated)
+      // 3. GET /api/v2/ticket-history?ticketGraphId=:id&ticketId=01&includeContent=true (paginated descending)
       const histP1Res = await hub.app.request(
         `/api/v2/ticket-history?ticketGraphId=${graphId}&ticketId=01&includeContent=true&limit=1`,
         { headers: authHeaders(READ_TOKEN) },
@@ -385,8 +381,9 @@ void describe("Hub ticket_graph_observation ingest and read API", () => {
         await histP1Res.json(),
       );
       assert.equal(histP1.totalCount, 2);
-      assert.equal(histP1.items[0]?.items[0]?.statusAfter, "open");
-      assert.equal(histP1.items[0]?.items[0]?.content, md01V1);
+      assert.equal(histP1.items[0]?.items[0]?.statusBefore, "open");
+      assert.equal(histP1.items[0]?.items[0]?.statusAfter, "resolved");
+      assert.equal(histP1.items[0]?.items[0]?.content, md01V2);
       assert.ok(histP1.nextCursor !== undefined);
       const histP2Res = await hub.app.request(
         `/api/v2/ticket-history?ticketGraphId=${graphId}&ticketId=01&includeContent=true&limit=1&cursor=${encodeURIComponent(histP1.nextCursor)}`,
@@ -395,11 +392,10 @@ void describe("Hub ticket_graph_observation ingest and read API", () => {
       const histP2 = hubTicketHistoryPageResponseSchema.parse(
         await histP2Res.json(),
       );
-      assert.equal(histP2.items[0]?.items[0]?.statusBefore, "open");
-      assert.equal(histP2.items[0]?.items[0]?.statusAfter, "resolved");
-      assert.equal(histP2.items[0]?.items[0]?.content, md01V2);
+      assert.equal(histP2.items[0]?.items[0]?.statusAfter, "open");
+      assert.equal(histP2.items[0]?.items[0]?.content, md01V1);
 
-      // 4. GET /api/v2/ticket-history (filtered by time window)
+      // 4. GET /api/v2/ticket-history (filtered by time window, descending)
       const obsRes = await hub.app.request(
         `/api/v2/ticket-history?ticketGraphId=${graphId}&from=2026-12-20T01:02:00.000Z&to=2026-12-20T01:03:00.000Z`,
         { headers: authHeaders(READ_TOKEN) },
@@ -410,7 +406,7 @@ void describe("Hub ticket_graph_observation ingest and read API", () => {
       );
       assert.deepStrictEqual(
         obsPage.items.map((o) => o.factId),
-        [batchFact.factId, statusFact.factId],
+        [statusFact.factId, batchFact.factId],
       );
 
       // 5. GET /api/v2/ticket-observations/:factId?includeContent=true

@@ -4314,7 +4314,6 @@ void describe("@star/protocol domain contracts", () => {
     const blobHash =
       "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const basePayload = {
-      observationId: "obs_0123456789abcdef01234567",
       operation: "init" as const,
       replica: {
         copyRoot: "/repo-a",
@@ -4415,7 +4414,6 @@ void describe("@star/protocol domain contracts", () => {
     assert.equal(
       protocolExports.hubTicketObservationDetailResponseSchema.safeParse({
         factId: initFact.factId,
-        observationId: basePayload.observationId,
         nodeId: "node_alpha",
         ticketGraphId: "tg_0123456789abcdef01234567",
         operation: "init",
@@ -4535,7 +4533,6 @@ void describe("@star/protocol domain contracts", () => {
         items: [
           {
             factId: initFact.factId,
-            observationId: basePayload.observationId,
             nodeId: "node_alpha",
             ticketGraphId: "tg_0123456789abcdef01234567",
             operation: "init",
@@ -4556,7 +4553,6 @@ void describe("@star/protocol domain contracts", () => {
     assert.equal(
       protocolExports.hubTicketHistoryObservationSchema.safeParse({
         factId: initFact.factId,
-        observationId: basePayload.observationId,
         nodeId: "node_alpha",
         ticketGraphId: "tg_0123456789abcdef01234567",
         operation: "init",
@@ -4612,7 +4608,6 @@ void describe("@star/protocol domain contracts", () => {
     assert.equal(
       protocolExports.hubTicketObservationDetailResponseSchema.safeParse({
         factId: initFact.factId,
-        observationId: basePayload.observationId,
         nodeId: "node_alpha",
         ticketGraphId: "tg_0123456789abcdef01234567",
         operation: "init",
@@ -4741,5 +4736,16 @@ void describe("@star/protocol domain contracts", () => {
       }).success,
       false,
     );
+  });
+
+  void it("explains explicit timezone offset requirement when isoTimestampSchema rejects offsetless input", () => {
+    const parsed = protocolExports.isoTimestampSchema.safeParse(
+      "2026-12-20T00:00:00",
+    );
+    assert.equal(parsed.success, false);
+    const message = parsed.error.issues[0]?.message ?? "";
+    assert.match(message, /timezone offset/iu);
+    assert.match(message, /Z/u);
+    assert.match(message, /±HH:MM/u);
   });
 });

@@ -1173,7 +1173,6 @@ void test(
                   observedAt: t1,
                   subject: { ticketGraphId: graphId },
                   payload: {
-                    observationId: "obs_pg_1",
                     operation: "status",
                     replica: {
                       copyRoot: "/repo",

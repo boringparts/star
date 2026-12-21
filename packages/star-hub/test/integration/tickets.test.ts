@@ -101,7 +101,6 @@ void describe("star-hub tickets read-only commands", () => {
         observedAt: "2026-12-20T03:00:00.000Z",
         subject: { ticketGraphId: graphId },
         payload: {
-          observationId: "obs_111111111111111111111111",
           operation: "deps" as const,
           replica: { copyRoot: "/repo-x", configPath: "star-tickets.json" },
           graphConfig: {
@@ -132,7 +131,6 @@ void describe("star-hub tickets read-only commands", () => {
         observedAt: "2026-12-20T03:01:00.000Z",
         subject: { ticketGraphId: graphId },
         payload: {
-          observationId: "obs_222222222222222222222222",
           operation: "status" as const,
           replica: { copyRoot: "/repo-x", configPath: "star-tickets.json" },
           graphConfig: {
@@ -253,7 +251,16 @@ void describe("star-hub tickets read-only commands", () => {
       assert.equal(list.items[0]?.ticketId, "01");
       assert.equal(list.items[0]?.status, "resolved");
 
-      // history paginated with --include-content
+      const histHelpRes = await runStarHub({
+        args: ["tickets", "history", "--help"],
+        env: {},
+        cwd: dir,
+      });
+      assert.equal(histHelpRes.exitCode, 0);
+      assert.match(histHelpRes.stdout, /descending/iu);
+      assert.match(histHelpRes.stdout, /newest observation first/iu);
+
+      // history paginated with --include-content (descending: newest first)
       const histP1Res = await runStarHub({
         args: [
           "tickets",
@@ -273,7 +280,7 @@ void describe("star-hub tickets read-only commands", () => {
       const histP1 = hubTicketHistoryPageResponseSchema.parse(
         (JSON.parse(histP1Res.stdout) as { data: unknown }).data,
       );
-      assert.equal(histP1.items[0]?.items[0]?.content, md1);
+      assert.equal(histP1.items[0]?.items[0]?.content, md2);
       assert.ok(histP1.nextCursor !== undefined);
 
       const histP2Res = await runStarHub({
@@ -297,20 +304,33 @@ void describe("star-hub tickets read-only commands", () => {
       const histP2 = hubTicketHistoryPageResponseSchema.parse(
         (JSON.parse(histP2Res.stdout) as { data: unknown }).data,
       );
-      assert.equal(histP2.items[0]?.items[0]?.content, md2);
+      assert.equal(histP2.items[0]?.items[0]?.content, md1);
 
-      // history text output (without --ticket) lists observations
+      // history text output (without --ticket) lists observations with Content: block formatting
       const obsTextRes = await runStarHub({
-        args: ["tickets", "history", "--graph", graphId, "--output", "text"],
+        args: [
+          "tickets",
+          "history",
+          "--graph",
+          graphId,
+          "--include-content",
+          "--output",
+          "text",
+        ],
         env: readEnv,
         cwd: dir,
       });
       assert.equal(obsTextRes.exitCode, 0);
       assert.match(obsTextRes.stdout, /TicketHistory:/u);
       assert.match(obsTextRes.stdout, /obs_111111111111111111111111/u);
+      assert.match(obsTextRes.stdout, /^ {6}Content:\n {8}---$/mu);
       assert.match(
         obsTextRes.stdout,
         /InspectMore: star-hub tickets observation obs_111111111111111111111111/u,
+      );
+      assert.ok(
+        obsTextRes.stdout.indexOf("obs_222222222222222222222222") <
+          obsTextRes.stdout.indexOf("obs_111111111111111111111111"),
       );
 
       // history filtered by --operation

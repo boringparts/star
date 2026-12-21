@@ -25,4 +25,8 @@ export const nodeIdSchema = z
   );
 export const requestIdSchema = z.string().trim().min(1).max(256);
 
-export const isoTimestampSchema = z.iso.datetime({ offset: true });
+export const isoTimestampSchema = z.iso.datetime({
+  offset: true,
+  error:
+    "Invalid ISO-8601 timestamp: must include an explicit timezone offset ('Z' or '±HH:MM', e.g. '2026-12-20T00:00:00Z').",
+});

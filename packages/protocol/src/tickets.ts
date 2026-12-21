@@ -527,7 +527,6 @@ export type ArchivedTicketItem = z.output<typeof archivedTicketItemSchema>;
 
 export const ticketGraphObservationFactPayloadSchema = z
   .strictObject({
-    observationId: ticketObservationIdSchema,
     operation: ticketObservationOperationSchema,
     replica: ticketObservationReplicaSchema,
     graphConfig: ticketObservationGraphConfigSchema.optional(),

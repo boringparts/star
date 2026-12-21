@@ -169,7 +169,6 @@ void describe("star-hub tickets history origin reverse lookup CLI", () => {
           observedAt: "2026-12-20T03:01:00.000Z",
           subject: { ticketGraphId: graphId },
           payload: {
-            observationId: "obs_232300000000000000000001",
             operation: "status",
             replica: { copyRoot: "/repo", configPath: "star-tickets.json" },
             graphConfig: {
@@ -203,7 +202,6 @@ void describe("star-hub tickets history origin reverse lookup CLI", () => {
           observedAt: "2026-12-20T03:01:30.000Z",
           subject: { ticketGraphId: graphId },
           payload: {
-            observationId: "obs_232300000000000000000002",
             operation: "status",
             replica: { copyRoot: "/repo", configPath: "star-tickets.json" },
             graphConfig: {
@@ -281,8 +279,8 @@ void describe("star-hub tickets history origin reverse lookup CLI", () => {
       const p1Env = JSON.parse(p1.stdout) as { readonly data: unknown };
       const p1Data = hubTicketHistoryPageResponseSchema.parse(p1Env.data);
       assert.equal(p1Data.totalCount, 2);
-      assert.equal(p1Data.items[0]?.items[0]?.ticketId, "07");
-      assert.equal(p1Data.items[0]?.items[0]?.content, md07);
+      assert.equal(p1Data.items[0]?.items[0]?.ticketId, "08");
+      assert.equal(p1Data.items[0]?.items[0]?.content, md08);
       assert.ok(p1Data.nextCursor !== undefined);
 
       const p2Text = await runStarHub({
@@ -302,7 +300,7 @@ void describe("star-hub tickets history origin reverse lookup CLI", () => {
         cwd: dir,
       });
       assert.equal(p2Text.exitCode, 0, p2Text.stderr);
-      assert.match(p2Text.stdout, /08\s+tch_/u);
+      assert.match(p2Text.stdout, /07\s+tch_/u);
       assert.match(
         p2Text.stdout,
         new RegExp(`ticketChangeOrigin=${sessionId}/${turnId}`, "u"),
@@ -359,6 +357,10 @@ void describe("star-hub tickets history origin reverse lookup CLI", () => {
         cwd: dir,
       });
       assert.equal(obsDetailText.exitCode, 0, obsDetailText.stderr);
+      assert.equal(
+        obsDetailText.stdout.split("\n")[0],
+        "TicketObservation: obs_232300000000000000000001",
+      );
       assert.match(
         obsDetailText.stdout,
         new RegExp(

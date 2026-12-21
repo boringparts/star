@@ -678,6 +678,8 @@ void describe("star-hub CLI --output text behavior and structured parity", () =>
     assert.match(rootHelp.stdout(), /--schema=failures:structured/u);
     assert.match(rootHelp.stdout(), /--schema=records:structured/u);
     assert.match(rootHelp.stdout(), /--schema=wire:structured/u);
+    assert.match(rootHelp.stdout(), /static archived milestone replay/iu);
+    assert.equal(/streaming `logs`/iu.test(rootHelp.stdout()), false);
     assert.equal(rootHelp.stdout().includes("STAR_HUB_URL"), false);
     assert.equal(rootHelp.stdout().includes("--json"), false);
 
@@ -739,4 +741,290 @@ void describe("star-hub CLI --output text behavior and structured parity", () =>
       "wire",
     );
   });
+
+  void it(
+    "renders per-factType semantic summaries in execution-events --output text without 64-char sha256 spam",
+    { timeout: 60_000 },
+    async (t) => {
+      const hub = await startBuiltHubServer();
+      t.after(async () => {
+        await hub.stop();
+      });
+
+      const client = hc<HubApi>(hub.baseUrl);
+      const t0 = "2026-12-16T09:00:00.000Z";
+      const t1 = "2026-12-16T09:00:01.000Z";
+      const t2 = "2026-12-16T09:00:02.000Z";
+      const t3 = "2026-12-16T09:00:03.000Z";
+      const t4 = "2026-12-16T09:00:04.000Z";
+      const t5 = "2026-12-16T09:00:05.000Z";
+      const t6 = "2026-12-16T09:00:06.000Z";
+      const t7 = "2026-12-16T09:00:07.000Z";
+      const t8 = "2026-12-16T09:00:08.000Z";
+
+      const ingestRes = await client.api.v2.ingest.batch.$post(
+        {
+          json: buildTestBatch({
+            nodeId: "node-evt-sum",
+            sentAt: t8,
+            sessions: [
+              {
+                factId: "fct_evt_ses",
+                observedAt: t0,
+                session: {
+                  sessionId: "ses_evt_sum",
+                  nodeId: "node-evt-sum",
+                  lifecycle: "closed",
+                  summaryStatus: "closed",
+                  executionTarget: { harness: "codex", model: "gpt-5.4" },
+                  effortSelection: "harness_default",
+                  workspace: {
+                    mode: "worktree",
+                    requestedCwd: "/repo",
+                    effectiveCwd: "/wt/evt",
+                    repoRoot: "/repo",
+                    worktreePath: "/wt/evt",
+                    keepWorktree: false,
+                    worktreeRetained: false,
+                  },
+                  archiveMode: "hub",
+                  archiveHubUrl: hub.baseUrl,
+                  nativeContextRecoverable: false,
+                  turnCount: 1,
+                  latestTurnId: "trn_evt_sum",
+                  latestTurnStatus: "completed",
+                  createdAt: t0,
+                  updatedAt: t0,
+                  closedAt: t0,
+                },
+              },
+              {
+                factId: "fct_evt_ses_keep",
+                observedAt: t0,
+                session: {
+                  sessionId: "ses_evt_keep",
+                  nodeId: "node-evt-sum",
+                  lifecycle: "closed",
+                  summaryStatus: "closed",
+                  executionTarget: { harness: "codex", model: "gpt-5.4" },
+                  effortSelection: "harness_default",
+                  workspace: {
+                    mode: "worktree",
+                    requestedCwd: "/repo",
+                    effectiveCwd: "/wt/evt-keep",
+                    repoRoot: "/repo",
+                    worktreePath: "/wt/evt-keep",
+                    keepWorktree: true,
+                    worktreeRetained: true,
+                  },
+                  archiveMode: "hub",
+                  archiveHubUrl: hub.baseUrl,
+                  nativeContextRecoverable: false,
+                  turnCount: 0,
+                  createdAt: t0,
+                  updatedAt: t0,
+                  closedAt: t0,
+                },
+              },
+            ],
+            turns: [
+              {
+                factId: "fct_evt_trn",
+                observedAt: t1,
+                turn: {
+                  turnId: "trn_evt_sum",
+                  sessionId: "ses_evt_sum",
+                  turnSeq: 2,
+                  status: "completed",
+                  requestedTarget: { harness: "codex", model: "gpt-5.4" },
+                  effortSelection: "harness_default",
+                  replyDeliveryStatus: "delivered",
+                  hasTranscriptGap: false,
+                  startedAt: t1,
+                  endedAt: t1,
+                },
+              },
+            ],
+            milestones: [
+              {
+                factId: "fct_evt_ms",
+                observedAt: t2,
+                milestone: {
+                  milestoneId: "ms_evt_1",
+                  sessionId: "ses_evt_sum",
+                  sequence: 1,
+                  turnId: "trn_evt_sum",
+                  kind: "tool.ended",
+                  observedAt: t2,
+                  summary: "Ran unit tests cleanly",
+                },
+              },
+            ],
+            toolCalls: [
+              {
+                factId: "fct_evt_tc",
+                observedAt: t3,
+                toolCall: {
+                  toolCallId: "tc_evt_1",
+                  sessionId: "ses_evt_sum",
+                  turnId: "trn_evt_sum",
+                  toolName: "read_file",
+                  status: "completed",
+                  startedAt: t3,
+                  endedAt: t3,
+                  completeness: "complete",
+                },
+              },
+            ],
+            transcriptEntries: [
+              {
+                factId: "fct_evt_tx",
+                observedAt: t4,
+                entry: {
+                  entryId: "ent_evt_1",
+                  sessionId: "ses_evt_sum",
+                  sequence: 1,
+                  turnId: "trn_evt_sum",
+                  observedAt: t4,
+                  source: "harness",
+                  harness: "codex",
+                  kind: "assistant_message",
+                  role: "final",
+                  byteLength: 128,
+                  completeness: "complete",
+                  contentText: "All checks passed.",
+                },
+              },
+            ],
+            usageLedger: [
+              {
+                factId: "fct_evt_usage",
+                observedAt: t5,
+                entry: {
+                  ledgerId: "ldg_evt_1",
+                  nodeId: "node-evt-sum",
+                  sessionId: "ses_evt_sum",
+                  turnId: "trn_evt_sum",
+                  harness: "codex",
+                  model: "gpt-5.4",
+                  observedAt: t5,
+                  tokens: {
+                    inputTokens: 120,
+                    outputTokens: 35,
+                    totalTokens: 155,
+                  },
+                  cost: {
+                    rawAmount: 0.012,
+                    currency: "USD",
+                    source: "harness_reported_actual",
+                  },
+                },
+              },
+            ],
+            quotaSnapshots: [
+              {
+                snapshotId: "qsn_evt_1",
+                nodeId: "node-evt-sum",
+                harness: "codex",
+                observedAt: t6,
+                rateLimitError: "429 retry after 30s",
+                windows: [
+                  {
+                    scope: "account",
+                    windowKey: "primary",
+                    usedPercent: 80,
+                    limited: true,
+                  },
+                ],
+              },
+            ],
+            worktreeReclamations: [
+              {
+                factId: "fct_evt_wt_reclaim",
+                sessionId: "ses_evt_sum",
+                observedAt: t7,
+                payload: {
+                  outcome: "reclaimed",
+                  worktreePath: "/wt/evt",
+                  reclamation: {
+                    reclaimedAt: t7,
+                    commitHash: "abcdef1234567890",
+                    preservedGitRef: "refs/star/kept/ses_evt_sum",
+                  },
+                },
+              },
+              {
+                factId: "fct_evt_wt_keep",
+                sessionId: "ses_evt_keep",
+                observedAt: t8,
+                payload: {
+                  outcome: "retained",
+                  worktreePath: "/wt/evt-keep",
+                  retentionReason: "explicit_keep",
+                  retentionDetail: "Kept for review",
+                  final: true,
+                },
+              },
+            ],
+          }),
+        },
+        { headers: { authorization: `Bearer ${hub.ingestToken}` } },
+      );
+      assert.equal(ingestRes.status, 200, await ingestRes.text());
+
+      const out = testRuntime({
+        args: [
+          "execution-events",
+          "--node",
+          "node-evt-sum",
+          "--output",
+          "text",
+        ],
+        env: {
+          STAR_HUB_READ_URL: hub.baseUrl,
+          STAR_HUB_READ_TOKEN: hub.readToken,
+        },
+      });
+      assert.equal(await runCli(out.runtime), 0, out.stderr());
+      const stdout = out.stdout();
+      assert.equal(stdout.includes("sha256="), false, stdout);
+      assert.equal(/[0-9a-f]{64}/u.test(stdout), false, stdout);
+      assert.match(
+        stdout,
+        /\[session_state\].*lifecycle=closed.*summaryStatus=closed/u,
+      );
+      assert.match(
+        stdout,
+        /\[turn_observation\].*turnSeq=2.*status=completed.*replyDelivery=delivered/u,
+      );
+      assert.match(
+        stdout,
+        /\[milestone\].*kind=tool\.ended.*summary=Ran unit tests cleanly/u,
+      );
+      assert.match(
+        stdout,
+        /\[tool_call_observation\].*toolName=read_file.*status=completed.*completeness=complete/u,
+      );
+      assert.match(
+        stdout,
+        /\[transcript_entry\].*kind=assistant_message.*role=final.*completeness=complete.*bytes=128/u,
+      );
+      assert.match(
+        stdout,
+        /\[usage_ledger\].*model=gpt-5\.4.*in=120.*out=35.*total=155.*cost=0\.012USD/u,
+      );
+      assert.match(
+        stdout,
+        /\[quota_snapshot\].*harness=codex.*windows=1.*rateLimitError=429 retry after 30s/u,
+      );
+      assert.match(
+        stdout,
+        /\[worktree_reclamation\].*outcome=reclaimed.*commitHash=abcdef1234567890.*preservedGitRef=refs\/star\/kept\/ses_evt_sum/u,
+      );
+      assert.match(
+        stdout,
+        /\[worktree_reclamation\].*outcome=retained.*final=true.*retentionReason=explicit_keep/u,
+      );
+    },
+  );
 });
