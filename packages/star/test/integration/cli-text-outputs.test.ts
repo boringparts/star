@@ -980,6 +980,25 @@ void describe("star CLI --output text behavior and structured parity", () => {
         assert.match(statusActiveText.stdout, /blocked_active_turn/u);
         assert.match(statusActiveText.stdout, /activeTurn=running/u);
 
+        const waitTimeoutJson = await runSourceCliCommand({
+          args: ["wait", gateData.turnId, "--timeout-ms", "120"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(waitTimeoutJson.exitCode, 1);
+        const waitTimeoutErr = JSON.parse(waitTimeoutJson.stderr) as {
+          readonly variant: string;
+          readonly data: {
+            readonly recommendedAction?: string;
+          };
+        };
+        assert.equal(waitTimeoutErr.variant, "unsettled");
+        assert.equal(
+          typeof waitTimeoutErr.data.recommendedAction,
+          "string",
+          "wait timeout JSON must include recommendedAction",
+        );
+
         const waitTimeoutText = await runSourceCliCommand({
           args: [
             "wait",
@@ -999,8 +1018,43 @@ void describe("star CLI --output text behavior and structured parity", () => {
           waitTimeoutText.stderr,
           new RegExp(`PendingTurns:.*${gateData.turnId}`, "u"),
         );
+        assert.ok(
+          waitTimeoutText.stderr.includes(
+            `Next: ${waitTimeoutErr.data.recommendedAction}`,
+          ),
+          `expected wait timeout text Next: to match JSON recommendedAction (${String(waitTimeoutErr.data.recommendedAction)}), got:\n${waitTimeoutText.stderr}`,
+        );
 
         await envCtx.killDaemonForcefully();
+        const waitBlockedUnknownJson = await runSourceCliCommand({
+          args: ["wait", gateData.turnId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(waitBlockedUnknownJson.exitCode, 1);
+        const waitBlockedUnknownErr = JSON.parse(
+          waitBlockedUnknownJson.stderr,
+        ) as {
+          readonly variant: string;
+          readonly data: {
+            readonly recommendedAction?: string;
+          };
+        };
+        assert.equal(waitBlockedUnknownErr.variant, "unsettled");
+        assert.equal(
+          typeof waitBlockedUnknownErr.data.recommendedAction,
+          "string",
+          "wait blockedByUnknown JSON must include recommendedAction",
+        );
+        assert.doesNotMatch(
+          waitBlockedUnknownErr.data.recommendedAction ?? "",
+          /single-session worker/iu,
+        );
+        assert.match(
+          waitBlockedUnknownErr.data.recommendedAction ?? "",
+          /exclusive worker/iu,
+        );
+
         const waitBlockedUnknownText = await runSourceCliCommand({
           args: ["wait", gateData.turnId, "--output", "text"],
           cwd: envCtx.repoDir,
@@ -1014,6 +1068,12 @@ void describe("star CLI --output text behavior and structured parity", () => {
           new RegExp(`UnknownTurns:.*${gateData.turnId}`, "u"),
         );
         assert.match(waitBlockedUnknownText.stderr, /UnverifiedTargets:/u);
+        assert.ok(
+          waitBlockedUnknownText.stderr.includes(
+            `Next: ${waitBlockedUnknownErr.data.recommendedAction}`,
+          ),
+          `expected wait blockedByUnknown text Next: to match JSON recommendedAction (${String(waitBlockedUnknownErr.data.recommendedAction)}), got:\n${waitBlockedUnknownText.stderr}`,
+        );
 
         // Release gate & close sessions cleanly so zero workers remain.
         writeFileSync(gateReleaseFile, "go", "utf8");

@@ -206,6 +206,7 @@ export const waitOutputSchema = z.object({
   pendingTurnIds: z.array(turnIdSchema),
   blockedByUnknown: z.boolean(),
   timedOut: z.boolean(),
+  recommendedAction: z.string().min(1).optional(),
 });
 
 export const statusInputSchema = z.object({

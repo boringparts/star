@@ -1150,10 +1150,10 @@ if (mode === "deny") {
         turnId: unauthRun.turn.turnId,
       });
 
-      // Unauthorized session on shared worker is rejected for both CLI and SDK --turn lookup even with forged MCODE_SESSION_ID.
+      // Unauthorized session on exclusive worker is rejected for both CLI and SDK --turn lookup even with forged MCODE_SESSION_ID.
       assertManagedForbiddenCliResult(
         readCapturedResult(unauthTurnCliOut),
-        "shared-worker unauth CLI --turn with forged MCODE_SESSION_ID",
+        "exclusive-worker unauth CLI --turn with forged MCODE_SESSION_ID",
       );
       const unauthSdk = readCapturedResult(unauthTurnSdkOut);
       assert.equal(unauthSdk.status, 0, unauthSdk.stderr);
