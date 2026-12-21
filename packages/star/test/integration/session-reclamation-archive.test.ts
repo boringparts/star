@@ -597,10 +597,36 @@ void describe("Session close and independent worktree reclamation archive facts"
             workspace: "inherit",
             cwd: keepWt,
           });
-          await client.closeSession({
+          const keepCreatorClose = await client.closeSession({
             sessionId: keepSessionId,
             keepWorktree: true,
           });
+          assert.equal(keepCreatorClose.worktreeRetained, true);
+          assert.equal(keepCreatorClose.session.workspace.keepWorktree, true);
+          assert.equal(
+            keepCreatorClose.worktreeRetainedReason,
+            "shared_in_use",
+          );
+          assert.match(
+            keepCreatorClose.worktreeRetainedDetail ?? "",
+            /active session/iu,
+          );
+          assert.match(
+            keepCreatorClose.worktreeRetainedDetail ?? "",
+            /explicit_keep/u,
+          );
+          const keepOwnerStatus = await client.getSessionStatus({
+            sessionId: keepSessionId,
+          });
+          assert.equal(keepOwnerStatus.session.workspace.keepWorktree, true);
+          assert.equal(
+            keepOwnerStatus.session.workspace.worktreeRetainedReason,
+            "shared_in_use",
+          );
+          assert.match(
+            keepOwnerStatus.session.workspace.worktreeRetainedDetail ?? "",
+            /explicit_keep/u,
+          );
           // Must not emit worktree_reclamation while borrower is still active.
           await new Promise((r) => setTimeout(r, 150));
           const keepHistBeforeLast = await fetchSessionHistory(

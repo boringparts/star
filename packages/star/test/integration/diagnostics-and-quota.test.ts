@@ -656,7 +656,7 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
         assert.equal(runningColdDoctor.snapshotAvailable, false);
         assert.equal(runningColdDoctor.snapshotStatus, "missing_cold_cache");
         assert.equal(runningColdDoctor.harnessesSummary?.probeTriggered, false);
-        assert.equal(runningColdDoctor.harnessesSummary?.harnesses.length, 0);
+        assert.equal(runningColdDoctor.diagnostics?.harnesses.length, 0);
         assert.match(runningColdDoctor.snapshotMessage ?? "", /star doctor/iu);
         assert.match(
           runningColdDoctor.snapshotMessage ?? "",
@@ -724,7 +724,6 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
         assert.equal(stoppedUnprobed.snapshotAvailable, false);
         assert.equal(stoppedUnprobed.snapshotStatus, "missing_daemon_stopped");
         assert.equal(stoppedUnprobed.observedCwd, realpathSync(unprobedDir));
-        assert.equal(stoppedUnprobed.harnessesSummary?.harnesses.length, 0);
         assert.equal(stoppedUnprobed.diagnostics, undefined);
         assert.equal(readFileSync(probeLogPath, "utf8"), "");
 
@@ -937,7 +936,7 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
             stoppedDocA.nodeReportedCwd,
             realpathSync(envCtx.repoDir),
           );
-          assert.ok((stoppedDocA.harnessesSummary?.harnesses.length ?? 0) > 0);
+          assert.ok((stoppedDocA.diagnostics?.harnesses.length ?? 0) > 0);
 
           const stoppedDocB = await sdk.doctor({
             cwd: projectB,
@@ -952,7 +951,7 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
             stoppedDocB.nodeReportedCwd,
             realpathSync(envCtx.repoDir),
           );
-          assert.ok((stoppedDocB.harnessesSummary?.harnesses.length ?? 0) > 0);
+          assert.ok((stoppedDocB.diagnostics?.harnesses.length ?? 0) > 0);
 
           const stoppedDocC = await sdk.doctor({
             cwd: projectC,
@@ -967,7 +966,6 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
             realpathSync(envCtx.repoDir),
           );
           assert.ok(stoppedDocC.nodeReportedAt !== undefined);
-          assert.equal(stoppedDocC.harnessesSummary?.harnesses.length, 0);
           assert.equal(stoppedDocC.diagnostics, undefined);
         } finally {
           await envCtx.stopDaemonGracefully();
@@ -1081,7 +1079,7 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
           let seenAck = false;
           while (Date.now() < deadline) {
             const doc = await sdk.doctor({ refresh: false });
-            const stA = doc.archiveSummary?.sync;
+            const stA = doc.diagnostics?.outbox.sync;
             if (
               stA?.hubUrl === hubA.baseUrl &&
               stA.lastFactAckAt !== undefined &&
@@ -1123,7 +1121,7 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
           const waitErrDeadline = Date.now() + 8000;
           while (Date.now() < waitErrDeadline) {
             const doc = await sdk.doctor({ refresh: false });
-            const stA = doc.archiveSummary?.sync;
+            const stA = doc.diagnostics?.outbox.sync;
             if (
               stA?.hubUrl === hubA.baseUrl &&
               stA.lastSyncError !== undefined &&
@@ -1218,16 +1216,18 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
               };
               readonly hasPendingConfigChanges: boolean;
             };
-            readonly archiveSummary: {
-              readonly hubUrl?: string;
-              readonly paused?: boolean;
-              readonly sync?: {
-                readonly hubUrl: string;
-                readonly authState: string;
-                readonly pendingCount: number;
-                readonly lastFactAckAt?: string;
-                readonly lastHeartbeatAt?: string;
-                readonly lastSyncError?: string;
+            readonly diagnostics: {
+              readonly outbox: {
+                readonly configuredHubUrl?: string;
+                readonly paused?: boolean;
+                readonly sync?: {
+                  readonly hubUrl: string;
+                  readonly authState: string;
+                  readonly pendingCount: number;
+                  readonly lastFactAckAt?: string;
+                  readonly lastHeartbeatAt?: string;
+                  readonly lastSyncError?: string;
+                };
               };
             };
           }>(docJsonRes.stdout).data;
@@ -1262,9 +1262,12 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
             hubA.baseUrl,
           );
 
-          const hubStateA = report.archiveSummary.sync;
-          assert.equal(report.archiveSummary.hubUrl, hubA.baseUrl);
-          assert.equal(report.archiveSummary.paused, false);
+          const hubStateA = report.diagnostics.outbox.sync;
+          assert.equal(
+            report.diagnostics.outbox.configuredHubUrl,
+            hubA.baseUrl,
+          );
+          assert.equal(report.diagnostics.outbox.paused, false);
           assert.equal(hubStateA?.hubUrl, hubA.baseUrl);
           assert.ok((hubStateA?.pendingCount ?? 0) > 0);
           assert.ok(hubStateA?.lastFactAckAt !== undefined);
@@ -1275,8 +1278,8 @@ void describe("Diagnostics, Directory Isolation, and Quota Refresh Contracts", (
           assert.ok(docTextRes.stdout.includes("ConfigPersisted:"));
           assert.ok(docTextRes.stdout.includes("ConfigCallerEnv:"));
           assert.ok(docTextRes.stdout.includes("ConfigEffective:"));
-          assert.ok(docTextRes.stdout.includes("OutboxSync:"));
-          assert.ok(docTextRes.stdout.includes("ArchiveScope:"));
+          assert.ok(docTextRes.stdout.includes(`Outbox: hub=${hubA.baseUrl} `));
+          assert.equal(docTextRes.stdout.includes("OutboxSync:"), false);
 
           await sdk.closeSession({ sessionId: sidA1 });
           await sdk.closeSession({ sessionId: sidA2 });
@@ -2339,10 +2342,6 @@ rl.on("line", (line) => {
           assert.equal(passiveAfterScoped.ok, false);
           assert.equal(passiveAfterScoped.snapshotAvailable, false);
           assert.equal(passiveAfterScoped.snapshotStatus, "missing_cold_cache");
-          assert.equal(
-            passiveAfterScoped.harnessesSummary?.harnesses.length,
-            0,
-          );
           assert.equal(passiveAfterScoped.diagnostics?.harnesses.length, 0);
 
           // Scoped cache MUST NOT shadow background full warmup (`warmTelemetry`) or shrink Hub catalog to 1 harness!
@@ -2414,7 +2413,7 @@ rl.on("line", (line) => {
           assert.equal(passiveAfterFull.snapshotAvailable, true);
           assert.equal(passiveAfterFull.snapshotStatus, "cached");
           assert.deepStrictEqual(
-            passiveAfterFull.harnessesSummary?.harnesses
+            (passiveAfterFull.diagnostics?.harnesses ?? [])
               .map((h) => h.harness)
               .toSorted(),
             ["agy", "codex", "mcode", "opencode"],
@@ -2450,7 +2449,7 @@ rl.on("line", (line) => {
           assert.equal(passiveAfterScopedRefresh.snapshotAvailable, true);
           assert.equal(passiveAfterScopedRefresh.snapshotStatus, "cached");
           assert.deepStrictEqual(
-            passiveAfterScopedRefresh.harnessesSummary?.harnesses
+            (passiveAfterScopedRefresh.diagnostics?.harnesses ?? [])
               .map((h) => h.harness)
               .toSorted(),
             ["agy", "codex", "mcode", "opencode"],
@@ -2710,5 +2709,195 @@ rl.on("line", (line) => {
         await badArchiveSdk.stopDaemon();
       },
     );
+  });
+
+  void it("scopes doctor outbox counters strictly to the active hub (zero in local_only), merges Outbox text, prints ConfigCallerEnv: unset, and omits mirror fields", async (t) => {
+    await withIsolatedTestEnv(t, {}, async (envCtx) => {
+      installDirAwareMcodeScript(envCtx.binDir, {});
+      const tokenA = "DOCTOR_SCOPE_TOKEN_A_1234";
+      const tokenB = "DOCTOR_SCOPE_TOKEN_B_5678";
+      const hubA = await startTempHubProxy({
+        rootDir: envCtx.rootDir,
+        name: "scope-huba",
+        ingestToken: tokenA,
+        readToken: "scope-read-a",
+      });
+      const hubB = await startTempHubProxy({
+        rootDir: envCtx.rootDir,
+        name: "scope-hubb",
+        ingestToken: tokenB,
+        readToken: "scope-read-b",
+      });
+      try {
+        const setupA = await runSourceCliCommand({
+          args: ["setup", "--hub-url", hubA.baseUrl, "--token-stdin"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+          stdin: `${tokenA}\n`,
+        });
+        assert.equal(setupA.exitCode, 0, setupA.stderr);
+
+        const invA = await runSourceCliCommand({
+          args: [
+            "invoke",
+            "--harness",
+            "mcode",
+            "--model",
+            "default-dir/model-root",
+            "--workspace",
+            "inherit",
+            "-p",
+            "scope-hub-a-turn",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(invA.exitCode, 0, invA.stderr);
+        const sidA = parseJson<{ readonly sessionId: string }>(invA.stdout).data
+          .sessionId;
+
+        const sdk = createStarClient({
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        const ackDeadline = Date.now() + 8000;
+        let hubAAcked = 0;
+        while (Date.now() < ackDeadline) {
+          const doc = await sdk.doctor({ refresh: false });
+          const outbox = doc.diagnostics?.outbox;
+          if (
+            outbox?.configuredHubUrl === hubA.baseUrl &&
+            outbox.pendingCount === 0 &&
+            outbox.ackedCount > 0
+          ) {
+            hubAAcked = outbox.ackedCount;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        assert.ok(hubAAcked > 0, "Expected Hub A ackedCount > 0");
+
+        // Pause reporting -> local_only diagnostics must report all-zero outbox counters.
+        await sdk.closeSession({ sessionId: sidA });
+        const pauseRes = await runSourceCliCommand({
+          args: ["setup", "--no-hub"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(pauseRes.exitCode, 0, pauseRes.stderr);
+
+        // Drain close/reclamation facts by briefly resuming Hub A, then pause again cleanly.
+        const resumeA = await runSourceCliCommand({
+          args: ["setup", "--hub-url", hubA.baseUrl, "--token-stdin"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+          stdin: `${tokenA}\n`,
+        });
+        assert.equal(resumeA.exitCode, 0, resumeA.stderr);
+        const drainDeadline = Date.now() + 8000;
+        while (Date.now() < drainDeadline) {
+          const doc = await sdk.doctor({ refresh: false });
+          if (doc.diagnostics?.outbox.pendingCount === 0) {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 40));
+        }
+
+        const pauseClean = await runSourceCliCommand({
+          args: ["setup", "--no-hub"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(pauseClean.exitCode, 0, pauseClean.stderr);
+
+        const pausedDoc = await sdk.doctor({ refresh: false });
+        assert.equal(pausedDoc.diagnostics?.outbox.configuredHubUrl, undefined);
+        assert.equal(pausedDoc.diagnostics?.outbox.pendingCount, 0);
+        assert.equal(pausedDoc.diagnostics?.outbox.pendingBytes, 0);
+        assert.equal(pausedDoc.diagnostics?.outbox.ackedCount, 0);
+        assert.equal(pausedDoc.diagnostics?.outbox.sync, undefined);
+
+        // Switch to Hub B while Hub B is down so Hub B has 0 acks regardless of heartbeat timing.
+        hubB.setDown(true);
+        const setupB = await runSourceCliCommand({
+          args: ["setup", "--hub-url", hubB.baseUrl, "--token-stdin"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+          stdin: `${tokenB}\n`,
+        });
+        assert.equal(setupB.exitCode, 0, setupB.stderr);
+
+        const cleanEnv: Record<string, string | undefined> = {
+          ...envCtx.env,
+        };
+        delete cleanEnv.STAR_HUB_INGEST_URL;
+        delete cleanEnv.STAR_HUB_INGEST_TOKEN;
+        delete cleanEnv.STAR_NODE_NAME;
+
+        const docBJson = await runSourceCliCommand({
+          args: ["doctor", "--no-refresh"],
+          cwd: envCtx.repoDir,
+          env: cleanEnv,
+        });
+        assert.equal(docBJson.exitCode, 0, docBJson.stderr);
+        const docB = parseJson<Record<string, unknown>>(docBJson.stdout).data;
+        assert.equal("archiveSummary" in docB, false);
+        assert.equal(
+          "harnesses" in
+            ((docB.harnessesSummary as Record<string, unknown> | undefined) ??
+              {}),
+          false,
+        );
+        assert.equal(
+          "daemonRunning" in
+            ((docB.node as Record<string, unknown> | undefined) ?? {}),
+          false,
+        );
+        const diagOutboxB = (
+          docB.diagnostics as {
+            readonly outbox: {
+              readonly configuredHubUrl?: string;
+              readonly pendingCount: number;
+              readonly pendingBytes: number;
+              readonly ackedCount: number;
+              readonly sync?: {
+                readonly hubUrl: string;
+                readonly ackedCount: number;
+              };
+            };
+          }
+        ).outbox;
+        assert.equal(diagOutboxB.configuredHubUrl, hubB.baseUrl);
+        assert.equal(diagOutboxB.pendingCount, 0);
+        assert.equal(diagOutboxB.pendingBytes, 0);
+        assert.equal(diagOutboxB.ackedCount, 0);
+        assert.equal(diagOutboxB.sync?.hubUrl, hubB.baseUrl);
+        assert.equal(diagOutboxB.sync?.ackedCount, 0);
+
+        const docBText = await runSourceCliCommand({
+          args: ["doctor", "--no-refresh", "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: cleanEnv,
+        });
+        assert.equal(docBText.exitCode, 0, docBText.stderr);
+        assert.match(docBText.stdout, /^ConfigCallerEnv: unset$/mu);
+        assert.equal(docBText.stdout.includes("OutboxSync:"), false);
+        assert.equal(
+          docBText.stdout.includes(`Outbox: hub=${hubB.baseUrl} `),
+          true,
+        );
+        assert.match(
+          docBText.stdout,
+          new RegExp(
+            `^Outbox: hub=${hubB.baseUrl.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")} paused=false auth=\\S+ pendingCount=0 pendingBytes=0 ackedCount=0`,
+            "mu",
+          ),
+        );
+      } finally {
+        await envCtx.stopDaemonGracefully();
+        await hubA.stop();
+        await hubB.stop();
+      }
+    });
   });
 });

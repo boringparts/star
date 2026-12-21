@@ -1270,4 +1270,127 @@ void describe("star CLI --output text behavior and structured parity", () => {
       });
     },
   );
+
+  void it(
+    "prints WorktreeRetainedReason, WorktreeRetainedDetail, and LatestReply in star status text and indents ObservedTarget in star wait text",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        envCtx.writeFakeConfig({
+          harnessVersion: "0.8.8",
+          authenticated: true,
+          models: [
+            {
+              model: "acme/shared-model",
+              provider: "acme",
+              supportedEfforts: ["low"],
+              defaultEffort: "low",
+              enabled: true,
+            },
+          ],
+        });
+
+        const createRes = await runSourceCliCommand({
+          args: [
+            "create",
+            "--harness",
+            "mcode",
+            "--model",
+            "acme/shared-model",
+            "--workspace",
+            "worktree",
+          ],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(createRes.exitCode, 0, createRes.stderr);
+        const created = (
+          JSON.parse(createRes.stdout) as {
+            readonly data: {
+              readonly sessionId: string;
+              readonly workspace: { readonly worktreePath: string };
+            };
+          }
+        ).data;
+
+        const sendRes = await runSourceCliCommand({
+          args: ["send", created.sessionId, "-p", "produce reply", "--detach"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(sendRes.exitCode, 0, sendRes.stderr);
+        const turnId = (
+          JSON.parse(sendRes.stdout) as {
+            readonly data: { readonly turnId: string };
+          }
+        ).data.turnId;
+
+        const waitText = await runSourceCliCommand({
+          args: ["wait", turnId, "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(waitText.exitCode, 0, waitText.stderr);
+        assert.match(waitText.stdout, /^  ObservedTarget: /mu);
+
+        const closeRes = await runSourceCliCommand({
+          args: ["close", created.sessionId, "--keep-worktree"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(closeRes.exitCode, 0, closeRes.stderr);
+
+        const statusSessionText = await runSourceCliCommand({
+          args: ["status", created.sessionId, "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(statusSessionText.exitCode, 0, statusSessionText.stderr);
+        assert.match(
+          statusSessionText.stdout,
+          /^WorktreeRetainedReason: explicit_keep$/mu,
+        );
+        assert.match(
+          statusSessionText.stdout,
+          /^WorktreeRetainedDetail: .+$/mu,
+        );
+        assert.match(
+          statusSessionText.stdout,
+          /^LatestReply: ECHO:produce reply$/mu,
+        );
+
+        const statusTurnText = await runSourceCliCommand({
+          args: ["status", turnId, "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(statusTurnText.exitCode, 0, statusTurnText.stderr);
+        assert.match(
+          statusTurnText.stdout,
+          /^WorktreeRetainedReason: explicit_keep$/mu,
+        );
+        assert.match(statusTurnText.stdout, /^WorktreeRetainedDetail: .+$/mu);
+
+        const createHelp = await runSourceCliCommand({
+          args: ["create", "--help"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        const invokeHelp = await runSourceCliCommand({
+          args: ["invoke", "--help"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        const closeHelp = await runSourceCliCommand({
+          args: ["close", "--help"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.match(createHelp.stdout, /--keep-worktree/u);
+        assert.match(invokeHelp.stdout, /--keep-worktree/u);
+        assert.match(closeHelp.stdout, /shared_in_use/u);
+        assert.match(closeHelp.stdout, /explicit_keep/u);
+      });
+    },
+  );
 });
