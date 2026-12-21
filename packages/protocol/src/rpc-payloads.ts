@@ -68,7 +68,6 @@ import {
   ticketHistoryStateSchema,
   ticketIdSchema,
   ticketObservationGraphConfigSchema,
-  ticketObservationIdSchema,
   ticketObservationOperationSchema,
   ticketObservationReplicaSchema,
 } from "./tickets.ts";
@@ -1225,7 +1224,6 @@ export type HubTicketHistoryItem = z.output<typeof hubTicketHistoryItemSchema>;
 
 export const hubTicketHistoryObservationSchema = z.strictObject({
   factId: factIdSchema,
-  observationId: ticketObservationIdSchema,
   nodeId: nodeIdSchema,
   ticketGraphId: ticketGraphIdSchema,
   operation: ticketObservationOperationSchema,
@@ -1282,7 +1280,6 @@ export type HubTicketObservationDetailItem = z.output<
 
 export const hubTicketObservationDetailResponseSchema = z.strictObject({
   factId: factIdSchema,
-  observationId: ticketObservationIdSchema,
   nodeId: nodeIdSchema,
   ticketGraphId: ticketGraphIdSchema,
   operation: ticketObservationOperationSchema,

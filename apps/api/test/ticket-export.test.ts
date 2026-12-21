@@ -109,7 +109,6 @@ void describe("GET /api/v2/export/tickets and multi-replica isolation", () => {
         observedAt: "2026-12-20T01:00:00.000Z",
         subject: { ticketGraphId: graphA },
         payload: {
-          observationId: "obs_100000000000000000000001",
           operation: "status",
           replica: { copyRoot: "/wt-a", configPath: "star-tickets.json" },
           graphConfig: {
@@ -141,7 +140,6 @@ void describe("GET /api/v2/export/tickets and multi-replica isolation", () => {
         observedAt: "2026-12-20T02:00:00.000Z",
         subject: { ticketGraphId: graphA },
         payload: {
-          observationId: "obs_100000000000000000000002",
           operation: "sync",
           replica: { copyRoot: "/wt-a", configPath: "star-tickets.json" },
           graphConfig: {
@@ -187,7 +185,6 @@ void describe("GET /api/v2/export/tickets and multi-replica isolation", () => {
         observedAt: "2026-12-20T02:30:00.000Z",
         subject: { ticketGraphId: graphA },
         payload: {
-          observationId: "obs_100000000000000000000003",
           operation: "sync",
           replica: { copyRoot: "/wt-a", configPath: "star-tickets.json" },
           graphConfig: {
@@ -227,7 +224,6 @@ void describe("GET /api/v2/export/tickets and multi-replica isolation", () => {
         observedAt: "2026-12-20T02:15:00.000Z",
         subject: { ticketGraphId: graphB },
         payload: {
-          observationId: "obs_100000000000000000000004",
           operation: "init",
           replica: { copyRoot: "/wt-reused", configPath: "star-tickets.json" },
           graphConfig: {
@@ -462,7 +458,6 @@ void describe("GET /api/v2/export/tickets and multi-replica isolation", () => {
         observedAt: "2026-12-20T03:00:00.000Z",
         subject: { ticketGraphId: graphId },
         payload: {
-          observationId: "obs_200000000000000000000001",
           operation: "status",
           replica: { copyRoot: "/wt-1", configPath: "star-tickets.json" },
           completeness: "partial_write",
@@ -488,7 +483,6 @@ void describe("GET /api/v2/export/tickets and multi-replica isolation", () => {
         observedAt: "2026-12-20T03:00:05.000Z",
         subject: { ticketGraphId: graphId },
         payload: {
-          observationId: "obs_200000000000000000000002",
           operation: "status",
           replica: { copyRoot: "/wt-2", configPath: "star-tickets.json" },
           completeness: "partial_write",
@@ -515,7 +509,6 @@ void describe("GET /api/v2/export/tickets and multi-replica isolation", () => {
         observedAt: "2026-12-20T03:01:00.000Z",
         subject: { ticketGraphId: graphId },
         payload: {
-          observationId: "obs_200000000000000000000003",
           operation: "sync",
           replica: { copyRoot: "/wt-1", configPath: "star-tickets.json" },
           graphConfig: {
@@ -548,7 +541,6 @@ void describe("GET /api/v2/export/tickets and multi-replica isolation", () => {
         observedAt: "2026-12-20T03:02:00.000Z",
         subject: { ticketGraphId: graphId },
         payload: {
-          observationId: "obs_200000000000000000000004",
           operation: "sync",
           replica: { copyRoot: "/wt-2", configPath: "star-tickets.json" },
           graphConfig: {
@@ -623,7 +615,7 @@ void describe("GET /api/v2/export/tickets and multi-replica isolation", () => {
       );
       assert.deepStrictEqual(
         wt2Obs.items.map((o) => o.completeness),
-        ["partial_write", "incomplete_gap"],
+        ["incomplete_gap", "partial_write"],
       );
     } finally {
       hub.cleanup();
@@ -646,7 +638,6 @@ void describe("GET /api/v2/export/tickets and multi-replica isolation", () => {
       observedAt: "2026-12-20T04:00:00.000Z",
       subject: { ticketGraphId: graphId },
       payload: {
-        observationId: "obs_300000000000000000000001",
         operation: "status",
         replica: { copyRoot: "/wt-ooo", configPath: "star-tickets.json" },
         completeness: "partial_write",
@@ -672,7 +663,6 @@ void describe("GET /api/v2/export/tickets and multi-replica isolation", () => {
       observedAt: "2026-12-20T04:01:00.000Z",
       subject: { ticketGraphId: graphId },
       payload: {
-        observationId: "obs_300000000000000000000002",
         operation: "sync",
         replica: { copyRoot: "/wt-ooo", configPath: "star-tickets.json" },
         graphConfig: {
@@ -704,7 +694,6 @@ void describe("GET /api/v2/export/tickets and multi-replica isolation", () => {
       observedAt: "2026-12-20T04:02:00.000Z",
       subject: { ticketGraphId: graphId },
       payload: {
-        observationId: "obs_300000000000000000000003",
         operation: "status",
         replica: { copyRoot: "/wt-ooo", configPath: "star-tickets.json" },
         completeness: "partial_write",
@@ -731,7 +720,6 @@ void describe("GET /api/v2/export/tickets and multi-replica isolation", () => {
       observedAt: "2026-12-20T04:00:00.000Z",
       subject: { ticketGraphId: graphId },
       payload: {
-        observationId: "obs_300000000000000000000004",
         operation: "status",
         replica: { copyRoot: "/wt-peer", configPath: "star-tickets.json" },
         completeness: "partial_write",
@@ -845,7 +833,6 @@ void describe("GET /api/v2/export/tickets and multi-replica isolation", () => {
       observedAt: "2026-12-20T05:00:00.000Z",
       subject: { ticketGraphId: graphId },
       payload: {
-        observationId: "obs_300000000000000000000010",
         operation: "status",
         replica: { copyRoot: "/wt-tie", configPath: "star-tickets.json" },
         completeness: "partial_write",
@@ -871,7 +858,6 @@ void describe("GET /api/v2/export/tickets and multi-replica isolation", () => {
       observedAt: "2026-12-20T05:00:00.000Z",
       subject: { ticketGraphId: graphId },
       payload: {
-        observationId: "obs_300000000000000000000020",
         operation: "sync",
         replica: { copyRoot: "/wt-tie", configPath: "star-tickets.json" },
         graphConfig: {

@@ -181,7 +181,6 @@ void describe("Hub ticketChangeOrigin bidirectional API", () => {
         observedAt: "2026-12-20T02:00:00.000Z",
         subject: { ticketGraphId: graphId },
         payload: {
-          observationId: "obs_230000000000000000000001",
           operation: "status",
           replica: { copyRoot: "/repo", configPath: "star-tickets.json" },
           graphConfig: {
@@ -228,7 +227,6 @@ void describe("Hub ticketChangeOrigin bidirectional API", () => {
         observedAt: "2026-12-20T02:01:00.000Z",
         subject: { ticketGraphId: graphId },
         payload: {
-          observationId: "obs_230000000000000000000002",
           operation: "status",
           replica: { copyRoot: "/repo", configPath: "star-tickets.json" },
           graphConfig: {
@@ -282,7 +280,6 @@ void describe("Hub ticketChangeOrigin bidirectional API", () => {
         observedAt: "2026-12-20T02:02:00.000Z",
         subject: { ticketGraphId: graphId },
         payload: {
-          observationId: "obs_230000000000000000000003",
           operation: "status",
           replica: { copyRoot: "/repo", configPath: "star-tickets.json" },
           graphConfig: {
@@ -333,8 +330,8 @@ void describe("Hub ticketChangeOrigin bidirectional API", () => {
       assert.equal(page1.totalCount, 2);
       assert.equal(page1.items.length, 1);
       assert.equal(page1.items[0]?.items.length, 1);
-      assert.equal(page1.items[0]?.items[0]?.ticketId, "07");
-      assert.equal(page1.items[0]?.items[0]?.content, md07V1);
+      assert.equal(page1.items[0]?.items[0]?.ticketId, "08");
+      assert.equal(page1.items[0]?.items[0]?.content, md08V1);
       assert.deepStrictEqual(page1.items[0]?.items[0]?.ticketChangeOrigin, {
         sessionId,
         turnId,
@@ -352,7 +349,7 @@ void describe("Hub ticketChangeOrigin bidirectional API", () => {
         HUB_ARCHIVE_PROTOCOL_VERSION,
       );
 
-      // Page 2 yields ticket 08 (excluding observed 09, failed 10, not_attempted 11, originless 12).
+      // Page 2 yields ticket 07 (excluding observed 09, failed 10, not_attempted 11, originless 12).
       const page2Res = await hub.app.request(
         `/api/v2/ticket-history?originTurnId=${turnId}&limit=1&cursor=${encodeURIComponent(page1.nextCursor)}`,
         { headers: auth(READ_TOKEN) },
@@ -363,11 +360,11 @@ void describe("Hub ticketChangeOrigin bidirectional API", () => {
       );
       assert.equal(page2.items.length, 1);
       assert.equal(page2.items[0]?.items.length, 1);
-      assert.equal(page2.items[0]?.items[0]?.ticketId, "08");
+      assert.equal(page2.items[0]?.items[0]?.ticketId, "07");
       assert.equal(page2.items[0]?.items[0]?.content, undefined);
       assert.equal(page2.nextCursor, undefined);
 
-      // Session reverse lookup matches too (before session arrives).
+      // Session reverse lookup matches too (before session arrives, descending).
       const sesBeforeRes = await hub.app.request(
         `/api/v2/ticket-history?originSessionId=${sessionId}`,
         { headers: auth(READ_TOKEN) },
@@ -380,7 +377,7 @@ void describe("Hub ticketChangeOrigin bidirectional API", () => {
         sesBefore.items.flatMap((obs) =>
           obs.items.map((item) => item.ticketId),
         ),
-        ["07", "08"],
+        ["08", "07"],
       );
 
       // 4. Retrying the exact same fact is idempotent; conflicting payload is rejected with 409.
@@ -401,7 +398,6 @@ void describe("Hub ticketChangeOrigin bidirectional API", () => {
         observedAt: "2026-12-20T02:00:00.000Z",
         subject: { ticketGraphId: graphId },
         payload: {
-          observationId: statusFact.factId,
           operation: "status",
           replica: { copyRoot: "/repo", configPath: "star-tickets.json" },
           graphConfig: {
@@ -600,7 +596,7 @@ void describe("Hub ticketChangeOrigin bidirectional API", () => {
         finalTurn.items.flatMap((obs) =>
           obs.items.map((item) => item.ticketId),
         ),
-        ["07", "08"],
+        ["08", "07"],
       );
     } finally {
       hub.cleanup();

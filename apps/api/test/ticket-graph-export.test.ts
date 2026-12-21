@@ -828,7 +828,6 @@ void describe("GET /api/v2/export/tickets?includeWriteTurns=true", () => {
         observedAt: t1,
         subject: { ticketGraphId: graphA },
         payload: {
-          observationId: "obs_tg_a_batch",
           operation: "status",
           replica: { copyRoot: "/wt-a", configPath: "star-tickets.json" },
           graphConfig: {
@@ -897,7 +896,6 @@ void describe("GET /api/v2/export/tickets?includeWriteTurns=true", () => {
         observedAt: t2,
         subject: { ticketGraphId: graphA },
         payload: {
-          observationId: "obs_tg_a_manual",
           operation: "status",
           replica: { copyRoot: "/wt-a", configPath: "star-tickets.json" },
           graphConfig: {
@@ -929,7 +927,6 @@ void describe("GET /api/v2/export/tickets?includeWriteTurns=true", () => {
         observedAt: t4,
         subject: { ticketGraphId: graphA },
         payload: {
-          observationId: "obs_tg_a_failed",
           operation: "status",
           replica: { copyRoot: "/wt-a", configPath: "star-tickets.json" },
           completeness: "incomplete_gap",
@@ -959,7 +956,6 @@ void describe("GET /api/v2/export/tickets?includeWriteTurns=true", () => {
         observedAt: t3,
         subject: { ticketGraphId: graphA },
         payload: {
-          observationId: "obs_tg_a_sync_node_b",
           operation: "sync",
           replica: { copyRoot: "/wt-b", configPath: "star-tickets.json" },
           graphConfig: {
@@ -996,7 +992,6 @@ void describe("GET /api/v2/export/tickets?includeWriteTurns=true", () => {
         observedAt: t5,
         subject: { ticketGraphId: graphA },
         payload: {
-          observationId: "obs_tg_a_late_turn",
           operation: "status",
           replica: { copyRoot: "/wt-a", configPath: "star-tickets.json" },
           completeness: "partial_write",
@@ -1027,7 +1022,6 @@ void describe("GET /api/v2/export/tickets?includeWriteTurns=true", () => {
         observedAt: t2,
         subject: { ticketGraphId: graphB },
         payload: {
-          observationId: "obs_tg_b_other",
           operation: "status",
           replica: { copyRoot: "/wt-other", configPath: "star-tickets.json" },
           completeness: "partial_write",
@@ -1092,7 +1086,6 @@ void describe("GET /api/v2/export/tickets?includeWriteTurns=true", () => {
             observedAt: t3,
             subject: { ticketGraphId: graphA },
             payload: {
-              observationId: "obs_tg_a_replica_node_b",
               operation: "sync",
               replica: {
                 copyRoot: "/wt-node-b",
@@ -1397,7 +1390,6 @@ void describe("GET /api/v2/export/tickets?includeWriteTurns=true", () => {
             observedAt: t1,
             subject: { ticketGraphId: graphMulti },
             payload: {
-              observationId: "obs_mw_1",
               operation: "status",
               replica: { copyRoot: "/wt", configPath: "star-tickets.json" },
               completeness: "partial_write",
@@ -1427,7 +1419,6 @@ void describe("GET /api/v2/export/tickets?includeWriteTurns=true", () => {
             observedAt: t1,
             subject: { ticketGraphId: graphMulti },
             payload: {
-              observationId: "obs_mw_2",
               operation: "status",
               replica: { copyRoot: "/wt", configPath: "star-tickets.json" },
               completeness: "partial_write",
@@ -1457,7 +1448,6 @@ void describe("GET /api/v2/export/tickets?includeWriteTurns=true", () => {
             observedAt: t1,
             subject: { ticketGraphId: graphMulti },
             payload: {
-              observationId: "obs_mw_3",
               operation: "status",
               replica: { copyRoot: "/wt", configPath: "star-tickets.json" },
               completeness: "partial_write",
@@ -1487,7 +1477,6 @@ void describe("GET /api/v2/export/tickets?includeWriteTurns=true", () => {
             observedAt: t0,
             subject: { ticketGraphId: graphEmpty },
             payload: {
-              observationId: "obs_empty_init",
               operation: "sync",
               replica: { copyRoot: "/wt", configPath: "star-tickets.json" },
               graphConfig: {
@@ -1619,7 +1608,6 @@ void describe("GET /api/v2/export/tickets?includeWriteTurns=true", () => {
             observedAt: t0,
             subject: { ticketGraphId: graphId },
             payload: {
-              observationId: "obs_scope_init",
               operation: "init",
               replica: { copyRoot: "/wt-s", configPath: "star-tickets.json" },
               graphConfig: {
@@ -1639,7 +1627,6 @@ void describe("GET /api/v2/export/tickets?includeWriteTurns=true", () => {
             observedAt: t1,
             subject: { ticketGraphId: graphId },
             payload: {
-              observationId: "obs_scope_status",
               operation: "status",
               replica: { copyRoot: "/wt-s", configPath: "star-tickets.json" },
               completeness: "incomplete_gap",
@@ -1701,7 +1688,6 @@ void describe("GET /api/v2/export/tickets?includeWriteTurns=true", () => {
             observedAt: t2,
             subject: { ticketGraphId: graphId },
             payload: {
-              observationId: "obs_scope_deps_nowrite",
               operation: "deps",
               replica: { copyRoot: "/wt-s", configPath: "star-tickets.json" },
               completeness: "incomplete_gap",
@@ -1750,7 +1736,6 @@ void describe("GET /api/v2/export/tickets?includeWriteTurns=true", () => {
             observedAt: t3,
             subject: { ticketGraphId: graphId },
             payload: {
-              observationId: "obs_scope_sync",
               operation: "sync",
               replica: { copyRoot: "/wt-s", configPath: "star-tickets.json" },
               graphConfig: {

@@ -1357,7 +1357,6 @@ export class HubStorage {
 
       CREATE TABLE IF NOT EXISTS hub_ticket_observations (
         fact_id TEXT PRIMARY KEY REFERENCES hub_facts(fact_id),
-        observation_id TEXT NOT NULL,
         node_id TEXT NOT NULL,
         ticket_graph_id TEXT NOT NULL,
         operation TEXT NOT NULL,
@@ -2223,16 +2222,15 @@ export class HubStorage {
     this.#db
       .prepare(
         `INSERT INTO hub_ticket_observations (
-          fact_id, observation_id, node_id, ticket_graph_id, operation,
+          fact_id, node_id, ticket_graph_id, operation,
           copy_root, config_path, observed_at, observed_at_ms, content_sha256,
           completeness, graph_config_json,
           manifest_ticket_ids_json, gaps_json, origin_session_id,
           origin_turn_id, received_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         factId,
-        payload.observationId,
         nodeId,
         ticketGraphId,
         payload.operation,
@@ -8071,7 +8069,8 @@ export class HubStorage {
 
   /**
    * Lists archived `ticket_graph_observation` facts with optional item-level
-   * intersection filters ordered ascending by original `(observed_at_ms, fact_id)`.
+   * intersection filters ordered descending by original `(observed_at_ms, fact_id)`
+   * so callers see the newest observation first.
    *
    * When any item-level filter (`ticketId`, `originSessionId`, `originTurnId`)
    * is supplied, the exact same predicate list drives both the outer `EXISTS`
@@ -8189,7 +8188,7 @@ export class HubStorage {
     const pageParams = [...params];
     if (cursorKey !== undefined) {
       pageWhere.push(
-        "(o.observed_at_ms > ? OR (o.observed_at_ms = ? AND o.fact_id > ?))",
+        "(o.observed_at_ms < ? OR (o.observed_at_ms = ? AND o.fact_id < ?))",
       );
       pageParams.push(
         cursorKey.observedAtMs,
@@ -8207,7 +8206,7 @@ export class HubStorage {
                 (SELECT COUNT(*) FROM hub_ticket_items ic WHERE ic.observation_fact_id = o.fact_id) AS total_items_count
          FROM hub_ticket_observations o
          ${pageWhereSql}
-         ORDER BY o.observed_at_ms ASC, o.fact_id ASC
+         ORDER BY o.observed_at_ms DESC, o.fact_id DESC
          LIMIT ?`,
       )
       .all(...pageParams)
@@ -8305,7 +8304,6 @@ export class HubStorage {
       const origin = this.#projectTicketOrigin(row);
       return {
         factId,
-        observationId: reqStr(row, "observation_id") as `obs_${string}`,
         nodeId: reqStr(row, "node_id"),
         ticketGraphId: reqStr(row, "ticket_graph_id"),
         operation: ticketObservationOperationSchema.parse(
@@ -8430,7 +8428,6 @@ export class HubStorage {
 
     return {
       factId: reqStr(row, "fact_id"),
-      observationId: reqStr(row, "observation_id"),
       nodeId: reqStr(row, "node_id"),
       ticketGraphId: reqStr(row, "ticket_graph_id"),
       operation: ticketObservationOperationSchema.parse(
@@ -8540,7 +8537,6 @@ export class HubStorage {
         schemaVersion: 2,
         recordType: "ticket_graph_observation",
         factId,
-        observationId: reqStr(row, "observation_id"),
         nodeId,
         ticketGraphId: ticketGraphId,
         observedAt,

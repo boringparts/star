@@ -460,8 +460,6 @@ function buildObservationFactPayloadAndBlobs(
   const ticketChangeOrigin = resolveHubTicketChangeOrigin(obs, items);
 
   const payload = ticketGraphObservationFactPayloadSchema.parse({
-    // Hub observation fact schema retains observationId until Ticket 04 migrates it.
-    observationId: obs.factId,
     operation: obs.operation,
     replica: {
       copyRoot: obs.copyRoot,

@@ -6,6 +6,7 @@ import {
   type HarnessHealth,
   type HubDiagnostics,
   type HubDispatchedPageResponse,
+  type HubExecutionEventItem,
   type HubExecutionEventsPageResponse,
   type HubGraphTicketsPageResponse,
   type HubModelsResponse,
@@ -113,6 +114,25 @@ function formatWorktreeReclamationSummary(
     typeof payload.outcome === "string"
       ? toSingleSafeLine(payload.outcome, "-")
       : "-";
+  if (outcome === "reclaimed") {
+    const parts = [`outcome=${outcome}`];
+    if (
+      typeof payload.reclamation === "object" &&
+      payload.reclamation !== null &&
+      !Array.isArray(payload.reclamation)
+    ) {
+      const rec = payload.reclamation as Readonly<Record<string, unknown>>;
+      if (typeof rec.commitHash === "string") {
+        parts.push(`commitHash=${toSingleSafeLine(rec.commitHash, "-")}`);
+      }
+      if (typeof rec.preservedGitRef === "string") {
+        parts.push(
+          `preservedGitRef=${toSingleSafeLine(rec.preservedGitRef, "-")}`,
+        );
+      }
+    }
+    return ` ${parts.join(" ")}`;
+  }
   if (outcome !== "retained") {
     return ` outcome=${outcome}`;
   }
@@ -126,6 +146,192 @@ function formatWorktreeReclamationSummary(
     );
   }
   return ` ${parts.join(" ")}`;
+}
+
+function formatExecutionEventSummary(item: HubExecutionEventItem): string {
+  const p = item.payload;
+  switch (item.factType) {
+    case "milestone": {
+      const parts: string[] = [];
+      if (typeof p.kind === "string") {
+        parts.push(`kind=${toSingleSafeLine(p.kind, "-")}`);
+      }
+      if (typeof p.summary === "string") {
+        parts.push(`summary=${toSingleSafeLine(p.summary, "-")}`);
+      }
+      return parts.length > 0 ? ` ${parts.join(" ")}` : "";
+    }
+    case "tool_call_observation": {
+      const parts: string[] = [];
+      if (typeof p.toolName === "string") {
+        parts.push(`toolName=${toSingleSafeLine(p.toolName, "-")}`);
+      }
+      if (typeof p.status === "string") {
+        parts.push(`status=${toSingleSafeLine(p.status, "-")}`);
+      }
+      if (typeof p.completeness === "string") {
+        parts.push(`completeness=${toSingleSafeLine(p.completeness, "-")}`);
+      }
+      return parts.length > 0 ? ` ${parts.join(" ")}` : "";
+    }
+    case "transcript_entry": {
+      const parts: string[] = [];
+      if (typeof p.kind === "string") {
+        parts.push(`kind=${toSingleSafeLine(p.kind, "-")}`);
+      }
+      if (typeof p.role === "string") {
+        parts.push(`role=${toSingleSafeLine(p.role, "-")}`);
+      }
+      if (typeof p.completeness === "string") {
+        parts.push(`completeness=${toSingleSafeLine(p.completeness, "-")}`);
+      }
+      if (typeof p.byteLength === "number") {
+        parts.push(`bytes=${String(p.byteLength)}`);
+      }
+      if (typeof p.summary === "string" && p.summary.length > 0) {
+        parts.push(`summary=${toSingleSafeLine(p.summary, "-")}`);
+      }
+      return parts.length > 0 ? ` ${parts.join(" ")}` : "";
+    }
+    case "usage_ledger": {
+      const parts: string[] = [];
+      if (typeof p.model === "string") {
+        parts.push(`model=${toSingleSafeLine(p.model, "-")}`);
+      } else if (typeof p.harness === "string") {
+        parts.push(`harness=${toSingleSafeLine(p.harness, "-")}`);
+      }
+      if (
+        typeof p.tokens === "object" &&
+        p.tokens !== null &&
+        !Array.isArray(p.tokens)
+      ) {
+        const tok = p.tokens as Readonly<Record<string, unknown>>;
+        if (typeof tok.inputTokens === "number") {
+          parts.push(`in=${String(tok.inputTokens)}`);
+        }
+        if (typeof tok.cachedInputTokens === "number") {
+          parts.push(`cached=${String(tok.cachedInputTokens)}`);
+        }
+        if (typeof tok.cacheWriteInputTokens === "number") {
+          parts.push(`cacheWrite=${String(tok.cacheWriteInputTokens)}`);
+        }
+        if (typeof tok.outputTokens === "number") {
+          parts.push(`out=${String(tok.outputTokens)}`);
+        }
+        if (typeof tok.reasoningOutputTokens === "number") {
+          parts.push(`reasoning=${String(tok.reasoningOutputTokens)}`);
+        }
+        if (typeof tok.totalTokens === "number") {
+          parts.push(`total=${String(tok.totalTokens)}`);
+        }
+      }
+      if (
+        typeof p.cost === "object" &&
+        p.cost !== null &&
+        !Array.isArray(p.cost)
+      ) {
+        const cost = p.cost as Readonly<Record<string, unknown>>;
+        if (
+          typeof cost.rawAmount === "number" &&
+          typeof cost.currency === "string"
+        ) {
+          parts.push(
+            `cost=${String(cost.rawAmount)}${toSingleSafeLine(cost.currency, "")}`,
+          );
+        }
+      }
+      if (p.usageIncomplete === true) {
+        parts.push("incomplete=true");
+      }
+      return parts.length > 0 ? ` ${parts.join(" ")}` : "";
+    }
+    case "quota_snapshot": {
+      const parts: string[] = [];
+      if (typeof p.harness === "string") {
+        parts.push(`harness=${toSingleSafeLine(p.harness, "-")}`);
+      }
+      if (Array.isArray(p.windows)) {
+        parts.push(`windows=${String(p.windows.length)}`);
+      }
+      if (typeof p.authError === "string") {
+        parts.push(`authError=${toSingleSafeLine(p.authError, "-")}`);
+      }
+      if (typeof p.rateLimitError === "string") {
+        parts.push(`rateLimitError=${toSingleSafeLine(p.rateLimitError, "-")}`);
+      }
+      return parts.length > 0 ? ` ${parts.join(" ")}` : "";
+    }
+    case "session_state": {
+      const parts: string[] = [];
+      if (typeof p.lifecycle === "string") {
+        parts.push(`lifecycle=${toSingleSafeLine(p.lifecycle, "-")}`);
+      }
+      if (typeof p.summaryStatus === "string") {
+        parts.push(`summaryStatus=${toSingleSafeLine(p.summaryStatus, "-")}`);
+      }
+      return parts.length > 0 ? ` ${parts.join(" ")}` : "";
+    }
+    case "turn_observation": {
+      const parts: string[] = [];
+      if (typeof p.turnSeq === "number") {
+        parts.push(`turnSeq=${String(p.turnSeq)}`);
+      }
+      if (typeof p.status === "string") {
+        parts.push(`status=${toSingleSafeLine(p.status, "-")}`);
+      }
+      if (typeof p.replyDeliveryStatus === "string") {
+        parts.push(
+          `replyDelivery=${toSingleSafeLine(p.replyDeliveryStatus, "-")}`,
+        );
+      }
+      return parts.length > 0 ? ` ${parts.join(" ")}` : "";
+    }
+    case "worktree_reclamation":
+      return formatWorktreeReclamationSummary(p);
+  }
+}
+
+function formatTicketItemChanges(item: {
+  readonly fileState: string;
+  readonly statusBefore?: string | undefined;
+  readonly statusAfter?: string | undefined;
+  readonly blockedByBefore?: readonly string[] | undefined;
+  readonly blockedByAfter?: readonly string[] | undefined;
+}): string {
+  const changes: string[] = [];
+  if (item.fileState === "observed") {
+    if (item.statusAfter !== undefined) {
+      changes.push(`status=${toSingleSafeLine(item.statusAfter, "-")}`);
+    }
+    if (item.blockedByAfter !== undefined) {
+      const after =
+        item.blockedByAfter.length > 0 ? item.blockedByAfter.join(",") : "none";
+      changes.push(`blockedBy=${toSingleSafeLine(after, "none")}`);
+    }
+  } else {
+    if (item.statusBefore !== undefined || item.statusAfter !== undefined) {
+      changes.push(
+        `status=${toSingleSafeLine(item.statusBefore ?? "none", "none")} -> ${toSingleSafeLine(item.statusAfter ?? "none", "none")}`,
+      );
+    }
+    if (
+      item.blockedByBefore !== undefined ||
+      item.blockedByAfter !== undefined
+    ) {
+      const before =
+        item.blockedByBefore !== undefined && item.blockedByBefore.length > 0
+          ? item.blockedByBefore.join(",")
+          : "none";
+      const after =
+        item.blockedByAfter !== undefined && item.blockedByAfter.length > 0
+          ? item.blockedByAfter.join(",")
+          : "none";
+      changes.push(
+        `blockedBy=${toSingleSafeLine(before, "none")} -> ${toSingleSafeLine(after, "none")}`,
+      );
+    }
+  }
+  return changes.length > 0 ? `  ${changes.join("  ")}` : "";
 }
 
 function formatWorkspaceLines(ws: Workspace): string[] {
@@ -1069,20 +1275,9 @@ export function presentExecutionEventsText(
         item.toolCallId !== undefined
           ? ` tool=${toSingleSafeLine(item.toolCallId, "-")}`
           : "";
-      const statePart =
-        item.factType === "session_state" &&
-        typeof item.payload.lifecycle === "string"
-          ? ` lifecycle=${toSingleSafeLine(item.payload.lifecycle, "-")}`
-          : item.factType === "worktree_reclamation" &&
-              typeof item.payload.outcome === "string"
-            ? formatWorktreeReclamationSummary(item.payload)
-            : (item.factType === "turn_observation" ||
-                  item.factType === "tool_call_observation") &&
-                typeof item.payload.status === "string"
-              ? ` status=${toSingleSafeLine(item.payload.status, "-")}`
-              : "";
+      const summaryPart = formatExecutionEventSummary(item);
       lines.push(
-        `  [${item.factType}] ${item.factId} node=${item.nodeId} session=${item.sessionId ?? "-"} turn=${item.turnId ?? "-"}${toolPart}${statePart} observedAt=${item.observedAt} receivedAt=${item.receivedAt} sha256=${item.contentSha256}`,
+        `  [${item.factType}] ${item.factId} node=${item.nodeId} session=${item.sessionId ?? "-"} turn=${item.turnId ?? "-"}${toolPart}${summaryPart} observedAt=${item.observedAt} receivedAt=${item.receivedAt}`,
       );
     }
   }
@@ -1189,21 +1384,13 @@ export function presentTicketsHistoryText(
         }
       }
       for (const item of obs.items) {
-        const statusPart =
-          item.statusBefore !== undefined || item.statusAfter !== undefined
-            ? `  status=${toSingleSafeLine(item.statusBefore ?? "none", "none")} -> ${toSingleSafeLine(item.statusAfter ?? "none", "none")}`
-            : "";
-        const depsPart =
-          item.blockedByBefore !== undefined ||
-          item.blockedByAfter !== undefined
-            ? `  blockedBy=${toSingleSafeLine(item.blockedByBefore?.join(",") ?? "none", "none")} -> ${toSingleSafeLine(item.blockedByAfter?.join(",") ?? "none", "none")}`
-            : "";
+        const changePart = formatTicketItemChanges(item);
         const itemOriginPart =
           item.ticketChangeOrigin !== undefined
             ? `  ticketChangeOrigin=${item.ticketChangeOrigin.sessionId}/${item.ticketChangeOrigin.turnId}`
             : "";
         lines.push(
-          `    ${item.seq}. ${item.ticketId}  ${item.changeId}  fileState=${item.fileState}  historyState=${item.historyState}${statusPart}${depsPart}${itemOriginPart}`,
+          `    ${item.seq}. ${item.ticketId}  ${item.changeId}  fileState=${item.fileState}  historyState=${item.historyState}${changePart}${itemOriginPart}`,
         );
         if (item.error !== undefined) {
           lines.push(
@@ -1211,9 +1398,9 @@ export function presentTicketsHistoryText(
           );
         }
         if (item.content !== undefined && item.content.length > 0) {
-          lines.push("      ---");
+          lines.push("      Content:");
           for (const contentLine of toSafeTextLines(item.content, "")) {
-            lines.push(`      ${contentLine}`);
+            lines.push(contentLine.length > 0 ? `        ${contentLine}` : "");
           }
         }
       }
@@ -1230,7 +1417,7 @@ export function presentTicketsObservationDetailText(
   payload: HubTicketObservationDetailResponse,
 ) {
   const lines: [string, ...string[]] = [
-    `TicketObservation: ${payload.factId}  obs=${payload.observationId}`,
+    `TicketObservation: ${payload.factId}`,
     `Graph: ${payload.ticketGraphId}  node=${payload.nodeId}  op=${payload.operation}  completeness=${payload.completeness}`,
     `Replica: copyRoot=${toSingleSafeLine(payload.replica.copyRoot, "-")}  config=${toSingleSafeLine(payload.replica.configPath, "-")}`,
     `ObservedAt: ${payload.observedAt}  ReceivedAt: ${payload.receivedAt}`,
@@ -1258,12 +1445,9 @@ export function presentTicketsObservationDetailText(
     }
   }
   for (const item of payload.items) {
-    const statusPart =
-      item.statusBefore !== undefined || item.statusAfter !== undefined
-        ? `  status=${toSingleSafeLine(item.statusBefore ?? "none", "none")} -> ${toSingleSafeLine(item.statusAfter ?? "none", "none")}`
-        : "";
+    const changePart = formatTicketItemChanges(item);
     lines.push(
-      `  ${item.seq}. ${item.ticketId}  fileState=${item.fileState}  historyState=${item.historyState}${statusPart}`,
+      `  ${item.seq}. ${item.ticketId}  fileState=${item.fileState}  historyState=${item.historyState}${changePart}`,
     );
     if (item.error !== undefined) {
       lines.push(
@@ -1271,9 +1455,9 @@ export function presentTicketsObservationDetailText(
       );
     }
     if (item.content !== undefined && item.content.length > 0) {
-      lines.push("    ---");
+      lines.push("    Content:");
       for (const contentLine of toSafeTextLines(item.content, "")) {
-        lines.push(`    ${contentLine}`);
+        lines.push(contentLine.length > 0 ? `      ${contentLine}` : "");
       }
     }
   }

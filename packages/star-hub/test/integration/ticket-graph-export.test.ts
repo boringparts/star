@@ -459,7 +459,6 @@ void describe("star-hub tickets export --include-write-turns command", () => {
         observedAt: t1,
         subject: { ticketGraphId: graphMain },
         payload: {
-          observationId: "obs_tg_cli_main",
           operation: "status",
           replica: { copyRoot: "/wt-g", configPath: "star-tickets.json" },
           completeness: "partial_write",
@@ -522,7 +521,6 @@ void describe("star-hub tickets export --include-write-turns command", () => {
         observedAt: t2,
         subject: { ticketGraphId: graphMissingTurn },
         payload: {
-          observationId: "obs_tg_cli_missing_turn",
           operation: "status",
           replica: { copyRoot: "/wt-g", configPath: "star-tickets.json" },
           completeness: "partial_write",
@@ -663,14 +661,54 @@ void describe("star-hub tickets export --include-write-turns command", () => {
           env: preflightEnv,
           cwd: dir,
         });
-        assert.equal(badRun.exitCode, 1, badArgs.join(" "));
-        assert.equal(parseEnvelopeFailure(badRun.stderr).code, "BAD_REQUEST");
+        assert.equal(badRun.exitCode, 2, badArgs.join(" "));
+        assert.equal(
+          (JSON.parse(badRun.stderr) as { readonly kind: string }).kind,
+          "usageFailure",
+        );
         assert.equal(existsSync(preflightOut), false);
       }
       assert.equal(preflightHttpHits, 0);
     } finally {
       await preflightTrap.close();
     }
+
+    const exportHelpRun = await runStarHub({
+      args: ["tickets", "export", "--help"],
+      env: {},
+      cwd: dir,
+    });
+    assert.equal(exportHelpRun.exitCode, 0, exportHelpRun.stderr);
+    assert.match(exportHelpRun.stdout, /Constraints/u);
+    assert.match(exportHelpRun.stdout, /--include-write-turns/u);
+
+    const exportInputSchemaRun = await runStarHub({
+      args: ["tickets", "export", "--schema=input"],
+      env: {},
+      cwd: dir,
+    });
+    assert.equal(exportInputSchemaRun.exitCode, 0, exportInputSchemaRun.stderr);
+    const exportInputDoc = JSON.parse(exportInputSchemaRun.stdout) as {
+      readonly usageConstraints: readonly {
+        readonly kind: string;
+        readonly all?: readonly { readonly field: string }[];
+        readonly onMatch?: {
+          readonly require?: readonly string[];
+          readonly forbid?: readonly string[];
+        };
+      }[];
+    };
+    assert.ok(
+      exportInputDoc.usageConstraints.some(
+        (c) =>
+          c.kind === "when" &&
+          c.all?.some((f) => f.field === "includeWriteTurns") === true &&
+          c.onMatch?.require?.includes("graph") === true &&
+          c.onMatch.forbid?.includes("node") === true &&
+          c.onMatch.forbid.includes("from") === true &&
+          c.onMatch.forbid.includes("to") === true,
+      ),
+    );
 
     // Ingest token rejected with FORBIDDEN (403).
     const forbiddenRun = await runStarHub({

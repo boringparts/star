@@ -371,7 +371,6 @@ void describe("Node outbox independent factId and strict receipt verification", 
       const observedAt = "2026-12-20T02:00:00.000Z";
       const ticketGraphId = "tg_0123456789abcdef01234567";
       const payload: TicketGraphObservationFactPayload = {
-        observationId: factId,
         operation: "status",
         replica: { copyRoot: "/repo-a", configPath: "star-tickets.json" },
         graphConfig: {
