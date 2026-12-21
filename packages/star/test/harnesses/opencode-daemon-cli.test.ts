@@ -354,7 +354,7 @@ void describe(`Real star CLI + daemon driving real opencode v${pinnedHarnessVers
               z.object({
                 diagnostics: z.object({
                   workerPool: z.object({
-                    hits: z.number(),
+                    misses: z.number(),
                     managedProcesses: z.array(z.unknown()),
                   }),
                   harnesses: z.array(
@@ -367,7 +367,7 @@ void describe(`Real star CLI + daemon driving real opencode v${pinnedHarnessVers
                 }),
               }),
             );
-            assert.ok(doctorData.diagnostics.workerPool.hits >= 1);
+            assert.ok(doctorData.diagnostics.workerPool.misses >= 2);
             assert.deepStrictEqual(
               doctorData.diagnostics.workerPool.managedProcesses,
               [],

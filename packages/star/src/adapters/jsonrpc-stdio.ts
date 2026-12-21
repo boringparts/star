@@ -671,10 +671,6 @@ export class JsonRpcStdioClient {
 
 export type ForceStopPoolWorkerResult =
   | { readonly kind: "not_found" }
-  | {
-      readonly kind: "shared_refused";
-      readonly blockingTurnIds: readonly string[];
-    }
   | { readonly kind: "stopped"; readonly confirmed: boolean };
 
 function isSignalTargetAlive(target: number): boolean {
@@ -694,7 +690,7 @@ export type PooledWorker = {
   readonly workerId: string;
   readonly harness: string;
   readonly harnessVersion?: string;
-  readonly exclusiveSessionId?: string | undefined;
+  readonly exclusiveSessionId: string;
   readonly onWorkerClosed?: ((workerId: string) => void) | undefined;
   readonly client: JsonRpcStdioClient;
   readonly openSessionIds: Set<string>;
@@ -706,8 +702,9 @@ export type PooledWorker = {
 };
 
 /**
- * Manages resident stdio worker processes per harness inside the adapter layer,
- * tracking hits, misses, evictions, and clean teardown when sessions close.
+ * Manages resident stdio worker processes bound exclusively to individual agent
+ * sessions inside the adapter layer, tracking hits, misses, evictions, and
+ * clean teardown when sessions close.
  */
 export class StdioWorkerPool {
   readonly #workers: PooledWorker[] = [];
@@ -716,7 +713,6 @@ export class StdioWorkerPool {
   readonly #missesByHarness = new Map<string, number>();
   readonly #evictionsByHarness = new Map<string, number>();
   readonly #inflightSpawns = new Set<Promise<PooledWorker>>();
-  readonly #inflightConcurrentSpawns = new Map<string, Promise<PooledWorker>>();
   #shuttingDown = false;
   #hits = 0;
   #misses = 0;
@@ -828,9 +824,7 @@ export class StdioWorkerPool {
     readonly harness: string;
     readonly sessionId: string;
     readonly turnId: string;
-    readonly exclusiveSessionId?: string | undefined;
     readonly allowMultiplexIfSessionOwned?: boolean | undefined;
-    readonly allowConcurrentSessions?: boolean | undefined;
     readonly onWorkerClosed?: ((workerId: string) => void) | undefined;
     readonly spawnWorker: (workerId: string) => Promise<{
       readonly client: JsonRpcStdioClient;
@@ -841,10 +835,7 @@ export class StdioWorkerPool {
       throw new Error("Worker pool is shutting down.");
     }
 
-    const exclusiveSessionId = options.exclusiveSessionId;
-    const shareConcurrent =
-      options.allowConcurrentSessions === true &&
-      exclusiveSessionId === undefined;
+    const exclusiveSessionId = options.sessionId;
 
     const findReusableWorker = (): PooledWorker | undefined => {
       const preferredWorkerId = this.#latestWorkerIdBySession.get(
@@ -860,7 +851,6 @@ export class StdioWorkerPool {
                 !candidate.draining &&
                 candidate.client.isAlive &&
                 (candidate.activeTurnIds.size === 0 ||
-                  shareConcurrent ||
                   (options.allowMultiplexIfSessionOwned === true &&
                     candidate.nativeSessionIds.has(options.sessionId))),
             )
@@ -873,7 +863,7 @@ export class StdioWorkerPool {
             candidate.exclusiveSessionId === exclusiveSessionId &&
             !candidate.draining &&
             candidate.client.isAlive &&
-            (candidate.activeTurnIds.size === 0 || shareConcurrent),
+            candidate.activeTurnIds.size === 0,
         )
       );
     };
@@ -897,29 +887,6 @@ export class StdioWorkerPool {
     const existing = findReusableWorker();
     if (existing !== undefined) {
       return attachReuse(existing);
-    }
-
-    if (shareConcurrent) {
-      const inflight = this.#inflightConcurrentSpawns.get(options.harness);
-      if (inflight !== undefined) {
-        try {
-          const spawned = await inflight;
-          if (
-            !this.#shuttingDown &&
-            !spawned.draining &&
-            spawned.client.isAlive &&
-            spawned.exclusiveSessionId === undefined
-          ) {
-            return attachReuse(spawned);
-          }
-        } catch {
-          // Concurrent spawn failed; fall through to re-check or attempt a fresh spawn.
-        }
-        const retryExisting = findReusableWorker();
-        if (retryExisting !== undefined) {
-          return attachReuse(retryExisting);
-        }
-      }
     }
 
     this.#misses += 1;
@@ -953,7 +920,7 @@ export class StdioWorkerPool {
         ...(spawned.harnessVersion !== undefined
           ? { harnessVersion: spawned.harnessVersion }
           : {}),
-        ...(exclusiveSessionId !== undefined ? { exclusiveSessionId } : {}),
+        exclusiveSessionId,
         ...(options.onWorkerClosed !== undefined
           ? { onWorkerClosed: options.onWorkerClosed }
           : {}),
@@ -981,20 +948,11 @@ export class StdioWorkerPool {
       return worker;
     })();
     this.#inflightSpawns.add(spawnTask);
-    if (shareConcurrent) {
-      this.#inflightConcurrentSpawns.set(options.harness, spawnTask);
-    }
     try {
       const worker = await spawnTask;
       return { worker, cacheHit: false };
     } finally {
       this.#inflightSpawns.delete(spawnTask);
-      if (
-        shareConcurrent &&
-        this.#inflightConcurrentSpawns.get(options.harness) === spawnTask
-      ) {
-        this.#inflightConcurrentSpawns.delete(options.harness);
-      }
     }
   }
 
@@ -1022,9 +980,8 @@ export class StdioWorkerPool {
   }
 
   /**
-   * Atomically checks that `turnId` owns its pooled worker exclusively (no other
-   * active turns share it), removes the worker from the borrowable pool before
-   * yielding, and waits for confirmed process/process-group exit.
+   * Removes the exclusive session worker hosting `turnId` from the pool and
+   * waits for confirmed process/process-group exit.
    */
   async tryClaimAndTerminateForTurn(
     turnId: string,
@@ -1034,12 +991,6 @@ export class StdioWorkerPool {
     );
     if (worker === undefined) {
       return { kind: "not_found" };
-    }
-    const blockingTurnIds = [...worker.activeTurnIds].filter(
-      (id) => id !== turnId,
-    );
-    if (blockingTurnIds.length > 0) {
-      return { kind: "shared_refused", blockingTurnIds };
     }
 
     worker.draining = true;

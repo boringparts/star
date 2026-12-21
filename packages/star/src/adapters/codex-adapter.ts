@@ -741,15 +741,13 @@ export class CodexAdapter implements HarnessAdapter {
       };
     }
 
-    const exclusiveSessionId =
-      request.allowNestedDispatch === true ? request.sessionId : undefined;
+    const exclusiveSessionId = request.sessionId;
     let acquired: { readonly worker: PooledWorker; readonly cacheHit: boolean };
     try {
       acquired = await this.#pool.acquireWorker({
         harness: this.harness,
         sessionId: request.sessionId,
         turnId: request.turnId,
-        ...(exclusiveSessionId !== undefined ? { exclusiveSessionId } : {}),
         // Codex app-server holds process-scoped writer locks (`thread-writer-locks`) until exit,
         // so routing follow-up turns to the owning worker avoids `already has an active writer`.
         allowMultiplexIfSessionOwned: this.#allowMultiplexIfSessionOwned,
@@ -760,18 +758,19 @@ export class CodexAdapter implements HarnessAdapter {
           const workerReg = this.#managedWorkerCallbacks?.onWorkerCreated?.({
             workerId,
             harness: this.harness,
-            ...(exclusiveSessionId !== undefined ? { exclusiveSessionId } : {}),
+            exclusiveSessionId,
           });
           const extraManagedEnv: Record<string, string> = {
             ...workerReg?.env,
-            ...(exclusiveSessionId !== undefined &&
-            request.managedCallerEnv !== undefined
+            ...(request.managedCallerEnv !== undefined
               ? {
                   STAR_MANAGED_SESSION_ID: request.managedCallerEnv.sessionId,
                   STAR_MANAGED_CALLER_TOKEN:
                     request.managedCallerEnv.callerToken,
-                  STAR_MANAGED_NESTED_DISPATCH: "1",
                 }
+              : {}),
+            ...(request.allowNestedDispatch === true
+              ? { STAR_MANAGED_NESTED_DISPATCH: "1" }
               : {}),
           };
           const client = new JsonRpcStdioClient({
@@ -806,11 +805,6 @@ export class CodexAdapter implements HarnessAdapter {
     }
 
     const { worker } = acquired;
-    this.#managedWorkerCallbacks?.onWorkerAttached?.({
-      workerId: worker.workerId,
-      harness: this.harness,
-      sessionId: request.sessionId,
-    });
     const previousLatestWorker = this.#latestWorkerBySession.get(
       request.sessionId,
     );

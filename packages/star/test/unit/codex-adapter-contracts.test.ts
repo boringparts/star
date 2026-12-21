@@ -452,7 +452,7 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
     });
   });
 
-  void it("invalidates stale worker thread cache across concurrent sessions so thread/resume is never skipped", async () => {
+  void it("isolates concurrent sessions into distinct exclusive workers and runs thread/resume after worker exit", async () => {
     await withPackageTempDir("codex-unit-pool-race-", async (dir) => {
       const binDir = path.join(dir, "bin");
       const homeDir = path.join(dir, "home");
@@ -477,12 +477,12 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
       const adapter = new CodexAdapter({
         daemonEnv: env,
         pool,
-        allowMultiplexIfSessionOwned: false,
       });
 
       try {
-        // Step 1: Session A turn 1 on worker_1
+        // Step 1: Session A turn 1 on its exclusive worker
         let w1Id = "";
+        let w1Pid: number | undefined;
         const s1t1 = await adapter.runTurn(
           {
             sessionId: "ses_a",
@@ -495,13 +495,15 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
           () => {},
           (w) => {
             w1Id = w.workerId;
+            w1Pid = w.pid;
           },
         );
         assert.equal(s1t1.status, "completed");
         const s1NativeId = s1t1.observedTarget?.nativeSessionId;
         assert.ok(s1NativeId !== undefined);
+        assert.ok(w1Pid !== undefined);
 
-        // Step 2: Session B occupies worker_1 while Session A runs turn 2 on worker_2 (must thread/resume)
+        // Step 2: Concurrent Session B gets its own distinct exclusive worker
         const sesBGate = path.join(dir, "release-b.flag");
         let s2WorkerId = "";
         const s2Promise = adapter.runTurn(
@@ -519,9 +521,10 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
           },
         );
         await new Promise((r) => setTimeout(r, 120));
-        assert.equal(s2WorkerId, w1Id);
+        assert.notEqual(s2WorkerId, w1Id);
 
-        let w2Id = "";
+        // Step 3: Session A turn 2 reuses its own exclusive worker while Session B is busy
+        let w1ReuseId = "";
         const s1t2 = await adapter.runTurn(
           {
             sessionId: "ses_a",
@@ -534,20 +537,22 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
           },
           () => {},
           (w) => {
-            w2Id = w.workerId;
+            w1ReuseId = w.workerId;
           },
         );
         assert.equal(s1t2.status, "completed");
-        assert.notEqual(w2Id, w1Id);
-        assert.ok(s1t2.resultText?.includes("RESUMED@"));
+        assert.equal(w1ReuseId, w1Id);
+        assert.ok(s1t2.resultText?.includes("TURN1_CTX"));
         assert.ok(s1t2.resultText?.includes("TURN2_CTX"));
 
-        // Release Session B so both worker_1 and worker_2 are idle
         writeFileSync(sesBGate, "go", "utf8");
         const s2Out = await s2Promise;
         assert.equal(s2Out.status, "completed");
 
-        // Step 3a: Both workers idle -> acquireWorker prefers latest worker (worker_2) and retains turn 2 context
+        // Step 4: Kill Session A's worker unexpectedly; turn 3 spawns a new exclusive worker and executes thread/resume
+        process.kill(w1Pid, "SIGKILL");
+        await new Promise((r) => setTimeout(r, 100));
+
         let w3Id = "";
         const s1t3 = await adapter.runTurn(
           {
@@ -565,80 +570,12 @@ void describe("CodexAdapter & DaemonCoordinator contract invariants", () => {
           },
         );
         assert.equal(s1t3.status, "completed");
-        assert.equal(w3Id, w2Id);
+        assert.notEqual(w3Id, w1Id);
+        assert.notEqual(w3Id, s2WorkerId);
+        assert.ok(s1t3.resultText?.includes("RESUMED@"));
         assert.ok(s1t3.resultText?.includes("TURN1_CTX"));
         assert.ok(s1t3.resultText?.includes("TURN2_CTX"));
         assert.ok(s1t3.resultText?.includes("TURN3_CTX"));
-
-        // Step 3b: Now occupy worker_1 with Session B, occupy worker_2 with Session C, release Session B so worker_1 is idle while worker_2 is busy ->
-        // Session A turn 4 MUST fall back to worker_1 AND execute thread/resume (never skip!)
-        const sesBGate2 = path.join(dir, "release-b-2.flag");
-        let s2bWorkerId = "";
-        const s2bPromise = adapter.runTurn(
-          {
-            sessionId: "ses_b",
-            turnId: "trn_b_2",
-            nativeSessionId: s2Out.observedTarget?.nativeSessionId,
-            target: { harness: "codex", model: "mock-model" },
-            prompt: `wait-file:${sesBGate2}`,
-            cwd: dir,
-            tracingEnabled: false,
-          },
-          () => {},
-          (w) => {
-            s2bWorkerId = w.workerId;
-          },
-        );
-        await new Promise((r) => setTimeout(r, 80));
-        assert.equal(s2bWorkerId, w1Id);
-
-        const sesCGate = path.join(dir, "release-c.flag");
-        let s3WorkerId = "";
-        const s3Promise = adapter.runTurn(
-          {
-            sessionId: "ses_c",
-            turnId: "trn_c_1",
-            target: { harness: "codex", model: "mock-model" },
-            prompt: `wait-file:${sesCGate}`,
-            cwd: dir,
-            tracingEnabled: false,
-          },
-          () => {},
-          (w) => {
-            s3WorkerId = w.workerId;
-          },
-        );
-        await new Promise((r) => setTimeout(r, 80));
-        assert.equal(s3WorkerId, w2Id);
-
-        writeFileSync(sesBGate2, "go", "utf8");
-        await s2bPromise;
-
-        let w4Id = "";
-        const s1t4 = await adapter.runTurn(
-          {
-            sessionId: "ses_a",
-            turnId: "trn_a_4",
-            nativeSessionId: s1NativeId,
-            target: { harness: "codex", model: "mock-model" },
-            prompt: "TURN4_CTX",
-            cwd: dir,
-            tracingEnabled: false,
-          },
-          () => {},
-          (w) => {
-            w4Id = w.workerId;
-          },
-        );
-        writeFileSync(sesCGate, "go", "utf8");
-        await s3Promise;
-
-        assert.equal(s1t4.status, "completed");
-        assert.equal(w4Id, w1Id);
-        assert.ok(s1t4.resultText?.includes("TURN1_CTX"));
-        assert.ok(s1t4.resultText?.includes("TURN2_CTX"));
-        assert.ok(s1t4.resultText?.includes("TURN3_CTX"));
-        assert.ok(s1t4.resultText?.includes("TURN4_CTX"));
       } finally {
         await pool.shutdownAll();
       }

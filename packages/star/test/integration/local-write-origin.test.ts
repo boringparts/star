@@ -436,7 +436,8 @@ console.log(JSON.stringify({ ok: true }));
       assert.equal(run.turn.status, "completed");
 
       const listRes = readCapturedResult(outs.list);
-      assert.equal(listRes.hasCallerToken, false);
+      assert.equal(listRes.hasCallerToken, true);
+      assert.equal(listRes.hasNestedHintEnv, false);
       assert.equal(listRes.hasWorkerToken, true);
       assert.equal(listRes.status, 0, listRes.stderr);
       assert.equal(readCapturedResult(outs.check).status, 0);
@@ -643,7 +644,7 @@ console.log(JSON.stringify({ ok: true }));
     });
   });
 
-  void it("leaves origin empty when two concurrent sessions share the same worker, directory, and execution window without native session identity", async (t) => {
+  void it("records ticket write origin deterministically for concurrent ordinary sessions without allowNestedDispatch", async (t) => {
     await withIsolatedTestEnv(t, {}, async (ctx) => {
       const cleanEnv = stripManagedEnv(ctx.env);
       const projectDir = path.join(ctx.rootDir, "shared-tickets");
@@ -790,29 +791,40 @@ console.log(JSON.stringify({ ok: true }));
       const resB = readCapturedResult(bWriteOut);
       assert.equal(resA.status, 0, resA.stderr);
       assert.equal(resB.status, 0, resB.stderr);
-      assert.equal(resA.workerPid, resB.workerPid);
-      assert.equal(resA.hasCallerToken, false);
+      assert.notEqual(resA.workerPid, resB.workerPid);
+      assert.equal(resA.hasCallerToken, true);
+      assert.equal(resB.hasCallerToken, true);
 
-      // Ambiguous shared worker writes succeed with empty origin (never guessed from cwd/pid/overlap).
+      // Each ordinary session runs in its own exclusive worker and records its exact write origin.
       const hist11 = await tickets.listHistory({ configPath, ticketId: "11" });
       const hist12 = await tickets.listHistory({ configPath, ticketId: "12" });
       assert.equal(hist11.items.length, 2);
       assert.equal(hist11.items[0]?.operation, "status");
-      assert.equal(hist11.items[0]?.originSessionId, undefined);
-      assert.equal(hist11.items[0]?.originTurnId, undefined);
+      assert.equal(hist11.items[0]?.originSessionId, turnA.session.sessionId);
+      assert.equal(hist11.items[0]?.originTurnId, turnA.turn.turnId);
       assert.equal(hist12.items.length, 2);
       assert.equal(hist12.items[0]?.operation, "status");
-      assert.equal(hist12.items[0]?.originSessionId, undefined);
-      assert.equal(hist12.items[0]?.originTurnId, undefined);
+      assert.equal(hist12.items[0]?.originSessionId, turnB.session.sessionId);
+      assert.equal(hist12.items[0]?.originTurnId, turnB.turn.turnId);
 
-      // Reverse lookup for either overlapping turn returns empty.
+      // Reverse lookup by turn returns each turn's own written ticket.
+      const turnAHist = await tickets.listHistory({
+        turnId: turnA.turn.turnId,
+      });
+      const turnBHist = await tickets.listHistory({
+        turnId: turnB.turn.turnId,
+      });
       assert.deepStrictEqual(
-        (await tickets.listHistory({ turnId: turnA.turn.turnId })).items,
-        [],
+        turnAHist.items.flatMap((obs) =>
+          obs.items.map((item) => item.ticketId),
+        ),
+        ["11"],
       );
       assert.deepStrictEqual(
-        (await tickets.listHistory({ turnId: turnB.turn.turnId })).items,
-        [],
+        turnBHist.items.flatMap((obs) =>
+          obs.items.map((item) => item.ticketId),
+        ),
+        ["12"],
       );
 
       // Read-only ticket 04 has no modification history from turn A.
@@ -824,7 +836,7 @@ console.log(JSON.stringify({ ok: true }));
     });
   });
 
-  void it("enforces exclusive-worker turn lookup authorization, clears write origin after a shared worker serves two sessions, and rejects forged native env or tokens", async (t) => {
+  void it("records write origin across sequential ordinary and authorized sessions while restricting --turn lookup to authorized callers and rejecting forged env or tokens", async (t) => {
     await withIsolatedTestEnv(t, {}, async (ctx) => {
       const cleanEnv = stripManagedEnv(ctx.env);
       const projectDir = path.join(ctx.rootDir, "shared-auth-tickets");
@@ -945,7 +957,7 @@ if (mode === "deny") {
 
       const unauthSingleWrite = readCapturedResult(unauthSingleWriteOut);
       assert.equal(unauthSingleWrite.status, 0, unauthSingleWrite.stderr);
-      assert.equal(unauthSingleWrite.hasCallerToken, false);
+      assert.equal(unauthSingleWrite.hasCallerToken, true);
 
       // Reconfigure turn commands now that we know the exact unauth turnId and nativeSessionId.
       ctx.writeFakeConfig({
@@ -1077,14 +1089,20 @@ if (mode === "deny") {
 
       const authWrite = readCapturedResult(authWriteOut);
       const unauthSharedWrite = readCapturedResult(unauthSharedWriteOut);
-      assert.notEqual(authWrite.workerPid, unauthSingleWrite.workerPid);
-      assert.equal(unauthSharedWrite.workerPid, unauthSingleWrite.workerPid);
+      assert.equal(
+        new Set([
+          unauthSingleWrite.workerPid,
+          authWrite.workerPid,
+          unauthSharedWrite.workerPid,
+        ]).size,
+        3,
+      );
       assert.equal(authWrite.hasCallerToken, true);
-      assert.equal(unauthSharedWrite.hasCallerToken, false);
+      assert.equal(unauthSharedWrite.hasCallerToken, true);
       assert.equal(unauthSharedWrite.status, 0, unauthSharedWrite.stderr);
 
-      // Single-session ordinary write (21) and exclusive authorized write (22) resolve origin;
-      // write (23) after the ordinary worker serves a second session leaves origin empty.
+      // Every session (1st ordinary, authorized, and 2nd ordinary) owns an exclusive worker
+      // and deterministically records its exact write origin.
       const hist21 = await tickets.listHistory({ configPath, ticketId: "21" });
       const hist22 = await tickets.listHistory({ configPath, ticketId: "22" });
       const hist23 = await tickets.listHistory({ configPath, ticketId: "23" });
@@ -1095,8 +1113,11 @@ if (mode === "deny") {
       assert.equal(hist21.items[0]?.originTurnId, unauthRun.turn.turnId);
       assert.equal(hist22.items[0]?.originSessionId, authRun.session.sessionId);
       assert.equal(hist22.items[0]?.originTurnId, authRun.turn.turnId);
-      assert.equal(hist23.items[0]?.originSessionId, undefined);
-      assert.equal(hist23.items[0]?.originTurnId, undefined);
+      assert.equal(
+        hist23.items[0]?.originSessionId,
+        secondUnauthRun.session.sessionId,
+      );
+      assert.equal(hist23.items[0]?.originTurnId, secondUnauthRun.turn.turnId);
 
       // Authorized session on exclusive worker can reverse-lookup via both CLI and SDK.
       const authCli = readCapturedResult(authTurnCliOut);

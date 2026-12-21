@@ -2224,7 +2224,7 @@ void describe("Full session lifecycle, worktree isolation, interrupt/wait, and G
         while (Date.now() < workerDeadline) {
           const diag1 = await ctx.readDiagnostics();
           orphanPid = diag1?.workerPool.managedProcesses.find(
-            (w) => w.activeSessions > 0,
+            (w) => w.activeSessions > 0 && w.idleSince === undefined,
           )?.pid;
           if (orphanPid !== undefined) {
             break;

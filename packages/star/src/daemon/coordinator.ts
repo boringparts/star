@@ -544,8 +544,7 @@ export class DaemonCoordinator {
     {
       readonly workerId: string;
       readonly harness: string;
-      readonly exclusiveSessionId?: string;
-      readonly everServedSessionIds: Set<string>;
+      readonly exclusiveSessionId: string;
     }
   >();
   readonly #workerTokenByWorkerId = new Map<string, string>();
@@ -3506,53 +3505,6 @@ export class DaemonCoordinator {
     return updated;
   }
 
-  async #refuseIfSharedWorker(options: {
-    readonly sessionId: string;
-    readonly turnId: string;
-    readonly pid: number | undefined;
-    readonly pgid: number | undefined;
-    readonly messagePrefix: string;
-  }): Promise<
-    { readonly ok: false; readonly error: CoordinatorHttpError } | undefined
-  > {
-    if (options.pid === undefined && options.pgid === undefined) {
-      return undefined;
-    }
-    let sharedDbTurns = this.#storage.listOtherNonTerminalTurnsForWorkerProcess(
-      options.turnId,
-      options.pid,
-      options.pgid,
-    );
-    const unknownTurnIds = sharedDbTurns
-      .filter((item) => item.status === "unknown")
-      .map((item) => item.turnId);
-    if (unknownTurnIds.length > 0) {
-      // Re-verify associated unknown rows before refusing force-close so dead
-      // predecessors whose numeric PID was reused by the OS do not block.
-      await this.reverifyUnknownTurns(unknownTurnIds);
-      sharedDbTurns = this.#storage.listOtherNonTerminalTurnsForWorkerProcess(
-        options.turnId,
-        options.pid,
-        options.pgid,
-      );
-    }
-    if (sharedDbTurns.length === 0) {
-      return undefined;
-    }
-    return {
-      ok: false,
-      error: {
-        status: 409,
-        body: {
-          code: "SHARED_WORKER_FORCE_CLOSE_REFUSED",
-          message: `${options.messagePrefix} ${sharedDbTurns.map((item) => item.turnId).join(", ")}; retaining session and worktree.`,
-          existingSessionId: options.sessionId,
-          existingTurnId: options.turnId,
-        },
-      },
-    };
-  }
-
   /**
    * Re-verifies targeted `unknown` turns (or all `unknown` turns when omitted)
    * without sending stop signals, closing sessions, or re-dispatching work.
@@ -4684,12 +4636,13 @@ export class DaemonCoordinator {
       dispatchUncertain: false,
     };
 
-    const managedCallerEnv = session.allowNestedDispatch
-      ? {
-          sessionId: session.sessionId,
-          callerToken: this.#getOrIssueSessionCallerToken(session.sessionId),
-        }
-      : undefined;
+    // Every session owns an exclusive worker process, so inject its session-scoped
+    // managed credentials unconditionally for reliable ticket-write origin attribution.
+    // Nested dispatch authorization remains gated separately by `session.allowNestedDispatch`.
+    const managedCallerEnv = {
+      sessionId: session.sessionId,
+      callerToken: this.#getOrIssueSessionCallerToken(session.sessionId),
+    };
 
     const promise = adapter
       .runTurn(
@@ -4704,7 +4657,7 @@ export class DaemonCoordinator {
           cwd: session.workspace.effectiveCwd,
           tracingEnabled: this.#tracingEnabled,
           allowNestedDispatch: session.allowNestedDispatch,
-          ...(managedCallerEnv !== undefined ? { managedCallerEnv } : {}),
+          managedCallerEnv,
         },
         (event: HarnessStreamEvent) => {
           this.#handleHarnessEvent(
@@ -7110,16 +7063,13 @@ export class DaemonCoordinator {
       onWorkerCreated: (info: {
         readonly workerId: string;
         readonly harness: string;
-        readonly exclusiveSessionId?: string | undefined;
+        readonly exclusiveSessionId: string;
       }) => {
         const workerToken = `wtok_${randomBytes(24).toString("base64url")}`;
         this.#managedWorkers.set(workerToken, {
           workerId: info.workerId,
           harness: info.harness,
-          ...(info.exclusiveSessionId !== undefined
-            ? { exclusiveSessionId: info.exclusiveSessionId }
-            : {}),
-          everServedSessionIds: new Set(),
+          exclusiveSessionId: info.exclusiveSessionId,
         });
         this.#workerTokenByWorkerId.set(info.workerId, workerToken);
         return {
@@ -7130,20 +7080,6 @@ export class DaemonCoordinator {
             STAR_MANAGED_WORKER_TOKEN: workerToken,
           },
         };
-      },
-      onWorkerAttached: (info: {
-        readonly workerId: string;
-        readonly harness: string;
-        readonly sessionId: string;
-      }) => {
-        const workerToken = this.#workerTokenByWorkerId.get(info.workerId);
-        if (workerToken === undefined) {
-          return;
-        }
-        const worker = this.#managedWorkers.get(workerToken);
-        if (worker !== undefined) {
-          worker.everServedSessionIds.add(info.sessionId);
-        }
       },
       onWorkerClosed: (workerId: string) => {
         const workerToken = this.#workerTokenByWorkerId.get(workerId);
@@ -7174,53 +7110,32 @@ export class DaemonCoordinator {
     }
   }
 
-  #resolveManagedCallerSessionId(
-    headers: Headers,
-    options: { readonly allowSingleSessionFallback: boolean },
-  ): string | undefined {
+  #resolveManagedCallerSessionId(headers: Headers): string | undefined {
     const callerToken = headers.get(MANAGED_TOKEN_HEADER)?.trim();
+    if (callerToken === undefined || callerToken.length === 0) {
+      return undefined;
+    }
+    const tokenSessionId = this.#sessionCallerTokens.get(callerToken);
+    if (tokenSessionId === undefined) {
+      return undefined;
+    }
     const workerToken = headers.get(MANAGED_WORKER_TOKEN_HEADER)?.trim();
-
-    if (callerToken !== undefined && callerToken.length > 0) {
-      const tokenSessionId = this.#sessionCallerTokens.get(callerToken);
-      if (tokenSessionId === undefined) {
-        return undefined;
-      }
-      if (workerToken !== undefined && workerToken.length > 0) {
-        const worker = this.#managedWorkers.get(workerToken);
-        if (
-          worker === undefined ||
-          worker.exclusiveSessionId !== tokenSessionId
-        ) {
-          return undefined;
-        }
-      }
-      return tokenSessionId;
-    }
-
-    if (
-      options.allowSingleSessionFallback &&
-      workerToken !== undefined &&
-      workerToken.length > 0
-    ) {
+    if (workerToken !== undefined && workerToken.length > 0) {
       const worker = this.#managedWorkers.get(workerToken);
-      if (worker === undefined) {
+      if (
+        worker === undefined ||
+        worker.exclusiveSessionId !== tokenSessionId
+      ) {
         return undefined;
       }
-      if (worker.exclusiveSessionId !== undefined) {
-        return worker.exclusiveSessionId;
-      }
-      if (worker.everServedSessionIds.size === 1) {
-        return [...worker.everServedSessionIds][0];
-      }
     }
-    return undefined;
+    return tokenSessionId;
   }
 
   /**
    * Authorizes a managed caller for local session operations strictly from its
    * session-level caller token (and, when a worker token is also present, the
-   * matching exclusive worker binding). Never falls back to single-session
+   * matching exclusive worker binding). Never falls back to worker-only
    * heuristics or native harness session environment variables.
    */
   authorizeManagedCaller(headers: Headers):
@@ -7245,9 +7160,7 @@ export class DaemonCoordinator {
       };
     }
 
-    const sessionId = this.#resolveManagedCallerSessionId(headers, {
-      allowSingleSessionFallback: false,
-    });
+    const sessionId = this.#resolveManagedCallerSessionId(headers);
     if (sessionId === undefined) {
       return {
         ok: false,
@@ -7286,9 +7199,9 @@ export class DaemonCoordinator {
   }
 
   /**
-   * Resolves only the caller's own ticket-write origin without requiring nested
-   * dispatch authorization; permits single-session worker fallback until a
-   * second session attaches to that worker.
+   * Resolves the caller's ticket-write origin strictly from its session caller
+   * token (and matching exclusive worker token when present) without requiring
+   * nested dispatch authorization.
    */
   resolveManagedWriteOrigin(headers: Headers):
     | { readonly resolved: false }
@@ -7301,9 +7214,7 @@ export class DaemonCoordinator {
           readonly archiveHubUrl?: string;
         };
       } {
-    const sessionId = this.#resolveManagedCallerSessionId(headers, {
-      allowSingleSessionFallback: true,
-    });
+    const sessionId = this.#resolveManagedCallerSessionId(headers);
     if (sessionId === undefined) {
       return { resolved: false };
     }
@@ -7457,7 +7368,7 @@ export class DaemonCoordinator {
                 // Only orphan unknown turns without a live in-flight execution in this
                 // daemon bypass adapter gentle cancel & pool draining; live in-flight
                 // unknown turns follow the active branch so interruptTurn and
-                // forceStopTurnWorker atomically drain and check active borrows.
+                // forceStopTurnWorker atomically drain their exclusive worker.
                 if (
                   activeTurn.status === "unknown" &&
                   !this.#inflightTurnPromiseByTurnId.has(activeTurn.turnId)
@@ -7465,26 +7376,6 @@ export class DaemonCoordinator {
                   const ownership = this.#storage.getTurnOwnership(
                     activeTurn.turnId,
                   );
-                  const sharedRefusal =
-                    ownership !== undefined
-                      ? await this.#refuseIfSharedWorker({
-                          sessionId,
-                          turnId: activeTurn.turnId,
-                          pid: ownership.workerPid,
-                          pgid: ownership.workerPgid,
-                          messagePrefix: `Cannot force-close session '${sessionId}' because unconfirmed turn '${activeTurn.turnId}' shares worker process PID ${String(ownership.workerPid ?? "unknown")} with turn(s):`,
-                        })
-                      : undefined;
-                  if (sharedRefusal !== undefined) {
-                    if (existingSession.workspace.worktreePath !== undefined) {
-                      this.#storage.recordWorktreeRetentionAttempt({
-                        sessionId,
-                        retentionReason: "active_session",
-                        retentionDetail: `Retained worktree at '${existingSession.workspace.worktreePath}': cannot confirm isolated stop of active or unconfirmed turn; worktree left intact.`,
-                      });
-                    }
-                    return sharedRefusal;
-                  }
                   const stopped = await terminateProcessGroupWithConfirmation({
                     pid: ownership?.workerPid,
                     pgid: ownership?.workerPgid,
@@ -7544,29 +7435,6 @@ export class DaemonCoordinator {
                     const proc = this.#storage.getTurnWorkerProcess(
                       activeTurn.turnId,
                     );
-                    const sharedRefusal =
-                      proc !== undefined
-                        ? await this.#refuseIfSharedWorker({
-                            sessionId,
-                            turnId: activeTurn.turnId,
-                            pid: proc.pid,
-                            pgid: proc.pgid,
-                            messagePrefix: `Cannot force-close session '${sessionId}' because turn '${activeTurn.turnId}' shares its harness worker with active turn(s):`,
-                          })
-                        : undefined;
-                    if (sharedRefusal !== undefined) {
-                      if (
-                        existingSession.workspace.worktreePath !== undefined
-                      ) {
-                        this.#storage.recordWorktreeRetentionAttempt({
-                          sessionId,
-                          retentionReason: "active_session",
-                          retentionDetail: `Retained worktree at '${existingSession.workspace.worktreePath}': cannot confirm isolated stop of active or unconfirmed turn; worktree left intact.`,
-                        });
-                      }
-                      return sharedRefusal;
-                    }
-
                     const adapter = this.#adapters.get(
                       activeTurn.requestedTarget.harness,
                     );
@@ -7575,33 +7443,6 @@ export class DaemonCoordinator {
                       const stopOutcome = await adapter.forceStopTurnWorker(
                         activeTurn.turnId,
                       );
-                      if (stopOutcome.kind === "shared_refused") {
-                        if (
-                          existingSession.workspace.worktreePath !== undefined
-                        ) {
-                          this.#storage.recordWorktreeRetentionAttempt({
-                            sessionId,
-                            retentionReason: "active_session",
-                            retentionDetail: `Retained worktree at '${existingSession.workspace.worktreePath}': cannot confirm isolated stop of active or unconfirmed turn; worktree left intact.`,
-                          });
-                        }
-                        const blockingSummary =
-                          stopOutcome.blockingTurnIds.length > 0
-                            ? `turn(s) ${stopOutcome.blockingTurnIds.join(", ")}`
-                            : "a concurrent worker borrow";
-                        return {
-                          ok: false,
-                          error: {
-                            status: 409,
-                            body: {
-                              code: "SHARED_WORKER_FORCE_CLOSE_REFUSED",
-                              message: `Cannot force-close session '${sessionId}' because the worker hosting turn '${activeTurn.turnId}' is shared with ${blockingSummary}; retaining session and worktree.`,
-                              existingSessionId: sessionId,
-                              existingTurnId: activeTurn.turnId,
-                            },
-                          },
-                        };
-                      }
                       if (stopOutcome.kind === "stopped") {
                         stopped = stopOutcome.confirmed;
                         const latestProc =
@@ -7609,27 +7450,6 @@ export class DaemonCoordinator {
                             activeTurn.turnId,
                           ) ?? proc;
                         if (!stopped && latestProc !== undefined) {
-                          const fallbackRefusal =
-                            await this.#refuseIfSharedWorker({
-                              sessionId,
-                              turnId: activeTurn.turnId,
-                              pid: latestProc.pid,
-                              pgid: latestProc.pgid,
-                              messagePrefix: `Cannot force-close session '${sessionId}' because turn '${activeTurn.turnId}' shares its harness worker with active turn(s):`,
-                            });
-                          if (fallbackRefusal !== undefined) {
-                            if (
-                              existingSession.workspace.worktreePath !==
-                              undefined
-                            ) {
-                              this.#storage.recordWorktreeRetentionAttempt({
-                                sessionId,
-                                retentionReason: "active_session",
-                                retentionDetail: `Retained worktree at '${existingSession.workspace.worktreePath}': cannot confirm isolated stop of active or unconfirmed turn; worktree left intact.`,
-                              });
-                            }
-                            return fallbackRefusal;
-                          }
                           stopped = await terminateProcessGroupWithConfirmation(
                             {
                               pid: latestProc.pid,
@@ -7644,29 +7464,6 @@ export class DaemonCoordinator {
                         await this.#pool.tryClaimAndTerminateForTurn(
                           activeTurn.turnId,
                         );
-                      if (poolStop.kind === "shared_refused") {
-                        if (
-                          existingSession.workspace.worktreePath !== undefined
-                        ) {
-                          this.#storage.recordWorktreeRetentionAttempt({
-                            sessionId,
-                            retentionReason: "active_session",
-                            retentionDetail: `Retained worktree at '${existingSession.workspace.worktreePath}': cannot confirm isolated stop of active or unconfirmed turn; worktree left intact.`,
-                          });
-                        }
-                        return {
-                          ok: false,
-                          error: {
-                            status: 409,
-                            body: {
-                              code: "SHARED_WORKER_FORCE_CLOSE_REFUSED",
-                              message: `Cannot force-close session '${sessionId}' because the worker hosting turn '${activeTurn.turnId}' is shared with turn(s) ${poolStop.blockingTurnIds.join(", ")}; retaining session and worktree.`,
-                              existingSessionId: sessionId,
-                              existingTurnId: activeTurn.turnId,
-                            },
-                          },
-                        };
-                      }
                       if (poolStop.kind === "stopped") {
                         stopped = poolStop.confirmed;
                       }
@@ -7690,25 +7487,6 @@ export class DaemonCoordinator {
                       !stopped &&
                       latestProc !== undefined
                     ) {
-                      const fallbackRefusal = await this.#refuseIfSharedWorker({
-                        sessionId,
-                        turnId: activeTurn.turnId,
-                        pid: latestProc.pid,
-                        pgid: latestProc.pgid,
-                        messagePrefix: `Cannot force-close session '${sessionId}' because turn '${activeTurn.turnId}' shares its harness worker with active turn(s):`,
-                      });
-                      if (fallbackRefusal !== undefined) {
-                        if (
-                          existingSession.workspace.worktreePath !== undefined
-                        ) {
-                          this.#storage.recordWorktreeRetentionAttempt({
-                            sessionId,
-                            retentionReason: "active_session",
-                            retentionDetail: `Retained worktree at '${existingSession.workspace.worktreePath}': cannot confirm isolated stop of active or unconfirmed turn; worktree left intact.`,
-                          });
-                        }
-                        return fallbackRefusal;
-                      }
                       stopped = await terminateProcessGroupWithConfirmation({
                         pid: latestProc.pid,
                         pgid: latestProc.pgid,

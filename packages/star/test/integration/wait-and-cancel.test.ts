@@ -2513,7 +2513,7 @@ void describe("Fixed-target turn waiting, combined dispatch-wait, and exit vs in
         const orphanPid = await waitForCondition(async () => {
           const diag = await envCtx.readDiagnostics();
           return diag?.workerPool.managedProcesses.find(
-            (proc) => proc.activeSessions > 0,
+            (proc) => proc.activeSessions > 0 && proc.idleSince === undefined,
           )?.pid;
         });
 
@@ -2523,6 +2523,8 @@ void describe("Fixed-target turn waiting, combined dispatch-wait, and exit vs in
           invC.session.sessionId,
           invD.session.sessionId,
           invE.session.sessionId,
+          failedInv.session.sessionId,
+          intInv.session.sessionId,
         ]) {
           await sdk.closeSession({ sessionId: sid });
         }

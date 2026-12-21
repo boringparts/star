@@ -1109,7 +1109,7 @@ void describe("Isolated interruption, close, kill, and gc via SDK and CLI", () =
   );
 
   void it(
-    "refuses force-close on shared ACP worker while B runs, keeps A worktree intact, lets B finish, then exclusively force-stops A",
+    "force-closes an exclusive ACP worker while sibling session B continues running undisturbed",
     { timeout: 60_000 },
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
@@ -1192,17 +1192,17 @@ void describe("Isolated interruption, close, kill, and gc via SDK and CLI", () =
           readonly turnId: string;
         }>(invB.stdout).data;
 
-        // Confirm both turns are hosted on one shared mcode worker process.
+        // Confirm each turn is hosted on its own exclusive mcode worker process.
         let lastMcodeDiag: unknown;
-        const sharedPid = await waitFor(async () => {
+        const mcodePids = await waitFor(async () => {
           const res = await rawDaemon.diagnostics.$get();
           if (res.status !== 200) return undefined;
           const diag = await res.json();
           lastMcodeDiag = diag.workerPool.managedProcesses;
           const procs = diag.workerPool.managedProcesses.filter(
-            (p) => p.harness === "mcode" && p.activeSessions === 2,
+            (p) => p.harness === "mcode" && p.activeSessions === 1,
           );
-          return procs.length === 1 ? procs[0]?.pid : undefined;
+          return procs.length === 2 ? procs.map((p) => p.pid) : undefined;
         }).catch(async (error: unknown) => {
           const ta = await client.getTurnStatus({ turnId: dataA.turnId });
           const tb = await client.getTurnStatus({ turnId: dataB.turnId });
@@ -1210,7 +1210,10 @@ void describe("Isolated interruption, close, kill, and gc via SDK and CLI", () =
             `${error instanceof Error ? error.message : String(error)} | mcode diag=${JSON.stringify(lastMcodeDiag)} | ta=${ta.turn.status}:${JSON.stringify(ta.turn.error)} | tb=${tb.turn.status}:${JSON.stringify(tb.turn.error)}`,
           );
         });
-        assert.equal(isPidAlive(sharedPid), true);
+        assert.equal(new Set(mcodePids).size, 2);
+        for (const pid of mcodePids) {
+          assert.equal(isPidAlive(pid), true);
+        }
 
         const statusA0 = await client.getSessionStatus({
           sessionId: dataA.sessionId,
@@ -1226,36 +1229,22 @@ void describe("Isolated interruption, close, kill, and gc via SDK and CLI", () =
         });
         assert.equal(statusBStillRunning.turn.status, "running");
 
-        // 2. Force-close via SDK & CLI `kill` must refuse because B shares the worker.
-        await assert.rejects(
-          () =>
-            client.closeSession({
-              sessionId: dataA.sessionId,
-              force: true,
-            }),
-          (error: unknown) =>
-            isStarClientError(error) &&
-            error.category === "state_conflict" &&
-            error.code === "SHARED_WORKER_FORCE_CLOSE_REFUSED",
-        );
-
+        // 2. CLI `kill` on A stops only A's exclusive worker while B keeps running undisturbed.
         const cliKillA = await runSourceCliCommand({
           args: ["kill", dataA.sessionId],
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
-        assert.equal(cliKillA.exitCode, 1);
-        const killErr = parseJsonStderr(cliKillA.stderr);
-        assert.equal(killErr.variant, "conflict");
-        assert.equal(killErr.data.code, "SHARED_WORKER_FORCE_CLOSE_REFUSED");
+        assert.equal(cliKillA.exitCode, 0, cliKillA.stderr);
 
-        // A stays open, A's worktree remains intact, shared worker stays alive, B is still running.
-        assert.equal(isPidAlive(sharedPid), true);
-        assert.equal(existsSync(wtA), true);
-        const statusAAfterRefusal = await client.getSessionStatus({
+        const statusAAfterKill = await client.getSessionStatus({
           sessionId: dataA.sessionId,
         });
-        assert.equal(statusAAfterRefusal.session.lifecycle, "open");
+        assert.equal(statusAAfterKill.session.lifecycle, "aborted");
+        assert.equal(
+          statusAAfterKill.session.workspace.worktreeRetained,
+          false,
+        );
         assert.equal(
           (await client.getTurnStatus({ turnId: dataB.turnId })).turn.status,
           "running",
@@ -1278,28 +1267,17 @@ void describe("Isolated interruption, close, kill, and gc via SDK and CLI", () =
         assert.equal(waitBData.turns[0]?.status, "completed");
         assert.equal(waitBData.turns[0]?.resultText, "B-completed-intact");
 
-        // 4. Now that B is finished, A owns the worker exclusively -> `kill A` force-stops it cleanly.
-        const killAAfterB = await runSourceCliCommand({
-          args: ["kill", dataA.sessionId],
-          cwd: envCtx.repoDir,
-          env: envCtx.env,
-        });
-        assert.equal(killAAfterB.exitCode, 0, killAAfterB.stderr);
-        const killedAData = parseJsonStdout<{
-          readonly session: { readonly lifecycle: string };
-          readonly worktreeRetained: boolean;
-        }>(killAAfterB.stdout).data;
-        assert.equal(killedAData.session.lifecycle, "aborted");
-        assert.equal(killedAData.worktreeRetained, false);
-        assert.equal(isPidAlive(sharedPid), false);
-
+        // 4. Both exclusive mcode workers are gone once B closes.
         await client.closeSession({ sessionId: dataB.sessionId });
+        for (const pid of mcodePids) {
+          assert.equal(isPidAlive(pid), false);
+        }
       });
     },
   );
 
   void it(
-    "refuses force-close on shared OpenCode server while B runs, limits gentle cancel to A, and exclusively force-stops A after B completes",
+    "force-closes an exclusive OpenCode server while sibling session B continues running undisturbed and limits gentle cancel to A",
     { timeout: 60_000 },
     async (t) => {
       const ocRoot = mkdtempSync(path.join(tmpdir(), "star-oc-mock-"));
@@ -1375,15 +1353,15 @@ void describe("Isolated interruption, close, kill, and gc via SDK and CLI", () =
             }>(invB.stdout).data;
 
             let lastOcDiag: unknown;
-            const ocPid = await waitFor(async () => {
+            const ocPids = await waitFor(async () => {
               const res = await rawDaemon.diagnostics.$get();
               if (res.status !== 200) return undefined;
               const diag = await res.json();
               lastOcDiag = diag.workerPool.managedProcesses;
               const procs = diag.workerPool.managedProcesses.filter(
-                (p) => p.harness === "opencode" && p.activeSessions === 2,
+                (p) => p.harness === "opencode" && p.activeSessions === 1,
               );
-              return procs.length === 1 ? procs[0]?.pid : undefined;
+              return procs.length === 2 ? procs.map((p) => p.pid) : undefined;
             }).catch(async (error: unknown) => {
               const ta = await client.getTurnStatus({ turnId: dataA.turnId });
               const tb = await client.getTurnStatus({ turnId: dataB.turnId });
@@ -1391,7 +1369,10 @@ void describe("Isolated interruption, close, kill, and gc via SDK and CLI", () =
                 `${error instanceof Error ? error.message : String(error)} | oc diag=${JSON.stringify(lastOcDiag)} | ta=${ta.turn.status}:${JSON.stringify(ta.turn.error)} | tb=${tb.turn.status}:${JSON.stringify(tb.turn.error)}`,
               );
             });
-            assert.equal(isPidAlive(ocPid), true);
+            assert.equal(new Set(ocPids).size, 2);
+            for (const pid of ocPids) {
+              assert.equal(isPidAlive(pid), true);
+            }
 
             const wtA = (
               await client.getSessionStatus({ sessionId: dataA.sessionId })
@@ -1416,20 +1397,17 @@ void describe("Isolated interruption, close, kill, and gc via SDK and CLI", () =
               true,
             );
 
-            // Force-close must refuse while B shares the OpenCode server.
-            await assert.rejects(
-              () =>
-                client.closeSession({
-                  sessionId: dataA.sessionId,
-                  force: true,
-                }),
-              (error: unknown) =>
-                isStarClientError(error) &&
-                error.category === "state_conflict" &&
-                error.code === "SHARED_WORKER_FORCE_CLOSE_REFUSED",
+            // Force-close on A terminates only A's exclusive opencode serve while B stays running.
+            const closedA = await client.closeSession({
+              sessionId: dataA.sessionId,
+              force: true,
+            });
+            assert.equal(closedA.session.lifecycle, "aborted");
+            assert.equal(
+              (await client.getTurnStatus({ turnId: dataB.turnId })).turn
+                .status,
+              "running",
             );
-            assert.equal(isPidAlive(ocPid), true);
-            assert.equal(existsSync(wtA), true);
 
             // Release B -> B succeeds cleanly.
             writeFileSync(gateBFile, "go\n", "utf8");
@@ -1448,14 +1426,6 @@ void describe("Isolated interruption, close, kill, and gc via SDK and CLI", () =
               }>(waitB.stdout).data.turns[0]?.resultText,
               "OC-B-survived",
             );
-
-            // Now A owns the lease exclusively -> force-close succeeds and terminates opencode serve.
-            const closedA = await client.closeSession({
-              sessionId: dataA.sessionId,
-              force: true,
-            });
-            assert.equal(closedA.session.lifecycle, "aborted");
-            assert.equal(isPidAlive(ocPid), false);
             await client.closeSession({ sessionId: dataB.sessionId });
           },
         );
@@ -1607,92 +1577,6 @@ void describe("Isolated interruption, close, kill, and gc via SDK and CLI", () =
           });
           assert.equal(closedExclusive.session.lifecycle, "aborted");
           assert.equal(isPidAlive(pid3), false);
-
-          // Shared unknown worker referenced by two unknown turns refuses force-close without signaling.
-          const sharedUnknown = spawn(
-            process.execPath,
-            ["-e", "setInterval(() => {}, 10000)"],
-            { detached: true, stdio: "ignore" },
-          );
-          const sharedUnknownPid = sharedUnknown.pid!;
-          try {
-            const storage2 = new StarStorage({
-              dbPath,
-              stateDir,
-              nodeId: envCtx.env.STAR_NODE_NAME ?? "test-node",
-            });
-            let sesShared1Id: string;
-            try {
-              const s1 = storage2.acceptInvoke({
-                requestHash: "req_shared_unk_1",
-                requestedTarget: {
-                  harness: "mcode",
-                  model: "acme/shared-model",
-                },
-                effortSelection: "harness_default",
-                workspace: {
-                  mode: "inherit",
-                  requestedCwd: envCtx.repoDir,
-                  effectiveCwd: envCtx.repoDir,
-                  repoRoot: envCtx.repoDir,
-                  keepWorktree: false,
-                  worktreeRetained: false,
-                },
-                prompt: "shared-unk-1",
-                archiveMode: "local_only",
-              });
-              const s2 = storage2.acceptInvoke({
-                requestHash: "req_shared_unk_2",
-                requestedTarget: {
-                  harness: "mcode",
-                  model: "acme/shared-model",
-                },
-                effortSelection: "harness_default",
-                workspace: {
-                  mode: "inherit",
-                  requestedCwd: envCtx.repoDir,
-                  effectiveCwd: envCtx.repoDir,
-                  repoRoot: envCtx.repoDir,
-                  keepWorktree: false,
-                  worktreeRetained: false,
-                },
-                prompt: "shared-unk-2",
-                archiveMode: "local_only",
-              });
-              assert.equal(s1.kind, "accepted");
-              assert.equal(s2.kind, "accepted");
-              if (s1.kind !== "accepted" || s2.kind !== "accepted") return;
-              sesShared1Id = s1.session.sessionId;
-              storage2.attachTurnWorkerProcess(
-                s1.turn.turnId,
-                sharedUnknownPid,
-                sharedUnknownPid,
-              );
-              storage2.attachTurnWorkerProcess(
-                s2.turn.turnId,
-                sharedUnknownPid,
-                sharedUnknownPid,
-              );
-              storage2.reconcileInflightTurnsOnStartup();
-            } finally {
-              storage2.close();
-            }
-            await assert.rejects(
-              () =>
-                client.closeSession({ sessionId: sesShared1Id, force: true }),
-              (error: unknown) =>
-                isStarClientError(error) &&
-                error.category === "state_conflict" &&
-                error.code === "SHARED_WORKER_FORCE_CLOSE_REFUSED",
-            );
-            assert.equal(isPidAlive(sharedUnknownPid), true);
-          } finally {
-            try {
-              process.kill(-sharedUnknownPid, "SIGKILL");
-            } catch {
-              // Already dead.
-            }
-          }
         } finally {
           for (const p of [pid1, pid2, pid3]) {
             try {

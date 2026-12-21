@@ -365,8 +365,6 @@ const STAR_FAILURE_NEXT_STEPS: Readonly<Record<string, string>> = {
     "Inspect history with 'star status <sessionId>' / 'star logs <sessionId>', or start a new session with 'star invoke' / 'star create'.",
   ACTIVE_TURN_RUNNING:
     "Wait for the active turn with 'star wait <sessionId>' or stop it with 'star interrupt <sessionId>' / 'star close <sessionId> --force'.",
-  SHARED_WORKER_FORCE_CLOSE_REFUSED:
-    "Wait for concurrent turns on the shared worker to settle or finish before retrying 'star close --force' / 'star kill'.",
   WORKSPACE_UNAVAILABLE:
     "Verify the workspace path still exists or check 'star status <sessionId>'; start a new session if the directory was removed.",
   WORKTREES_DIR_OWNED_BY_OTHER_NODE:
@@ -2613,7 +2611,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "Target pinning: passing a session ID resolves to that session's latest turn when polling starts and remains pinned to that turn ID; a session with no turns fails with conflict (NO_TURNS_IN_SESSION).",
           "Completion semantics: exit code 0 (satisfied: true) means the stop condition was met because target turn(s) reached any terminal status (completed, failed, interrupted, or lost) — it does not guarantee task success or gap-free reply delivery; always inspect turns[].status, replyDeliveryStatus, observationGaps, error, and targetDivergence.",
           "Deadline semantics: passing `--timeout-ms <ms>` sets an overall wait deadline in positive integer milliseconds across multi-slice polls; if targets remain unsettled when the deadline expires, `wait` exits 1 (`unsettled`, `timedOut: true`, `pendingTurnIds`) without sending an interrupt request to running turns.",
-          "Unknown turns & resolution: turns enter 'unknown' when execution state cannot be confirmed (`daemon_restarted`, `dispatch_ack_timeout`, `adapter_stream_disconnected`) while the worker may still be alive or unverified. Exit code 1 (unsettled, `blockedByUnknown: true`) returns `unknownTurnIds` and `unknownReasons` when `--all` includes an `unknown` turn (or `--any` has no terminal/pending turn left), or when waiting times out or the daemon shuts down. Calling `wait` or `status` re-verifies worker liveness and settles `unknown` turns automatically (to a recovered terminal outcome or `lost`) once the worker process and group have exited; inspect `star status <id>` (`unknownReason`/`unknownDetail`), or run `star close <sessionId> --force` / `star kill <sessionId>` to stop a verified single-session worker and settle the turn as `lost` (refusing with `ACTIVE_TURN_UNCONFIRMED` or `SHARED_WORKER_FORCE_CLOSE_REFUSED` if stop cannot be confirmed or the worker is shared).",
+          "Unknown turns & resolution: turns enter 'unknown' when execution state cannot be confirmed (`daemon_restarted`, `dispatch_ack_timeout`, `adapter_stream_disconnected`) while the worker may still be alive or unverified. Exit code 1 (unsettled, `blockedByUnknown: true`) returns `unknownTurnIds` and `unknownReasons` when `--all` includes an `unknown` turn (or `--any` has no terminal/pending turn left), or when waiting times out or the daemon shuts down. Calling `wait` or `status` re-verifies worker liveness and settles `unknown` turns automatically (to a recovered terminal outcome or `lost`) once the worker process and group have exited; inspect `star status <id>` (`unknownReason`/`unknownDetail`), or run `star close <sessionId> --force` / `star kill <sessionId>` to stop that session's exclusive worker and settle the turn as `lost` (refusing with `ACTIVE_TURN_UNCONFIRMED` if stop cannot be confirmed).",
         ]),
         examples: [
           { input: { targets: ["ses_example", "trn_example"] } },
@@ -2879,7 +2877,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
           '  Reports turn status (`running`, `stopping`, `unknown`, `completed`, `interrupted`, `failed`, `lost`), `replyDeliveryStatus`, `observationGaps`, `effortSelection` vs `observedTarget` (`unobserved` means not observed by the harness, never catalog `defaultEffort`), and `targetDivergence`. `archiveSync` (`scope: "session"`) reflects session-wide pending upload state (`state: confirmed`, `pendingCount: 0`; `lastNodeContactAt` is node-level contact) and is not per-turn Hub delivery proof—verify Hub-persisted records via `star-hub turn <turnId>` or `star-hub execution-events --turn <turnId>`. `baseCommit` and `reclamation` (`commitHash`, `preservedGitRef`) are historical boundary markers—inspect live edits and commits directly with `git` in the workspace. Auto-starts the local node daemon if stopped.',
           "",
           "Unknown turn inspection & resolution:",
-          "  A turn enters `unknown` (`unknownReason`: `daemon_restarted`, `dispatch_ack_timeout`, or `adapter_stream_disconnected`, with diagnostic `unknownDetail`) when worker exit or stream completion could not be confirmed. Querying `status` re-verifies the recorded worker process/group and automatically settles `unknown` to a recovered terminal state or `lost` once exited; if still `unknown`, inspect `unknownReason`/`unknownDetail` (and `star daemon status` for live stop blockers), wait for or stop a single-session worker via `star close <sessionId> --force` / `star kill <sessionId>` (marks the turn `lost` and session `aborted`, or refuses with `ACTIVE_TURN_UNCONFIRMED` / `SHARED_WORKER_FORCE_CLOSE_REFUSED`), or confirm process exit and re-query `status`.",
+          "  A turn enters `unknown` (`unknownReason`: `daemon_restarted`, `dispatch_ack_timeout`, or `adapter_stream_disconnected`, with diagnostic `unknownDetail`) when worker exit or stream completion could not be confirmed. Querying `status` re-verifies the recorded worker process/group and automatically settles `unknown` to a recovered terminal state or `lost` once exited; if still `unknown`, inspect `unknownReason`/`unknownDetail` (and `star daemon status` for live stop blockers), wait for or stop that session's exclusive worker via `star close <sessionId> --force` / `star kill <sessionId>` (marks the turn `lost` and session `aborted`, or refuses with `ACTIVE_TURN_UNCONFIRMED`), or confirm process exit and re-query `status`.",
         ]),
         fields: {
           id: {
@@ -6807,6 +6805,7 @@ export async function runCli(runtime: CliRuntime): Promise<number> {
       if (
         !isAllowedTickets &&
         (!managedEnv.hasDaemonCredentials ||
+          !managedEnv.nestedDispatchHint ||
           (topLevelCommand !== undefined &&
             isRestrictedManagedCommand(topLevelCommand)))
       ) {
@@ -6834,7 +6833,7 @@ export async function runCli(runtime: CliRuntime): Promise<number> {
       managedEnv.isManaged &&
       invocation.kind === "parsed" &&
       (isRestrictedManagedCommand(invocation.command) ||
-        (!managedEnv.hasDaemonCredentials &&
+        ((!managedEnv.hasDaemonCredentials || !managedEnv.nestedDispatchHint) &&
           !isTicketsCommandId(invocation.command)))
     ) {
       try {

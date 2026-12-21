@@ -873,13 +873,13 @@ void describe(`Real star CLI + daemon driving real codex-cli ${pinnedHarnessVers
               z.object({
                 diagnostics: z.object({
                   workerPool: z.object({
-                    hits: z.number(),
+                    misses: z.number(),
                     managedProcesses: z.array(z.unknown()),
                   }),
                 }),
               }),
             ).data;
-            assert.ok(doctorData.diagnostics.workerPool.hits >= 1);
+            assert.ok(doctorData.diagnostics.workerPool.misses >= 2);
             assert.deepStrictEqual(
               doctorData.diagnostics.workerPool.managedProcesses,
               [],

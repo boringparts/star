@@ -1179,11 +1179,11 @@ rl.on("line", (line) => {
           maxIdleMs: 0,
         });
 
-        // While gc is awaiting w1 termination (~40ms in), reuse an available idle worker (w2).
+        // While gc is awaiting w1 termination (~40ms in), reuse w2 for its owning session.
         await new Promise((r) => setTimeout(r, 40));
         const reused = await pool.acquireWorker({
           harness: "codex",
-          sessionId: "ses_gc_race_reuse",
+          sessionId: "ses_gc_race_2",
           turnId: "trn_gc_race_reuse",
           spawnWorker: async () => ({
             client: new JsonRpcStdioClient({
