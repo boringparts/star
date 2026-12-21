@@ -343,6 +343,7 @@ export function presentLocalAttachmentText(payload: {
 export function presentLocalAttachmentFailureText(payload: {
   readonly code: string;
   readonly message: string;
+  readonly recommendedAction?: string | undefined;
   readonly reason?: string | undefined;
   readonly attachment?: TranscriptAttachmentRef | undefined;
 }) {
@@ -358,14 +359,14 @@ export function presentLocalAttachmentFailureText(payload: {
       ),
     );
   }
-  lines.push(
-    payload.attachment?.externalUri !== undefined
-      ? toSingleSafeLine(
-          `Next: Fetch the referenced resource from '${payload.attachment.externalUri}' directly if accessible, or inspect the parent entry via 'star transcript <id>' and 'star entry <entryId>'.`,
-          "Next: Inspect the parent entry via 'star entry <entryId>'.",
-        )
-      : "Next: Inspect the parent entry via 'star transcript <id>' and 'star entry <entryId>' to check attachment metadata.",
-  );
+  if (payload.recommendedAction !== undefined) {
+    lines.push(
+      toSingleSafeLine(
+        `Next: ${payload.recommendedAction}`,
+        "Next: Inspect the parent entry via 'star entry <entryId>'.",
+      ),
+    );
+  }
   return text.lines(lines);
 }
 

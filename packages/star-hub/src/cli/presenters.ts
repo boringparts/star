@@ -644,15 +644,30 @@ const HUB_FAILURE_NEXT_STEPS: Readonly<Record<string, string>> = {
   ABORTED: "Re-run the command to retry the Hub query.",
 };
 
-function resolveHubFailureNextStep(payload: {
+export function resolveHubFailureNextStep(payload: {
   readonly code: string;
   readonly message: string;
+  readonly serverCode?: string | undefined;
+  readonly commandName?: string | undefined;
 }): string {
   const mapped = HUB_FAILURE_NEXT_STEPS[payload.code];
   if (mapped !== undefined) {
     return mapped;
   }
   if (payload.code === "NOT_FOUND") {
+    if (
+      payload.serverCode === "TICKET_OBSERVATION_NOT_FOUND" ||
+      /^Ticket observation\b/iu.test(payload.message) ||
+      payload.commandName === "ticketsObservationDetail"
+    ) {
+      return "Run 'star-hub tickets history' (or 'star-hub tickets graphs') to find valid archived ticket observation fact IDs.";
+    }
+    if (
+      payload.serverCode === "TICKET_GRAPH_NOT_FOUND" ||
+      /^Ticket graph\b/iu.test(payload.message)
+    ) {
+      return "Run 'star-hub tickets graphs' to list archived ticket graphs.";
+    }
     if (/^Node\b/iu.test(payload.message)) {
       return "Run 'star-hub nodes' to list archived nodes.";
     }
@@ -668,26 +683,31 @@ function resolveHubFailureNextStep(payload: {
     if (/^Turn\b/iu.test(payload.message)) {
       return "Run 'star-hub turns <sessionId>' or 'star-hub sessions' to locate archived turns.";
     }
-    if (/^Ticket graph\b/iu.test(payload.message)) {
-      return "Run 'star-hub tickets graphs' to list archived ticket graphs.";
-    }
     return "Run 'star-hub sessions' or 'star-hub nodes' to list archived records (local_only or unuploaded sessions do not appear on the Hub).";
   }
   if (payload.code === "BAD_REQUEST") {
     if (/cursor/iu.test(payload.message)) {
       return "Re-run without '--cursor' to start from page 1, or pass an exact 'nextCursor' returned for this command and target.";
     }
-    return "Check option constraints via '--help' or '--schema=input' (such as '--limit 1..1000' or timezone offsets on '--from'/'--to').";
+    if (payload.commandName === "ticketsExport") {
+      return "Check export options via 'star-hub tickets export --help' or '--schema=input' (pass '--graph <ticketGraphId>' with '--include-write-turns', do not combine it with '--node'/'--from'/'--to', and use ISO-8601 timestamps with 'Z' or '±HH:MM' on '--from'/'--to').";
+    }
+    if (payload.commandName === "export") {
+      return "Check export options via 'star-hub export --help' or '--schema=input' (such as ISO-8601 timestamps with 'Z' or '±HH:MM' on '--from'/'--to', and valid '--node', '--session', or '--turn' filters).";
+    }
+    return "Check option constraints via '--help' or '--schema=input' (such as '--limit 1..1000' or timezone offsets 'Z' / '±HH:MM' on '--from'/'--to').";
   }
   return "Verify Hub connection and options via '--help' or 'star-hub diagnostics'.";
 }
 export function formatFailureLine(payload: {
   readonly code: string;
   readonly message: string;
+  readonly recommendedAction?: string | undefined;
 }): ReturnType<typeof text.line> {
-  const nextStep = /\bNext:/u.test(payload.message)
-    ? ""
-    : ` Next: ${resolveHubFailureNextStep(payload)}`;
+  const nextStep =
+    /\bNext:/u.test(payload.message) || payload.recommendedAction === undefined
+      ? ""
+      : ` Next: ${payload.recommendedAction}`;
   return text.line(
     toSingleSafeLine(
       `[${payload.code}] ${payload.message}${nextStep}`,

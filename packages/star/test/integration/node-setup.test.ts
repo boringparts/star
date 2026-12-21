@@ -2604,6 +2604,19 @@ void describe("Node setup SDK and configuration lifecycle", () => {
         assert.equal(pausedCli.exitCode, 1, label);
         const pausedErr = parseSetupCliEnvelope(pausedCli.stderr);
         assert.equal(pausedErr.data.code, "HUB_SWITCH_BLOCKED", label);
+        const pausedAction =
+          typeof pausedErr.data.recommendedAction === "string"
+            ? pausedErr.data.recommendedAction
+            : "";
+        assert.match(
+          pausedAction,
+          /star gc.*star close <sessionId> --keep-worktree/u,
+          label,
+        );
+        assert.ok(
+          cliText.stderr.includes(`Next: ${pausedAction}`),
+          `${label}: expected text Next: to match structured recommendedAction (${pausedAction}), got:\n${cliText.stderr}`,
+        );
         checkDetails({
           lockedHubUrl:
             typeof pausedErr.data.lockedHubUrl === "string"

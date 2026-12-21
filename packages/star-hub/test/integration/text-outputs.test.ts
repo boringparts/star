@@ -41,13 +41,61 @@ function testRuntime(options: {
 
 void describe("star-hub CLI --output text behavior and structured parity", () => {
   void it(
-    "emits actionable next steps for business errors in --output text while keeping usage and STAR_MANAGED errors structured",
+    "emits single-source recommendedAction matching Next: for business errors while keeping usage and STAR_MANAGED errors structured",
     { timeout: 60_000 },
     async (t) => {
       const hub = await startBuiltHubServer();
       t.after(async () => {
         await hub.stop();
       });
+
+      const assertHubParity = async (
+        args: readonly string[],
+        env: Readonly<Record<string, string | undefined>>,
+        expectedPattern: RegExp,
+        label: string,
+        forbiddenPattern?: RegExp,
+      ) => {
+        const structRun = testRuntime({ args: [...args], env });
+        const textRun = testRuntime({
+          args: [...args, "--output", "text"],
+          env,
+        });
+        assert.equal(await runCli(structRun.runtime), 1, label);
+        assert.equal(await runCli(textRun.runtime), 1, label);
+        const parsed = JSON.parse(structRun.stderr()) as {
+          readonly data: {
+            readonly code: string;
+            readonly recommendedAction?: string;
+          };
+        };
+        const action = parsed.data.recommendedAction ?? "";
+        assert.ok(
+          action.length > 0,
+          `${label}: expected structured data.recommendedAction in ${structRun.stderr()}`,
+        );
+        assert.match(action, expectedPattern, `${label}: unexpected action`);
+        if (forbiddenPattern !== undefined) {
+          assert.doesNotMatch(
+            action,
+            forbiddenPattern,
+            `${label}: action matched forbidden pattern`,
+          );
+          assert.doesNotMatch(
+            textRun.stderr(),
+            forbiddenPattern,
+            `${label}: text stderr matched forbidden pattern`,
+          );
+        }
+        assert.ok(
+          textRun.stderr().includes(`Next: ${action}`),
+          `${label}: expected text stderr to include 'Next: ${action}', got:\n${textRun.stderr()}`,
+        );
+        return {
+          structStderr: structRun.stderr(),
+          textStderr: textRun.stderr(),
+        };
+      };
 
       const client = hc<HubApi>(hub.baseUrl);
       const t0 = "2026-12-16T08:00:00.000Z";
@@ -133,70 +181,109 @@ void describe("star-hub CLI --output text behavior and structured parity", () =>
         STAR_HUB_READ_TOKEN: hub.readToken,
       };
 
-      // 1. Missing Hub config (`MISSING_HUB_URL`) -> actionable Next step in text mode.
-      const missingRun = testRuntime({
-        args: ["nodes", "--output", "text"],
-        env: {},
-      });
-      assert.equal(await runCli(missingRun.runtime), 1);
-      assert.match(missingRun.stderr(), /MISSING_HUB_URL/u);
-      assert.match(missingRun.stderr(), /Next:.*STAR_HUB_READ_URL/u);
+      // 1. Missing Hub config (`MISSING_HUB_URL`) -> matching recommendedAction and Next:.
+      const missingRes = await assertHubParity(
+        ["nodes"],
+        {},
+        /STAR_HUB_READ_URL/u,
+        "MISSING_HUB_URL",
+      );
+      assert.match(missingRes.textStderr, /MISSING_HUB_URL/u);
 
-      // 2. Auth failure (`UNAUTHORIZED` / `FORBIDDEN`) -> actionable Next step in text mode.
-      const authRun = testRuntime({
-        args: ["nodes", "--token", hub.ingestToken, "--output", "text"],
-        env: validEnv,
-      });
-      assert.equal(await runCli(authRun.runtime), 1);
-      assert.match(authRun.stderr(), /FORBIDDEN/u);
-      assert.match(authRun.stderr(), /Next:.*STAR_HUB_READ_TOKEN/u);
+      // 2. Auth failure (`FORBIDDEN`) -> matching recommendedAction and Next:.
+      const authRes = await assertHubParity(
+        ["nodes", "--token", hub.ingestToken],
+        validEnv,
+        /STAR_HUB_READ_TOKEN/u,
+        "FORBIDDEN",
+      );
+      assert.match(authRes.textStderr, /FORBIDDEN/u);
 
-      // 3. Invalid cursor (`BAD_REQUEST`) -> actionable Next step in text mode.
-      const cursorRun = testRuntime({
-        args: [
-          "turns",
-          "ses_err_text",
-          "--cursor",
-          "bad-cursor",
-          "--output",
-          "text",
-        ],
-        env: validEnv,
-      });
-      assert.equal(await runCli(cursorRun.runtime), 1);
-      assert.match(cursorRun.stderr(), /BAD_REQUEST/u);
-      assert.match(cursorRun.stderr(), /Next:.*--cursor/u);
+      // 3. Invalid cursor (`BAD_REQUEST`) -> matching recommendedAction and Next:.
+      const cursorRes = await assertHubParity(
+        ["turns", "ses_err_text", "--cursor", "bad-cursor"],
+        validEnv,
+        /--cursor/u,
+        "BAD_REQUEST cursor",
+      );
+      assert.match(cursorRes.textStderr, /BAD_REQUEST/u);
 
-      // 4. Not found (`NOT_FOUND`) -> actionable Next step in text mode.
-      const notFoundRun = testRuntime({
-        args: ["session", "ses_missing_hub", "--output", "text"],
-        env: validEnv,
-      });
-      assert.equal(await runCli(notFoundRun.runtime), 1);
-      assert.match(notFoundRun.stderr(), /NOT_FOUND/u);
-      assert.match(notFoundRun.stderr(), /Next:.*star-hub sessions/u);
+      // 4. Not found (`NOT_FOUND`) on session, logs stream, and ticket observation -> domain-accurate Next:.
+      const notFoundRes = await assertHubParity(
+        ["session", "ses_missing_hub"],
+        validEnv,
+        /star-hub sessions/u,
+        "session NOT_FOUND",
+      );
+      assert.match(notFoundRes.textStderr, /NOT_FOUND/u);
 
-      // 5. Export conflict (`EXPORT_DESTINATION_EXISTS`) -> actionable Next step in text mode.
+      await assertHubParity(
+        ["logs", "ses_missing_hub"],
+        validEnv,
+        /star-hub sessions/u,
+        "logs NOT_FOUND",
+      );
+
+      await assertHubParity(
+        ["tickets", "observation", "obs_missing_01"],
+        validEnv,
+        /star-hub tickets history/u,
+        "tickets observation NOT_FOUND",
+        /star-hub sessions/u,
+      );
+
+      // 5. Export conflict (`EXPORT_DESTINATION_EXISTS`) -> matching recommendedAction and Next:.
       const exportDir = path.join(path.dirname(hub.dbPath), "existing-export");
       mkdirSync(exportDir, { recursive: true });
       writeFileSync(path.join(exportDir, "archive.jsonl"), "", "utf8");
-      const exportRun = testRuntime({
-        args: [
-          "export",
-          "--session",
-          "ses_err_text",
-          "--out",
-          exportDir,
-          "--output",
-          "text",
-        ],
-        env: validEnv,
-      });
-      assert.equal(await runCli(exportRun.runtime), 1);
-      assert.match(exportRun.stderr(), /EXPORT_DESTINATION_EXISTS/u);
-      assert.match(exportRun.stderr(), /Next:.*--out/u);
+      const exportConflictRes = await assertHubParity(
+        ["export", "--session", "ses_err_text", "--out", exportDir],
+        validEnv,
+        /--out/u,
+        "EXPORT_DESTINATION_EXISTS",
+      );
+      assert.match(exportConflictRes.textStderr, /EXPORT_DESTINATION_EXISTS/u);
 
-      // 6. Usage failure under `--output text` emits v3 JSON exit 2; `STAR_MANAGED=1` emits structured v3 JSON exit 1.
+      // 6. Export runtime BAD_REQUEST (from > to) -> export-specific guidance, never `--limit 1..1000`.
+      const freshTicketExportOut = path.join(
+        path.dirname(hub.dbPath),
+        "bad-ticket-export",
+      );
+      await assertHubParity(
+        [
+          "tickets",
+          "export",
+          "--from",
+          "2026-12-20T00:00:00Z",
+          "--to",
+          "2026-12-19T00:00:00Z",
+          "--out",
+          freshTicketExportOut,
+        ],
+        validEnv,
+        /star-hub tickets export --help.*--include-write-turns/u,
+        "tickets export BAD_REQUEST",
+        /--limit 1\.\.1000/u,
+      );
+
+      const freshExportOut = path.join(path.dirname(hub.dbPath), "bad-export");
+      await assertHubParity(
+        [
+          "export",
+          "--from",
+          "2026-12-20T00:00:00Z",
+          "--to",
+          "2026-12-19T00:00:00Z",
+          "--out",
+          freshExportOut,
+        ],
+        validEnv,
+        /star-hub export --help/u,
+        "export BAD_REQUEST",
+        /--limit 1\.\.1000/u,
+      );
+
+      // 7. Usage failure under `--output text` emits v3 JSON exit 2; `STAR_MANAGED=1` emits structured v3 JSON exit 1 with guidance.
       const usageRun = testRuntime({
         args: ["turns", "ses_err_text", "--limit", "0", "--output", "text"],
         env: validEnv,
@@ -212,12 +299,27 @@ void describe("star-hub CLI --output text behavior and structured parity", () =>
         env: { ...validEnv, STAR_MANAGED: "1" },
       });
       assert.equal(await runCli(managedRun.runtime), 1);
-      assert.partialDeepStrictEqual(JSON.parse(managedRun.stderr()), {
+      const managedParsed = JSON.parse(managedRun.stderr()) as {
+        readonly schemaVersion: string;
+        readonly outputMode: string;
+        readonly kind: string;
+        readonly variant: string;
+        readonly data: {
+          readonly code: string;
+          readonly recommendedAction?: string;
+        };
+      };
+      assert.partialDeepStrictEqual(managedParsed, {
         schemaVersion: "3",
         outputMode: "structured",
         kind: "failure",
         variant: "managedForbidden",
       });
+      assert.equal(managedParsed.data.code, "MANAGED_RECURSION_FORBIDDEN");
+      assert.match(
+        managedParsed.data.recommendedAction ?? "",
+        /outer unmanaged caller.*star-hub/iu,
+      );
     },
   );
 
