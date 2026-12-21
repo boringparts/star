@@ -275,6 +275,7 @@ type InstalledTicketsClient = {
     readonly ok: boolean;
     readonly ticketGraphId: string;
     readonly ticketCount: number;
+    readonly skippedMarkdownCount: number;
     readonly issues: readonly { readonly code: string }[];
   }>;
   listTickets(input?: {
@@ -301,6 +302,8 @@ type InstalledTicketsClient = {
       readonly ticketId: string;
       readonly fileState: string;
       readonly historyState: string;
+      readonly statusBefore?: string;
+      readonly statusAfter?: string;
     }[];
     readonly archiveStatus?: {
       readonly archiveMode: string;
@@ -1396,10 +1399,81 @@ export async function runJointArtifactAcceptance(
       '---\nid: "02"\nstatus: "open"\nowner: hand-authored\nblocked_by: ["03"]\n---\n\n# Ticket 02\n\nDepends on 03. Ref: https://127.0.0.1:1/never\n',
       "utf8",
     );
+    const plainNotesPath = path.join(issuesDir, "README-notes.md");
+    await writeFile(
+      plainNotesPath,
+      "# Plain notes without YAML frontmatter\n",
+      "utf8",
+    );
     const localCheck = await ticketsSdk.checkGraph();
     assert.equal(localCheck.ok, true);
     assert.equal(localCheck.ticketGraphId, ticketGraphId);
     assert.equal(localCheck.ticketCount, 3);
+    assert.equal(localCheck.skippedMarkdownCount, 1);
+    await rm(plainNotesPath, { force: true });
+
+    const missingDirProj = await mkdtemp(
+      path.join(tmpdir(), "star-e2e-missing-tickets-dir-"),
+    );
+    try {
+      const initMissingRes = await runCliSubprocess(
+        starBinPath,
+        [
+          "tickets",
+          "init",
+          "--tickets-dir",
+          "does-not-exist",
+          "--completed-status",
+          "done",
+        ],
+        { cwd: missingDirProj, env: nodeCtx.starEnv, redactSecrets: secrets },
+      );
+      assert.equal(initMissingRes.exitCode, 0, initMissingRes.stderr);
+      await rm(path.join(missingDirProj, "does-not-exist"), {
+        recursive: true,
+        force: true,
+      });
+      const missJsonRes = await runCliSubprocess(
+        starBinPath,
+        ["tickets", "check"],
+        { cwd: missingDirProj, env: nodeCtx.starEnv, redactSecrets: secrets },
+      );
+      assert.equal(missJsonRes.exitCode, 1);
+      const missJsonErr = parseCliFailureEnvelope(
+        missJsonRes.stderr,
+        "missing ticketsDir check",
+      );
+      assert.equal(missJsonErr.data.code, "TICKETS_DIR_NOT_FOUND");
+      assert.equal(typeof missJsonErr.data.recommendedAction, "string");
+      const missTextRes = await runCliSubprocess(
+        starBinPath,
+        ["tickets", "check", "--output", "text"],
+        { cwd: missingDirProj, env: nodeCtx.starEnv, redactSecrets: secrets },
+      );
+      assert.equal(missTextRes.exitCode, 1);
+      assert.equal(
+        missTextRes.stderr.includes(
+          `Next: ${String(missJsonErr.data.recommendedAction)}`,
+        ),
+        true,
+      );
+    } finally {
+      await rm(missingDirProj, { recursive: true, force: true });
+    }
+
+    const ticketsWithSocketSdk = sdkModule.createStarTicketsClient({
+      cwd: ticketsRepoDir,
+      env: nodeCtx.starEnv,
+      stateDir: nodeCtx.stateDir,
+      socketPath: nodeCtx.socketPath,
+    });
+    const socketListCheck = await ticketsWithSocketSdk.listTickets({
+      filter: "unblocked",
+    });
+    assert.deepStrictEqual(
+      socketListCheck.items.map((item) => item.id),
+      ["01", "03"],
+    );
     assert.deepStrictEqual(
       (await ticketsSdk.listTickets({ filter: "unblocked" })).items.map(
         (item) => item.id,
@@ -1619,6 +1693,9 @@ export async function runJointArtifactAcceptance(
     });
     assert.equal(betaStatusRes.items[0]?.fileState, "written");
     assert.equal(betaStatusRes.items[0]?.historyState, "recorded");
+    assert.equal(betaStatusRes.items[0]?.statusBefore, "open");
+    assert.equal(betaStatusRes.items[0]?.statusAfter, "in_progress");
+    assert.equal("beforeStatus" in (betaStatusRes.items[0] ?? {}), false);
     assert.equal(betaStatusRes.archiveStatus, undefined);
 
     const local05HistoryRes = await runCliSubprocess(
@@ -1636,13 +1713,22 @@ export async function runJointArtifactAcceptance(
     );
     assert.ok(Array.isArray(local05History.items));
     assert.ok(local05History.items.length >= 2);
-    assert.equal(
-      local05History.items.every(
-        (item) =>
-          asObjectRecord(item, "05 hist item").archiveMode === "local_only",
-      ),
-      true,
-    );
+    for (let i = 0; i < local05History.items.length; i += 1) {
+      const curr = asObjectRecord(local05History.items[i], "05 hist item");
+      assert.equal(curr.archiveMode, "local_only");
+      assert.equal("observationId" in curr, false);
+      if (i > 0) {
+        const prev = asObjectRecord(
+          local05History.items[i - 1],
+          "05 hist prev",
+        );
+        assert.ok(
+          Date.parse(String(prev.observedAt)) >=
+            Date.parse(String(curr.observedAt)),
+          "Expected local tickets history ordered descending by observedAt",
+        );
+      }
+    }
 
     // Confirm pure local ticket work never started the daemon or created star.sqlite.
     assert.equal((await sdk.getDaemonStatus()).running, false);
@@ -3666,6 +3752,135 @@ export async function runJointArtifactAcceptance(
       outerSyncDirectives.tickets[0]!.outputs[0]!.stderr,
     );
 
+    // Ordinary managed session (NO --allow-nested-dispatch) writes ticket 17 on its own exclusive
+    // harness worker; ticketChangeOrigin MUST still be recorded and archived, while nested star
+    // session control remains forbidden with recommendedAction matching Next:.
+    await writeFile(
+      path.join(outerIssuesDir, "17.md"),
+      '---\nid: "17"\nstatus: "open"\nblocked_by: []\n---\n\n# Ticket 17\n\nORDINARY_SESSION_WRITE_17\n',
+      "utf8",
+    );
+    const ordinaryCreateRes = await runCliSubprocess(
+      starBinPath,
+      [
+        "create",
+        "--harness",
+        "mcode",
+        "--model",
+        FAKE_ACP_MODEL,
+        "--workspace",
+        "inherit",
+        "--cwd",
+        outerWorktreePath,
+      ],
+      { cwd: ticketsRepoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+    );
+    assert.equal(ordinaryCreateRes.exitCode, 0, ordinaryCreateRes.stderr);
+    const ordinaryCreated = parseCliDataEnvelope(
+      ordinaryCreateRes.stdout,
+      "ordinary managed create",
+      (raw) => {
+        const obj = asObjectRecord(raw, "ordinary create");
+        return {
+          sessionId: String(obj.sessionId),
+          allowNestedDispatch: Boolean(obj.allowNestedDispatch),
+        };
+      },
+    );
+    assert.equal(ordinaryCreated.allowNestedDispatch, false);
+    const ordinarySessionId = ordinaryCreated.sessionId;
+    const ordinaryWriteDirective = `[RUN_STAR_TICKETS:${JSON.stringify({
+      cwd: outerWorktreePath,
+      commands: [{ args: ["status", "17", "--status", "in_progress"] }],
+    })}]`;
+    const ordinaryNestedDirective = `[RUN_NESTED_DISPATCH:${JSON.stringify({
+      cwd: outerWorktreePath,
+      commands: [
+        {
+          args: [
+            "create",
+            "--harness",
+            "mcode",
+            "--model",
+            FAKE_ACP_MODEL,
+            "--workspace",
+            "inherit",
+            "--cwd",
+            outerWorktreePath,
+          ],
+        },
+      ],
+    })}]`;
+    const ordinarySendRes = await runCliSubprocess(
+      starBinPath,
+      ["send", ordinarySessionId, "--prompt-stdin", "--detach"],
+      {
+        cwd: ticketsRepoDir,
+        env: nodeCtx.starEnv,
+        stdin: [
+          "Ordinary managed session writes ticket 17 without --allow-nested-dispatch.",
+          ordinaryWriteDirective,
+          ordinaryNestedDirective,
+        ].join("\n"),
+        redactSecrets: secrets,
+      },
+    );
+    assert.equal(ordinarySendRes.exitCode, 0, ordinarySendRes.stderr);
+    const ordinaryTurnId = parseSendOutput(
+      ordinarySendRes.stdout,
+      "ordinary managed write send",
+    ).turnId;
+    const ordinaryWaitRes = await runCliSubprocess(
+      starBinPath,
+      ["wait", ordinaryTurnId, "--timeout-ms", "60000"],
+      { cwd: ticketsRepoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+    );
+    assert.equal(ordinaryWaitRes.exitCode, 0, ordinaryWaitRes.stderr);
+    const ordinaryWait = parseWaitOutput(
+      ordinaryWaitRes.stdout,
+      "ordinary managed write wait",
+    );
+    const ordinaryDirectives = parseDirectiveResultsFromReply(
+      ordinaryWait.turns[0]?.resultText,
+      "ordinaryWriteTurn directives",
+    );
+    assert.equal(
+      ordinaryDirectives.tickets[0]!.outputs[0]!.exitCode,
+      0,
+      ordinaryDirectives.tickets[0]!.outputs[0]!.stderr,
+    );
+    const ordinaryNestedErr = parseCliFailureEnvelope(
+      ordinaryDirectives.nested[0]!.outputs[0]!.stderr,
+      "ordinary nested forbidden",
+    );
+    assert.equal(ordinaryNestedErr.data.code, "MANAGED_RECURSION_FORBIDDEN");
+    assert.equal(
+      typeof ordinaryNestedErr.data.recommendedAction,
+      "string",
+      "Expected recommendedAction string on MANAGED_RECURSION_FORBIDDEN",
+    );
+    assert.match(
+      ordinaryNestedErr.data.recommendedAction as string,
+      /star tickets/u,
+    );
+    assert.match(
+      ordinaryNestedErr.data.recommendedAction as string,
+      /--allow-nested-dispatch/u,
+    );
+    const ordinaryCloseRes = await runCliSubprocess(
+      starBinPath,
+      ["close", ordinarySessionId],
+      { cwd: ticketsRepoDir, env: nodeCtx.starEnv, redactSecrets: secrets },
+    );
+    assert.equal(ordinaryCloseRes.exitCode, 0, ordinaryCloseRes.stderr);
+    await waitForSessionsArchiveConfirmed({
+      starBinPath,
+      cwd: ticketsRepoDir,
+      env: nodeCtx.starEnv,
+      sessionIds: [ordinarySessionId],
+      redactSecrets: secrets,
+    });
+
     // Close outer session FIRST: worktree must be retained as `shared_in_use` while child is active.
     await assertGitRepoUnmodified(ticketsRepoDir, ticketsRepoHeadSha);
     const outerCloseRes = await runCliSubprocess(
@@ -4237,14 +4452,41 @@ export async function runJointArtifactAcceptance(
     assert.equal(sharedKeepCreatorClosed.worktreeRetained, true);
     assert.equal(
       sharedKeepCreatorClosed.worktreeRetainedReason,
-      "explicit_keep",
+      "shared_in_use",
     );
     assert.match(
       sharedKeepCreatorClosed.worktreeRetainedDetail ?? "",
-      new RegExp(`still in use by active session.*${sharedKeepUserId}`, "u"),
+      new RegExp(
+        `still in use by active session.*${sharedKeepUserId}.*explicit_keep`,
+        "u",
+      ),
     );
     assert.equal(sharedKeepCreatorClosed.reclamation, undefined);
     assert.equal(existsSync(sharedKeepWorktreePath), true);
+    const sharedKeepStatusInUseText = await runCliSubprocess(
+      starBinPath,
+      ["status", sharedKeepCreatorId, "--output", "text"],
+      {
+        cwd: switchCtx.repoDir,
+        env: switchCtx.starEnv,
+        redactSecrets: secrets,
+      },
+    );
+    assert.equal(sharedKeepStatusInUseText.exitCode, 0);
+    assert.equal(
+      sharedKeepStatusInUseText.stdout.includes(
+        "WorktreeRetainedReason: shared_in_use",
+      ),
+      true,
+    );
+    assert.equal(
+      sharedKeepStatusInUseText.stdout.includes("WorktreeRetainedDetail:"),
+      true,
+    );
+    assert.equal(
+      sharedKeepStatusInUseText.stdout.includes("LatestReply:"),
+      true,
+    );
 
     await waitForNodeOutboxDrained({
       starBinPath,
@@ -4374,6 +4616,58 @@ export async function runJointArtifactAcceptance(
       true,
       "Retained worktree directory must remain on disk after switching to Hub B",
     );
+    const sharedKeepStatusFinalText = await runCliSubprocess(
+      starBinPath,
+      ["status", sharedKeepCreatorId, "--output", "text"],
+      {
+        cwd: switchCtx.repoDir,
+        env: switchCtx.starEnv,
+        redactSecrets: secrets,
+      },
+    );
+    assert.equal(sharedKeepStatusFinalText.exitCode, 0);
+    assert.equal(
+      sharedKeepStatusFinalText.stdout.includes(
+        "WorktreeRetainedReason: explicit_keep",
+      ),
+      true,
+    );
+    // Immediately after switching to Hub B, star doctor must scope outbox counts strictly to Hub B
+    // (0 pending and 0 acked — no leaked Hub A ackedCount) with no redundant mirror fields.
+    const docAfterSwitchRes = await runCliSubprocess(
+      starBinPath,
+      ["doctor", "--no-refresh"],
+      {
+        cwd: switchCtx.repoDir,
+        env: switchCtx.starEnv,
+        redactSecrets: secrets,
+      },
+    );
+    assert.equal(docAfterSwitchRes.exitCode, 0, docAfterSwitchRes.stderr);
+    const docAfterSwitch = parseDoctorOutput(docAfterSwitchRes.stdout);
+    assert.equal(
+      docAfterSwitch.diagnostics?.outbox.configuredHubUrl,
+      hubB.baseUrl,
+    );
+    assert.equal(docAfterSwitch.diagnostics?.outbox.pendingCount, 0);
+    assert.equal(docAfterSwitch.diagnostics?.outbox.ackedCount, 0);
+    assert.equal("archiveSummary" in docAfterSwitch, false);
+    assert.equal("harnesses" in (docAfterSwitch.harnessesSummary ?? {}), false);
+    const docAfterSwitchTextRes = await runCliSubprocess(
+      starBinPath,
+      ["doctor", "--no-refresh", "--output", "text"],
+      {
+        cwd: switchCtx.repoDir,
+        env: switchCtx.starEnv,
+        redactSecrets: secrets,
+      },
+    );
+    assert.equal(docAfterSwitchTextRes.exitCode, 0);
+    assert.equal(
+      docAfterSwitchTextRes.stdout.includes("ConfigCallerEnv: unset"),
+      true,
+    );
+    assert.equal(docAfterSwitchTextRes.stdout.includes("OutboxSync:"), false);
 
     // Duplicate closes on the already-finalized retained worktree stay no-ops without new archive records.
     for (const dupArgs of [
@@ -4454,14 +4748,27 @@ export async function runJointArtifactAcceptance(
       },
     );
     assert.equal(noHubRes.exitCode, 0, noHubRes.stderr);
-    assert.equal(
-      (
-        await switchSdk.getSessionStatus({
-          sessionId: ephemRecoverySes.session.sessionId,
-        })
-      ).archiveSync?.archiveHubUrl,
-      hubB.baseUrl,
+    const noHubData = parseCliDataEnvelope(
+      noHubRes.stdout,
+      "star setup --no-hub pause Hub B",
+      (raw) => {
+        const obj = asObjectRecord(raw, "star setup --no-hub pause Hub B");
+        return {
+          paused: Boolean(obj.paused),
+          retainedHubUrl:
+            typeof obj.retainedHubUrl === "string"
+              ? obj.retainedHubUrl
+              : undefined,
+        };
+      },
     );
+    assert.equal(noHubData.paused, true);
+    assert.equal(noHubData.retainedHubUrl, hubB.baseUrl);
+    const ephemPausedStatus = await switchSdk.getSessionStatus({
+      sessionId: ephemRecoverySes.session.sessionId,
+    });
+    assert.equal(ephemPausedStatus.archiveSync?.archiveHubUrl, hubB.baseUrl);
+    assert.equal(ephemPausedStatus.archiveSync?.state, "pending");
 
     const pausedDoc = parseDoctorOutput(
       (
@@ -4473,11 +4780,11 @@ export async function runJointArtifactAcceptance(
       ).stdout,
     );
     assert.equal(pausedDoc.diagnostics?.outbox.paused, true);
-    assert.equal(
-      pausedDoc.diagnostics?.outbox.sync?.hubUrl,
-      hubB.baseUrl,
-      `Expected queued Hub B sync summary while paused: ${JSON.stringify(pausedDoc.diagnostics?.outbox)}`,
-    );
+    assert.equal(pausedDoc.diagnostics?.outbox.configuredHubUrl, undefined);
+    assert.equal(pausedDoc.diagnostics?.outbox.pendingCount, 0);
+    assert.equal(pausedDoc.diagnostics?.outbox.pendingBytes, 0);
+    assert.equal(pausedDoc.diagnostics?.outbox.ackedCount, 0);
+    assert.equal(pausedDoc.diagnostics?.outbox.sync, undefined);
 
     await hubB.restart();
     const resumeHubBRes = await runCliSubprocess(
@@ -5841,6 +6148,56 @@ export async function runJointArtifactAcceptance(
         (raw) => hubTicketHistoryPageResponseSchema.parse(raw),
       );
       assert.equal(outerSyncTurnChanges.items.length, 0);
+      const ordinaryTurnChanges = await runEnvHub(
+        ["tickets", "history", "--turn", ordinaryTurnId],
+        "tickets history ordinaryTurn",
+        (raw) => hubTicketHistoryPageResponseSchema.parse(raw),
+      );
+      assert.deepStrictEqual(
+        ordinaryTurnChanges.items.flatMap((obs) =>
+          obs.items.map((i) => i.ticketId),
+        ),
+        ["17"],
+      );
+      assert.equal(
+        ordinaryTurnChanges.items[0]?.ticketChangeOrigin?.sessionId,
+        ordinarySessionId,
+      );
+      assert.equal(
+        ordinaryTurnChanges.items[0]?.ticketChangeOrigin?.turnId,
+        ordinaryTurnId,
+      );
+      const missingHubObsJsonRes = await runCliSubprocess(
+        starHubBinPath,
+        ["tickets", "observation", "obs_does_not_exist"],
+        { cwd: standaloneEmptyDir, env: envHubVars, redactSecrets: secrets },
+      );
+      assert.equal(missingHubObsJsonRes.exitCode, 1);
+      const missingHubObsErr = parseCliFailureEnvelope(
+        missingHubObsJsonRes.stderr,
+        "star-hub missing observation",
+      );
+      assert.equal(
+        typeof missingHubObsErr.data.recommendedAction,
+        "string",
+        "Expected recommendedAction string on missing observation",
+      );
+      assert.match(
+        missingHubObsErr.data.recommendedAction as string,
+        /star-hub tickets history/u,
+      );
+      const missingHubObsTextRes = await runCliSubprocess(
+        starHubBinPath,
+        ["tickets", "observation", "obs_does_not_exist", "--output", "text"],
+        { cwd: standaloneEmptyDir, env: envHubVars, redactSecrets: secrets },
+      );
+      assert.equal(missingHubObsTextRes.exitCode, 1);
+      assert.equal(
+        missingHubObsTextRes.stderr.includes(
+          `Next: ${String(missingHubObsErr.data.recommendedAction)}`,
+        ),
+        true,
+      );
 
       // Filtered ticket history returns only the matched item; tickets observation recovers full batch.
       const ticket10Filtered = await runEnvHub(
@@ -5959,6 +6316,19 @@ export async function runJointArtifactAcceptance(
             obs.completeness === "complete_manifest",
         ),
       );
+      for (let i = 0; i < graphObservations.items.length; i += 1) {
+        const obs = graphObservations.items[i]!;
+        assert.equal("observationId" in obs, false);
+        if (i > 0) {
+          const prev = graphObservations.items[i - 1]!;
+          const prevMs = Date.parse(prev.observedAt);
+          const currMs = Date.parse(obs.observedAt);
+          assert.ok(
+            prevMs > currMs || (prevMs === currMs && prev.factId > obs.factId),
+            "Expected Hub tickets history ordered descending by observedAt then factId",
+          );
+        }
+      }
 
       // Export 1: Execution-window export excludes ticket records, includes read-only review turn,
       // and keeps cross-session identical toolCallIds distinct by (sessionId, toolCallId).
@@ -6032,7 +6402,7 @@ export async function runJointArtifactAcceptance(
       assert.equal(tktWinVerified.sessionIds.length, 0);
       assert.equal(tktWinVerified.turnIds.length, 0);
 
-      // Scope conflict rejections on unified `star-hub tickets export`.
+      // Local CLI contract rejections on unified `star-hub tickets export`.
       for (const invalidExport of [
         {
           label: "--include-write-turns without --graph",
@@ -6084,17 +6454,10 @@ export async function runJointArtifactAcceptance(
           ],
           { cwd: standaloneEmptyDir, env: envHubVars, redactSecrets: secrets },
         );
-        assert.equal(
-          badRes.exitCode,
-          1,
-          `${invalidExport.label} expected exit 1, got ${String(badRes.exitCode)}`,
-        );
-        assert.equal(badRes.stdout, "");
-        const badErr = parseCliFailureEnvelope(
-          badRes.stderr,
+        assertUsageFailureEnvelope(
+          badRes,
           `tickets export ${invalidExport.label}`,
         );
-        assert.equal(badErr.data.code, "BAD_REQUEST");
         assert.equal(
           existsSync(invalidExport.outDir),
           false,
@@ -6178,6 +6541,24 @@ export async function runJointArtifactAcceptance(
         },
       });
       assert.equal(graphVerified.verifiedAttachments.length, 1);
+      assert.equal(
+        graphVerified.records.some(
+          (r) =>
+            r.recordType === "ticket_change" &&
+            r.ticketId === "17" &&
+            r.ticketChangeOrigin?.sessionId === ordinarySessionId &&
+            r.ticketChangeOrigin?.turnId === ordinaryTurnId,
+        ),
+        true,
+        "Expected ordinary managed session ticket 17 write-origin record in joint export",
+      );
+      assert.equal(
+        graphVerified.records.some(
+          (r) => r.recordType === "turn" && r.turnId === ordinaryTurnId,
+        ),
+        true,
+        "Expected ordinary managed session turn exported via --include-write-turns",
+      );
       const graphMarkdown = graphVerified.records
         .filter(
           (

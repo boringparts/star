@@ -141,21 +141,27 @@ void describe("Real harness isolation: opencode, mcode, and codex cancel/recover
               readonly turnId: string;
             }>(invB.stdout).data;
 
-            // Confirm both sessions share one live opencode serve worker and hit the fake LLM.
+            // Confirm each concurrent session runs on its own exclusive opencode serve worker and hits the fake LLM.
             await waitFor(async () => {
               const res = await daemon.diagnostics.$get();
               if (res.status !== 200) return undefined;
               const diag = await res.json();
               const ocProcs = diag.workerPool.managedProcesses.filter(
-                (p) => p.harness === "opencode" && p.activeSessions === 2,
+                (p) => p.harness === "opencode" && p.activeSessions === 1,
               );
+              const distinctPids = new Set(ocProcs.map((p) => p.pid));
               const sawA = fakeServer.recordedRequests.some((r) =>
                 r.latestUserText.includes("oc-hang-a"),
               );
               const sawB = fakeServer.recordedRequests.some((r) =>
                 r.latestUserText.includes("oc-gated-b"),
               );
-              return ocProcs.length === 1 && sawA && sawB ? true : undefined;
+              return ocProcs.length === 2 &&
+                distinctPids.size === 2 &&
+                sawA &&
+                sawB
+                ? true
+                : undefined;
             }, 30_000);
 
             // Dual-ID guard on live B must reject without touching B.
@@ -180,8 +186,7 @@ void describe("Real harness isolation: opencode, mcode, and codex cancel/recover
                 error.code === "TURN_SESSION_MISMATCH",
             );
 
-            // Shared worker force-close while B runs must refuse safely with A open and B intact.
-            // Interrupt A gently first -> real opencode settles A as interrupted while B remains running.
+            // Interrupt A gently -> real opencode settles A as interrupted while B remains running on its own worker.
             const intA = await client.interrupt({ sessionId: dataA.sessionId });
             assert.equal(intA.turnId, dataA.turnId);
 
@@ -294,7 +299,7 @@ void describe("Real harness isolation: opencode, mcode, and codex cancel/recover
           30_000,
         );
 
-        // Concurrent session B hangs independently on the same shared mcode binary/server;
+        // Concurrent session B hangs independently on its own exclusive mcode worker;
         // interrupting A must reject wrong-session targets and leave B running.
         const invB = await runSourceCliCommand({
           args: [
