@@ -628,6 +628,31 @@ if (args[0] === "usage" && args.includes("--json")) {
   );
   process.exit(0);
 }
+let agySessionSeq = 0;
+function buildAgyConfigOptions(effort = "medium") {
+  return [
+    {
+      id: "model",
+      category: "model",
+      type: "select",
+      currentValue: "gemini-2.5-pro",
+      options: [
+        { value: "gemini-2.5-pro", name: "Gemini 2.5 Pro" },
+      ],
+    },
+    {
+      id: "thinkingEffort",
+      category: "thought_level",
+      type: "select",
+      currentValue: effort,
+      options: [
+        { value: "low", name: "Low" },
+        { value: "medium", name: "Medium" },
+        { value: "high", name: "High" },
+      ],
+    },
+  ];
+}
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on("line", (line) => {
   const trimmed = line.trim();
@@ -644,6 +669,45 @@ rl.on("line", (line) => {
           agentCapabilities: { loadSession: true, sessionCapabilities: {} },
           authMethods: [],
         },
+      }) + "\\n",
+    );
+  } else if (msg.method === "session/new") {
+    agySessionSeq += 1;
+    const sid = "agy-probe-" + String(process.pid) + "-" + String(agySessionSeq);
+    // Omit configOptions on session/new and push config_option_update asynchronously
+    // so joint acceptance exercises the async ACP model-catalog readiness wait.
+    process.stdout.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { sessionId: sid },
+      }) + "\\n",
+    );
+    setTimeout(() => {
+      process.stdout.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "config_option_update",
+              configOptions: buildAgyConfigOptions("medium"),
+            },
+          },
+        }) + "\\n",
+      );
+    }, 20);
+  } else if (msg.method === "session/set_config_option") {
+    const effort =
+      msg.params && (msg.params.configId === "thinkingEffort" || msg.params.configId === "thought_level")
+        ? msg.params.value || "medium"
+        : "medium";
+    process.stdout.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { configOptions: buildAgyConfigOptions(effort) },
       }) + "\\n",
     );
   } else if (msg.id !== undefined) {

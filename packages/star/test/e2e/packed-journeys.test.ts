@@ -1120,6 +1120,9 @@ for (const args of [
   assert.equal(managedErr.outputMode, "structured");
   assert.equal(managedErr.variant, "managedForbidden");
   assert.equal(managedErr.data.code, "MANAGED_RECURSION_FORBIDDEN");
+  assert.equal(typeof managedErr.data.recommendedAction, "string");
+  assert.equal(managedErr.data.recommendedAction.includes("star tickets"), true);
+  assert.equal(managedErr.data.recommendedAction.includes("--allow-nested-dispatch"), true);
 }
 assert.equal(existsSync(untouchedStateDir), false);
 assert.equal(existsSync(untouchedSocketPath), false);
@@ -1293,6 +1296,11 @@ assert.deepStrictEqual(
   packedUnblocked.data.items.map((item) => item.id),
   ["01"],
 );
+writeFileSync(
+  path.join(ticketIssuesDir, "notes.md"),
+  "# Plain Notes Without Frontmatter\\n",
+  "utf8",
+);
 const packedCheck = JSON.parse(
   execFileSync(packedBin, ["tickets", "check"], {
     cwd: ticketProjectDir,
@@ -1301,8 +1309,90 @@ const packedCheck = JSON.parse(
   }),
 );
 assert.equal(packedCheck.data.ok, true);
+assert.equal(packedCheck.data.skippedMarkdownCount, 1);
+rmSync(path.join(ticketIssuesDir, "notes.md"), { force: true });
+
+// Missing ticketsDir must fail explicitly with TICKETS_DIR_NOT_FOUND and matching recommendedAction/Next:.
+const missingTicketsDirProj = path.join(path.dirname(repoDir), "packed-missing-tickets-dir");
+mkdirSync(missingTicketsDirProj, { recursive: true });
+execFileSync(
+  packedBin,
+  ["tickets", "init", "--tickets-dir", "absent-issues", "--completed-status", "resolved"],
+  { cwd: missingTicketsDirProj, env: ticketEnv, encoding: "utf8" },
+);
+rmSync(path.join(missingTicketsDirProj, "absent-issues"), { recursive: true, force: true });
+const missingDirJsonRes = spawnSync(packedBin, ["tickets", "check"], {
+  cwd: missingTicketsDirProj,
+  env: ticketEnv,
+  encoding: "utf8",
+});
+assert.equal(missingDirJsonRes.status, 1);
+function parseStderrJson(raw) {
+  const line = raw
+    .trim()
+    .split(/\\r?\\n/u)
+    .findLast((candidate) => candidate.trimStart().startsWith("{"));
+  assert.ok(line !== undefined, "Expected JSON line on stderr, got: " + raw);
+  return JSON.parse(line);
+}
+const missingDirJsonErr = parseStderrJson(missingDirJsonRes.stderr);
+assert.equal(missingDirJsonErr.data.code, "TICKETS_DIR_NOT_FOUND");
+assert.equal(typeof missingDirJsonErr.data.recommendedAction, "string");
+const missingDirTextRes = spawnSync(packedBin, ["tickets", "check", "--output", "text"], {
+  cwd: missingTicketsDirProj,
+  env: ticketEnv,
+  encoding: "utf8",
+});
+assert.equal(missingDirTextRes.status, 1);
+assert.equal(
+  missingDirTextRes.stderr.includes("Next: " + missingDirJsonErr.data.recommendedAction),
+  true,
+);
+rmSync(missingTicketsDirProj, { recursive: true, force: true });
+
+// Missing graph config and missing ticket ID must expose matching recommendedAction/Next:.
+const noConfigProj = path.join(path.dirname(repoDir), "packed-no-config-proj");
+mkdirSync(noConfigProj, { recursive: true });
+const noCfgJsonRes = spawnSync(packedBin, ["tickets", "list"], {
+  cwd: noConfigProj,
+  env: ticketEnv,
+  encoding: "utf8",
+});
+assert.equal(noCfgJsonRes.status, 1);
+const noCfgJsonErr = parseStderrJson(noCfgJsonRes.stderr);
+assert.equal(noCfgJsonErr.data.code, "GRAPH_CONFIG_NOT_FOUND");
+assert.equal(typeof noCfgJsonErr.data.recommendedAction, "string");
+const noCfgTextRes = spawnSync(packedBin, ["tickets", "list", "--output", "text"], {
+  cwd: noConfigProj,
+  env: ticketEnv,
+  encoding: "utf8",
+});
+assert.equal(noCfgTextRes.status, 1);
+assert.equal(noCfgTextRes.stderr.includes("Next: " + noCfgJsonErr.data.recommendedAction), true);
+rmSync(noConfigProj, { recursive: true, force: true });
+
+const badTicketJsonRes = spawnSync(packedBin, ["tickets", "status", "99", "--status", "resolved"], {
+  cwd: ticketProjectDir,
+  env: ticketEnv,
+  encoding: "utf8",
+});
+assert.equal(badTicketJsonRes.status, 1);
+const badTicketJsonErr = parseStderrJson(badTicketJsonRes.stderr);
+assert.equal(badTicketJsonErr.data.code, "TICKET_NOT_FOUND");
+assert.equal(typeof badTicketJsonErr.data.recommendedAction, "string");
+const badTicketTextRes = spawnSync(
+  packedBin,
+  ["tickets", "status", "99", "--status", "resolved", "--output", "text"],
+  { cwd: ticketProjectDir, env: ticketEnv, encoding: "utf8" },
+);
+assert.equal(badTicketTextRes.status, 1);
+assert.equal(badTicketTextRes.stderr.includes("Next: " + badTicketJsonErr.data.recommendedAction), true);
+
 const packedSyncBefore = await ticketsSdk.syncGraph();
 assert.equal(packedSyncBefore.completeness, "complete");
+assert.equal("complete" in packedSyncBefore, false);
+assert.equal("observationId" in packedSyncBefore, false);
+assert.match(packedSyncBefore.factId ?? "", /^obs_/u);
 const packedStatusOut = JSON.parse(
   execFileSync(
     packedBin,
@@ -1311,6 +1401,10 @@ const packedStatusOut = JSON.parse(
   ),
 );
 assert.equal(packedStatusOut.data.items[0].completed, true);
+assert.equal(packedStatusOut.data.items[0].statusBefore, "open");
+assert.equal(packedStatusOut.data.items[0].statusAfter, "resolved");
+assert.equal("beforeStatus" in packedStatusOut.data.items[0], false);
+assert.equal("afterStatus" in packedStatusOut.data.items[0], false);
 const packedDepsOut = JSON.parse(
   execFileSync(packedBin, ["tickets", "deps", "1", "--clear"], {
     cwd: ticketProjectDir,
@@ -1318,7 +1412,10 @@ const packedDepsOut = JSON.parse(
     encoding: "utf8",
   }),
 );
+assert.deepStrictEqual(packedDepsOut.data.blockedByBefore, ["01"]);
 assert.deepStrictEqual(packedDepsOut.data.blockedByAfter, []);
+assert.equal("beforeBlockedBy" in packedDepsOut.data, false);
+assert.equal("afterBlockedBy" in packedDepsOut.data, false);
 await ticketsSdk.updateTicketStatus({ ticketIds: ["01", "1"], status: "open" });
 await ticketsSdk.updateTicketDeps({ ticketId: "1", blockedBy: ["01"] });
 const packedMultiObsHistory = await ticketsSdk.listHistory({ includeContent: true });
@@ -1407,6 +1504,65 @@ assert.equal(
   ticketInitOut.data.ticketGraphId,
 );
 assert.equal(packedHistoryAfterDelete.data.items.length, 6);
+for (const obs of packedHistoryAfterDelete.data.items) {
+  assert.equal("observationId" in obs, false);
+  assert.match(obs.factId, /^obs_/u);
+}
+for (let i = 1; i < packedHistoryAfterDelete.data.items.length; i += 1) {
+  const prev = Date.parse(packedHistoryAfterDelete.data.items[i - 1].observedAt);
+  const curr = Date.parse(packedHistoryAfterDelete.data.items[i].observedAt);
+  assert.ok(prev >= curr, "Expected descending tickets history order");
+}
+const legacyGraphIdRes = spawnSync(
+  packedBin,
+  ["tickets", "history", "--graph-id", ticketInitOut.data.ticketGraphId],
+  { cwd: repoDir, env: ticketEnv, encoding: "utf8" },
+);
+assert.equal(legacyGraphIdRes.status, 2);
+const packedHistPage1 = JSON.parse(
+  execFileSync(
+    packedBin,
+    ["tickets", "history", "--graph", ticketInitOut.data.ticketGraphId, "--limit", "2"],
+    { cwd: repoDir, env: ticketEnv, encoding: "utf8" },
+  ),
+);
+assert.equal(packedHistPage1.data.items.length, 2);
+assert.equal(typeof packedHistPage1.data.nextCursor, "string");
+const packedHistPage2 = JSON.parse(
+  execFileSync(
+    packedBin,
+    [
+      "tickets",
+      "history",
+      "--graph",
+      ticketInitOut.data.ticketGraphId,
+      "--limit",
+      "2",
+      "--cursor",
+      packedHistPage1.data.nextCursor,
+    ],
+    { cwd: repoDir, env: ticketEnv, encoding: "utf8" },
+  ),
+);
+assert.equal(packedHistPage2.data.items.length, 2);
+assert.deepStrictEqual(
+  [...packedHistPage1.data.items, ...packedHistPage2.data.items].map((o) => o.factId),
+  packedHistoryAfterDelete.data.items.slice(0, 4).map((o) => o.factId),
+);
+const ticketsWithSocketSdk = createStarTicketsClient({
+  cwd: repoDir,
+  stateDir: ticketStateDir,
+  socketPath: untouchedSocketPath,
+  env: ticketEnv,
+});
+const socketSdkHist = await ticketsWithSocketSdk.listHistory({
+  ticketGraphId: ticketInitOut.data.ticketGraphId,
+  limit: 2,
+});
+assert.deepStrictEqual(
+  socketSdkHist.items.map((o) => o.factId),
+  packedHistPage1.data.items.map((o) => o.factId),
+);
 
 // Exercise replica sync, history --replica, and tickets-dir-only re-init without starting a daemon.
 const packedReplicaDir = path.join(path.dirname(repoDir), "packed-tickets-replica");
@@ -1426,7 +1582,8 @@ const packedSyncOut = JSON.parse(
   }),
 );
 assert.equal(packedSyncOut.data.completeness, "complete");
-assert.equal(packedSyncOut.data.completeness, "complete");
+assert.equal("complete" in packedSyncOut.data, false);
+assert.equal("observationId" in packedSyncOut.data, false);
 assert.deepStrictEqual(packedSyncOut.data.manifestTicketIds, ["01"]);
 const packedReplicaHistory = JSON.parse(
   execFileSync(
@@ -1586,6 +1743,11 @@ assert.equal("archiveSyncBySessionId" in waitedTurn, false);
 const idleStatus = await sdk.getStatus({ id: sessionId });
 assert.equal(idleStatus.kind, "session");
 assert.equal(idleStatus.session.summaryStatus, "idle");
+const idleStatusText = execFileSync(packedBin, ["status", sessionId, "--output", "text"], {
+  cwd: repoDir,
+  encoding: "utf8",
+});
+assert.equal(idleStatusText.includes("LatestReply: PACKED_SDK_RESULT"), true);
 
 const closedReceipt = await sdk.closeSession({ sessionId });
 assert.equal(closedReceipt.session.lifecycle, "closed");
@@ -1892,6 +2054,12 @@ const cliModels = JSON.parse(
   execFileSync(packedBin, ["models", "--no-refresh"], { cwd: repoDir, encoding: "utf8" }),
 );
 assert.equal(cliModels.data.observedCwd, sdkModels.observedCwd);
+const cliModelsText = execFileSync(packedBin, ["models", "--no-refresh", "--output", "text"], {
+  cwd: repoDir,
+  encoding: "utf8",
+});
+assert.equal(cliModelsText.includes("defaultEffort=low"), true);
+assert.equal(cliModelsText.includes("enabled=true"), false);
 const sdkQuota = await sdk.getQuota({ refresh: true });
 assert.equal(sdkQuota.refreshed, true);
 assert.equal(sdkQuota.harnessStates.some((s) => s.harness === "mcode" && s.lastRefreshOutcome === "no_data"), true);
@@ -1916,6 +2084,16 @@ await assert.rejects(
 const diagRes = JSON.parse(
   execFileSync(packedBin, ["doctor"], { cwd: repoDir, encoding: "utf8" }),
 );
+assert.equal("archiveSummary" in diagRes.data, false);
+assert.equal("harnesses" in (diagRes.data.harnessesSummary ?? {}), false);
+assert.equal("daemonRunning" in (diagRes.data.node ?? {}), false);
+const diagTextOut = execFileSync(packedBin, ["doctor", "--no-refresh", "--output", "text"], {
+  cwd: repoDir,
+  encoding: "utf8",
+});
+assert.equal(diagTextOut.includes("ConfigCallerEnv: unset"), true);
+assert.equal(diagTextOut.includes("Outbox:"), true);
+assert.equal(diagTextOut.includes("OutboxSync:"), false);
 
 // D. Packed star setup & sdk.configureNode runtime parity (cold stdin save + hot no-hub switch + apply).
 const coldSetupDir = path.join(path.dirname(process.env.UNTOUCHED_STATE_DIR), "packed-cold-setup");

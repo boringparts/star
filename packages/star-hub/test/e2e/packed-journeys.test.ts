@@ -981,6 +981,7 @@ void test(
         const mdSha = createHash("sha256").update(mdBytes).digest("hex");
         const t0 = "2026-12-20T07:00:00.000Z";
         const t1 = "2026-12-20T07:01:00.000Z";
+        const t2 = "2026-12-20T07:02:00.000Z";
         const attRelPath = buildSafeAttachmentExportPath(
           "att_packed_g1",
           "proof.txt",
@@ -1209,6 +1210,39 @@ void test(
                     ],
                   },
                 }),
+                makePackedFact({
+                  factId: "obs_pg_2",
+                  factType: "ticket_graph_observation",
+                  observedAt: t2,
+                  subject: { ticketGraphId: graphId },
+                  payload: {
+                    operation: "sync",
+                    replica: {
+                      copyRoot: "/repo",
+                      configPath: "star-tickets.json",
+                    },
+                    graphConfig: {
+                      ticketGraphId: graphId,
+                      ticketsDir: "issues",
+                      completedStatuses: ["done"],
+                    },
+                    completeness: "complete_manifest",
+                    manifestTicketIds: ["01", "02"],
+                    items: [
+                      {
+                        changeId: "tch_pg_03",
+                        seq: 1,
+                        ticketId: "01",
+                        filePath: "issues/01.md",
+                        fileState: "observed",
+                        historyState: "recorded",
+                        statusAfter: "open",
+                        blockedByAfter: [],
+                        contentBlobHash: mdSha,
+                      },
+                    ],
+                  },
+                }),
               ],
             }),
           },
@@ -1262,6 +1296,96 @@ void test(
           "--strict",
         ]);
         assert.equal(exportRes.status, 0, exportRes.stderr);
+        const histPage1Res = await runPackedGraphAsync([
+          "tickets",
+          "history",
+          "--graph",
+          graphId,
+          "--limit",
+          "1",
+        ]);
+        assert.equal(histPage1Res.status, 0, histPage1Res.stderr);
+        const histPage1 = JSON.parse(histPage1Res.stdout) as {
+          readonly data: {
+            readonly items: readonly { readonly factId: string }[];
+            readonly nextCursor?: string;
+          };
+        };
+        assert.deepStrictEqual(
+          histPage1.data.items.map((item) => item.factId),
+          ["obs_pg_2"],
+        );
+        assert.equal("observationId" in histPage1.data.items[0]!, false);
+        assert.equal(typeof histPage1.data.nextCursor, "string");
+        const histPage2Res = await runPackedGraphAsync([
+          "tickets",
+          "history",
+          "--graph",
+          graphId,
+          "--limit",
+          "1",
+          "--cursor",
+          histPage1.data.nextCursor!,
+        ]);
+        assert.equal(histPage2Res.status, 0, histPage2Res.stderr);
+        const histPage2 = JSON.parse(histPage2Res.stdout) as {
+          readonly data: {
+            readonly items: readonly { readonly factId: string }[];
+          };
+        };
+        assert.deepStrictEqual(
+          histPage2.data.items.map((item) => item.factId),
+          ["obs_pg_1"],
+        );
+        assert.equal("observationId" in histPage2.data.items[0]!, false);
+        const obsTextRes = await runPackedGraphAsync([
+          "tickets",
+          "observation",
+          "obs_pg_1",
+          "--output",
+          "text",
+        ]);
+        assert.equal(obsTextRes.status, 0, obsTextRes.stderr);
+        assert.equal(
+          obsTextRes.stdout.split(/\r?\n/u)[0],
+          "TicketObservation: obs_pg_1",
+        );
+        const eventsTextRes = await runPackedGraphAsync([
+          "execution-events",
+          "--session",
+          "ses_pg_1",
+          "--output",
+          "text",
+        ]);
+        assert.equal(eventsTextRes.status, 0, eventsTextRes.stderr);
+        assert.equal(/sha256=[0-9a-f]{64}/u.test(eventsTextRes.stdout), false);
+        const missingObsJsonRes = await runPackedGraphAsync([
+          "tickets",
+          "observation",
+          "obs_does_not_exist",
+        ]);
+        assert.equal(missingObsJsonRes.status, 1);
+        const missingObsErr = JSON.parse(missingObsJsonRes.stderr) as {
+          readonly data: { readonly recommendedAction?: string };
+        };
+        assert.match(
+          missingObsErr.data.recommendedAction ?? "",
+          /star-hub tickets history/u,
+        );
+        const missingObsTextRes = await runPackedGraphAsync([
+          "tickets",
+          "observation",
+          "obs_does_not_exist",
+          "--output",
+          "text",
+        ]);
+        assert.equal(missingObsTextRes.status, 1);
+        assert.equal(
+          missingObsTextRes.stderr.includes(
+            `Next: ${missingObsErr.data.recommendedAction!}`,
+          ),
+          true,
+        );
         const exportSummary = archiveExportOutputSchema.parse(
           (JSON.parse(exportRes.stdout) as { readonly data: unknown }).data,
         );
@@ -1314,7 +1438,7 @@ void test(
           .map((line) => archiveExportRecordSchema.parse(JSON.parse(line)));
         assert.equal(
           offlineRecords.filter((r) => r.recordType === "ticket_change").length,
-          2,
+          3,
         );
         assert.equal(
           offlineRecords.filter((r) => r.recordType === "turn").length,
@@ -1405,12 +1529,78 @@ void test(
             readonly schemaVersion: string;
             readonly outputMode: string;
             readonly variant: string;
-            readonly data: { readonly code: string };
+            readonly data: {
+              readonly code: string;
+              readonly recommendedAction?: string;
+            };
           };
           assert.equal(errBody.schemaVersion, "3");
           assert.equal(errBody.outputMode, "structured");
           assert.equal(errBody.variant, "managedForbidden");
           assert.equal(errBody.data.code, "MANAGED_RECURSION_FORBIDDEN");
+          assert.equal(typeof errBody.data.recommendedAction, "string");
+        }
+        for (const badExportArgs of [
+          [
+            "tickets",
+            "export",
+            "--include-write-turns",
+            "--out",
+            untouchedExportDir,
+          ],
+          [
+            "tickets",
+            "export",
+            "--graph",
+            "tg_1234567890abcdef12345678",
+            "--include-write-turns",
+            "--node",
+            "node_x",
+            "--out",
+            untouchedExportDir,
+          ],
+          [
+            "tickets",
+            "export",
+            "--graph",
+            "tg_1234567890abcdef12345678",
+            "--include-write-turns",
+            "--from",
+            "2026-12-20T00:00:00Z",
+            "--out",
+            untouchedExportDir,
+          ],
+          [
+            "tickets",
+            "export",
+            "--graph",
+            "tg_1234567890abcdef12345678",
+            "--include-write-turns",
+            "--to",
+            "2026-12-20T23:59:59Z",
+            "--out",
+            untouchedExportDir,
+          ],
+        ]) {
+          const badExportRes = spawnSync(packedBin, badExportArgs, {
+            cwd: consumerDir,
+            encoding: "utf8",
+            env: {
+              ...isolatedEnv,
+              STAR_HUB_READ_URL: trapUrl,
+              STAR_HUB_READ_TOKEN: "tok_packed_managed",
+            },
+          });
+          assert.equal(
+            badExportRes.status,
+            2,
+            `Expected local exit=2 usageFailure for ${badExportArgs.join(" ")}`,
+          );
+          assert.equal(badExportRes.stdout, "");
+          const parsedBad = JSON.parse(badExportRes.stderr) as {
+            readonly kind: string;
+          };
+          assert.equal(parsedBad.kind, "usageFailure");
         }
         assert.equal(managedHttpHits, 0);
         assert.equal(existsSync(untouchedExportDir), false);
