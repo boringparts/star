@@ -9,6 +9,7 @@ import {
   presentLocalEntryText,
   presentLocalExportText,
   presentLocalTranscriptText,
+  presentModelsText,
   presentTicketsDepsText,
   presentTicketsHistoryText,
   presentTicketsStatusText,
@@ -525,6 +526,66 @@ void describe("CLI ticket write result presenters", () => {
         ].join("\n"),
       ),
       true,
+    );
+  });
+});
+
+void describe("CLI models text presenter", () => {
+  void it("prints defaultEffort and only marks disabled models without repeating enabled=true", () => {
+    const output = presentModelsText({
+      nodeId: "node-1",
+      observedAt: "2026-12-20T00:00:00.000Z",
+      observedCwd: "/repo",
+      archiveMode: "local_only",
+      harnesses: [
+        {
+          harness: "agy",
+          status: "ready",
+          version: "1.5.30",
+          observedAt: "2026-12-20T00:00:00.000Z",
+        },
+      ],
+      models: [
+        {
+          harness: "agy",
+          model: "gemini-4-neon",
+          provider: "google",
+          supportedEfforts: ["low", "high"],
+          defaultEffort: "low",
+          enabled: true,
+          observedAt: "2026-12-20T00:00:00.000Z",
+        },
+        {
+          harness: "mcode",
+          model: "local/plain",
+          supportedEfforts: [],
+          enabled: true,
+          observedAt: "2026-12-20T00:00:00.000Z",
+        },
+        {
+          harness: "agy",
+          model: "gemini-old",
+          supportedEfforts: ["medium", "high"],
+          defaultEffort: "high",
+          enabled: false,
+          observedAt: "2026-12-20T00:00:00.000Z",
+        },
+      ],
+    }).lines.join("\n");
+
+    assert.equal(output.includes("enabled=true"), false);
+    assert.ok(
+      output.includes(
+        "  agy  gemini-4-neon provider=google  efforts=[low,high] defaultEffort=low",
+      ),
+    );
+    assert.ok(
+      output.includes("  mcode  local/plain  efforts=[harness-default]"),
+    );
+    assert.ok(
+      output.includes(
+        "  agy  gemini-old  efforts=[medium,high] defaultEffort=high enabled=false",
+      ),
     );
   });
 });

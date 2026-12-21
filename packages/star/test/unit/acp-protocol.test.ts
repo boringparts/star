@@ -339,6 +339,59 @@ void describe("acp-protocol dynamic configOptions catalog and planning", () => {
     });
     assert.equal(badUnknownModel.ok, false);
   });
+
+  void it("rejects missing or empty model configOptions even when effort is omitted", () => {
+    const missingModelWithEffort = resolveAcpConfigPlan({
+      target: {
+        harness: "agy",
+        model: "gemini-4-neon",
+        effort: "low",
+      },
+      configOptions: [
+        {
+          id: "mode",
+          category: "mode",
+          type: "select",
+          currentValue: "default",
+          options: [{ value: "default", name: "Default" }],
+        },
+      ],
+    });
+    assert.equal(missingModelWithEffort.ok, false);
+
+    const missingModelWithoutEffort = resolveAcpConfigPlan({
+      target: {
+        harness: "agy",
+        model: "gemini-4-neon",
+      },
+      configOptions: [
+        {
+          id: "mode",
+          category: "mode",
+          type: "select",
+          currentValue: "default",
+          options: [{ value: "default", name: "Default" }],
+        },
+      ],
+    });
+    assert.equal(missingModelWithoutEffort.ok, false);
+
+    const emptyModelOptions = resolveAcpConfigPlan({
+      target: {
+        harness: "agy",
+        model: "gemini-4-neon",
+      },
+      configOptions: [
+        {
+          id: "model",
+          category: "model",
+          type: "select",
+          options: [],
+        },
+      ],
+    });
+    assert.equal(emptyModelOptions.ok, false);
+  });
 });
 
 void describe("acp-protocol tool call linking, replay suppression, usage, and target divergence", () => {

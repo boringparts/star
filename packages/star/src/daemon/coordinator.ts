@@ -3536,34 +3536,16 @@ export class DaemonCoordinator {
     return updated;
   }
 
-  async #validateTargetForDirectory(options: {
-    readonly harness: string;
-    readonly model: string;
-    readonly effort?: string | undefined;
-    readonly cwd: string;
-  }): Promise<
+  #evaluateTargetAgainstProbeOutcome(
+    probeOutcome: HarnessProbeOutcome,
+    options: {
+      readonly harness: string;
+      readonly model: string;
+      readonly effort?: string | undefined;
+    },
+  ):
     | { readonly ok: true }
-    | { readonly ok: false; readonly error: CoordinatorHttpError }
-  > {
-    const probeOutcome = await probeSingleHarness({
-      harness: options.harness,
-      cwd: options.cwd,
-      refresh: true,
-      daemonEnv: this.#daemonEnv,
-      adapters: this.#adapters,
-    });
-    if (probeOutcome === undefined) {
-      return {
-        ok: false,
-        error: {
-          status: 422,
-          body: {
-            code: "HARNESS_NOT_FOUND",
-            message: `Unknown harness '${options.harness}'.`,
-          },
-        },
-      };
-    }
+    | { readonly ok: false; readonly error: CoordinatorHttpError } {
     const { health } = probeOutcome;
     if (health.status !== "ready") {
       const code =
@@ -3622,6 +3604,59 @@ export class DaemonCoordinator {
     }
 
     return { ok: true };
+  }
+
+  async #validateTargetForDirectory(options: {
+    readonly harness: string;
+    readonly model: string;
+    readonly effort?: string | undefined;
+    readonly cwd: string;
+  }): Promise<
+    | { readonly ok: true }
+    | { readonly ok: false; readonly error: CoordinatorHttpError }
+  > {
+    const existingDir = resolveExistingDirectory(options.cwd);
+    const resolvedCwd =
+      existingDir !== undefined ? canonicalizePath(existingDir) : options.cwd;
+
+    // Reuse valid cached directory catalog entries (including unmonitored adapters
+    // such as OpenCode after per-session isolation) and refresh live only on cache
+    // miss, non-ready health, or missing target/effort.
+    const cachedEntry = this.#cachedCatalogByCwd
+      .get(resolvedCwd)
+      ?.entries.get(options.harness);
+    if (
+      cachedEntry !== undefined &&
+      this.#evaluateTargetAgainstProbeOutcome(cachedEntry.outcome, options).ok
+    ) {
+      return { ok: true };
+    }
+
+    const refreshed = await this.#probeModelsForResolvedCwd({
+      resolvedCwd,
+      refresh: true,
+      harness: options.harness,
+    });
+    const refreshedHealth = refreshed.harnesses.find(
+      (h) => h.harness === options.harness,
+    );
+    if (refreshedHealth === undefined) {
+      return {
+        ok: false,
+        error: {
+          status: 422,
+          body: {
+            code: "HARNESS_NOT_FOUND",
+            message: `Unknown harness '${options.harness}'.`,
+          },
+        },
+      };
+    }
+    const probeOutcome: HarnessProbeOutcome = {
+      health: refreshedHealth,
+      models: refreshed.models.filter((m) => m.harness === options.harness),
+    };
+    return this.#evaluateTargetAgainstProbeOutcome(probeOutcome, options);
   }
 
   #missingCwdError(

@@ -80,10 +80,98 @@ export type AcpAdapterOptions = {
     | undefined;
   readonly quotaRefreshIntervalMs?: number | undefined;
   readonly sessionRestoreMethod?: "resume" | "load" | undefined;
+  readonly controlRpcTimeoutMs?: number | undefined;
   readonly dispatchAckTimeoutMs?: number | undefined;
   readonly promptTimeoutMs?: number | undefined;
   readonly managedWorkerCallbacks?: ManagedWorkerLifecycleCallbacks | undefined;
 };
+
+type WaitForModelConfigResult =
+  | {
+      readonly status: "ready";
+      readonly configOptions: readonly AcpConfigOption[];
+    }
+  | { readonly status: "timeout" }
+  | { readonly status: "worker_exited" }
+  | { readonly status: "interrupted" }
+  | { readonly status: "aborted" };
+
+function hasSelectableAcpModelOption(
+  configOptions: readonly AcpConfigOption[] | undefined,
+): configOptions is readonly AcpConfigOption[] {
+  const modelOption = findAcpConfigOption(configOptions, "model");
+  return modelOption?.options !== undefined && modelOption.options.length > 0;
+}
+
+/**
+ * Waits until an ACP session advertises selectable model configOptions via
+ * `config_option_update`, or stops on timeout, abort, interrupt, or worker exit.
+ */
+async function waitForSelectableModelConfig(options: {
+  readonly timeoutMs: number;
+  readonly getLatest: () => readonly AcpConfigOption[] | undefined;
+  readonly isWorkerAlive: () => boolean;
+  readonly setWake: (wake: () => void) => void;
+  readonly clearWake: () => void;
+  readonly isInterrupted?: () => boolean;
+  readonly signal?: AbortSignal | undefined;
+}): Promise<WaitForModelConfigResult> {
+  const evaluate = (): WaitForModelConfigResult | undefined => {
+    if (options.signal?.aborted) {
+      return { status: "aborted" };
+    }
+    if (options.isInterrupted?.() === true) {
+      return { status: "interrupted" };
+    }
+    const latest = options.getLatest();
+    if (latest !== undefined && hasSelectableAcpModelOption(latest)) {
+      return { status: "ready", configOptions: latest };
+    }
+    if (!options.isWorkerAlive()) {
+      return { status: "worker_exited" };
+    }
+    return undefined;
+  };
+
+  const immediate = evaluate();
+  if (immediate !== undefined) {
+    return immediate;
+  }
+
+  return await new Promise<WaitForModelConfigResult>((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const finish = (result: WaitForModelConfigResult) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      options.clearWake();
+      options.signal?.removeEventListener("abort", check);
+      resolve(result);
+    };
+
+    const check = () => {
+      const next = evaluate();
+      if (next !== undefined) {
+        finish(next);
+      }
+    };
+
+    options.setWake(check);
+    options.signal?.addEventListener("abort", check, { once: true });
+    timer = setTimeout(() => {
+      finish(evaluate() ?? { status: "timeout" });
+    }, options.timeoutMs);
+    timer.unref();
+    check();
+  });
+}
 
 type CachedAcpSessionState = {
   nativeSessionId: string;
@@ -101,6 +189,7 @@ type ActiveAcpTurnState = {
   settled: boolean;
   interruptRequested: boolean;
   cancelSent: boolean;
+  onWakeWait?: (() => void) | undefined;
   sendCancel: () => void;
 };
 
@@ -211,6 +300,7 @@ export class AcpAdapter implements HarnessAdapter {
     | undefined;
   readonly #quotaRefreshIntervalMs: number;
   readonly #sessionRestoreMethod: "resume" | "load";
+  readonly #controlRpcTimeoutMs: number;
   readonly #dispatchAckTimeoutMs: number;
   readonly #promptTimeoutMs: number;
   readonly #managedWorkerCallbacks?:
@@ -238,6 +328,12 @@ export class AcpAdapter implements HarnessAdapter {
     this.#quotaRefreshIntervalMs =
       options.quotaRefreshIntervalMs ?? DEFAULT_QUOTA_REFRESH_INTERVAL_MS;
     this.#sessionRestoreMethod = options.sessionRestoreMethod ?? "resume";
+    this.#controlRpcTimeoutMs =
+      options.controlRpcTimeoutMs !== undefined &&
+      Number.isSafeInteger(options.controlRpcTimeoutMs) &&
+      options.controlRpcTimeoutMs > 0
+        ? options.controlRpcTimeoutMs
+        : ACP_CONTROL_RPC_TIMEOUT_MS;
     this.#dispatchAckTimeoutMs =
       options.dispatchAckTimeoutMs !== undefined &&
       Number.isSafeInteger(options.dispatchAckTimeoutMs) &&
@@ -293,7 +389,7 @@ export class AcpAdapter implements HarnessAdapter {
     const { stdout } = await execFileAsync(command, ["--version"], {
       cwd,
       env: buildManagedHarnessEnv(this.#daemonEnv),
-      timeout: ACP_CONTROL_RPC_TIMEOUT_MS,
+      timeout: this.#controlRpcTimeoutMs,
       maxBuffer: 1024 * 1024,
       ...(signal !== undefined ? { signal } : {}),
     });
@@ -316,7 +412,7 @@ export class AcpAdapter implements HarnessAdapter {
         clientCapabilities: {},
         clientInfo: { name: "star", version: "1.0.0" },
       },
-      ACP_CONTROL_RPC_TIMEOUT_MS,
+      this.#controlRpcTimeoutMs,
     );
     const parsed = parseAcpInitializeResult(rawInit);
     if (parsed.harnessVersion !== undefined || cliVersion === undefined) {
@@ -698,6 +794,46 @@ export class AcpAdapter implements HarnessAdapter {
 
     let init: AcpInitializeInfo | undefined;
     let probeSessionId: string | undefined;
+    const configUpdatesBySession = new Map<
+      string,
+      readonly AcpConfigOption[]
+    >();
+    const probeToolStates = new Map<string, AcpToolCallState>();
+    let wakeConfigWait: (() => void) | undefined;
+    // Register notification and exit handlers before `session/new` so early or
+    // interleaved `config_option_update` frames are never dropped.
+    const offNotif = client.onNotification((notif) => {
+      if (notif.method !== "session/update") {
+        return;
+      }
+      if (
+        !isPlainRecord(notif.params) ||
+        typeof notif.params.sessionId !== "string"
+      ) {
+        return;
+      }
+      const mapped = mapAcpSessionUpdate(notif.params, {
+        harnessVersion: init?.harnessVersion ?? cliVersion,
+        observedAt,
+        toolStates: probeToolStates,
+      });
+      if (mapped.updatedConfigOptions !== undefined) {
+        configUpdatesBySession.set(
+          notif.params.sessionId,
+          mapped.updatedConfigOptions,
+        );
+        if (
+          probeSessionId !== undefined &&
+          notif.params.sessionId === probeSessionId &&
+          hasSelectableAcpModelOption(mapped.updatedConfigOptions)
+        ) {
+          wakeConfigWait?.();
+        }
+      }
+    });
+    const offExit = client.onExit(() => {
+      wakeConfigWait?.();
+    });
 
     try {
       init = await this.#initializeClient(client, cliVersion);
@@ -705,12 +841,67 @@ export class AcpAdapter implements HarnessAdapter {
       const rawSession = await client.request(
         "session/new",
         { cwd, mcpServers: [] },
-        ACP_CONTROL_RPC_TIMEOUT_MS,
+        this.#controlRpcTimeoutMs,
       );
       throwIfAborted(options?.signal);
       const created = acpSessionCreateOrLoadResultSchema.parse(rawSession);
       probeSessionId = created.sessionId;
-      const baseConfig = created.configOptions ?? [];
+      let baseConfig: readonly AcpConfigOption[] = created.configOptions ?? [];
+
+      const bufferedConfig =
+        probeSessionId !== undefined
+          ? configUpdatesBySession.get(probeSessionId)
+          : undefined;
+      if (hasSelectableAcpModelOption(bufferedConfig)) {
+        baseConfig = bufferedConfig;
+      } else if (!hasSelectableAcpModelOption(baseConfig)) {
+        if (probeSessionId === undefined) {
+          return {
+            health: {
+              harness: this.harness,
+              status: "protocol_error",
+              command,
+              version: init.harnessVersion ?? cliVersion,
+              message: `Harness '${this.harness}' did not return a sessionId or selectable model configOptions from session/new.`,
+              observedAt,
+            },
+            models: [],
+          };
+        }
+        const waited = await waitForSelectableModelConfig({
+          timeoutMs: this.#controlRpcTimeoutMs,
+          getLatest: () => configUpdatesBySession.get(probeSessionId!),
+          isWorkerAlive: () => client.isAlive,
+          setWake: (wake) => {
+            wakeConfigWait = wake;
+          },
+          clearWake: () => {
+            wakeConfigWait = undefined;
+          },
+          signal: options?.signal,
+        });
+        if (waited.status === "aborted") {
+          throw createAbortError();
+        }
+        if (waited.status !== "ready") {
+          const message =
+            waited.status === "worker_exited"
+              ? `Harness '${this.harness}' exited before advertising selectable model configOptions.`
+              : `Harness '${this.harness}' did not advertise selectable model configOptions within ${String(this.#controlRpcTimeoutMs)}ms.`;
+          return {
+            health: {
+              harness: this.harness,
+              status: "protocol_error",
+              command,
+              version: init.harnessVersion ?? cliVersion,
+              message,
+              observedAt,
+            },
+            models: [],
+          };
+        }
+        baseConfig = waited.configOptions;
+      }
 
       // Query per-model configOptions dynamically when model options omit embedded effort metadata (e.g. agy).
       const perModelConfigs = new Map<string, readonly AcpConfigOption[]>();
@@ -740,7 +931,7 @@ export class AcpAdapter implements HarnessAdapter {
               configId: modelOption.id,
               value: opt.value,
             },
-            ACP_CONTROL_RPC_TIMEOUT_MS,
+            this.#controlRpcTimeoutMs,
           );
           const updated = acpSetConfigOptionResultSchema.parse(rawUpdated);
           perModelConfigs.set(opt.value, updated.configOptions);
@@ -792,6 +983,8 @@ export class AcpAdapter implements HarnessAdapter {
         models: [],
       };
     } finally {
+      offNotif();
+      offExit();
       options?.signal?.removeEventListener("abort", onAbort);
       if (
         !options?.signal?.aborted &&
@@ -1067,6 +1260,11 @@ export class AcpAdapter implements HarnessAdapter {
       let hasTranscriptGap = false;
       let latestContextUpdate: AcpContextWindowUpdate | undefined;
       let updatedConfigOptions: readonly AcpConfigOption[] | undefined;
+      const configUpdatesBySession = new Map<
+        string,
+        readonly AcpConfigOption[]
+      >();
+      let wakeConfigWait: (() => void) | undefined;
       let currentTargetNativeSessionId: string | undefined =
         sessionState?.nativeSessionId ?? request.nativeSessionId;
       let dispatchReported = false;
@@ -1135,7 +1333,16 @@ export class AcpAdapter implements HarnessAdapter {
           toolStates,
         });
         if (mapped.updatedConfigOptions !== undefined) {
-          updatedConfigOptions = mapped.updatedConfigOptions;
+          configUpdatesBySession.set(
+            notif.params.sessionId,
+            mapped.updatedConfigOptions,
+          );
+          if (currentTargetNativeSessionId !== undefined) {
+            updatedConfigOptions = mapped.updatedConfigOptions;
+            if (hasSelectableAcpModelOption(mapped.updatedConfigOptions)) {
+              wakeConfigWait?.();
+            }
+          }
         }
         if (!allowTurnUpdates) {
           // Strictly ignore notifications arriving before `session/prompt` starts (e.g. resume replay).
@@ -1195,7 +1402,7 @@ export class AcpAdapter implements HarnessAdapter {
                   cwd: request.cwd,
                   mcpServers: [],
                 },
-                ACP_CONTROL_RPC_TIMEOUT_MS,
+                this.#controlRpcTimeoutMs,
               );
               const resumed =
                 acpSessionCreateOrLoadResultSchema.parse(rawResume);
@@ -1262,7 +1469,7 @@ export class AcpAdapter implements HarnessAdapter {
                 cwd: request.cwd,
                 mcpServers: [],
               },
-              ACP_CONTROL_RPC_TIMEOUT_MS,
+              this.#controlRpcTimeoutMs,
             );
             const created =
               acpSessionCreateOrLoadResultSchema.parse(rawCreated);
@@ -1307,10 +1514,73 @@ export class AcpAdapter implements HarnessAdapter {
         }
 
         // 2. Apply and strictly validate model, permission mode, and optional effort.
-        const currentConfig =
-          updatedConfigOptions ??
+        const bufferedConfig = configUpdatesBySession.get(turnNativeSessionId);
+        let currentConfig =
+          bufferedConfig ??
           sessionState.configuredConfigOptions ??
           sessionState.catalogConfigOptions;
+        if (hasSelectableAcpModelOption(currentConfig)) {
+          if (bufferedConfig !== undefined) {
+            sessionState.catalogConfigOptions = bufferedConfig;
+          }
+        } else {
+          const offWaitExit = worker.client.onExit(() => {
+            wakeConfigWait?.();
+          });
+          let waited: WaitForModelConfigResult;
+          try {
+            waited = await waitForSelectableModelConfig({
+              timeoutMs: this.#controlRpcTimeoutMs,
+              getLatest: () => configUpdatesBySession.get(turnNativeSessionId),
+              isWorkerAlive: () => worker.client.isAlive,
+              isInterrupted: () => activeTurnState.interruptRequested,
+              setWake: (wake) => {
+                wakeConfigWait = wake;
+                activeTurnState.onWakeWait = wake;
+              },
+              clearWake: () => {
+                wakeConfigWait = undefined;
+                activeTurnState.onWakeWait = undefined;
+              },
+            });
+          } finally {
+            offWaitExit();
+          }
+          if (waited.status === "interrupted") {
+            return {
+              status: "interrupted",
+              observedTarget: {
+                ...(harnessVersion !== undefined ? { harnessVersion } : {}),
+                nativeSessionId: turnNativeSessionId,
+              },
+              error: {
+                code: "interrupted",
+                message: "Turn interrupted before prompt dispatch.",
+              },
+              nativeContextRecoverable: sessionState.promptEverDispatched,
+            };
+          }
+          if (waited.status !== "ready") {
+            const message =
+              waited.status === "worker_exited"
+                ? `Managed ${this.#commandName} ACP worker exited before advertising selectable model configOptions.`
+                : `Harness '${this.harness}' did not advertise selectable model configOptions via config_option_update within ${String(this.#controlRpcTimeoutMs)}ms.`;
+            return {
+              status: "failed",
+              observedTarget: {
+                ...(harnessVersion !== undefined ? { harnessVersion } : {}),
+                nativeSessionId: turnNativeSessionId,
+              },
+              error: {
+                code: "harness_error",
+                message,
+              },
+              nativeContextRecoverable: sessionState.promptEverDispatched,
+            };
+          }
+          currentConfig = waited.configOptions;
+          sessionState.catalogConfigOptions = currentConfig;
+        }
         const plan = resolveAcpConfigPlan({
           target: request.target,
           configOptions: currentConfig,
@@ -1346,7 +1616,7 @@ export class AcpAdapter implements HarnessAdapter {
               configId: step.configId,
               value: step.value,
             },
-            ACP_CONTROL_RPC_TIMEOUT_MS,
+            this.#controlRpcTimeoutMs,
           );
           const parsed = acpSetConfigOptionResultSchema.parse(rawUpdated);
           latestSetConfig = parsed.configOptions;
@@ -1384,7 +1654,7 @@ export class AcpAdapter implements HarnessAdapter {
               configId: effortStep.step.configId,
               value: effortStep.step.value,
             },
-            ACP_CONTROL_RPC_TIMEOUT_MS,
+            this.#controlRpcTimeoutMs,
           );
           const parsed = acpSetConfigOptionResultSchema.parse(rawUpdated);
           latestSetConfig = parsed.configOptions;
@@ -1905,6 +2175,7 @@ export class AcpAdapter implements HarnessAdapter {
       return;
     }
     state.interruptRequested = true;
+    state.onWakeWait?.();
     state.sendCancel();
   }
 

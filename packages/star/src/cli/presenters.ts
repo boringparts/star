@@ -524,8 +524,13 @@ export function presentModelsText(payload: ModelsResponse) {
           ? m.supportedEfforts.join(",")
           : "harness-default";
       const prov = m.provider !== undefined ? ` provider=${m.provider}` : "";
+      const defaultEffort =
+        m.defaultEffort !== undefined
+          ? ` defaultEffort=${m.defaultEffort}`
+          : "";
+      const disabled = !m.enabled ? " enabled=false" : "";
       lines.push(
-        `  ${m.harness}  ${m.model}${prov}  efforts=[${efforts}] enabled=${String(m.enabled)}`,
+        `  ${m.harness}  ${m.model}${prov}  efforts=[${efforts}]${defaultEffort}${disabled}`,
       );
     }
   }
