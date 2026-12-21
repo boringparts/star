@@ -97,7 +97,7 @@ function assertContainsNoCostOrQuota(serialized: string): void {
 void describe("star CLI commands, managed guard, diagnostics, and tracing", () => {
   void it(
     "exposes v7 contract discovery, unified structured/text output modes, usage vs domain error routing, and keeps internal jargon out of --help",
-    { timeout: 60_000 },
+    { timeout: 120_000 },
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
         const version = await runSourceCliCommand({

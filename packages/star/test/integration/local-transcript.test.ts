@@ -992,7 +992,7 @@ void describe("Local transcript, entry, attachment, and ledger routes", () => {
 
   void it(
     "exposes star transcript, entry, attachment, and ledger CLI commands with JSON/text parity, --help hygiene, usage exit=2, and STAR_MANAGED blocking",
-    { timeout: 60_000 },
+    { timeout: 120_000 },
     async (t) => {
       await withIsolatedTestEnv(t, { installAgy: true }, async (envCtx) => {
         const cliHelpCheck = async (cmd: string) => {

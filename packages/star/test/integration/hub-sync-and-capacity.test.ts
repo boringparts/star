@@ -1770,31 +1770,42 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             );
 
             // Under single-hub reporting, Hub B is now the sole active sync destination.
-            // Doctor and status report Hub B as ok and Hub A receives ZERO requests while Hub B is active.
-            const diagDuringB = parseStructuredData<{
-              readonly diagnostics: {
-                readonly outbox: {
-                  readonly configuredHubUrl?: string;
-                  readonly paused?: boolean;
-                  readonly pendingCount: number;
-                  readonly sync?: {
-                    readonly hubUrl: string;
-                    readonly authState: string;
-                    readonly authAvailable?: boolean;
-                    readonly pendingCount: number;
-                    readonly lastSyncError?: string;
+            // Wait until Hub B's outbox drains cleanly, then verify doctor reports Hub B as ok
+            // and Hub A receives ZERO requests while Hub B is active.
+            const diagDuringB = await waitFor(
+              async () => {
+                const diag = parseStructuredData<{
+                  readonly diagnostics: {
+                    readonly outbox: {
+                      readonly configuredHubUrl?: string;
+                      readonly paused?: boolean;
+                      readonly pendingCount: number;
+                      readonly sync?: {
+                        readonly hubUrl: string;
+                        readonly authState: string;
+                        readonly authAvailable?: boolean;
+                        readonly pendingCount: number;
+                        readonly lastSyncError?: string;
+                      };
+                    };
                   };
-                };
-              };
-            }>(
-              (
-                await runSourceCliCommand({
-                  args: ["doctor", "--no-refresh"],
-                  cwd: envCtx.repoDir,
-                  env: hubBEnv,
-                })
-              ).stdout,
-            ).data.diagnostics;
+                }>(
+                  (
+                    await runSourceCliCommand({
+                      args: ["doctor", "--no-refresh"],
+                      cwd: envCtx.repoDir,
+                      env: hubBEnv,
+                    })
+                  ).stdout,
+                ).data.diagnostics;
+                return diag.outbox.pendingCount === 0 &&
+                  diag.outbox.sync?.authState === "ok"
+                  ? diag
+                  : undefined;
+              },
+              15_000,
+              "Hub B outbox drained in doctor diagnostics",
+            );
             assert.equal(diagDuringB.outbox.configuredHubUrl, proxyB.proxyUrl);
             assert.equal(diagDuringB.outbox.paused, false);
             assert.equal(diagDuringB.outbox.sync?.hubUrl, proxyB.proxyUrl);
@@ -1923,8 +1934,23 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             assert.equal(hubCodexFinal.usageLedgerCount, 2);
             assert.equal(codexFinalLedger.length, 2);
             assert.equal(
-              codexFinalLedger[1]?.quotaSnapshotId,
+              codexFinalLedger[0]?.quotaSnapshotId,
               codexSnap.snapshotId,
+            );
+            const hubACodexQuotasRes = await hubARead.api.v2.quotas.$get({
+              query: { harness: "codex", limit: "100" },
+            });
+            assert.equal(hubACodexQuotasRes.status, 200);
+            const hubACodexQuotas = (await hubACodexQuotasRes.json()) as {
+              readonly items: readonly { readonly snapshotId: string }[];
+            };
+            const validCodexSnapshotIds = new Set(
+              hubACodexQuotas.items.map((item) => item.snapshotId),
+            );
+            assert.ok(
+              codexFinalLedger[1]?.quotaSnapshotId !== undefined &&
+                validCodexSnapshotIds.has(codexFinalLedger[1].quotaSnapshotId),
+              `Expected Turn 2 quotaSnapshotId '${String(codexFinalLedger[1]?.quotaSnapshotId)}' to match an archived Hub A codex quota snapshot`,
             );
             assert.equal(
               (

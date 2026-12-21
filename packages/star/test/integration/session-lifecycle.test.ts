@@ -1484,8 +1484,15 @@ void describe("Full session lifecycle, worktree isolation, interrupt/wait, and G
         ).data.turnId;
 
         // Wait until worker is attached & alive.
-        await new Promise((r) => setTimeout(r, 150));
-        const diagBefore = await ctx.readDiagnostics();
+        let diagBefore = await ctx.readDiagnostics();
+        const workerDeadline = Date.now() + 10_000;
+        while (
+          (diagBefore?.workerPool.managedProcesses.length ?? 0) < 1 &&
+          Date.now() < workerDeadline
+        ) {
+          await new Promise((r) => setTimeout(r, 50));
+          diagBefore = await ctx.readDiagnostics();
+        }
         assert.equal(diagBefore?.workerPool.managedProcesses.length, 1);
 
         await ctx.killDaemonForcefully();

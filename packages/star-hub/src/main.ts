@@ -2514,6 +2514,23 @@ function createStarHubCliContract(identity: CliCommandIdentity) {
   });
 }
 
+type StarHubCliContract = ReturnType<typeof createStarHubCliContract>;
+
+const starHubCliContractCache = new Map<string, StarHubCliContract>();
+
+function getStarHubCliContract(
+  identity: CliCommandIdentity,
+): StarHubCliContract {
+  const key = `${identity.commandName}\0${identity.version}`;
+  const cached = starHubCliContractCache.get(key);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const contract = createStarHubCliContract(identity);
+  starHubCliContractCache.set(key, contract);
+  return contract;
+}
+
 /**
  * Parses and executes a `star-hub` CLI invocation against the contract and
  * returns the process exit code (`0` on success or stdout `EPIPE`, `1` on
@@ -2540,7 +2557,7 @@ export async function runCli(runtime: CliRuntime): Promise<number> {
       }
       return 1;
     }
-    const contract = createStarHubCliContract(runtime.identity);
+    const contract = getStarHubCliContract(runtime.identity);
     const invocation = parseCliInvocation(contract, runtime.argv.slice(2));
     const dependencies: HubCliDependencies = {
       cwd: runtime.cwd,

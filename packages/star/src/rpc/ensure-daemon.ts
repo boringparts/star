@@ -1015,13 +1015,42 @@ export async function probeDaemonStatus(options: {
   const ipcFetch = createIpcFetch(paths.ipcEndpoint);
   const timeoutMs = options.probeTimeoutMs ?? 1500;
 
-  const healthOutcome = await probeEndpointHealth({
+  let healthOutcome = await probeEndpointHealth({
     ipcFetch,
     expectedStateDirRealpathHash: paths.stateDirRealpathHash,
     requestedNodeName,
     timeoutMs,
     signal: options.signal,
   });
+
+  if (healthOutcome.kind === "connection_reset") {
+    const ownerDuringReset = await probeOwnerSocket(
+      paths.ownerSocketPath,
+      500,
+      options.signal,
+    );
+    if (
+      ownerDuringReset.alive &&
+      ownerDuringReset.record?.shuttingDown &&
+      ownerDuringReset.record.ipcEndpoint === paths.ipcEndpoint
+    ) {
+      return buildStatusFromOwnerRecord({
+        record: ownerDuringReset.record,
+        paths,
+        env: options.env,
+      });
+    }
+    // Retry once after a brief backoff so a transient Unix-socket EPIPE/ECONNRESET
+    // against a live or just-exited Star daemon is not misclassified as a non-star listener.
+    await sleep(30, options.signal);
+    healthOutcome = await probeEndpointHealth({
+      ipcFetch,
+      expectedStateDirRealpathHash: paths.stateDirRealpathHash,
+      requestedNodeName,
+      timeoutMs,
+      signal: options.signal,
+    });
+  }
 
   if (
     healthOutcome.kind === "healthy" ||
@@ -1039,18 +1068,18 @@ export async function probeDaemonStatus(options: {
 
   if (healthOutcome.kind !== "not_listening") {
     if (healthOutcome.kind === "connection_reset") {
-      const ownerDuringReset = await probeOwnerSocket(
+      const ownerAfterRetry = await probeOwnerSocket(
         paths.ownerSocketPath,
         500,
         options.signal,
       );
       if (
-        ownerDuringReset.alive &&
-        ownerDuringReset.record?.shuttingDown &&
-        ownerDuringReset.record.ipcEndpoint === paths.ipcEndpoint
+        ownerAfterRetry.alive &&
+        ownerAfterRetry.record?.shuttingDown &&
+        ownerAfterRetry.record.ipcEndpoint === paths.ipcEndpoint
       ) {
         return buildStatusFromOwnerRecord({
-          record: ownerDuringReset.record,
+          record: ownerAfterRetry.record,
           paths,
           env: options.env,
         });

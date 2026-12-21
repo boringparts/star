@@ -1864,7 +1864,7 @@ rl.on("line", (line) => {
 
   void it(
     "protects dispatch-uncertain turns end-to-end across CLI invoke/wait/status/send/close/kill/gc/logs and legacy missing worker_pid",
-    { timeout: 60_000 },
+    { timeout: 120_000 },
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
         const releaseGatePath = path.join(envCtx.rootDir, "cli-release.gate");

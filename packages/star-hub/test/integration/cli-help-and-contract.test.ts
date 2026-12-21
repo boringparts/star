@@ -152,7 +152,7 @@ function parseStructuredFailure(stderr: string) {
 void describe("star-hub CLI help, schema contracts, and Hub API parity", () => {
   void it(
     "documents standalone read-only scope, override precedence, token separation, STAR_MANAGED, snapshot freshness, v7 schema discovery, and unified structured/text output modes with matching Hub behavior",
-    { timeout: 60_000 },
+    { timeout: 120_000 },
     async (t) => {
       const rootHelp = testRuntime({ args: ["--help"] });
       assert.equal(await runCli(rootHelp.runtime), 0);

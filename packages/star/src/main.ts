@@ -7012,6 +7012,21 @@ function createStarCliContract(identity: CliCommandIdentity) {
   });
 }
 
+type StarCliContract = ReturnType<typeof createStarCliContract>;
+
+const starCliContractCache = new Map<string, StarCliContract>();
+
+function getStarCliContract(identity: CliCommandIdentity): StarCliContract {
+  const key = `${identity.commandName}\0${identity.version}`;
+  const cached = starCliContractCache.get(key);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const contract = createStarCliContract(identity);
+  starCliContractCache.set(key, contract);
+  return contract;
+}
+
 /**
  * Parses and executes a CLI invocation against the `star` contract and returns
  * the process exit code (`0` on success or stdout `EPIPE`, `1` on declared failure,
@@ -7052,7 +7067,7 @@ export async function runCli(runtime: CliRuntime): Promise<number> {
         return 1;
       }
     }
-    const contract = createStarCliContract(runtime.identity);
+    const contract = getStarCliContract(runtime.identity);
     const invocation = parseCliInvocation(contract, args);
     if (
       managedEnv.isManaged &&
