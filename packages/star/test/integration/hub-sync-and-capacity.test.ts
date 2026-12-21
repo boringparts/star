@@ -1800,7 +1800,7 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             assert.equal(diagDuringB.outbox.sync?.hubUrl, proxyB.proxyUrl);
             assert.equal(diagDuringB.outbox.sync?.authState, "ok");
             assert.equal(diagDuringB.outbox.sync?.authAvailable, true);
-            assert.ok(diagDuringB.outbox.pendingCount > 0);
+            assert.equal(diagDuringB.outbox.pendingCount, 0);
             assert.equal(
               proxyA.getBatchRequestCount(),
               proxyACountBeforeHubB,
@@ -1836,10 +1836,11 @@ void describe("Real Hub Sync, Four-Harness Samples, and Capacity Protection", ()
             assert.equal(diagTextDuringB.exitCode, 0, diagTextDuringB.stderr);
             assert.equal(
               diagTextDuringB.stdout.includes(
-                `OutboxSync: url=${proxyB.proxyUrl}`,
+                `Outbox: hub=${proxyB.proxyUrl} `,
               ),
               true,
             );
+            assert.equal(diagTextDuringB.stdout.includes("OutboxSync:"), false);
             assert.equal(
               diagTextDuringB.stdout.includes(INGEST_TOKEN_A),
               false,

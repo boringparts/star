@@ -866,6 +866,10 @@ void describe("Node setup SDK and configuration lifecycle", () => {
     });
     assert.equal(helpRes.exitCode, 0);
     assert.equal(helpRes.stdout.includes("--token-stdin"), true);
+    assert.match(
+      helpRes.stdout,
+      /printf\s+'%s\\n'.*\|\s*star setup --hub-url .+ --token-stdin/u,
+    );
     assert.equal(helpRes.stdout.includes("--no-hub"), true);
     assert.equal(helpRes.stdout.includes("--auth-only"), false);
     assert.equal(helpRes.stdout.includes("--apply"), true);
@@ -953,10 +957,35 @@ void describe("Node setup SDK and configuration lifecycle", () => {
       stdin: `${secretSubTok}\r\n`,
     });
     assert.equal(subProc.exitCode, 0, subProc.stderr);
+    assert.match(
+      subProc.stdout,
+      /local_only.*ticket observations.*not backfilled/iu,
+    );
     assert.equal(subProc.stdout.includes(secretSubTok), false);
     assert.equal(subProc.stdout.includes("subproc_ingest"), false);
     assert.equal(subProc.stderr.includes(secretSubTok), false);
     assert.equal(existsSync(path.join(sb.stateDir, "star.sqlite")), false);
+
+    const jsonSetup = await spawnCliProcess({
+      executable: process.execPath,
+      prefix: [
+        "--disable-warning=ExperimentalWarning",
+        "--conditions=source",
+        cliEntry,
+      ],
+      args: ["setup", "--hub-url", "http://127.0.0.1:4319", "--token-stdin"],
+      cwd: sb.rootDir,
+      env: sb.env,
+      stdin: `${secretSubTok}\n`,
+    });
+    assert.equal(jsonSetup.exitCode, 0, jsonSetup.stderr);
+    const jsonSetupEnv = parseSetupCliEnvelope(jsonSetup.stdout);
+    assert.equal(typeof jsonSetupEnv.data.backfillNote, "string");
+    assert.match(
+      jsonSetupEnv.data.backfillNote as string,
+      /local_only.*not backfilled/iu,
+    );
+    assert.equal(jsonSetup.stdout.includes(secretSubTok), false);
 
     // Stdin rejection must never echo any part of an invalid secret.
     for (const badTokenCase of ["", "\n", "tok_frag\n\n", "tok_frag two\n"]) {

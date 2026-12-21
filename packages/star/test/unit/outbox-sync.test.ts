@@ -1969,7 +1969,9 @@ void describe("Outbox storage and OutboxSyncer", () => {
         assert.equal(diag.outbox.sync?.hubUrl, hubB);
         assert.equal(diag.outbox.sync?.authAvailable, true);
         assert.equal(diag.outbox.sync?.authSource, "ephemeral");
-        assert.ok(diag.outbox.pendingCount > 0);
+        assert.equal(diag.outbox.pendingCount, 0);
+        assert.equal(diag.outbox.pendingBytes, 0);
+        assert.equal(diag.outbox.ackedCount, 0);
 
         const sesAStatus = await coord2.getSessionStatusLive("ses_coord_a");
         assert.equal(sesAStatus?.archiveSync?.authState, "missing_token");
@@ -2201,8 +2203,12 @@ void describe("Outbox storage and OutboxSyncer", () => {
           cwd: dir,
           refreshHarnesses: false,
         });
+        assert.equal(diagLocal.outbox.configuredHubUrl, undefined);
+        assert.equal(diagLocal.outbox.pendingCount, 0);
+        assert.equal(diagLocal.outbox.pendingBytes, 0);
+        assert.equal(diagLocal.outbox.ackedCount, 0);
         assert.equal(diagLocal.outbox.lastSyncError, undefined);
-        assert.equal(diagLocal.outbox.sync?.authState, "ok");
+        assert.equal(diagLocal.outbox.sync, undefined);
       } finally {
         await coordLocal.shutdown();
       }

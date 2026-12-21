@@ -1955,7 +1955,7 @@ export async function runJointArtifactAcceptance(
     assert.equal(passiveAfterScopedRefresh.snapshotAvailable, true);
     assert.equal(passiveAfterScopedRefresh.snapshotStatus, "cached");
     assert.deepStrictEqual(
-      passiveAfterScopedRefresh.harnessesSummary?.harnesses
+      (passiveAfterScopedRefresh.diagnostics?.harnesses ?? [])
         .map((h) => h.harness)
         .toSorted(),
       ["agy", "codex", "mcode", "opencode"],
@@ -2087,7 +2087,10 @@ export async function runJointArtifactAcceptance(
     );
     const starDoctorDualData = parseDoctorOutput(starDoctorWithReadEnv.stdout);
     assert.equal(starDoctorDualData.ok, true);
-    assert.equal(starDoctorDualData.archiveSummary?.hubUrl, hubA.baseUrl);
+    assert.equal(
+      starDoctorDualData.diagnostics?.outbox.configuredHubUrl,
+      hubA.baseUrl,
+    );
     assert.equal(
       starDoctorDualData.configReport?.effective.archiveHubUrl,
       hubA.baseUrl,
