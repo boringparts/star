@@ -429,55 +429,53 @@ export function resolveAcpConfigPlan(options: {
   }
 
   const modelOption = findAcpConfigOption(configOptions, "model");
-  if (modelOption !== undefined && modelOption.options !== undefined) {
-    const matchedModel = modelOption.options.find(
-      (opt) => opt.value === target.model,
-    );
-    if (matchedModel === undefined) {
-      return {
-        ok: false,
-        message: `Model '${target.model}' is not offered by harness '${target.harness}'.`,
-      };
-    }
-
-    const modelAlreadySelected = modelOption.currentValue === target.model;
-    if (!modelAlreadySelected) {
-      steps.push({ configId: modelOption.id, value: target.model });
-    }
-
-    // If model metadata already enumerates efforts (e.g. mcode), reject upfront before mutating session config.
-    const mcodeMeta = readMcodeModelMeta(matchedModel);
-    if (target.effort !== undefined && mcodeMeta !== undefined) {
-      if (!mcodeMeta.effortOptions.includes(target.effort)) {
-        return {
-          ok: false,
-          message: `Thinking effort '${target.effort}' is not supported by model '${target.model}' (supported: ${mcodeMeta.effortOptions.join(", ") || "none"}).`,
-        };
-      }
-    } else if (target.effort !== undefined && modelAlreadySelected) {
-      const effortOption = findAcpConfigOption(configOptions, "effort");
-      const allowed =
-        effortOption?.options?.map((opt) => opt.value.trim()) ?? [];
-      if (effortOption === undefined || !allowed.includes(target.effort)) {
-        return {
-          ok: false,
-          message: `Thinking effort '${target.effort}' is not supported by model '${target.model}' (supported: ${allowed.join(", ") || "none"}).`,
-        };
-      }
-    }
-
-    return { ok: true, steps, modelAlreadySelected };
-  }
-
-  // Fallback when server omits `model` configOption altogether: reject explicit effort since none is advertised.
-  if (target.effort !== undefined) {
+  if (
+    modelOption === undefined ||
+    modelOption.options === undefined ||
+    modelOption.options.length === 0
+  ) {
     return {
       ok: false,
-      message: `Thinking effort '${target.effort}' is not supported when harness offers no effort configuration.`,
+      message: `Harness '${target.harness}' did not advertise selectable model configOptions; cannot apply model '${target.model}'.`,
     };
   }
 
-  return { ok: true, steps, modelAlreadySelected: true };
+  const matchedModel = modelOption.options.find(
+    (opt) => opt.value === target.model,
+  );
+  if (matchedModel === undefined) {
+    return {
+      ok: false,
+      message: `Model '${target.model}' is not offered by harness '${target.harness}'.`,
+    };
+  }
+
+  const modelAlreadySelected = modelOption.currentValue === target.model;
+  if (!modelAlreadySelected) {
+    steps.push({ configId: modelOption.id, value: target.model });
+  }
+
+  // If model metadata already enumerates efforts (e.g. mcode), reject upfront before mutating session config.
+  const mcodeMeta = readMcodeModelMeta(matchedModel);
+  if (target.effort !== undefined && mcodeMeta !== undefined) {
+    if (!mcodeMeta.effortOptions.includes(target.effort)) {
+      return {
+        ok: false,
+        message: `Thinking effort '${target.effort}' is not supported by model '${target.model}' (supported: ${mcodeMeta.effortOptions.join(", ") || "none"}).`,
+      };
+    }
+  } else if (target.effort !== undefined && modelAlreadySelected) {
+    const effortOption = findAcpConfigOption(configOptions, "effort");
+    const allowed = effortOption?.options?.map((opt) => opt.value.trim()) ?? [];
+    if (effortOption === undefined || !allowed.includes(target.effort)) {
+      return {
+        ok: false,
+        message: `Thinking effort '${target.effort}' is not supported by model '${target.model}' (supported: ${allowed.join(", ") || "none"}).`,
+      };
+    }
+  }
+
+  return { ok: true, steps, modelAlreadySelected };
 }
 
 /** Validates and selects explicit effort against updated post-model `configOptions`. */

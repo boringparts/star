@@ -32,6 +32,7 @@ import {
   buildIsolatedPathWithoutHarnesses,
   sanitizeIsolatedBaseEnv,
 } from "../support/codex-test-env.ts";
+import { installFakeAcpBinaries } from "../support/fake-acp-harness.ts";
 
 const tempDirs: string[] = [];
 
@@ -3413,4 +3414,249 @@ rl.on("line", (line) => {
       }
     },
   );
+
+  void it("waits for async config_option_update during probe and runTurn (with and without explicit effort)", async () => {
+    const dir = createTempDir("acp-async-cfg-");
+    const binDir = path.join(dir, "bin");
+    const cfgPath = path.join(dir, "fake-acp.json");
+    const rpcLogPath = path.join(dir, "rpc.jsonl");
+    installFakeAcpBinaries({
+      binDir,
+      configPath: cfgPath,
+      installMcode: false,
+      installAgy: true,
+    });
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        harnessVersion: "1.5.30",
+        authenticated: true,
+        omitModelOnSessionNew: true,
+        configOptionUpdateDelayMs: 60,
+        omitMcodeModelMeta: true,
+        recordRpcLogPath: rpcLogPath,
+        models: [
+          {
+            model: "gemini-4-neon",
+            supportedEfforts: ["high"],
+            defaultEffort: "high",
+            enabled: true,
+          },
+          {
+            model: "gemini-4-carbon",
+            supportedEfforts: ["low", "medium"],
+            defaultEffort: "medium",
+            enabled: true,
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const adapter = createAgyAdapter({
+      pool: new StdioWorkerPool(),
+      daemonEnv: {
+        PATH: binDir,
+        HOME: dir,
+        STAR_DISABLE_AGY_QUOTA: "1",
+      },
+    });
+    try {
+      const probed = await adapter.probe(dir);
+      assert.equal(probed.health.status, "ready", probed.health.message);
+      assert.deepStrictEqual(
+        probed.models.map((m) => ({
+          model: m.model,
+          supportedEfforts: m.supportedEfforts,
+          defaultEffort: m.defaultEffort,
+        })),
+        [
+          {
+            model: "gemini-4-neon",
+            supportedEfforts: ["high"],
+            defaultEffort: "high",
+          },
+          {
+            model: "gemini-4-carbon",
+            supportedEfforts: ["low", "medium"],
+            defaultEffort: "medium",
+          },
+        ],
+      );
+
+      // Explicit non-default model + effort = "low"
+      writeFileSync(rpcLogPath, "", "utf8");
+      const turnWithEffort = await adapter.runTurn(
+        {
+          sessionId: "ses_async_effort",
+          turnId: "trn_async_effort",
+          target: {
+            harness: "agy",
+            model: "gemini-4-carbon",
+            effort: "low",
+          },
+          prompt: "hello with effort",
+          cwd: dir,
+          tracingEnabled: false,
+        },
+        () => {},
+      );
+      assert.equal(
+        turnWithEffort.status,
+        "completed",
+        turnWithEffort.error?.message,
+      );
+      assert.equal(turnWithEffort.observedTarget?.model, "gemini-4-carbon");
+      assert.equal(turnWithEffort.observedTarget?.effort, "low");
+      const effortRpcCalls = readRpcLog(rpcLogPath);
+      assert.ok(
+        effortRpcCalls.some(
+          (c) =>
+            c.method === "session/set_config_option" &&
+            c.params?.configId === "model" &&
+            c.params?.value === "gemini-4-carbon",
+        ),
+      );
+      assert.ok(
+        effortRpcCalls.some(
+          (c) =>
+            c.method === "session/set_config_option" &&
+            c.params?.configId === "thinkingEffort" &&
+            c.params?.value === "low",
+        ),
+      );
+
+      // Explicit non-default model with effort omitted must still switch model
+      writeFileSync(rpcLogPath, "", "utf8");
+      const turnNoEffort = await adapter.runTurn(
+        {
+          sessionId: "ses_async_no_effort",
+          turnId: "trn_async_no_effort",
+          target: {
+            harness: "agy",
+            model: "gemini-4-carbon",
+          },
+          prompt: "hello without effort",
+          cwd: dir,
+          tracingEnabled: false,
+        },
+        () => {},
+      );
+      assert.equal(
+        turnNoEffort.status,
+        "completed",
+        turnNoEffort.error?.message,
+      );
+      assert.equal(turnNoEffort.observedTarget?.model, "gemini-4-carbon");
+      const noEffortRpcCalls = readRpcLog(rpcLogPath);
+      assert.ok(
+        noEffortRpcCalls.some(
+          (c) =>
+            c.method === "session/set_config_option" &&
+            c.params?.configId === "model" &&
+            c.params?.value === "gemini-4-carbon",
+        ),
+      );
+    } finally {
+      await adapter.shutdown();
+    }
+  });
+
+  void it("fails probe with protocol_error and fails runTurn without sending prompt when model configOptions never arrive", async () => {
+    const dir = createTempDir("acp-missing-model-");
+    const binDir = path.join(dir, "bin");
+    const cfgPath = path.join(dir, "fake-acp.json");
+    const rpcLogPath = path.join(dir, "rpc.jsonl");
+    installFakeAcpBinaries({
+      binDir,
+      configPath: cfgPath,
+      installMcode: false,
+      installAgy: true,
+    });
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        harnessVersion: "1.5.30",
+        authenticated: true,
+        omitModelOnSessionNew: true,
+        omitMcodeModelMeta: true,
+        recordRpcLogPath: rpcLogPath,
+        models: [
+          {
+            model: "gemini-4-neon",
+            supportedEfforts: ["low", "high"],
+            defaultEffort: "high",
+            enabled: true,
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const adapter = createAgyAdapter({
+      pool: new StdioWorkerPool(),
+      controlRpcTimeoutMs: 150,
+      daemonEnv: {
+        PATH: binDir,
+        HOME: dir,
+        STAR_DISABLE_AGY_QUOTA: "1",
+      },
+    });
+    try {
+      const probed = await adapter.probe(dir);
+      assert.equal(probed.health.status, "protocol_error");
+      assert.deepStrictEqual(probed.models, []);
+      assert.match(probed.health.message ?? "", /model configOptions/iu);
+
+      writeFileSync(rpcLogPath, "", "utf8");
+      const failedNoEffort = await adapter.runTurn(
+        {
+          sessionId: "ses_timeout_no_effort",
+          turnId: "trn_timeout_no_effort",
+          target: {
+            harness: "agy",
+            model: "gemini-4-neon",
+          },
+          prompt: "should-not-send",
+          cwd: dir,
+          tracingEnabled: false,
+        },
+        () => {},
+      );
+      assert.equal(failedNoEffort.status, "failed");
+      assert.match(
+        failedNoEffort.error?.message ?? "",
+        /model configOptions/iu,
+      );
+
+      const failedWithEffort = await adapter.runTurn(
+        {
+          sessionId: "ses_timeout_with_effort",
+          turnId: "trn_timeout_with_effort",
+          target: {
+            harness: "agy",
+            model: "gemini-4-neon",
+            effort: "low",
+          },
+          prompt: "should-not-send-effort",
+          cwd: dir,
+          tracingEnabled: false,
+        },
+        () => {},
+      );
+      assert.equal(failedWithEffort.status, "failed");
+      assert.match(
+        failedWithEffort.error?.message ?? "",
+        /model configOptions/iu,
+      );
+
+      const rpcCalls = readRpcLog(rpcLogPath);
+      assert.equal(
+        rpcCalls.some((c) => c.method === "session/prompt"),
+        false,
+      );
+    } finally {
+      await adapter.shutdown();
+    }
+  });
 });

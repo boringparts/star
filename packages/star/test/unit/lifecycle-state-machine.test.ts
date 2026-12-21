@@ -660,7 +660,9 @@ rl.on("line", (line) => {
       : 0;
     const next = prev + 1;
     writeFileSync(${JSON.stringify(counterFile)}, String(next), "utf8");
-    if (next >= 3) {
+    // init #1 validates target on createSession (caching catalog); sendTurn hits cache,
+    // so init #2 is the spawnWorker initialize blocked on initGateFile.
+    if (next >= 2) {
       writeFileSync(${JSON.stringify(spawnedPidFile)}, String(process.pid), "utf8");
       const timer = setInterval(() => {
         if (existsSync(${JSON.stringify(initGateFile)})) {

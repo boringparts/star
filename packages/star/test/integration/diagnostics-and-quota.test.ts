@@ -2900,4 +2900,372 @@ rl.on("line", (line) => {
       }
     });
   });
+
+  void it(
+    "reuses directory-scoped model catalog cache on consecutive create and invoke calls (including unmonitored opencode) and refreshes once on cache miss or unknown model",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        const targetDir = path.join(envCtx.rootDir, "target-dir");
+        mkdirSync(targetDir, { recursive: true });
+        const realTargetDir = realpathSync(targetDir);
+        const isolatedBin = path.join(envCtx.rootDir, "cache-bin");
+        mkdirSync(isolatedBin, { recursive: true });
+        const mcodeModelsPath = path.join(envCtx.rootDir, "mcode-models.json");
+        const mcodeProbeLog = path.join(envCtx.rootDir, "mcode-probes.log");
+        const opencodeProbeLog = path.join(
+          envCtx.rootDir,
+          "opencode-probes.log",
+        );
+        writeFileSync(
+          mcodeModelsPath,
+          JSON.stringify(["cached/model-a"]),
+          "utf8",
+        );
+        writeFileSync(mcodeProbeLog, "", "utf8");
+        writeFileSync(opencodeProbeLog, "", "utf8");
+
+        // Record each `session/new` that is closed without `session/prompt` (i.e. catalog probe)
+        // by appending on `session/close`.
+        writeExecutableScript(
+          path.join(isolatedBin, "mcode"),
+          `#!${process.execPath}
+const fs = require("node:fs");
+const readline = require("node:readline");
+const modelsPath = ${JSON.stringify(mcodeModelsPath)};
+const probeLogPath = ${JSON.stringify(mcodeProbeLog)};
+if (process.argv.slice(2).includes("--version")) {
+  process.stdout.write("mcode 0.8.8\\n");
+  process.exit(0);
+}
+let seq = 0;
+const prompted = new Set();
+const sessionCwds = new Map();
+const targetDir = ${JSON.stringify(realTargetDir)};
+const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
+const readModels = () => JSON.parse(fs.readFileSync(modelsPath, "utf8"));
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: "mcode", version: "0.8.8" },
+        agentCapabilities: { loadSession: true, sessionCapabilities: { close: {} } },
+      },
+    });
+    return;
+  }
+  if (req.method === "session/new") {
+    seq += 1;
+    const sid = "mcode_s_" + String(seq);
+    const reqCwd = req.params?.cwd ?? process.cwd();
+    const realCwd = fs.existsSync(reqCwd) ? fs.realpathSync(reqCwd) : reqCwd;
+    sessionCwds.set(sid, realCwd);
+    const models = readModels();
+    send({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: {
+        sessionId: sid,
+        configOptions: [
+          {
+            id: "model",
+            category: "model",
+            type: "select",
+            currentValue: models[0],
+            options: models.map((m) => ({
+              value: m,
+              name: m,
+              _meta: {
+                "minimax-code/model": {
+                  providerId: "cached",
+                  modelId: m,
+                  thinking: { effortOptions: ["low", "high"], defaultEffort: "low" },
+                },
+              },
+            })),
+          },
+          {
+            id: "thinkingEffort",
+            category: "thought_level",
+            type: "select",
+            currentValue: "low",
+            options: [{ value: "low", name: "low" }, { value: "high", name: "high" }],
+          },
+        ],
+      },
+    });
+    return;
+  }
+  if (req.method === "session/set_config_option") {
+    const models = readModels();
+    send({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: {
+        configOptions: [
+          {
+            id: "model",
+            category: "model",
+            type: "select",
+            currentValue: req.params?.value ?? models[0],
+            options: models.map((m) => ({
+              value: m,
+              name: m,
+              _meta: {
+                "minimax-code/model": {
+                  providerId: "cached",
+                  modelId: m,
+                  thinking: { effortOptions: ["low", "high"], defaultEffort: "low" },
+                },
+              },
+            })),
+          },
+          {
+            id: "thinkingEffort",
+            category: "thought_level",
+            type: "select",
+            currentValue: req.params?.configId === "thinkingEffort" ? req.params.value : "low",
+            options: [{ value: "low", name: "low" }, { value: "high", name: "high" }],
+          },
+        ],
+      },
+    });
+    return;
+  }
+  if (req.method === "session/prompt") {
+    const sid = req.params?.sessionId;
+    prompted.add(sid);
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "OK" },
+        },
+      },
+    });
+    send({ jsonrpc: "2.0", id: req.id, result: { stopReason: "end_turn" } });
+    return;
+  }
+  if (req.method === "session/close") {
+    const sid = req.params?.sessionId;
+    if (!prompted.has(sid) && sessionCwds.get(sid) === targetDir) {
+      fs.appendFileSync(probeLogPath, "probe:" + sid + "\\n", "utf8");
+    }
+    send({ jsonrpc: "2.0", id: req.id, result: {} });
+  }
+});
+`,
+        );
+
+        writeExecutableScript(
+          path.join(isolatedBin, "opencode"),
+          `#!${process.execPath}
+const fs = require("node:fs");
+const http = require("node:http");
+const probeLogPath = ${JSON.stringify(opencodeProbeLog)};
+const targetDir = ${JSON.stringify(realTargetDir)};
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("2.4.5\\n");
+  process.exit(0);
+}
+const portFlagIdx = args.indexOf("--port");
+const requestedPort = portFlagIdx >= 0 ? Number(args[portFlagIdx + 1]) : 0;
+const password = process.env.OPENCODE_PASSWORD || "";
+const authExpected = "Basic " + Buffer.from("opencode:" + password).toString("base64");
+const server = http.createServer((req, res) => {
+  if (req.headers.authorization !== authExpected) {
+    res.writeHead(401).end("unauthorized");
+    return;
+  }
+  const url = new URL(req.url || "/", "http://127.0.0.1");
+  if (url.pathname === "/api/info") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ version: "2.4.5", pid: process.pid }));
+    return;
+  }
+  if (url.pathname === "/api/event") {
+    res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+    res.flushHeaders?.();
+    res.write("data: " + JSON.stringify({ id: "oc_conn", type: "server.connected", data: { stream: "s1" } }) + "\\n\\n");
+    return;
+  }
+  if (url.pathname === "/api/plugin") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: [{ id: "p1", name: "core", version: "1.0.0", state: { status: "active" } }] }));
+    return;
+  }
+  if (url.pathname === "/api/provider") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({
+      data: [{ id: "opencode-go", name: "OpenCode Go", env: [] }],
+    }));
+    return;
+  }
+  if (url.pathname === "/api/model") {
+    const dirParam =
+      url.searchParams.get("location[directory]") ||
+      url.searchParams.get("directory") ||
+      req.headers["x-opencode-directory"] ||
+      "";
+    const realDir = dirParam && fs.existsSync(dirParam) ? fs.realpathSync(dirParam) : dirParam;
+    if (realDir === targetDir) {
+      fs.appendFileSync(probeLogPath, "probe\\n", "utf8");
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({
+      data: [
+        { id: "glm-5", modelID: "glm-5", providerID: "opencode-go", name: "GLM-5", enabled: true, capabilities: { reasoning: true }, status: "active" },
+      ],
+    }));
+    return;
+  }
+  res.writeHead(404).end();
+});
+server.listen(Number.isFinite(requestedPort) ? requestedPort : 0, "127.0.0.1", () => {
+  const addr = server.address();
+  process.stdout.write(JSON.stringify({ url: "http://127.0.0.1:" + String(addr.port) }) + "\\n");
+});
+process.on("SIGTERM", () => {
+  server.closeAllConnections?.();
+  server.close(() => process.exit(0));
+});
+`,
+        );
+
+        const emptyPathRoot = path.join(envCtx.rootDir, "empty-path-root");
+        mkdirSync(emptyPathRoot, { recursive: true });
+        const basePath = buildIsolatedPathWithoutHarnesses(
+          process.env.PATH,
+          new Set(["codex", "opencode", "agy", "mcode"]),
+          emptyPathRoot,
+        );
+        const sdk = createStarClient({
+          env: {
+            ...envCtx.env,
+            PATH: `${isolatedBin}${path.delimiter}${basePath}`,
+          },
+          cwd: envCtx.repoDir,
+        });
+        const countLines = (filePath: string) =>
+          readFileSync(filePath, "utf8").trim().split("\n").filter(Boolean)
+            .length;
+
+        const createdSessionIds: string[] = [];
+        try {
+          // Cold miss on mcode -> exactly 1 probe.
+          const s1 = await sdk.createSession({
+            harness: "mcode",
+            model: "cached/model-a",
+            effort: "low",
+            workspace: "inherit",
+            cwd: targetDir,
+          });
+          createdSessionIds.push(s1.session.sessionId);
+          assert.equal(countLines(mcodeProbeLog), 1);
+
+          // Consecutive create & invoke for the same known target -> cache hit (still 1 probe!).
+          const s2 = await sdk.createSession({
+            harness: "mcode",
+            model: "cached/model-a",
+            effort: "low",
+            workspace: "inherit",
+            cwd: targetDir,
+          });
+          createdSessionIds.push(s2.session.sessionId);
+          const inv1 = await sdk.invoke({
+            harness: "mcode",
+            model: "cached/model-a",
+            effort: "low",
+            workspace: "inherit",
+            cwd: targetDir,
+            prompt: "hello cached",
+          });
+          createdSessionIds.push(inv1.session.sessionId);
+          const waitInv1 = await sdk.waitForTurns({
+            ids: [inv1.turn.turnId],
+            mode: "all",
+            timeoutMs: 10_000,
+          });
+          assert.equal(waitInv1.turns[0]?.status, "completed");
+          assert.equal(countLines(mcodeProbeLog), 1);
+
+          // Newly added model not in cache -> single live refresh updates cache (2 probes total).
+          writeFileSync(
+            mcodeModelsPath,
+            JSON.stringify(["cached/model-a", "cached/model-b"]),
+            "utf8",
+          );
+          const s3 = await sdk.createSession({
+            harness: "mcode",
+            model: "cached/model-b",
+            effort: "high",
+            workspace: "inherit",
+            cwd: targetDir,
+          });
+          createdSessionIds.push(s3.session.sessionId);
+          assert.equal(countLines(mcodeProbeLog), 2);
+
+          // Subsequent create for the refreshed model hits cache (still 2 probes!).
+          const s4 = await sdk.createSession({
+            harness: "mcode",
+            model: "cached/model-b",
+            effort: "high",
+            workspace: "inherit",
+            cwd: targetDir,
+          });
+          createdSessionIds.push(s4.session.sessionId);
+          assert.equal(countLines(mcodeProbeLog), 2);
+
+          // Unmonitored OpenCode (`isCatalogMonitored() === false`) reuses valid directory cache too.
+          const oc1 = await sdk.createSession({
+            harness: "opencode",
+            model: "opencode-go/glm-5",
+            workspace: "inherit",
+            cwd: targetDir,
+          });
+          createdSessionIds.push(oc1.session.sessionId);
+          assert.equal(countLines(opencodeProbeLog), 1);
+          const oc2 = await sdk.createSession({
+            harness: "opencode",
+            model: "opencode-go/glm-5",
+            workspace: "inherit",
+            cwd: targetDir,
+          });
+          createdSessionIds.push(oc2.session.sessionId);
+          assert.equal(countLines(opencodeProbeLog), 1);
+
+          // Unknown OpenCode model triggers exactly one refresh probe (2 total) and fails with MODEL_NOT_FOUND.
+          await assert.rejects(
+            () =>
+              sdk.createSession({
+                harness: "opencode",
+                model: "opencode-go/nonexistent",
+                workspace: "inherit",
+                cwd: targetDir,
+              }),
+            (err: unknown) =>
+              isStarClientError(err) && err.code === "MODEL_NOT_FOUND",
+          );
+          assert.equal(countLines(opencodeProbeLog), 2);
+        } finally {
+          for (const id of createdSessionIds) {
+            await sdk
+              .closeSession({ sessionId: id, force: true })
+              .catch(() => undefined);
+          }
+          await sdk.stopDaemon();
+        }
+      });
+    },
+  );
 });

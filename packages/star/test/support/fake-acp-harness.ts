@@ -88,6 +88,10 @@ export type FakeAcpConfig = {
   };
   readonly quotaWindows?: readonly FakeAcpQuotaWindow[] | undefined;
   readonly models?: readonly FakeAcpModelConfig[] | undefined;
+  readonly omitModelOnSessionNew?: boolean | undefined;
+  readonly configOptionUpdateDelayMs?: number | undefined;
+  readonly omitMcodeModelMeta?: boolean | undefined;
+  readonly recordRpcLogPath?: string | undefined;
   readonly turns?: readonly FakeAcpTurnRule[] | undefined;
 };
 
@@ -184,7 +188,9 @@ function buildConfigOptions(cfg, currentModel, currentEffort, overrideProvider, 
     const providerId = isTarget && overrideProvider ? overrideProvider : m.provider;
     const effortOptions = Array.isArray(m.supportedEfforts) ? m.supportedEfforts : [];
     const defaultEffort = m.defaultEffort;
-    const hasMeta = providerId !== undefined || effortOptions.length > 0 || defaultEffort !== undefined;
+    const hasMeta =
+      cfg.omitMcodeModelMeta !== true &&
+      (providerId !== undefined || effortOptions.length > 0 || defaultEffort !== undefined);
     return {
       value: m.model,
       name: m.displayName || m.model,
@@ -335,6 +341,14 @@ rl.on("line", (line) => {
   if (!txt) return;
   const msg = JSON.parse(txt);
   const cfg = loadConfig();
+  if (cfg.recordRpcLogPath) {
+    mkdirSync(path.dirname(cfg.recordRpcLogPath), { recursive: true });
+    appendFileSync(
+      cfg.recordRpcLogPath,
+      JSON.stringify({ pid: process.pid, method: msg.method, params: msg.params }) + "\\n",
+      "utf8",
+    );
+  }
 
   if (msg.method === "initialize") {
     if (cfg.recordEnvPath) {
@@ -395,6 +409,35 @@ rl.on("line", (line) => {
     sessions.set(sessionId, state);
     if (cfg.sessionsFile) {
       writeSessionEntry(cfg.sessionsFile, sessionId, state);
+    }
+    if (cfg.omitModelOnSessionNew === true) {
+      reply(msg.id, {
+        sessionId,
+        configOptions: [
+          {
+            id: "mode",
+            category: "mode",
+            name: "Mode",
+            type: "select",
+            currentValue: "default",
+            options: [{ value: "default", name: "Default" }],
+          },
+        ],
+      });
+      if (typeof cfg.configOptionUpdateDelayMs === "number") {
+        const timer = setTimeout(() => {
+          if (!sessions.has(sessionId)) return;
+          notify("session/update", {
+            sessionId,
+            update: {
+              sessionUpdate: "config_option_update",
+              configOptions: buildConfigOptions(cfg, model, effort, undefined, sessionCwd),
+            },
+          });
+        }, Math.max(0, cfg.configOptionUpdateDelayMs));
+        if (typeof timer.unref === "function") timer.unref();
+      }
+      return;
     }
     reply(msg.id, {
       sessionId,
