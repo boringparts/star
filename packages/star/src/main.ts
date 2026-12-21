@@ -586,6 +586,20 @@ function buildWorkspaceStatusLines(
   if (ws.worktreePath !== undefined) {
     lines.push(`WorktreePath: ${ws.worktreePath}`);
   }
+  if (
+    ws.worktreeRetainedReason !== undefined &&
+    ws.worktreeRetainedReason.length > 0
+  ) {
+    lines.push(`WorktreeRetainedReason: ${ws.worktreeRetainedReason}`);
+  }
+  if (
+    ws.worktreeRetainedDetail !== undefined &&
+    ws.worktreeRetainedDetail.length > 0
+  ) {
+    lines.push(
+      `WorktreeRetainedDetail: ${toSingleSafeLine(ws.worktreeRetainedDetail, ws.worktreeRetainedDetail)}`,
+    );
+  }
   if (ws.baseCommit !== undefined) {
     lines.push(`BaseCommit: ${ws.baseCommit}`);
   }
@@ -1231,6 +1245,9 @@ function formatSetupResultText(result: NodeSetupResult) {
         `RetainedArchivedWorktreeSessions: ${result.retainedArchivedWorktreeSessionIds.length > 0 ? result.retainedArchivedWorktreeSessionIds.join(", ") : "none"}`,
       );
     }
+  }
+  if (result.backfillNote !== undefined) {
+    lines.push(`Note: ${result.backfillNote}`);
   }
   lines.push(
     result.daemonRunning
@@ -1966,6 +1983,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Workspace:",
           "  'worktree' checks out committed HEAD into a managed worktree (excluding uncommitted files; any `--cwd` subdirectory inside the repository must exist in HEAD). 'inherit' shares the directory in place and is never deleted by close, kill, or gc.",
+          "  Worktree retention is decided solely when closing via `star close <sessionId> --keep-worktree` (not on `create`). While active shared sessions remain, closing reports `shared_in_use` until the last shared session closes and terminal `explicit_keep` is confirmed on the original Hub before switching Hubs.",
           "",
           "Archive destination & configuration:",
           "  Binds an immutable archive destination at creation from the node's single ingest setting (later `star setup` changes never alter existing sessions). Precedence: persisted node configuration from `star setup` (`--hub-url` or `--no-hub` pause) > paired `STAR_HUB_INGEST_URL` + `STAR_HUB_INGEST_TOKEN` active at daemon startup (ephemeral env archiving) > `local_only` when neither is configured. `STAR_HUB_READ_*` query variables never affect reporting.",
@@ -2344,7 +2362,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         ],
         helpSupplement: text.lines([
           "Workspace & archive destination:",
-          "  'worktree' checks out committed HEAD into a managed worktree (excluding uncommitted files; any `--cwd` subdirectory inside the repository must exist in HEAD). 'inherit' shares the directory in place and is never deleted by close, kill, or gc.",
+          "  'worktree' checks out committed HEAD into a managed worktree (excluding uncommitted files; any `--cwd` subdirectory inside the repository must exist in HEAD). 'inherit' shares the directory in place and is never deleted by close, kill, or gc. Worktree retention is decided solely when closing via `star close <sessionId> --keep-worktree` (not on `invoke`); switching Hubs requires all shared sessions closed and terminal `explicit_keep` confirmed on the original Hub.",
           "  Binds an immutable archive destination at creation from the node's single ingest setting (later `star setup` changes never alter existing sessions). Precedence: persisted node configuration from `star setup` (`--hub-url` or `--no-hub` pause) > paired `STAR_HUB_INGEST_URL` + `STAR_HUB_INGEST_TOKEN` active at daemon startup (ephemeral env archiving) > `local_only` when neither is configured. `STAR_HUB_READ_*` query variables never affect reporting. When caller `STAR_HUB_INGEST_*` env conflicts with the active node setting (or is omitted by an unmanaged caller against an ephemeral-env daemon), the session proceeds strictly as `local_only` with an explicit `archiveNotice` (`queued: false`, never backfilled); invalid/incomplete pairs or unapplied/corrupt config still fail.",
           "",
           "Prompt input, acceptance & idempotency:",
@@ -2813,7 +2831,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 ...formatTargetObservationLines({
                   observedTarget: turn.observedTarget,
                   targetDivergence: turn.targetDivergence,
-                }),
+                }).map((line) => `  ${line}`),
               );
               if (isTerminalTurnStatus(turn.status)) {
                 const replyLines = toSafeTextLines(
@@ -3038,12 +3056,12 @@ function createStarCliContract(identity: CliCommandIdentity) {
                         );
                       }
                       if (payload.latestTurn.resultText !== undefined) {
-                        lines.push(
-                          ...toSafeTextLines(
-                            payload.latestTurn.resultText,
-                            "(empty result)",
-                          ),
-                        );
+                        for (const line of toSafeTextLines(
+                          payload.latestTurn.resultText,
+                          "(empty result)",
+                        )) {
+                          lines.push(`LatestReply: ${line}`);
+                        }
                       }
                     } else {
                       lines.push("Latest Turn: none");
@@ -4668,6 +4686,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         },
         helpSupplement: text.lines([
           "Workspace retention & safety:",
+          "  `--keep-worktree` is owned solely by `star close` (not `create` or `invoke`). If active shared sessions still use the worktree, `star close <sessionId> --keep-worktree` records `keepWorktree=true` and reports transitional `shared_in_use`; it transitions to terminal `explicit_keep` (and confirms to the original Hub to unblock Hub switching) only after the last shared session closes.",
           "  Active turns block non-forced close; `--force` (equivalent to `star kill`) requests force-stop first and refuses cleanly if the worker is shared or stop cannot be confirmed.",
           "  `inherit` workspaces are never modified or deleted (except when an inner session shares a parent's managed `worktree`, where physical reclamation defers with `shared_in_use` until the last active user session closes). Dirty `worktree` directories (uncommitted or non-ignored untracked changes) are retained and reported automatically; clean/ignored-only worktrees are removed after live Git verification while recording historical reclamation evidence (using an existing local branch ref containing HEAD, or creating `refs/star/sessions/<sessionId>`).",
           "  Local transcripts, sparse usage ledger entries, and `--request-id` receipts remain preserved on the node after closing. Requires `--allow-nested-dispatch` under `STAR_MANAGED`.",
@@ -5635,8 +5654,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
         parent: "star",
         name: "setup",
         description:
-          "Save, validate, or hot-apply non-interactive node settings.",
+          "Save, validate, or hot-apply non-interactive node settings. Ingest tokens are read strictly via piped stdin: `printf '%s\\n' \"$STAR_HUB_INGEST_TOKEN\" | star setup --hub-url https://hub.example.com --token-stdin`.",
         helpSupplement: text.lines([
+          "Quick start (piped token only; no plaintext --token flag):",
+          "  printf '%s\\n' \"$STAR_HUB_INGEST_TOKEN\" | star setup --hub-url https://hub.example.com --token-stdin",
+          "",
           "Passive node configuration:",
           "  Atomically updates single-hub node configuration on disk and hot-reloads an already-running daemon without ever starting a stopped daemon.",
           "  `--no-hub` immediately pauses reporting and heartbeats (new sessions and ticket operations stay `local_only`) while retaining queued archive uploads, preserving existing sessions' immutable archive destinations, and reporting the retained Hub URL, pending upload count, open archived session IDs, and retained archived worktree session IDs. While unfinished work remains for the original Hub, switching to a different `--hub-url` fails with `HUB_SWITCH_BLOCKED` even when paused; updating the token for the same `--hub-url` succeeds immediately.",

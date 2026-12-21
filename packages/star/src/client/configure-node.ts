@@ -141,6 +141,15 @@ function validateNodeSetupInput(
   };
 }
 
+const HUB_NO_BACKFILL_NOTE =
+  "Existing local_only sessions and prior local ticket observations stay local and are not backfilled to the Hub.";
+
+function pickBackfillNote(archiveMode: "hub" | "local_only"): {
+  readonly backfillNote?: string;
+} {
+  return archiveMode === "hub" ? { backfillNote: HUB_NO_BACKFILL_NOTE } : {};
+}
+
 function pickPauseSummaryFields(source: {
   readonly retainedHubUrl?: string | undefined;
   readonly pendingOutboxCount?: number | undefined;
@@ -340,6 +349,7 @@ export async function executeConfigureNode(options: {
         ...(coldPauseSummary !== undefined
           ? pickPauseSummaryFields(coldPauseSummary)
           : {}),
+        ...pickBackfillNote(summary.archiveMode),
       };
     }
 
@@ -380,6 +390,7 @@ export async function executeConfigureNode(options: {
       effectiveSource: applied.response.effectiveSource,
       paused: applied.response.paused,
       ...pickPauseSummaryFields(applied.response),
+      ...pickBackfillNote(applied.response.archiveMode),
     };
   }
 
@@ -592,6 +603,7 @@ export async function executeConfigureNode(options: {
       ...(pauseSummary !== undefined
         ? pickPauseSummaryFields(pauseSummary)
         : {}),
+      ...pickBackfillNote(summary.archiveMode),
     };
   }
 
@@ -664,6 +676,7 @@ export async function executeConfigureNode(options: {
       effectiveSource: applied.response.effectiveSource,
       paused: applied.response.paused,
       ...pickPauseSummaryFields(applied.response),
+      ...pickBackfillNote(applied.response.archiveMode),
     };
   } catch (error) {
     const mapped = isStarClientError(error)

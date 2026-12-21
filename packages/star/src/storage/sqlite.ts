@@ -1712,7 +1712,10 @@ export class StarStorage {
       return `Retained worktree at '${worktreePath}': keepWorktree is enabled.`;
     }
     if (retentionReason === "shared_in_use") {
-      return `Retained worktree at '${worktreePath}': still in use by active session(s).`;
+      const keepSuffix = detail.includes("explicit_keep")
+        ? " keepWorktree is enabled; it will transition to terminal explicit_keep after the last active shared session closes."
+        : "";
+      return `Retained worktree at '${worktreePath}': still in use by active session(s).${keepSuffix}`;
     }
     return `Retained worktree at '${worktreePath}': ${retentionReason ?? "retained"}.`;
   }
@@ -3575,9 +3578,7 @@ export class StarStorage {
       return;
     }
     const nextReason: WorktreeRetentionReason | undefined =
-      mw.retentionReason === undefined || mw.retentionReason === "shared_in_use"
-        ? "explicit_keep"
-        : mw.retentionReason;
+      mw.retentionReason === undefined ? "explicit_keep" : mw.retentionReason;
     const creatorRowRaw = this.#db
       .prepare("SELECT keep_worktree FROM sessions WHERE session_id = ?")
       .get(mw.creatorSessionId);
@@ -8649,7 +8650,12 @@ export class StarStorage {
     });
   }
 
-  getStorageAndOutboxStats(): {
+  /**
+   * Returns storage size and outbox statistics. Passing a Hub URL scopes
+   * outbox counters and sync timestamps strictly to that Hub; passing `null`
+   * returns zeroed outbox counters for `local_only`/paused modes.
+   */
+  getStorageAndOutboxStats(targetHubUrl?: string | null): {
     readonly storage: DaemonDiagnostics["storage"];
     readonly outbox: DaemonDiagnostics["outbox"];
     readonly transcriptGapsCount: number;
@@ -8675,40 +8681,103 @@ export class StarStorage {
         )
         .get(),
     );
+    const disk = this.#checkAvailableDiskBytes();
+
+    if (targetHubUrl === null) {
+      return {
+        storage: {
+          dbBytes,
+          blobBytes: reqNum(blobRow, "total_bytes"),
+          ...(disk.availableDiskBytes !== undefined
+            ? { availableDiskBytes: disk.availableDiskBytes }
+            : {}),
+          capacityBlocked: disk.capacityBlocked,
+        },
+        outbox: {
+          pendingCount: 0,
+          pendingBytes: 0,
+          ackedCount: 0,
+        },
+        transcriptGapsCount: reqNum(gapRow, "cnt"),
+      };
+    }
+
+    const scopedHubUrl =
+      targetHubUrl !== undefined
+        ? canonicalizeRequiredHubUrl(targetHubUrl)
+        : undefined;
     const outboxRow = asPlainRow(
-      this.#db
-        .prepare(
-          `SELECT
-            COUNT(*) AS cnt,
-            COALESCE(SUM(LENGTH(o.payload_json) + COALESCE(b.byte_length, 0)), 0) AS bytes
-           FROM outbox o
-           LEFT JOIN transcript_blobs b
-             ON o.fact_kind = 'blob' AND b.blob_hash = o.fact_id`,
-        )
-        .get(),
+      scopedHubUrl !== undefined
+        ? this.#db
+            .prepare(
+              `SELECT
+                COUNT(*) AS cnt,
+                COALESCE(SUM(LENGTH(o.payload_json) + COALESCE(b.byte_length, 0)), 0) AS bytes
+               FROM outbox o
+               LEFT JOIN transcript_blobs b
+                 ON o.fact_kind = 'blob' AND b.blob_hash = o.fact_id
+               WHERE o.target_hub_url = ?`,
+            )
+            .get(scopedHubUrl)
+        : this.#db
+            .prepare(
+              `SELECT
+                COUNT(*) AS cnt,
+                COALESCE(SUM(LENGTH(o.payload_json) + COALESCE(b.byte_length, 0)), 0) AS bytes
+               FROM outbox o
+               LEFT JOIN transcript_blobs b
+                 ON o.fact_kind = 'blob' AND b.blob_hash = o.fact_id`,
+            )
+            .get(),
     );
     const syncRow = asPlainRow(
-      this.#db
-        .prepare(
-          `SELECT
-            COALESCE(SUM(acked_count), 0) AS acked_count,
-            MAX(last_fact_ack_at) AS last_fact_ack_at,
-            MAX(last_heartbeat_at) AS last_heartbeat_at,
-            MAX(last_sync_at) AS last_sync_at
-           FROM hub_sync_state`,
-        )
-        .get(),
+      scopedHubUrl !== undefined
+        ? this.#db
+            .prepare(
+              `SELECT
+                COALESCE(SUM(acked_count), 0) AS acked_count,
+                MAX(last_fact_ack_at) AS last_fact_ack_at,
+                MAX(last_heartbeat_at) AS last_heartbeat_at,
+                MAX(last_sync_at) AS last_sync_at
+               FROM hub_sync_state
+               WHERE target_hub_url = ?`,
+            )
+            .get(scopedHubUrl)
+        : this.#db
+            .prepare(
+              `SELECT
+                COALESCE(SUM(acked_count), 0) AS acked_count,
+                MAX(last_fact_ack_at) AS last_fact_ack_at,
+                MAX(last_heartbeat_at) AS last_heartbeat_at,
+                MAX(last_sync_at) AS last_sync_at
+               FROM hub_sync_state`,
+            )
+            .get(),
     );
-    const conflictRow = this.#db
-      .prepare(
-        "SELECT conflict_error FROM outbox WHERE conflict_error IS NOT NULL ORDER BY outbox_seq DESC LIMIT 1",
-      )
-      .get();
-    const errorStateRow = this.#db
-      .prepare(
-        "SELECT last_sync_error FROM hub_sync_state WHERE last_sync_error IS NOT NULL ORDER BY COALESCE(last_sync_at, '') DESC LIMIT 1",
-      )
-      .get();
+    const conflictRow =
+      scopedHubUrl !== undefined
+        ? this.#db
+            .prepare(
+              "SELECT conflict_error FROM outbox WHERE target_hub_url = ? AND conflict_error IS NOT NULL ORDER BY outbox_seq DESC LIMIT 1",
+            )
+            .get(scopedHubUrl)
+        : this.#db
+            .prepare(
+              "SELECT conflict_error FROM outbox WHERE conflict_error IS NOT NULL ORDER BY outbox_seq DESC LIMIT 1",
+            )
+            .get();
+    const errorStateRow =
+      scopedHubUrl !== undefined
+        ? this.#db
+            .prepare(
+              "SELECT last_sync_error FROM hub_sync_state WHERE target_hub_url = ? AND last_sync_error IS NOT NULL ORDER BY COALESCE(last_sync_at, '') DESC LIMIT 1",
+            )
+            .get(scopedHubUrl)
+        : this.#db
+            .prepare(
+              "SELECT last_sync_error FROM hub_sync_state WHERE last_sync_error IS NOT NULL ORDER BY COALESCE(last_sync_at, '') DESC LIMIT 1",
+            )
+            .get();
     const lastSyncError =
       (conflictRow !== undefined
         ? optStr(asPlainRow(conflictRow), "conflict_error")
@@ -8719,7 +8788,6 @@ export class StarStorage {
     const lastFactAckAt = optStr(syncRow, "last_fact_ack_at");
     const lastHeartbeatAt = optStr(syncRow, "last_heartbeat_at");
     const lastSyncAt = optStr(syncRow, "last_sync_at");
-    const disk = this.#checkAvailableDiskBytes();
 
     return {
       storage: {

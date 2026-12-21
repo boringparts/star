@@ -783,61 +783,72 @@ export function presentDoctorText(payload: DoctorResponse) {
     lines.push(
       `ConfigPersisted: state=${cr.persisted.state} mode=${cr.persisted.archiveMode}${cr.persisted.hubUrl !== undefined ? ` hub=${cr.persisted.hubUrl}` : ""} paused=${String(cr.persisted.paused ?? false)}${cr.persisted.error !== undefined ? ` error=${toSingleSafeLine(cr.persisted.error, cr.persisted.error)}` : ""}`,
     );
-    lines.push(
-      `ConfigCallerEnv: mode=${cr.callerEnv.archiveMode}${cr.callerEnv.hubUrl !== undefined ? ` hub=${cr.callerEnv.hubUrl}` : ""} hasIngestToken=${String(cr.callerEnv.hasIngestToken)} differsFromEffective=${String(cr.callerEnv.differsFromEffective)}${cr.callerEnv.diffReasons.length > 0 ? ` reasons=${toSingleSafeLine(cr.callerEnv.diffReasons.join("; "), "")}` : ""}`,
-    );
+    const callerEnvUnset =
+      cr.callerEnv.archiveMode === "local_only" &&
+      cr.callerEnv.hubUrl === undefined &&
+      !cr.callerEnv.hasIngestToken &&
+      cr.callerEnv.configError === undefined;
+    if (callerEnvUnset) {
+      const extraParts: string[] = [];
+      if (cr.callerEnv.nodeName !== undefined) {
+        extraParts.push(`nodeName=${cr.callerEnv.nodeName}`);
+      }
+      if (cr.callerEnv.differsFromEffective) {
+        extraParts.push("differsFromEffective=true");
+        if (cr.callerEnv.diffReasons.length > 0) {
+          extraParts.push(
+            `reasons=${toSingleSafeLine(cr.callerEnv.diffReasons.join("; "), "")}`,
+          );
+        }
+      }
+      lines.push(
+        `ConfigCallerEnv: unset${extraParts.length > 0 ? ` ${extraParts.join(" ")}` : ""}`,
+      );
+    } else {
+      lines.push(
+        `ConfigCallerEnv: mode=${cr.callerEnv.archiveMode}${cr.callerEnv.hubUrl !== undefined ? ` hub=${cr.callerEnv.hubUrl}` : ""} hasIngestToken=${String(cr.callerEnv.hasIngestToken)} differsFromEffective=${String(cr.callerEnv.differsFromEffective)}${cr.callerEnv.configError !== undefined ? ` error=${toSingleSafeLine(cr.callerEnv.configError, cr.callerEnv.configError)}` : ""}${cr.callerEnv.diffReasons.length > 0 ? ` reasons=${toSingleSafeLine(cr.callerEnv.diffReasons.join("; "), "")}` : ""}`,
+      );
+    }
     lines.push(
       `ConfigEffective: source=${cr.effective.source} mode=${cr.effective.archiveMode}${cr.effective.archiveHubUrl !== undefined ? ` hub=${cr.effective.archiveHubUrl}` : ""} paused=${String(cr.effective.paused ?? false)} pendingChanges=${String(cr.hasPendingConfigChanges)}`,
     );
   }
-  const outboxPaused =
-    diagnostics?.outbox.paused ?? payload.archiveSummary?.paused ?? false;
   if (diagnostics !== undefined) {
+    const outbox = diagnostics.outbox;
+    const sync = outbox.sync;
+    const outboxPaused = outbox.paused ?? false;
     const outboxHub =
-      diagnostics.outbox.configuredHubUrl !== undefined
-        ? ` hub=${diagnostics.outbox.configuredHubUrl}`
-        : " hub=local_only";
-    const outboxSynced =
-      diagnostics.outbox.lastSyncAt !== undefined
-        ? ` lastSyncAt=${diagnostics.outbox.lastSyncAt}`
+      sync !== undefined
+        ? sync.hubUrl
+        : (outbox.configuredHubUrl ?? "local_only");
+    const authPart = sync !== undefined ? ` auth=${sync.authState}` : "";
+    const factAckPart =
+      (sync?.lastFactAckAt ?? outbox.lastFactAckAt) !== undefined
+        ? ` lastFactAckAt=${sync?.lastFactAckAt ?? outbox.lastFactAckAt}`
         : "";
+    const heartbeatPart =
+      (sync?.lastHeartbeatAt ?? outbox.lastHeartbeatAt) !== undefined
+        ? ` lastHeartbeatAt=${sync?.lastHeartbeatAt ?? outbox.lastHeartbeatAt}`
+        : "";
+    const outboxSynced =
+      outbox.lastSyncAt !== undefined ? ` lastSyncAt=${outbox.lastSyncAt}` : "";
+    const effectiveErr = outbox.lastSyncError ?? sync?.lastSyncError;
     const outboxErr =
-      diagnostics.outbox.lastSyncError !== undefined
-        ? ` lastSyncError=${toSingleSafeLine(diagnostics.outbox.lastSyncError, diagnostics.outbox.lastSyncError)}`
+      effectiveErr !== undefined
+        ? ` lastSyncError=${toSingleSafeLine(effectiveErr, effectiveErr)}`
         : "";
     const outboxPrefix = isDaemonRunning
       ? "Outbox:"
       : "Outbox (persisted snapshot):";
     lines.push(
-      `${outboxPrefix}${outboxHub} paused=${String(outboxPaused)} pendingCount=${String(diagnostics.outbox.pendingCount)} pendingBytes=${String(diagnostics.outbox.pendingBytes)} ackedCount=${String(diagnostics.outbox.ackedCount)}${outboxSynced}${outboxErr}`,
+      `${outboxPrefix} hub=${outboxHub} paused=${String(outboxPaused)}${authPart} pendingCount=${String(outbox.pendingCount)} pendingBytes=${String(outbox.pendingBytes)} ackedCount=${String(outbox.ackedCount)}${factAckPart}${heartbeatPart}${outboxSynced}${outboxErr}`,
     );
   } else {
-    const hubLabel = payload.archiveSummary?.hubUrl ?? "local_only";
+    const hubLabel =
+      payload.configReport?.effective.archiveHubUrl ?? "local_only";
+    const outboxPaused = payload.configReport?.effective.paused ?? false;
     lines.push(
-      `Outbox: hub=${hubLabel} paused=${String(outboxPaused)} pendingCount=0`,
-    );
-  }
-  const sync = payload.archiveSummary?.sync ?? diagnostics?.outbox.sync;
-  if (sync !== undefined) {
-    const factAckPart =
-      sync.lastFactAckAt !== undefined
-        ? ` lastFactAckAt=${sync.lastFactAckAt}`
-        : "";
-    const heartbeatPart =
-      sync.lastHeartbeatAt !== undefined
-        ? ` lastHeartbeatAt=${sync.lastHeartbeatAt}`
-        : "";
-    const hubErrPart =
-      sync.lastSyncError !== undefined
-        ? ` lastSyncError=${toSingleSafeLine(sync.lastSyncError, sync.lastSyncError)}`
-        : "";
-    lines.push(
-      `OutboxSync: url=${sync.hubUrl} auth=${sync.authState} pendingCount=${String(sync.pendingCount)} pendingBytes=${String(sync.pendingBytes)} ackedCount=${String(sync.ackedCount)}${factAckPart}${heartbeatPart}${hubErrPart}`,
-    );
-  }
-  if (sync !== undefined && payload.archiveSummary?.scopeNote !== undefined) {
-    lines.push(
-      `ArchiveScope: ${toSingleSafeLine(payload.archiveSummary.scopeNote, payload.archiveSummary.scopeNote)}`,
+      `Outbox: hub=${hubLabel} paused=${String(outboxPaused)} pendingCount=0 pendingBytes=0 ackedCount=0`,
     );
   }
   if (isDaemonRunning) {
@@ -847,8 +858,7 @@ export function presentDoctorText(payload: DoctorResponse) {
       );
     }
   }
-  const harnesses =
-    payload.harnessesSummary?.harnesses ?? diagnostics?.harnesses ?? [];
+  const harnesses = diagnostics?.harnesses ?? [];
   for (const h of harnesses) {
     const ver = h.version !== undefined ? ` (${h.version})` : "";
     const msg =
