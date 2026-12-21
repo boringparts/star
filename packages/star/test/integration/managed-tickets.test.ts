@@ -15,7 +15,7 @@ import { describe, it } from "node:test";
 import { promisify } from "node:util";
 
 import { createStarClient, isStarClientError } from "../../src/client/index.ts";
-import { createTicketsClient } from "../../src/tickets/index.ts";
+import { createStarTicketsClient } from "../../src/tickets/index.ts";
 import { packageRoot, withIsolatedTestEnv } from "../support/test-harness.ts";
 
 const execFileAsync = promisify(execFile);
@@ -243,7 +243,7 @@ void describe("managed sub-agent independent ticket read/write and dispatch deco
 
         const issuesDir = path.join(ticketProjectDir, "issues");
         mkdirSync(issuesDir, { recursive: true });
-        const ticketsClient = createTicketsClient({
+        const ticketsClient = createStarTicketsClient({
           cwd: ticketProjectDir,
           env: ctx.env,
         });
@@ -286,13 +286,13 @@ void describe("managed sub-agent independent ticket read/write and dispatch deco
           `
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { createTicketsClient } from ${JSON.stringify(new URL(`file://${TICKETS_SDK_PATH}`).href)};
+import { createStarTicketsClient } from ${JSON.stringify(new URL(`file://${TICKETS_SDK_PATH}`).href)};
 import { createStarClient, isStarClientError } from ${JSON.stringify(new URL(`file://${STAR_CLIENT_SDK_PATH}`).href)};
 
 const configPath = process.argv[2];
 const cwd = process.argv[3];
 
-const tickets = createTicketsClient({ cwd, env: process.env });
+const tickets = createStarTicketsClient({ cwd, env: process.env });
 const listed = await tickets.listTickets({ configPath });
 const entry06 = listed.items.find((item) => item.id === "06");
 assert.ok(entry06 !== undefined);
@@ -317,7 +317,7 @@ const deps08 = await tickets.updateTicketDeps({
   ticketId: "08",
   blockedBy: ["06"],
 });
-assert.deepStrictEqual(deps08.afterBlockedBy, ["06"]);
+assert.deepStrictEqual(deps08.blockedByAfter, ["06"]);
 const hist = await tickets.listHistory({ configPath, ticketId: "06" });
 assert.equal(hist.items.length >= 2, true);
 
@@ -695,8 +695,8 @@ console.log(JSON.stringify({ ok: true, updatedId: "08" }));
         assert.equal(depsRes.status, 0, depsRes.stderr);
         assert.deepStrictEqual(
           parseJson<{
-            readonly data: { readonly afterBlockedBy: readonly string[] };
-          }>(depsRes.stdout).data.afterBlockedBy,
+            readonly data: { readonly blockedByAfter: readonly string[] };
+          }>(depsRes.stdout).data.blockedByAfter,
           ["01"],
         );
 
@@ -909,7 +909,7 @@ console.log(JSON.stringify({ ok: true, updatedId: "08" }));
       mkdirSync(graphDir, { recursive: true });
       const graphIssuesDir = path.join(graphDir, "issues");
       mkdirSync(graphIssuesDir, { recursive: true });
-      const ticketsSdk = createTicketsClient({ cwd: graphDir, env });
+      const ticketsSdk = createStarTicketsClient({ cwd: graphDir, env });
       await ticketsSdk.initGraph({
         configPath,
         ticketsDir: "issues",
@@ -994,7 +994,10 @@ console.log(JSON.stringify({ ok: true, updatedId: "08" }));
 
         const verbatimIssuesDir = path.join(graphDir, "issues");
         mkdirSync(verbatimIssuesDir, { recursive: true });
-        const ticketsSdk = createTicketsClient({ cwd: graphDir, env: ctx.env });
+        const ticketsSdk = createStarTicketsClient({
+          cwd: graphDir,
+          env: ctx.env,
+        });
         await ticketsSdk.initGraph({
           configPath,
           ticketsDir: "issues",
@@ -1114,7 +1117,10 @@ console.log(JSON.stringify({ ok: true, updatedId: "08" }));
 
       const decoupleIssuesDir = path.join(graphDir, "issues");
       mkdirSync(decoupleIssuesDir, { recursive: true });
-      const ticketsSdk = createTicketsClient({ cwd: graphDir, env: ctx.env });
+      const ticketsSdk = createStarTicketsClient({
+        cwd: graphDir,
+        env: ctx.env,
+      });
       await ticketsSdk.initGraph({
         configPath,
         ticketsDir: "issues",
@@ -1330,7 +1336,7 @@ console.log(JSON.stringify({ ok: true, updatedId: "08" }));
 
       const localIssuesDir = path.join(graphDir, "issues");
       mkdirSync(localIssuesDir, { recursive: true });
-      const ticketsSdk = createTicketsClient({ cwd: graphDir, env });
+      const ticketsSdk = createStarTicketsClient({ cwd: graphDir, env });
       await ticketsSdk.initGraph({
         configPath,
         ticketsDir: "issues",
@@ -1480,7 +1486,10 @@ console.log(JSON.stringify({ ok: true, updatedId: "08" }));
 
       const nestedIssuesDir = path.join(graphDir, "issues");
       mkdirSync(nestedIssuesDir, { recursive: true });
-      const ticketsSdk = createTicketsClient({ cwd: graphDir, env: ctx.env });
+      const ticketsSdk = createStarTicketsClient({
+        cwd: graphDir,
+        env: ctx.env,
+      });
       await ticketsSdk.initGraph({
         configPath,
         ticketsDir: "issues",

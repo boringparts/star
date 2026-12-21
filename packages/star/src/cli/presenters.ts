@@ -1001,51 +1001,18 @@ function appendTicketHistoryStatusLines(
   appendTicketArchiveStatusLine(lines, archiveStatus, true);
 }
 
-// Keep routine Hub queueing silent on successful status/deps text output so
-// exceptions (history gaps, enqueue failures, conflicts) stand out immediately.
-// When a local history gap occurs, still surface a queued archive line so
-// callers can distinguish a local history gap from an archive enqueue failure.
-function appendTicketExceptionLines(
-  lines: string[],
-  historyRecorded: boolean,
-  historyGap?: TicketHistoryGap,
-  archiveStatus?: TicketArchiveStatus,
-  archiveNotice?: ArchiveNotice,
-): void {
-  const hasHistoryException = !historyRecorded || historyGap !== undefined;
-  if (hasHistoryException) {
-    lines.push(`HistoryRecorded: ${String(historyRecorded)}`);
-  }
-  if (historyGap !== undefined) {
-    lines.push(
-      `HistoryGap: [${toSingleSafeLine(historyGap.code, "HISTORY_GAP")}] ${toSingleSafeLine(historyGap.message, "-")}`,
-    );
-  }
-  if (hasHistoryException) {
-    appendTicketArchiveStatusLine(lines, archiveStatus, true);
-  }
-  if (archiveNotice !== undefined) {
-    lines.push(
-      `ArchiveNotice: [${archiveNotice.code}] queued=${String(archiveNotice.queued)} ${toSingleSafeLine(archiveNotice.message, "-")}`,
-    );
-  }
-  if (!hasHistoryException) {
-    appendTicketArchiveStatusLine(lines, archiveStatus, false);
-  }
-}
-
 function formatTicketStatusItemSummary(item: {
   readonly fileState: string;
-  readonly beforeStatus?: string | undefined;
-  readonly afterStatus?: string | undefined;
+  readonly statusBefore?: string | undefined;
+  readonly statusAfter?: string | undefined;
 }): string | undefined {
-  if (item.beforeStatus === undefined && item.afterStatus === undefined) {
+  if (item.statusBefore === undefined && item.statusAfter === undefined) {
     return undefined;
   }
-  const before = toSingleSafeLine(item.beforeStatus ?? "-", "-");
-  const after = toSingleSafeLine(item.afterStatus ?? "-", "-");
+  const before = toSingleSafeLine(item.statusBefore ?? "-", "-");
+  const after = toSingleSafeLine(item.statusAfter ?? "-", "-");
   if (item.fileState === "unchanged") {
-    return `${toSingleSafeLine(item.afterStatus ?? item.beforeStatus ?? "-", "-")} (unchanged)`;
+    return `${toSingleSafeLine(item.statusAfter ?? item.statusBefore ?? "-", "-")} (unchanged)`;
   }
   if (item.fileState === "not_attempted") {
     return `${before} (not_attempted)`;
@@ -1081,8 +1048,8 @@ export function formatTicketFailureText(
       | ReadonlyArray<{
           readonly ticketId: string;
           readonly filePath?: string | undefined;
-          readonly beforeStatus?: string | undefined;
-          readonly afterStatus?: string | undefined;
+          readonly statusBefore?: string | undefined;
+          readonly statusAfter?: string | undefined;
           readonly fileState: string;
           readonly historyState: string;
           readonly error?: TicketHistoryError | undefined;
@@ -1133,7 +1100,7 @@ export function formatTicketFailureText(
 
 export function presentTicketsCheckText(payload: CheckTicketGraphResult) {
   const lines: [string, ...string[]] = [
-    `TicketGraph: ${payload.ticketGraphId} ok=${String(payload.ok)} tickets=${String(payload.ticketCount)} issues=${String(payload.issues.length)}`,
+    `TicketGraph: ${payload.ticketGraphId} ok=${String(payload.ok)} tickets=${String(payload.ticketCount)} skipped=${String(payload.skippedMarkdownCount)} issues=${String(payload.issues.length)}`,
     `Config: ${toSingleSafeLine(payload.configPath, "star-tickets.json")}`,
   ];
   if (payload.issues.length === 0) {
@@ -1199,7 +1166,7 @@ export function presentTicketsStatusText(payload: UpdateTicketStatusResult) {
   for (const item of payload.items) {
     const statusSummary =
       formatTicketStatusItemSummary(item) ??
-      toSingleSafeLine(item.afterStatus, "-");
+      toSingleSafeLine(item.statusAfter, "-");
     if (item.fileState === "written" || item.fileState === "unchanged") {
       lines.push(`  ${item.ticketId}  ${statusSummary}`);
       continue;
@@ -1216,7 +1183,7 @@ export function presentTicketsStatusText(payload: UpdateTicketStatusResult) {
       `  ${item.ticketId}  ${statusSummary}  fileState=${item.fileState}  historyState=${item.historyState}${errSuffix}${gapSuffix}`,
     );
   }
-  appendTicketExceptionLines(
+  appendTicketHistoryStatusLines(
     lines,
     payload.historyRecorded,
     payload.historyGap,
@@ -1228,12 +1195,12 @@ export function presentTicketsStatusText(payload: UpdateTicketStatusResult) {
 
 export function presentTicketsDepsText(payload: UpdateTicketDepsResult) {
   const before =
-    payload.beforeBlockedBy.length > 0
-      ? payload.beforeBlockedBy.join(", ")
+    payload.blockedByBefore.length > 0
+      ? payload.blockedByBefore.join(", ")
       : "none";
   const after =
-    payload.afterBlockedBy.length > 0
-      ? payload.afterBlockedBy.join(", ")
+    payload.blockedByAfter.length > 0
+      ? payload.blockedByAfter.join(", ")
       : "none";
   const changeSummary =
     payload.fileState === "unchanged"
@@ -1243,7 +1210,7 @@ export function presentTicketsDepsText(payload: UpdateTicketDepsResult) {
     `TicketGraph: ${payload.ticketGraphId}`,
     `  ${payload.ticketId}  blocked_by: ${changeSummary}`,
   ];
-  appendTicketExceptionLines(
+  appendTicketHistoryStatusLines(
     lines,
     payload.historyRecorded,
     payload.historyGap,
@@ -1276,7 +1243,7 @@ export function presentTicketsHistoryText(payload: ListTicketHistoryResult) {
   } else {
     for (const obs of payload.items) {
       lines.push(
-        `  ${obs.observationId}  ${obs.observedAt}  op=${obs.operation}  result=${obs.resultStatus}  completeness=${obs.completeness}  archive=${obs.archiveMode}`,
+        `  ${obs.factId}  ${obs.observedAt}  op=${obs.operation}  result=${obs.resultStatus}  completeness=${obs.completeness}  archive=${obs.archiveMode}`,
       );
       lines.push(
         `    CopyRoot: ${toSingleSafeLine(obs.copyRoot, "-")}  Config: ${toSingleSafeLine(obs.configPath, "-")}`,
@@ -1323,27 +1290,44 @@ export function presentTicketsHistoryText(payload: ListTicketHistoryResult) {
       }
       for (const item of obs.items) {
         const changes: string[] = [];
-        if (item.statusBefore !== undefined || item.statusAfter !== undefined) {
-          changes.push(
-            `status=${toSingleSafeLine(item.statusBefore ?? "none", "none")} -> ${toSingleSafeLine(item.statusAfter ?? "none", "none")}`,
-          );
-        }
-        if (
-          item.blockedByBefore !== undefined ||
-          item.blockedByAfter !== undefined
-        ) {
-          const before =
-            item.blockedByBefore !== undefined &&
-            item.blockedByBefore.length > 0
-              ? item.blockedByBefore.join(",")
-              : "none";
-          const after =
-            item.blockedByAfter !== undefined && item.blockedByAfter.length > 0
-              ? item.blockedByAfter.join(",")
-              : "none";
-          changes.push(
-            `blockedBy=${toSingleSafeLine(before, "none")} -> ${toSingleSafeLine(after, "none")}`,
-          );
+        if (item.fileState === "observed") {
+          if (item.statusAfter !== undefined) {
+            changes.push(`status=${toSingleSafeLine(item.statusAfter, "-")}`);
+          }
+          if (item.blockedByAfter !== undefined) {
+            const after =
+              item.blockedByAfter.length > 0
+                ? item.blockedByAfter.join(",")
+                : "none";
+            changes.push(`blockedBy=${toSingleSafeLine(after, "none")}`);
+          }
+        } else {
+          if (
+            item.statusBefore !== undefined ||
+            item.statusAfter !== undefined
+          ) {
+            changes.push(
+              `status=${toSingleSafeLine(item.statusBefore ?? "none", "none")} -> ${toSingleSafeLine(item.statusAfter ?? "none", "none")}`,
+            );
+          }
+          if (
+            item.blockedByBefore !== undefined ||
+            item.blockedByAfter !== undefined
+          ) {
+            const before =
+              item.blockedByBefore !== undefined &&
+              item.blockedByBefore.length > 0
+                ? item.blockedByBefore.join(",")
+                : "none";
+            const after =
+              item.blockedByAfter !== undefined &&
+              item.blockedByAfter.length > 0
+                ? item.blockedByAfter.join(",")
+                : "none";
+            changes.push(
+              `blockedBy=${toSingleSafeLine(before, "none")} -> ${toSingleSafeLine(after, "none")}`,
+            );
+          }
         }
         const changeText = changes.length > 0 ? `  ${changes.join("  ")}` : "";
         lines.push(
@@ -1355,9 +1339,9 @@ export function presentTicketsHistoryText(payload: ListTicketHistoryResult) {
           );
         }
         if (item.content !== undefined && item.content.length > 0) {
-          lines.push("      ---");
+          lines.push("      Content:");
           for (const contentLine of toSafeTextLines(item.content, "")) {
-            lines.push(`      ${contentLine}`);
+            lines.push(contentLine.length > 0 ? `        ${contentLine}` : "");
           }
         }
       }
@@ -1375,10 +1359,10 @@ export function presentTicketsSyncText(payload: SyncTicketGraphResult) {
     `CopyRoot: ${toSingleSafeLine(payload.copyRoot, "-")}`,
     `Config: ${toSingleSafeLine(payload.configPath, "star-tickets.json")}`,
     `ObservedAt: ${payload.observedAt}`,
-    `Completeness: ${payload.completeness} (complete=${String(payload.complete)})`,
+    `Completeness: ${payload.completeness}`,
   ];
-  if (payload.observationId !== undefined) {
-    lines.push(`Observation: ${payload.observationId}`);
+  if (payload.factId !== undefined) {
+    lines.push(`FactId: ${payload.factId}`);
   }
   if (payload.manifestTicketIds !== undefined) {
     const manifestText =

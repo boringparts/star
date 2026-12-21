@@ -12,7 +12,7 @@ import { describe, it } from "node:test";
 import { promisify } from "node:util";
 
 import { createStarClient } from "../../src/client/index.ts";
-import { createTicketsClient } from "../../src/tickets/index.ts";
+import { createStarTicketsClient } from "../../src/tickets/index.ts";
 import { packageRoot, withIsolatedTestEnv } from "../support/test-harness.ts";
 
 const execFileAsync = promisify(execFile);
@@ -209,7 +209,10 @@ void describe("local ticket write-origin tracing", () => {
 
       const issuesDir = path.join(projectDir, "issues");
       mkdirSync(issuesDir, { recursive: true });
-      const tickets = createTicketsClient({ cwd: projectDir, env: cleanEnv });
+      const tickets = createStarTicketsClient({
+        cwd: projectDir,
+        env: cleanEnv,
+      });
       const graph = await tickets.initGraph({
         configPath,
         ticketsDir: "issues",
@@ -255,13 +258,13 @@ void describe("local ticket write-origin tracing", () => {
         `
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { createTicketsClient, isStarTicketsError } from ${JSON.stringify(new URL(`file://${TICKETS_SDK_PATH}`).href)};
+import { createStarTicketsClient, isStarTicketsError } from ${JSON.stringify(new URL(`file://${TICKETS_SDK_PATH}`).href)};
 
 const configPath = process.argv[2];
 const projectDir = process.argv[3];
 const extraGraphDir = process.argv[4];
 
-const tickets = createTicketsClient({ cwd: projectDir, env: process.env });
+const tickets = createStarTicketsClient({ cwd: projectDir, env: process.env });
 const listed = await tickets.listTickets({ configPath });
 const ticket04 = listed.items.find((item) => item.id === "04");
 assert.ok(ticket04 !== undefined);
@@ -280,7 +283,7 @@ await tickets.updateTicketDeps({
   blockedBy: ["01"],
 });
 
-const extraTickets = createTicketsClient({ cwd: extraGraphDir, env: process.env });
+const extraTickets = createStarTicketsClient({ cwd: extraGraphDir, env: process.env });
 await extraTickets.initGraph({
   ticketsDir: "issues",
   completedStatuses: ["resolved"],
@@ -532,7 +535,7 @@ console.log(JSON.stringify({ ok: true }));
         assert.equal(obs.originTurnId, undefined);
       }
 
-      // Reverse lookup via CLI without --config or --graph-id returns only the 4 actual write observations.
+      // Reverse lookup via CLI without --config or --graph returns only the 4 actual write observations.
       const byTurnCli = await runStarCli(
         ["tickets", "history", "--turn", turnId, "--include-content"],
         { cwd: ctx.rootDir, env: cleanEnv },
@@ -589,19 +592,22 @@ console.log(JSON.stringify({ ok: true }));
 
       // Reverse lookup filtered to one graph + pagination does not create new history.
       const totalBeforeReads = (
-        await tickets.listHistory({ graphId: graph.ticketGraphId, limit: 200 })
+        await tickets.listHistory({
+          ticketGraphId: graph.ticketGraphId,
+          limit: 200,
+        })
       ).items.length;
       let cursor: string | undefined;
       const pagedIds: string[] = [];
       for (;;) {
         const page = await tickets.listHistory({
           turnId,
-          graphId: graph.ticketGraphId,
+          ticketGraphId: graph.ticketGraphId,
           limit: 1,
           ...(cursor !== undefined ? { cursor } : {}),
         });
         for (const obs of page.items) {
-          pagedIds.push(obs.observationId);
+          pagedIds.push(obs.factId);
         }
         if (page.nextCursor === undefined) {
           break;
@@ -632,7 +638,10 @@ console.log(JSON.stringify({ ok: true }));
       );
 
       const totalAfterReads = (
-        await tickets.listHistory({ graphId: graph.ticketGraphId, limit: 200 })
+        await tickets.listHistory({
+          ticketGraphId: graph.ticketGraphId,
+          limit: 200,
+        })
       ).items.length;
       assert.equal(totalAfterReads, totalBeforeReads);
 
@@ -657,7 +666,10 @@ console.log(JSON.stringify({ ok: true }));
 
       const issuesDir = path.join(projectDir, "issues");
       mkdirSync(issuesDir, { recursive: true });
-      const tickets = createTicketsClient({ cwd: projectDir, env: cleanEnv });
+      const tickets = createStarTicketsClient({
+        cwd: projectDir,
+        env: cleanEnv,
+      });
       await tickets.initGraph({
         configPath,
         ticketsDir: "issues",
@@ -846,7 +858,10 @@ console.log(JSON.stringify({ ok: true }));
       mkdirSync(issuesDir, { recursive: true });
       mkdirSync(outDir, { recursive: true });
 
-      const tickets = createTicketsClient({ cwd: projectDir, env: cleanEnv });
+      const tickets = createStarTicketsClient({
+        cwd: projectDir,
+        env: cleanEnv,
+      });
       await tickets.initGraph({
         configPath,
         ticketsDir: "issues",
@@ -883,11 +898,11 @@ console.log(JSON.stringify({ ok: true }));
       writeFileSync(
         sdkTurnCheckPath,
         `
-import { createTicketsClient, isStarTicketsError } from ${JSON.stringify(new URL(`file://${TICKETS_SDK_PATH}`).href)};
+import { createStarTicketsClient, isStarTicketsError } from ${JSON.stringify(new URL(`file://${TICKETS_SDK_PATH}`).href)};
 const mode = process.argv[2];
 const turnId = process.argv[3];
 const cwd = process.argv[4];
-const client = createTicketsClient({ cwd, env: process.env });
+const client = createStarTicketsClient({ cwd, env: process.env });
 if (mode === "deny") {
   try {
     await client.listHistory({ turnId });
@@ -1148,7 +1163,7 @@ if (mode === "deny") {
       });
 
       // Forged caller token + nested hint env is still rejected (fail closed).
-      const forgedClient = createTicketsClient({
+      const forgedClient = createStarTicketsClient({
         cwd: projectDir,
         env: {
           ...cleanEnv,

@@ -429,7 +429,7 @@ void test(
 } from "@boringparts/star";
 import { createStarClient } from "@boringparts/star/client";
 import {
-  createTicketsClient,
+  createStarTicketsClient,
   isStarTicketsError,
   StarTicketsError,
   type CheckTicketGraphResult,
@@ -449,7 +449,7 @@ import {
 
 const client: StarClient = createStarClient({ cwd: "/tmp" });
 const rootClient: StarClient = createFromRoot({ cwd: "/tmp" });
-const ticketsClient: StarTicketsClient = createTicketsClient({ cwd: "/tmp" });
+const ticketsClient: StarTicketsClient = createStarTicketsClient({ cwd: "/tmp" });
 
 async function exerciseTypes(): Promise<void> {
   const controller = new AbortController();
@@ -720,12 +720,12 @@ async function exerciseTypes(): Promise<void> {
       ticketId: "01",
       blockedBy: [],
     });
-  void depsUpdated.afterBlockedBy;
+  void depsUpdated.blockedByAfter;
   void depsUpdated.historyRecorded;
   const maybeGap: TicketHistoryGap | undefined = depsUpdated.historyGap;
   void maybeGap;
   const historyPage: ListTicketHistoryResult = await ticketsClient.listHistory({
-    graphId: initializedGraph.ticketGraphId,
+    ticketGraphId: initializedGraph.ticketGraphId,
     turnId: "trn_0123456789abcdef01234567",
     copyRoot: "/tmp",
     ticketId: "01",
@@ -741,7 +741,7 @@ async function exerciseTypes(): Promise<void> {
   void firstObs?.originArchiveHubUrl;
   void firstObs?.details?.manifestTicketIds;
   const syncedGraph: SyncTicketGraphResult = await ticketsClient.syncGraph();
-  void syncedGraph.complete;
+  void syncedGraph.completeness;
   void syncedGraph.manifestTicketIds;
   void syncedGraph.gaps;
   try {
@@ -1056,7 +1056,7 @@ import {
   isStarClientError,
   StarClientError,
 } from "@boringparts/star/client";
-import { createTicketsClient } from "@boringparts/star/tickets";
+import { createStarTicketsClient } from "@boringparts/star/tickets";
 
 const packedBin = process.env.PACKED_BIN;
 const repoDir = process.env.TEST_REPO_DIR;
@@ -1159,7 +1159,7 @@ writeFileSync(
   '---\\nid: "06"\\nstatus: "open"\\nblocked_by: []\\n---\\n\\n# Packed Managed Ticket\\n',
   "utf8",
 );
-const managedTicketsSdk = createTicketsClient({
+const managedTicketsSdk = createStarTicketsClient({
   cwd: managedTicketDir,
   env: managedTicketEnv,
 });
@@ -1257,7 +1257,7 @@ writeFileSync(
   "utf8",
 );
 
-const ticketsSdk = createTicketsClient({ cwd: ticketProjectDir, env: ticketEnv });
+const ticketsSdk = createStarTicketsClient({ cwd: ticketProjectDir, env: ticketEnv });
 const editedTicketText = readFileSync(ticket01Path, "utf8").replace(
   "# Packed Ticket",
   "# Packed Ticket Edited",
@@ -1302,7 +1302,7 @@ const packedCheck = JSON.parse(
 );
 assert.equal(packedCheck.data.ok, true);
 const packedSyncBefore = await ticketsSdk.syncGraph();
-assert.equal(packedSyncBefore.complete, true);
+assert.equal(packedSyncBefore.completeness, "complete");
 const packedStatusOut = JSON.parse(
   execFileSync(
     packedBin,
@@ -1318,7 +1318,7 @@ const packedDepsOut = JSON.parse(
     encoding: "utf8",
   }),
 );
-assert.deepStrictEqual(packedDepsOut.data.afterBlockedBy, []);
+assert.deepStrictEqual(packedDepsOut.data.blockedByAfter, []);
 await ticketsSdk.updateTicketStatus({ ticketIds: ["01", "1"], status: "open" });
 await ticketsSdk.updateTicketDeps({ ticketId: "1", blockedBy: ["01"] });
 const packedMultiObsHistory = await ticketsSdk.listHistory({ includeContent: true });
@@ -1398,7 +1398,7 @@ rmSync(ticketProjectDir, { recursive: true, force: true });
 const packedHistoryAfterDelete = JSON.parse(
   execFileSync(
     packedBin,
-    ["tickets", "history", "--graph-id", ticketInitOut.data.ticketGraphId],
+    ["tickets", "history", "--graph", ticketInitOut.data.ticketGraphId],
     { cwd: repoDir, env: ticketEnv, encoding: "utf8" },
   ),
 );
@@ -1410,7 +1410,7 @@ assert.equal(packedHistoryAfterDelete.data.items.length, 6);
 
 // Exercise replica sync, history --replica, and tickets-dir-only re-init without starting a daemon.
 const packedReplicaDir = path.join(path.dirname(repoDir), "packed-tickets-replica");
-const packedReplicaSdk = createTicketsClient({ cwd: packedReplicaDir, env: ticketEnv });
+const packedReplicaSdk = createStarTicketsClient({ cwd: packedReplicaDir, env: ticketEnv });
 await packedReplicaSdk.initGraph({ ticketsDir: "issues", completedStatuses: ["resolved"] });
 mkdirSync(path.join(packedReplicaDir, "issues"), { recursive: true });
 writeFileSync(
@@ -1425,7 +1425,7 @@ const packedSyncOut = JSON.parse(
     encoding: "utf8",
   }),
 );
-assert.equal(packedSyncOut.data.complete, true);
+assert.equal(packedSyncOut.data.completeness, "complete");
 assert.equal(packedSyncOut.data.completeness, "complete");
 assert.deepStrictEqual(packedSyncOut.data.manifestTicketIds, ["01"]);
 const packedReplicaHistory = JSON.parse(
@@ -1434,7 +1434,7 @@ const packedReplicaHistory = JSON.parse(
     [
       "tickets",
       "history",
-      "--graph-id",
+      "--graph",
       packedSyncOut.data.ticketGraphId,
       "--replica",
       packedReplicaDir,
@@ -1465,7 +1465,7 @@ assert.deepStrictEqual(packedReusedInitOut.data.completedStatuses, ["done"]);
 const packedReusedHistory = JSON.parse(
   execFileSync(
     packedBin,
-    ["tickets", "history", "--graph-id", packedReusedInitOut.data.ticketGraphId],
+    ["tickets", "history", "--graph", packedReusedInitOut.data.ticketGraphId],
     { cwd: repoDir, env: ticketEnv, encoding: "utf8" },
   ),
 );

@@ -10,6 +10,7 @@ import {
   presentLocalExportText,
   presentLocalTranscriptText,
   presentTicketsDepsText,
+  presentTicketsHistoryText,
   presentTicketsStatusText,
 } from "../../src/cli/presenters.ts";
 
@@ -234,7 +235,7 @@ void describe("CLI ticket write result presenters", () => {
     message: "tickets.sqlite is unreadable",
   };
 
-  void it("renders concise status updates on normal success without internal fields or routine queued noise", () => {
+  void it("renders concise status updates on normal success with queued archive factId summary", () => {
     const output = presentTicketsStatusText({
       ticketGraphId: graphId,
       configPath: "/repo/star-tickets.json",
@@ -245,8 +246,8 @@ void describe("CLI ticket write result presenters", () => {
         {
           ticketId: "01",
           filePath: "/repo/issues/01.md",
-          beforeStatus: "open",
-          afterStatus: "in_progress",
+          statusBefore: "open",
+          statusAfter: "in_progress",
           completed: false,
           fileWritten: true,
           fileState: "written",
@@ -255,8 +256,8 @@ void describe("CLI ticket write result presenters", () => {
         {
           ticketId: "02",
           filePath: "/repo/issues/02.md",
-          beforeStatus: "in_progress",
-          afterStatus: "in_progress",
+          statusBefore: "in_progress",
+          statusAfter: "in_progress",
           completed: false,
           fileWritten: false,
           fileState: "unchanged",
@@ -265,8 +266,8 @@ void describe("CLI ticket write result presenters", () => {
         {
           ticketId: "03",
           filePath: "/repo/issues/03.md",
-          beforeStatus: "review",
-          afterStatus: "resolved",
+          statusBefore: "review",
+          statusAfter: "resolved",
           completed: true,
           fileWritten: true,
           fileState: "written",
@@ -282,6 +283,7 @@ void describe("CLI ticket write result presenters", () => {
         "  01  open -> in_progress",
         "  02  in_progress (unchanged)",
         "  03  review -> resolved",
+        "Archive: queued target=https://hub.example.com factId=obs_0123456789abcdef01234567",
       ].join("\n"),
     );
     for (const forbidden of [
@@ -290,7 +292,6 @@ void describe("CLI ticket write result presenters", () => {
       "historyState=",
       "completed=",
       "file=",
-      "Archive: queued",
     ]) {
       assert.equal(output.includes(forbidden), false);
     }
@@ -308,8 +309,8 @@ void describe("CLI ticket write result presenters", () => {
         {
           ticketId: "01",
           filePath: "/repo/issues/01.md",
-          beforeStatus: "open",
-          afterStatus: "in_progress",
+          statusBefore: "open",
+          statusAfter: "in_progress",
           completed: false,
           fileWritten: true,
           fileState: "written",
@@ -335,8 +336,8 @@ void describe("CLI ticket write result presenters", () => {
       configPath: "/repo/star-tickets.json",
       ticketId: "02",
       filePath: "/repo/issues/02.md",
-      beforeBlockedBy: [],
-      afterBlockedBy: ["01", "03"],
+      blockedByBefore: [],
+      blockedByAfter: ["01", "03"],
       fileWritten: true,
       fileState: "written",
       historyRecorded: true,
@@ -344,9 +345,11 @@ void describe("CLI ticket write result presenters", () => {
     }).lines.join("\n");
     assert.equal(
       depsWritten,
-      [`TicketGraph: ${graphId}`, "  02  blocked_by: none -> 01, 03"].join(
-        "\n",
-      ),
+      [
+        `TicketGraph: ${graphId}`,
+        "  02  blocked_by: none -> 01, 03",
+        "Archive: queued target=https://hub.example.com factId=obs_0123456789abcdef01234567",
+      ].join("\n"),
     );
 
     const depsUnchangedConflict = presentTicketsDepsText({
@@ -354,8 +357,8 @@ void describe("CLI ticket write result presenters", () => {
       configPath: "/repo/star-tickets.json",
       ticketId: "02",
       filePath: "/repo/issues/02.md",
-      beforeBlockedBy: ["01", "03"],
-      afterBlockedBy: ["01", "03"],
+      blockedByBefore: ["01", "03"],
+      blockedByAfter: ["01", "03"],
       fileWritten: false,
       fileState: "unchanged",
       historyRecorded: true,
@@ -381,8 +384,8 @@ void describe("CLI ticket write result presenters", () => {
       configPath: "/repo/star-tickets.json",
       ticketId: "02",
       filePath: "/repo/issues/02.md",
-      beforeBlockedBy: ["01"],
-      afterBlockedBy: [],
+      blockedByBefore: ["01"],
+      blockedByAfter: [],
       fileWritten: true,
       fileState: "written",
       historyRecorded: true,
@@ -420,8 +423,8 @@ void describe("CLI ticket write result presenters", () => {
           {
             ticketId: "01",
             filePath: "/repo/issues/01.md",
-            beforeStatus: "in_progress",
-            afterStatus: "in_progress",
+            statusBefore: "in_progress",
+            statusAfter: "in_progress",
             fileState: "unchanged",
             historyState: "failed",
             historyGap,
@@ -429,8 +432,8 @@ void describe("CLI ticket write result presenters", () => {
           {
             ticketId: "02",
             filePath: "/repo/issues/02.md",
-            beforeStatus: "open",
-            afterStatus: "in_progress",
+            statusBefore: "open",
+            statusAfter: "in_progress",
             fileState: "written",
             historyState: "failed",
             historyGap,
@@ -438,8 +441,8 @@ void describe("CLI ticket write result presenters", () => {
           {
             ticketId: "03",
             filePath: "/repo/issues/03.md",
-            beforeStatus: "open",
-            afterStatus: "in_progress",
+            statusBefore: "open",
+            statusAfter: "in_progress",
             fileState: "failed",
             historyState: "failed",
             error: {
@@ -451,8 +454,8 @@ void describe("CLI ticket write result presenters", () => {
           {
             ticketId: "04",
             filePath: "/repo/issues/04.md",
-            beforeStatus: "open",
-            afterStatus: "in_progress",
+            statusBefore: "open",
+            statusAfter: "in_progress",
             fileState: "not_attempted",
             historyState: "not_attempted",
           },
@@ -471,6 +474,57 @@ void describe("CLI ticket write result presenters", () => {
         "  03  open -> in_progress  fileState=failed  historyState=failed  error=[TICKET_STORAGE_ERROR]  historyGap=[TICKET_HISTORY_UNAVAILABLE]  file=/repo/issues/03.md",
         "  04  open (not_attempted)  fileState=not_attempted  historyState=not_attempted  file=/repo/issues/04.md",
       ]),
+    );
+  });
+
+  void it("renders observed sync snapshots without none -> transitions and isolates --include-content blocks", () => {
+    const output = presentTicketsHistoryText({
+      ticketGraphId: graphId,
+      items: [
+        {
+          factId: "obs_0123456789abcdef01234567",
+          ticketGraphId: graphId,
+          operation: "sync",
+          copyRoot: "/repo",
+          configPath: "/repo/star-tickets.json",
+          observedAt: "2026-12-20T00:00:00.000Z",
+          completeness: "complete",
+          archiveMode: "local_only",
+          resultStatus: "succeeded",
+          items: [
+            {
+              seq: 0,
+              ticketId: "01",
+              filePath: "/repo/issues/01.md",
+              fileState: "observed",
+              historyState: "recorded",
+              statusAfter: "open",
+              blockedByAfter: ["00"],
+              content: '---\nid: "01"\nstatus: "open"\n---\n\n# Snapshot\n',
+            },
+          ],
+        },
+      ],
+    }).lines.join("\n");
+
+    assert.equal(output.includes("status=open"), true);
+    assert.equal(output.includes("blockedBy=00"), true);
+    assert.equal(output.includes("status=none -> open"), false);
+    assert.equal(output.includes("blockedBy=none -> 00"), false);
+    assert.equal(output.split("\n").includes("      ---"), false);
+    assert.equal(
+      output.includes(
+        [
+          "      Content:",
+          "        ---",
+          '        id: "01"',
+          '        status: "open"',
+          "        ---",
+          "",
+          "        # Snapshot",
+        ].join("\n"),
+      ),
+      true,
     );
   });
 });
