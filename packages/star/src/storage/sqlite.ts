@@ -6643,46 +6643,6 @@ export class StarStorage {
     };
   }
 
-  listOtherNonTerminalTurnsForWorkerProcess(
-    turnId: string,
-    pid: number | undefined,
-    pgid: number | undefined,
-  ): readonly {
-    readonly sessionId: string;
-    readonly turnId: string;
-    readonly status: TurnStatus;
-  }[] {
-    if (pid === undefined && pgid === undefined) {
-      return [];
-    }
-    const clauses: string[] = [];
-    const params: SQLInputValue[] = [turnId];
-    if (pid !== undefined) {
-      clauses.push("worker_pid = ?");
-      params.push(pid);
-    }
-    if (pgid !== undefined) {
-      clauses.push("worker_pgid = ?");
-      params.push(pgid);
-    }
-    const rows = this.#db
-      .prepare(
-        `SELECT session_id, turn_id, status FROM turns
-         WHERE status IN ('running', 'stopping', 'unknown')
-           AND turn_id != ?
-           AND (${clauses.join(" OR ")})`,
-      )
-      .all(...params);
-    return rows.map((raw) => {
-      const row = asPlainRow(raw);
-      return {
-        sessionId: reqStr(row, "session_id"),
-        turnId: reqStr(row, "turn_id"),
-        status: parseTurnStatus(reqStr(row, "status")),
-      };
-    });
-  }
-
   updateSessionWorkspace(
     sessionId: string,
     patch: {

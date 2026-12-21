@@ -668,7 +668,7 @@ console.log(JSON.stringify({ ok: true, updatedId: "08" }));
         assert.equal(run.turn.status, "completed");
 
         const helpRes = readCapturedResult(cliOutputs.ticketsHelp!);
-        assert.equal(helpRes.hasCallerToken, false);
+        assert.equal(helpRes.hasCallerToken, true);
         assert.equal(helpRes.hasNestedHintEnv, false);
         assert.equal(helpRes.hasWorkerToken, true);
         assert.deepStrictEqual(helpRes.hubVars, []);

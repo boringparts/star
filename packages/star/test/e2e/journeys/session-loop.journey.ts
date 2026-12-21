@@ -253,7 +253,7 @@ const journey: CliJourney = {
       "written-by-star-e2e\n",
     );
 
-    // 4. Second invoke while first session is open -> reuses warm pool (`hits` increments).
+    // 4. Second invoke while first session is open -> gets its own exclusive worker process.
     const invoke2 = await exec({
       name: "invoke2",
       args: [
@@ -282,7 +282,26 @@ const journey: CliJourney = {
     ).data;
     assert.equal(inv2Data.status, "completed");
 
-    // 5. Inspect diagnostics before close: workerPool.hits >= 1 and managed worker PID is alive.
+    // 4b. Follow-up send on session 1 reuses session 1's exclusive worker (`hits` increments).
+    const send1 = await exec({
+      name: "send1",
+      args: ["send", inv1Data.sessionId, "-p", "e2e-followup-turn"],
+      env,
+    });
+    assert.equal(send1.exitCode, 0, send1.stderr);
+    assert.equal(send1.stderr, "");
+    const send1Data = (
+      JSON.parse(send1.stdout) as {
+        readonly data: {
+          readonly sessionId: string;
+          readonly turnId: string;
+          readonly status: string;
+        };
+      }
+    ).data;
+    assert.equal(send1Data.status, "completed");
+
+    // 5. Inspect diagnostics before close: two distinct exclusive worker PIDs are alive and follow-up hit pool.
     const docBefore = await exec({
       name: "doctor-before-close",
       args: ["doctor"],
@@ -307,9 +326,9 @@ const journey: CliJourney = {
     state.daemonPid = docBeforeData.pid;
     assert.ok(
       docBeforeData.workerPool.hits >= 1,
-      `Expected workerPool.hits >= 1, got ${String(docBeforeData.workerPool.hits)}`,
+      `Expected workerPool.hits >= 1 from same-session send, got ${String(docBeforeData.workerPool.hits)}`,
     );
-    assert.ok(docBeforeData.workerPool.managedProcesses.length >= 1);
+    assert.equal(docBeforeData.workerPool.managedProcesses.length, 2);
     const workerPids = docBeforeData.workerPool.managedProcesses.map(
       (p) => p.pid,
     );

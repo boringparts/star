@@ -73,15 +73,8 @@ export type ManagedWorkerLifecycleCallbacks = {
     | ((info: {
         readonly workerId: string;
         readonly harness: string;
-        readonly exclusiveSessionId?: string | undefined;
+        readonly exclusiveSessionId: string;
       }) => ManagedWorkerRegistration)
-    | undefined;
-  readonly onWorkerAttached?:
-    | ((info: {
-        readonly workerId: string;
-        readonly harness: string;
-        readonly sessionId: string;
-      }) => void)
     | undefined;
   readonly onWorkerClosed?: ((workerId: string) => void) | undefined;
 };
@@ -207,10 +200,6 @@ export type HarnessTurnOutcome =
 
 export type ForceStopTurnWorkerResult =
   | { readonly kind: "not_found" }
-  | {
-      readonly kind: "shared_refused";
-      readonly blockingTurnIds: readonly string[];
-    }
   | { readonly kind: "stopped"; readonly confirmed: boolean };
 
 export type HarnessTurnRecoveryRequest = {

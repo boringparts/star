@@ -1016,7 +1016,7 @@ void describe("acp-adapter contracts", () => {
     );
   });
 
-  void it("runs concurrent sessions across different workspaces on one resident process and supports closeSession & evictIdleWorkers", async () => {
+  void it("runs concurrent sessions across different workspaces on distinct exclusive processes, reuses each session's process across turns, and supports closeSession & evictIdleWorkers", async () => {
     const dir = createTempDir("acp-multiws-");
     const binDir = path.join(dir, "bin");
     const wsA = path.join(dir, "ws-a");
@@ -1075,18 +1075,40 @@ void describe("acp-adapter contracts", () => {
       assert.ok(turnA.resultText?.includes(wsA));
       assert.ok(turnB.resultText?.includes(wsB));
 
-      const stats = adapter.getWorkerPoolStats();
-      assert.equal(stats.managedProcesses.length, 1);
-      assert.equal(stats.hits >= 1, true);
+      const statsAfterConcurrent = adapter.getWorkerPoolStats();
+      assert.equal(statsAfterConcurrent.managedProcesses.length, 2);
+      assert.equal(statsAfterConcurrent.hits, 0);
 
       const promptPids = new Set(
         readRpcLog(rpcLogPath)
           .filter((c) => c.method === "session/prompt")
           .map((c) => c.pid),
       );
-      assert.equal(promptPids.size, 1);
+      assert.equal(promptPids.size, 2);
 
+      // Same-session follow-up turn reuses its own exclusive worker process.
+      const turnA2 = await adapter.runTurn(
+        {
+          sessionId: "star_a",
+          turnId: "turn_a_2",
+          nativeSessionId: turnA.observedTarget?.nativeSessionId,
+          target: {
+            harness: "mcode",
+            model: "custom_provider:star-local/star-local",
+          },
+          prompt: "work A2",
+          cwd: wsA,
+          tracingEnabled: false,
+        },
+        () => {},
+      );
+      assert.equal(turnA2.status, "completed");
+      assert.equal(adapter.getWorkerPoolStats().managedProcesses.length, 2);
+      assert.equal(adapter.getWorkerPoolStats().hits >= 1, true);
+
+      // Closing star_a terminates only star_a's worker process.
       await adapter.closeSession("star_a");
+      assert.equal(adapter.getWorkerPoolStats().managedProcesses.length, 1);
       const notYet = await adapter.evictIdleWorkers();
       assert.equal(notYet.evictedCount, 0);
 
@@ -3027,7 +3049,7 @@ rl.on("line", (line) => {
   );
 
   void it(
-    "handles closeSession force on in-flight unknown ACP turns via gentle session/cancel on shared worker and draining pool removal before force-kill",
+    "handles closeSession force on in-flight unknown ACP turns via gentle session/cancel on an exclusive worker without disturbing sibling sessions, and drains pool before force-kill",
     { timeout: 30_000 },
     async () => {
       const dir = createTempDir("acp-unk-close-cross-");
@@ -3248,28 +3270,32 @@ rl.on("line", (line) => {
         const sesB = invB.body.session.sessionId;
         const turnB = invB.body.turn.turnId;
 
-        // Wait until B confirms running on the same shared mcode worker PID as A.
-        let sharedPid: number | undefined;
+        // Wait until B confirms running on its own exclusive mcode worker PID (distinct from A's).
+        let pidA: number | undefined;
+        let pidB: number | undefined;
         const shareDeadline = Date.now() + 5000;
         while (Date.now() < shareDeadline) {
           const detailB = await coordinator.getTurnStatusLive(turnB);
           const diag = await coordinator.getDiagnostics();
           const mcodeProcs = diag.workerPool.managedProcesses.filter(
-            (p) => p.harness === "mcode" && p.activeSessions === 2,
+            (p) => p.harness === "mcode" && p.activeSessions === 1,
           );
-          if (detailB?.turn.status === "running" && mcodeProcs.length === 1) {
-            sharedPid = mcodeProcs[0]?.pid;
+          if (detailB?.turn.status === "running" && mcodeProcs.length === 2) {
+            pidA = mcodeProcs[0]?.pid;
+            pidB = mcodeProcs[1]?.pid;
             break;
           }
           await new Promise((r) => setTimeout(r, 20));
         }
-        assert.ok(sharedPid !== undefined && isPidAlive(sharedPid));
+        assert.ok(pidA !== undefined && pidB !== undefined && pidA !== pidB);
+        assert.equal(isPidAlive(pidA), true);
+        assert.equal(isPidAlive(pidB), true);
 
         const closeA = await coordinator.closeSession(sesA, { force: true });
         assert.equal(
           closeA.ok,
           true,
-          `Counter-example B failed: expected gentle cancel to close shared unknown session A, got ${JSON.stringify(closeA)}`,
+          `Expected gentle cancel to close exclusive unknown session A, got ${JSON.stringify(closeA)}`,
         );
         if (!closeA.ok) return;
         assert.equal(closeA.body.session.lifecycle, "aborted");
@@ -3278,10 +3304,16 @@ rl.on("line", (line) => {
           (await coordinator.getTurnStatusLive(turnA))?.turn.status,
           "interrupted",
         );
-        assert.equal(isPidAlive(sharedPid), true);
         assert.equal(
           (await coordinator.getTurnStatusLive(turnB))?.turn.status,
           "running",
+        );
+        assert.equal(
+          (
+            await coordinator.getDiagnostics()
+          ).workerPool.managedProcesses.filter((p) => p.harness === "mcode")
+            .length,
+          1,
         );
 
         writeFileSync(gateBPath, "go\n", "utf8");

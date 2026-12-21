@@ -1068,7 +1068,7 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
     );
   });
 
-  void it("archives ticket written from a multi-session shared worker without native session ID with unknown origin omitted", async (t) => {
+  void it("archives ticket write origins from concurrent ordinary sessions without allowNestedDispatch and queries them by --turn", async (t) => {
     await withIsolatedTestEnv(
       t,
       { extraEnv: { STAR_HUB_SYNC_INTERVAL_MS: "100" } },
@@ -1117,6 +1117,12 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
           const startedB = path.join(outDir, "started-b");
           const release = path.join(outDir, "release");
           const write31Out = path.join(outDir, "write-31.json");
+          const write32Out = path.join(outDir, "write-32.json");
+          writeFileSync(
+            path.join(issuesDir, "32.md"),
+            '---\nid: "32"\nstatus: "open"\nblocked_by: []\n---\n\n# Written from second ordinary session\n',
+            "utf8",
+          );
 
           ctx.writeFakeConfig({
             harnessVersion: "0.8.8",
@@ -1136,6 +1142,22 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
                 turnStartedFile: startedA,
                 waitForFileBeforeTurnComplete: release,
                 resultText: "done-a",
+                runCommands: [
+                  {
+                    bin: process.execPath,
+                    args: [
+                      ...CLI_PREFIX,
+                      "tickets",
+                      "status",
+                      "32",
+                      "--status",
+                      "in_progress",
+                      "--config",
+                      configPath,
+                    ],
+                    outputFile: write32Out,
+                  },
+                ],
               },
               {
                 matchPrompt: "SHARED_TURN_B",
@@ -1186,6 +1208,7 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
           });
           await waitForFile(startedB);
           await waitForFile(write31Out);
+          await waitForFile(write32Out);
           writeFileSync(release, "go\n", "utf8");
 
           await starClient.waitForTurns({
@@ -1194,6 +1217,7 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
             timeoutMs: 15_000,
           });
           assert.equal(readCapturedStatus(write31Out).status, 0);
+          assert.equal(readCapturedStatus(write32Out).status, 0);
 
           const hubRead = createHubReadClient(hub.baseUrl, READ_TOKEN);
           const hub31 = await waitFor(
@@ -1214,7 +1238,79 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
             "ticket 31 archived",
           );
           assert.equal(hub31.items.length, 1);
-          assert.equal(hub31.items[0]?.items[0]?.ticketChangeOrigin, undefined);
+          assert.deepStrictEqual(hub31.items[0]?.items[0]?.ticketChangeOrigin, {
+            sessionId: sesB.session.sessionId,
+            turnId: turnB.turn.turnId,
+          });
+
+          const hub32 = await waitFor(
+            async () => {
+              const res = await hubRead.api.v2["ticket-history"].$get({
+                query: { ticketGraphId: graph.ticketGraphId, ticketId: "32" },
+              });
+              if (res.status !== 200) {
+                return undefined;
+              }
+              assertHubProtocolV2(res);
+              const page = hubTicketHistoryPageResponseSchema.parse(
+                await res.json(),
+              );
+              return page.totalCount >= 1 ? page : undefined;
+            },
+            15_000,
+            "ticket 32 archived",
+          );
+          assert.equal(hub32.items.length, 1);
+          assert.deepStrictEqual(hub32.items[0]?.items[0]?.ticketChangeOrigin, {
+            sessionId: sesA.session.sessionId,
+            turnId: turnA.turn.turnId,
+          });
+
+          // Both ordinary turns are queryable by originTurnId and exportable via includeWriteTurns.
+          const byTurnA = await hubRead.api.v2["ticket-history"].$get({
+            query: { originTurnId: turnA.turn.turnId },
+          });
+          assert.equal(byTurnA.status, 200);
+          assertHubProtocolV2(byTurnA);
+          const byTurnAPage = hubTicketHistoryPageResponseSchema.parse(
+            await byTurnA.json(),
+          );
+          assert.deepStrictEqual(
+            byTurnAPage.items.flatMap((obs) =>
+              obs.items.map((item) => item.ticketId),
+            ),
+            ["32"],
+          );
+
+          const byTurnB = await hubRead.api.v2["ticket-history"].$get({
+            query: { originTurnId: turnB.turn.turnId },
+          });
+          assert.equal(byTurnB.status, 200);
+          assertHubProtocolV2(byTurnB);
+          const byTurnBPage = hubTicketHistoryPageResponseSchema.parse(
+            await byTurnB.json(),
+          );
+          assert.deepStrictEqual(
+            byTurnBPage.items.flatMap((obs) =>
+              obs.items.map((item) => item.ticketId),
+            ),
+            ["31"],
+          );
+
+          const exportRes = await hubRead.api.v2.export.tickets.$get({
+            query: {
+              ticketGraphId: graph.ticketGraphId,
+              includeWriteTurns: "true",
+            },
+          });
+          assert.equal(
+            exportRes.status,
+            200,
+            `export status=${String(exportRes.status)}`,
+          );
+          const exportBody = await exportRes.text();
+          assert.match(exportBody, new RegExp(turnA.turn.turnId, "u"));
+          assert.match(exportBody, new RegExp(turnB.turn.turnId, "u"));
 
           await starClient.closeSession({ sessionId: sesA.session.sessionId });
           await starClient.closeSession({ sessionId: sesB.session.sessionId });

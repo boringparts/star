@@ -908,8 +908,7 @@ export class AcpAdapter implements HarnessAdapter {
     });
     this.#inflightTurnsBySession.set(request.sessionId, sessionFlightPromise);
 
-    const exclusiveSessionId =
-      request.allowNestedDispatch === true ? request.sessionId : undefined;
+    const exclusiveSessionId = request.sessionId;
     let acquired: { readonly worker: PooledWorker; readonly cacheHit: boolean };
     try {
       try {
@@ -917,9 +916,7 @@ export class AcpAdapter implements HarnessAdapter {
           harness: this.harness,
           sessionId: request.sessionId,
           turnId: request.turnId,
-          ...(exclusiveSessionId !== undefined ? { exclusiveSessionId } : {}),
           allowMultiplexIfSessionOwned: true,
-          allowConcurrentSessions: true,
           ...(this.#managedWorkerCallbacks?.onWorkerClosed !== undefined
             ? { onWorkerClosed: this.#managedWorkerCallbacks.onWorkerClosed }
             : {}),
@@ -927,20 +924,19 @@ export class AcpAdapter implements HarnessAdapter {
             const workerReg = this.#managedWorkerCallbacks?.onWorkerCreated?.({
               workerId,
               harness: this.harness,
-              ...(exclusiveSessionId !== undefined
-                ? { exclusiveSessionId }
-                : {}),
+              exclusiveSessionId,
             });
             const extraManagedEnv: Record<string, string> = {
               ...workerReg?.env,
-              ...(exclusiveSessionId !== undefined &&
-              request.managedCallerEnv !== undefined
+              ...(request.managedCallerEnv !== undefined
                 ? {
                     STAR_MANAGED_SESSION_ID: request.managedCallerEnv.sessionId,
                     STAR_MANAGED_CALLER_TOKEN:
                       request.managedCallerEnv.callerToken,
-                    STAR_MANAGED_NESTED_DISPATCH: "1",
                   }
+                : {}),
+              ...(request.allowNestedDispatch === true
+                ? { STAR_MANAGED_NESTED_DISPATCH: "1" }
                 : {}),
             };
             const cliVersion = await this.#readVerifiedVersion(
@@ -980,11 +976,6 @@ export class AcpAdapter implements HarnessAdapter {
       }
 
       const { worker } = acquired;
-      this.#managedWorkerCallbacks?.onWorkerAttached?.({
-        workerId: worker.workerId,
-        harness: this.harness,
-        sessionId: request.sessionId,
-      });
       if (!this.#workerMeta.has(worker)) {
         const storedInit = this.#initByClient.get(worker.client);
         this.#workerMeta.set(worker, {
