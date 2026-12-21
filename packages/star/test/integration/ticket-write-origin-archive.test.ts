@@ -1109,7 +1109,7 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
           });
           writeFileSync(
             path.join(issuesDir, "31.md"),
-            '---\nid: "31"\nstatus: "open"\nblocked_by: []\n---\n\n# Written from ambiguous shared worker\n',
+            '---\nid: "31"\nstatus: "open"\nblocked_by: []\n---\n\n# Written from first ordinary session\n',
             "utf8",
           );
 

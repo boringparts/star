@@ -129,7 +129,10 @@ import {
   resolveStarPaths,
   sha256Hex,
 } from "../shared/paths.ts";
-import { inspectWorktreesDirOwnership } from "../shared/worktree-owner.ts";
+import {
+  inspectWorktreesDirOwnership,
+  SHARED_IN_USE_KEEP_WORKTREE_SUFFIX,
+} from "../shared/worktree-owner.ts";
 import {
   inspectWorkerProcessExecution,
   isDiskFullError,
@@ -3208,9 +3211,7 @@ export class DaemonCoordinator {
         const keep =
           options.forceKeepWorktree || options.workspace.keepWorktree;
         const userSummary = activeUsers.map((u) => u.sessionId).join(", ");
-        const keepSuffix = keep
-          ? " keepWorktree is enabled; it will transition to terminal explicit_keep after the last active shared session closes."
-          : "";
+        const keepSuffix = keep ? SHARED_IN_USE_KEEP_WORKTREE_SUFFIX : "";
         const detail =
           activeUsers.length > 0
             ? `Retained worktree at '${wtPath}': still in use by active session(s) ${userSummary}.${keepSuffix}`
@@ -3291,9 +3292,9 @@ export class DaemonCoordinator {
           return {
             worktreeRetained: true,
             worktreePath: wtPath,
-            worktreeRetainedReason: keep ? "explicit_keep" : "active_session",
+            worktreeRetainedReason: keep ? "shared_in_use" : "active_session",
             worktreeRetainedDetail: keep
-              ? `Retained worktree at '${wtPath}': keepWorktree is enabled while owner session '${currentOwner.sessionId}' is still active.`
+              ? `Retained worktree at '${wtPath}': still in use by active owner session '${currentOwner.sessionId}'.${SHARED_IN_USE_KEEP_WORKTREE_SUFFIX}`
               : `Retained worktree at '${wtPath}': owner session '${currentOwner.sessionId}' is still open or has an active/unconfirmed turn.`,
             ...(currentOwner.workspace.reclamation !== undefined
               ? {

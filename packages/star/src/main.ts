@@ -2867,7 +2867,17 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 );
               }
               if (res.kind === "unsettled") {
-                return outcome.failure.unsettled(res.result);
+                const recommendedAction = res.result.blockedByUnknown
+                  ? "Inspect UnknownTurns with 'star status <turnId>' (or force-stop that session's exclusive worker with 'star kill <sessionId>')."
+                  : res.result.timedOut
+                    ? "Re-run 'star wait' to keep waiting or inspect PendingTurns with 'star status <turnId>'."
+                    : undefined;
+                return outcome.failure.unsettled({
+                  ...res.result,
+                  ...(recommendedAction !== undefined
+                    ? { recommendedAction }
+                    : {}),
+                });
               }
               return outcome.data.waited(res.result);
             },
@@ -2883,6 +2893,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             readonly pendingTurnIds: readonly string[];
             readonly blockedByUnknown?: boolean | undefined;
             readonly timedOut?: boolean | undefined;
+            readonly recommendedAction?: string | undefined;
             readonly turns: readonly Turn[];
           }) => {
             const counts: Record<string, number> = {
@@ -2963,14 +2974,8 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 }
               }
             }
-            if (payload.blockedByUnknown) {
-              lines.push(
-                "Next: Inspect UnknownTurns with 'star status <turnId>' (or force-stop a single-session worker with 'star kill <sessionId>').",
-              );
-            } else if (payload.timedOut) {
-              lines.push(
-                "Next: Re-run 'star wait' to keep waiting or inspect PendingTurns with 'star status <turnId>'.",
-              );
+            if (payload.recommendedAction !== undefined) {
+              lines.push(`Next: ${payload.recommendedAction}`);
             }
             return text.lines(lines);
           };
@@ -4875,7 +4880,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Workspace retention & safety:",
           "  `--keep-worktree` is owned solely by `star close` (not `create` or `invoke`). If active shared sessions still use the worktree, `star close <sessionId> --keep-worktree` records `keepWorktree=true` and reports transitional `shared_in_use`; it transitions to terminal `explicit_keep` (and confirms to the original Hub to unblock Hub switching) only after the last shared session closes.",
-          "  Active turns block non-forced close; `--force` (equivalent to `star kill`) requests force-stop first and refuses cleanly if the worker is shared or stop cannot be confirmed.",
+          "  Active turns block non-forced close; `--force` (equivalent to `star kill`) requests force-stop first and refuses cleanly if stop cannot be confirmed.",
           "  `inherit` workspaces are never modified or deleted (except when an inner session shares a parent's managed `worktree`, where physical reclamation defers with `shared_in_use` until the last active user session closes). Dirty `worktree` directories (uncommitted or non-ignored untracked changes) are retained and reported automatically; clean/ignored-only worktrees are removed after live Git verification while recording historical reclamation evidence (using an existing local branch ref containing HEAD, or creating `refs/star/sessions/<sessionId>`).",
           "  Local transcripts, sparse usage ledger entries, and `--request-id` receipts remain preserved on the node after closing. Requires `--allow-nested-dispatch` under `STAR_MANAGED`.",
         ]),
@@ -4900,7 +4905,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
               },
               conflict: {
                 description:
-                  "Session cannot be closed because an active turn is running or shares a worker",
+                  "Session cannot be closed because an active turn is running or could not be confirmed stopped",
                 exitCode: 1,
                 schema: cliFailurePayloadSchema,
               },
@@ -5019,7 +5024,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         },
         helpSupplement: text.lines([
           "Workspace retention & safety:",
-          "  Equivalent to `star close --force`. Attempts to force-stop active execution first and refuses cleanly (retaining session and worktree) if the worker is shared or stop cannot be confirmed.",
+          "  Equivalent to `star close --force`. Attempts to force-stop active execution first and refuses cleanly (retaining session and worktree) if stop cannot be confirmed.",
           "  `inherit` workspaces are never deleted (when sharing a parent's managed `worktree`, physical reclamation defers with `shared_in_use` until the last active user session closes). Dirty `worktree` directories are retained and reported; clean/ignored-only worktrees are removed after live Git verification while recording historical reclamation evidence (using an existing local branch ref containing HEAD, or creating `refs/star/sessions/<sessionId>`). Local transcripts and `--request-id` receipts remain preserved. Requires `--allow-nested-dispatch` under `STAR_MANAGED`.",
         ]),
         input: killInputSchema,
@@ -5043,7 +5048,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
               },
               conflict: {
                 description:
-                  "Force-close was refused because execution is shared or could not be confirmed stopped; session and worktree retained",
+                  "Force-close was refused because active execution could not be confirmed stopped; session and worktree retained",
                 exitCode: 1,
                 schema: cliFailurePayloadSchema,
               },

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -13,7 +13,9 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { createStarClient, isStarClientError } from "@boringparts/star";
 import { z } from "zod";
@@ -3159,6 +3161,180 @@ exec ${JSON.stringify(realGit)} "$@"
 
         await sdk.closeSession({ sessionId: createdC.session.sessionId });
       });
+    },
+  );
+
+  void it(
+    "keeps worktree retention at shared_in_use when child closes first with keepWorktree while owner is open, then transitions to explicit_keep and unblocks Hub switch",
+    { timeout: 60_000 },
+    async (t) => {
+      const ingestToken = "tok_ingest_child_first_keep";
+      const readToken = "tok_read_child_first_keep";
+      const startHub = async (dbPath: string) => {
+        const entry = fileURLToPath(import.meta.resolve("@star/api/server"));
+        const server: ChildProcess = spawn(
+          process.execPath,
+          ["--disable-warning=ExperimentalWarning", entry],
+          {
+            env: {
+              ...process.env,
+              PORT: "0",
+              HOST: "127.0.0.1",
+              STAR_HUB_DB_PATH: dbPath,
+              STAR_HUB_INGEST_TOKEN: ingestToken,
+              STAR_HUB_READ_TOKEN: readToken,
+            },
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+        let stderrBuf = "";
+        server.stderr?.setEncoding("utf8");
+        server.stderr?.on("data", (chunk: string) => {
+          stderrBuf += chunk;
+        });
+        const stop = async () => {
+          if (server.exitCode !== null || server.signalCode !== null) {
+            return;
+          }
+          const closed = new Promise<void>((resolve) => {
+            server.once("close", () => resolve());
+          });
+          server.kill("SIGTERM");
+          await closed;
+        };
+        const baseUrl = await new Promise<string>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            reject(new Error(`Hub startup timeout. stderr=${stderrBuf}`));
+          }, 15_000);
+          if (server.stdout === null) {
+            clearTimeout(timer);
+            reject(new Error("Missing stdout on Hub child process"));
+            return;
+          }
+          const rl = createInterface({ input: server.stdout });
+          rl.on("line", (line) => {
+            const match = /Hub API listening on (https?:\/\/[^\s]+)/u.exec(
+              line,
+            );
+            if (match?.[1] !== undefined) {
+              clearTimeout(timer);
+              rl.close();
+              resolve(match[1]);
+            }
+          });
+          server.once("exit", (code, signal) => {
+            clearTimeout(timer);
+            rl.close();
+            reject(
+              new Error(
+                `Hub exited early code=${String(code)} signal=${String(signal)} stderr=${stderrBuf}`,
+              ),
+            );
+          });
+        });
+        return { baseUrl, stop };
+      };
+
+      const hubRoot = mkdtempSync(path.join(tmpdir(), "star-child-keep-hubs-"));
+      const hubA = await startHub(path.join(hubRoot, "hub-a.sqlite"));
+      const hubB = await startHub(path.join(hubRoot, "hub-b.sqlite"));
+      t.after(async () => {
+        await hubA.stop();
+        await hubB.stop();
+        rmSync(hubRoot, { recursive: true, force: true });
+      });
+
+      await withIsolatedTestEnv(
+        t,
+        {
+          extraEnv: {
+            STAR_NODE_NAME: "node-child-first-keep",
+            STAR_HUB_SYNC_INTERVAL_MS: "40",
+            STAR_HUB_RETRY_BASE_MS: "40",
+            STAR_HUB_RETRY_MAX_MS: "80",
+          },
+        },
+        async (ctx) => {
+          const sdk = createStarClient({ cwd: ctx.repoDir, env: ctx.env });
+          try {
+            await sdk.configureNode({
+              hubUrl: hubA.baseUrl,
+              ingestToken,
+            });
+            const owner = (
+              await sdk.createSession({
+                harness: "mcode",
+                model: "acme/shared-model",
+                workspace: "worktree",
+                cwd: ctx.repoDir,
+              })
+            ).session;
+            const wtPath = owner.workspace.worktreePath!;
+            const child = (
+              await sdk.createSession({
+                harness: "mcode",
+                model: "acme/shared-model",
+                workspace: "inherit",
+                cwd: wtPath,
+              })
+            ).session;
+
+            // Close child FIRST with keepWorktree: true while owner is still open.
+            const childClose = await sdk.closeSession({
+              sessionId: child.sessionId,
+              keepWorktree: true,
+            });
+            assert.equal(childClose.worktreeRetained, true);
+            assert.equal(childClose.worktreeRetainedReason, "shared_in_use");
+            assert.match(
+              childClose.worktreeRetainedDetail ?? "",
+              /explicit_keep/u,
+            );
+
+            const ownerStatus = await sdk.getSessionStatus({
+              sessionId: owner.sessionId,
+            });
+            assert.equal(ownerStatus.session.workspace.keepWorktree, true);
+            assert.equal(
+              ownerStatus.session.workspace.worktreeRetainedReason,
+              "shared_in_use",
+            );
+            assert.match(
+              ownerStatus.session.workspace.worktreeRetainedDetail ?? "",
+              /explicit_keep/u,
+            );
+
+            // Closing owner transitions to terminal explicit_keep and allows switching to Hub B.
+            const ownerClose = await sdk.closeSession({
+              sessionId: owner.sessionId,
+            });
+            assert.equal(ownerClose.worktreeRetained, true);
+            assert.equal(ownerClose.worktreeRetainedReason, "explicit_keep");
+            assert.equal(existsSync(wtPath), true);
+
+            const syncDeadline = Date.now() + 10_000;
+            while (Date.now() < syncDeadline) {
+              const st = await sdk.getSessionStatus({
+                sessionId: owner.sessionId,
+              });
+              if (
+                st.archiveSync?.state === "confirmed" &&
+                st.archiveSync.pendingCount === 0
+              ) {
+                break;
+              }
+              await new Promise((r) => setTimeout(r, 50));
+            }
+
+            await sdk.configureNode({
+              hubUrl: hubB.baseUrl,
+              ingestToken,
+            });
+          } finally {
+            await sdk.stopDaemon();
+          }
+        },
+      );
     },
   );
 });

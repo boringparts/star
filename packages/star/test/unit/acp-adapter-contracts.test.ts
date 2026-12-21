@@ -3562,6 +3562,131 @@ rl.on("line", (line) => {
     }
   });
 
+  void it("preserves observedTarget and completes follow-up turns for default model with omitted effort after async config_option_update", async () => {
+    for (const scenario of [
+      {
+        name: "mode-only initial configOptions",
+        omitModelOnSessionNew: true,
+        omitConfigOptionsOnSessionNew: false,
+      },
+      {
+        name: "omitted initial configOptions",
+        omitModelOnSessionNew: false,
+        omitConfigOptionsOnSessionNew: true,
+      },
+    ]) {
+      const dir = createTempDir("acp-async-default-");
+      const binDir = path.join(dir, "bin");
+      const cfgPath = path.join(dir, "fake-acp.json");
+      installFakeAcpBinaries({
+        binDir,
+        configPath: cfgPath,
+        installMcode: false,
+        installAgy: true,
+      });
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          harnessVersion: "1.5.30",
+          authenticated: true,
+          omitModelOnSessionNew: scenario.omitModelOnSessionNew,
+          omitConfigOptionsOnSessionNew: scenario.omitConfigOptionsOnSessionNew,
+          configOptionUpdateDelayMs: 60,
+          omitMcodeModelMeta: true,
+          models: [
+            {
+              model: "gemini-4-neon",
+              supportedEfforts: ["high"],
+              defaultEffort: "high",
+              enabled: true,
+            },
+            {
+              model: "gemini-4-carbon",
+              supportedEfforts: ["low", "medium"],
+              defaultEffort: "medium",
+              enabled: true,
+            },
+          ],
+        }),
+        "utf8",
+      );
+
+      const adapter = createAgyAdapter({
+        pool: new StdioWorkerPool(),
+        controlRpcTimeoutMs: 500,
+        daemonEnv: {
+          PATH: binDir,
+          HOME: dir,
+          STAR_DISABLE_AGY_QUOTA: "1",
+        },
+      });
+      try {
+        const turn1 = await adapter.runTurn(
+          {
+            sessionId: "ses_async_default",
+            turnId: "trn_async_default_1",
+            target: {
+              harness: "agy",
+              model: "gemini-4-neon",
+            },
+            prompt: "turn 1 default model",
+            cwd: dir,
+            tracingEnabled: false,
+          },
+          () => {},
+        );
+        assert.equal(
+          turn1.status,
+          "completed",
+          `${scenario.name} turn1: ${turn1.error?.message ?? ""}`,
+        );
+        assert.equal(
+          turn1.observedTarget?.model,
+          "gemini-4-neon",
+          `${scenario.name} turn1 must observe model`,
+        );
+        assert.equal(
+          turn1.observedTarget?.effort,
+          "high",
+          `${scenario.name} turn1 must observe effort`,
+        );
+
+        const turn2 = await adapter.runTurn(
+          {
+            sessionId: "ses_async_default",
+            turnId: "trn_async_default_2",
+            target: {
+              harness: "agy",
+              model: "gemini-4-neon",
+            },
+            nativeSessionId: turn1.observedTarget?.nativeSessionId,
+            prompt: "turn 2 follow-up",
+            cwd: dir,
+            tracingEnabled: false,
+          },
+          () => {},
+        );
+        assert.equal(
+          turn2.status,
+          "completed",
+          `${scenario.name} turn2: ${turn2.error?.message ?? ""}`,
+        );
+        assert.equal(
+          turn2.observedTarget?.model,
+          "gemini-4-neon",
+          `${scenario.name} turn2 must observe model`,
+        );
+        assert.equal(
+          turn2.observedTarget?.effort,
+          "high",
+          `${scenario.name} turn2 must observe effort`,
+        );
+      } finally {
+        await adapter.shutdown();
+      }
+    }
+  });
+
   void it("fails probe with protocol_error and fails runTurn without sending prompt when model configOptions never arrive", async () => {
     const dir = createTempDir("acp-missing-model-");
     const binDir = path.join(dir, "bin");

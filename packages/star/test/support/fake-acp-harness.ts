@@ -89,6 +89,7 @@ export type FakeAcpConfig = {
   readonly quotaWindows?: readonly FakeAcpQuotaWindow[] | undefined;
   readonly models?: readonly FakeAcpModelConfig[] | undefined;
   readonly omitModelOnSessionNew?: boolean | undefined;
+  readonly omitConfigOptionsOnSessionNew?: boolean | undefined;
   readonly configOptionUpdateDelayMs?: number | undefined;
   readonly omitMcodeModelMeta?: boolean | undefined;
   readonly recordRpcLogPath?: string | undefined;
@@ -410,20 +411,28 @@ rl.on("line", (line) => {
     if (cfg.sessionsFile) {
       writeSessionEntry(cfg.sessionsFile, sessionId, state);
     }
-    if (cfg.omitModelOnSessionNew === true) {
-      reply(msg.id, {
-        sessionId,
-        configOptions: [
-          {
-            id: "mode",
-            category: "mode",
-            name: "Mode",
-            type: "select",
-            currentValue: "default",
-            options: [{ value: "default", name: "Default" }],
-          },
-        ],
-      });
+    if (
+      cfg.omitModelOnSessionNew === true ||
+      cfg.omitConfigOptionsOnSessionNew === true
+    ) {
+      reply(
+        msg.id,
+        cfg.omitConfigOptionsOnSessionNew === true
+          ? { sessionId }
+          : {
+              sessionId,
+              configOptions: [
+                {
+                  id: "mode",
+                  category: "mode",
+                  name: "Mode",
+                  type: "select",
+                  currentValue: "default",
+                  options: [{ value: "default", name: "Default" }],
+                },
+              ],
+            },
+      );
       if (typeof cfg.configOptionUpdateDelayMs === "number") {
         const timer = setTimeout(() => {
           if (!sessions.has(sessionId)) return;

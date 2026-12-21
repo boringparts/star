@@ -102,6 +102,7 @@ import {
 } from "../shared/env.ts";
 import { canonicalizePath, findManagedWorktreeRoot } from "../shared/paths.ts";
 import { assertSupportedStateDirGeneration } from "../shared/state-generation.ts";
+import { SHARED_IN_USE_KEEP_WORKTREE_SUFFIX } from "../shared/worktree-owner.ts";
 import {
   inspectWorkerProcessExecution,
   isLiveManagedWorkerAssessment,
@@ -1693,11 +1694,17 @@ export class StarStorage {
   #scrubWorktreeRetentionDetailForHubInTx(options: {
     readonly worktreePath: string | undefined;
     readonly retentionReason: WorktreeRetentionReason | undefined;
+    readonly keepWorktree: boolean;
     readonly detail: string | undefined;
     readonly canonicalTargetHubUrl: string;
   }): string | undefined {
-    const { worktreePath, retentionReason, detail, canonicalTargetHubUrl } =
-      options;
+    const {
+      worktreePath,
+      retentionReason,
+      keepWorktree,
+      detail,
+      canonicalTargetHubUrl,
+    } = options;
     if (detail === undefined || worktreePath === undefined) {
       return detail;
     }
@@ -1712,9 +1719,7 @@ export class StarStorage {
       return `Retained worktree at '${worktreePath}': keepWorktree is enabled.`;
     }
     if (retentionReason === "shared_in_use") {
-      const keepSuffix = detail.includes("explicit_keep")
-        ? " keepWorktree is enabled; it will transition to terminal explicit_keep after the last active shared session closes."
-        : "";
+      const keepSuffix = keepWorktree ? SHARED_IN_USE_KEEP_WORKTREE_SUFFIX : "";
       return `Retained worktree at '${worktreePath}': still in use by active session(s).${keepSuffix}`;
     }
     return `Retained worktree at '${worktreePath}': ${retentionReason ?? "retained"}.`;
@@ -1751,6 +1756,7 @@ export class StarStorage {
     const scrubbedDetail = this.#scrubWorktreeRetentionDetailForHubInTx({
       worktreePath: worktreePathHint ?? workspace.worktreePath,
       retentionReason: workspace.worktreeRetainedReason,
+      keepWorktree: workspace.keepWorktree,
       detail: workspace.worktreeRetainedDetail,
       canonicalTargetHubUrl,
     });
@@ -1813,6 +1819,7 @@ export class StarStorage {
         this.#scrubWorktreeRetentionDetailForHubInTx({
           worktreePath: mw.worktreePath,
           retentionReason: mw.retentionReason,
+          keepWorktree: mw.keepWorktree,
           detail: rawDetail,
           canonicalTargetHubUrl,
         }) ?? rawDetail;
@@ -1838,6 +1845,7 @@ export class StarStorage {
         this.#scrubWorktreeRetentionDetailForHubInTx({
           worktreePath: mw.worktreePath,
           retentionReason: mw.retentionReason,
+          keepWorktree: mw.keepWorktree,
           detail: rawDetail,
           canonicalTargetHubUrl,
         }) ?? rawDetail;
@@ -3577,8 +3585,7 @@ export class StarStorage {
     if (isTerminalManagedWorktreeState(mw.state)) {
       return;
     }
-    const nextReason: WorktreeRetentionReason | undefined =
-      mw.retentionReason === undefined ? "explicit_keep" : mw.retentionReason;
+    const activeUserIds = this.listActiveWorktreeUserSessionIds(mw.worktreeId);
     const creatorRowRaw = this.#db
       .prepare("SELECT keep_worktree FROM sessions WHERE session_id = ?")
       .get(mw.creatorSessionId);
@@ -3586,12 +3593,29 @@ export class StarStorage {
       creatorRowRaw !== undefined
         ? reqBool(asPlainRow(creatorRowRaw), "keep_worktree")
         : mw.keepWorktree;
+    // Keep transitional `shared_in_use` whenever any active session (including an
+    // open creator) still holds the worktree; only terminal close promotes to `explicit_keep`.
+    const nextReason: WorktreeRetentionReason | undefined =
+      mw.retentionReason === undefined
+        ? activeUserIds.length > 0
+          ? "shared_in_use"
+          : "explicit_keep"
+        : mw.retentionReason;
+    const nextRetentionDetail =
+      nextReason === "shared_in_use" &&
+      activeUserIds.length > 0 &&
+      (mw.retentionReason === undefined || !prevCreatorKeep)
+        ? `Retained worktree at '${mw.worktreePath}': still in use by active session(s) ${activeUserIds.join(", ")}.${SHARED_IN_USE_KEEP_WORKTREE_SUFFIX}`
+        : undefined;
 
     const synced = this.#syncCreatorManagedWorktreeInTx({
       creatorSessionId: mw.creatorSessionId,
       keepWorktree: true,
       worktreeRetained: true,
       ...(nextReason !== undefined ? { retentionReason: nextReason } : {}),
+      ...(nextRetentionDetail !== undefined
+        ? { retentionDetail: nextRetentionDetail }
+        : {}),
       observedAt,
     });
     if (

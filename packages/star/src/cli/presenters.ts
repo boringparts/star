@@ -958,12 +958,11 @@ export function presentLocalTurnsText(payload: TurnsPageResponse) {
 function appendTicketArchiveStatusLine(
   lines: string[],
   archiveStatus: TicketArchiveStatus | undefined,
-  includeQueued: boolean,
 ): void {
   if (archiveStatus === undefined) {
     return;
   }
-  if (includeQueued && archiveStatus.state === "queued") {
+  if (archiveStatus.state === "queued") {
     const target = archiveStatus.archiveHubUrl ?? "-";
     const factPart =
       archiveStatus.factId !== undefined
@@ -1004,7 +1003,7 @@ function appendTicketHistoryStatusLines(
       `ArchiveNotice: [${archiveNotice.code}] queued=${String(archiveNotice.queued)} ${toSingleSafeLine(archiveNotice.message, "-")}`,
     );
   }
-  appendTicketArchiveStatusLine(lines, archiveStatus, true);
+  appendTicketArchiveStatusLine(lines, archiveStatus);
 }
 
 function formatTicketStatusItemSummary(item: {
@@ -1078,7 +1077,7 @@ export function formatTicketFailureText(
       `ArchiveNotice: [${payload.archiveNotice.code}] queued=${String(payload.archiveNotice.queued)} ${toSingleSafeLine(payload.archiveNotice.message, "-")}`,
     );
   }
-  appendTicketArchiveStatusLine(lines, payload.archiveStatus, true);
+  appendTicketArchiveStatusLine(lines, payload.archiveStatus);
   if (payload.items !== undefined) {
     for (const item of payload.items) {
       const statusSummary = formatTicketStatusItemSummary(item);

@@ -1428,7 +1428,9 @@ export class AcpAdapter implements HarnessAdapter {
                 nativeSessionId: request.nativeSessionId,
                 cwd: request.cwd,
                 catalogConfigOptions: cfg,
-                ...(cfg.length > 0 ? { configuredConfigOptions: cfg } : {}),
+                ...(hasSelectableAcpModelOption(cfg)
+                  ? { configuredConfigOptions: cfg }
+                  : {}),
                 promptEverDispatched: true,
               };
             } catch (error) {
@@ -1483,7 +1485,9 @@ export class AcpAdapter implements HarnessAdapter {
               nativeSessionId: created.sessionId,
               cwd: request.cwd,
               catalogConfigOptions: cfg,
-              ...(cfg.length > 0 ? { configuredConfigOptions: cfg } : {}),
+              ...(hasSelectableAcpModelOption(cfg)
+                ? { configuredConfigOptions: cfg }
+                : {}),
               promptEverDispatched: false,
             };
           }
@@ -1514,13 +1518,24 @@ export class AcpAdapter implements HarnessAdapter {
         }
 
         // 2. Apply and strictly validate model, permission mode, and optional effort.
+        // Never let an incomplete configOptions snapshot shadow a selectable one.
         const bufferedConfig = configUpdatesBySession.get(turnNativeSessionId);
         let currentConfig =
-          bufferedConfig ??
-          sessionState.configuredConfigOptions ??
-          sessionState.catalogConfigOptions;
+          bufferedConfig !== undefined &&
+          hasSelectableAcpModelOption(bufferedConfig)
+            ? bufferedConfig
+            : sessionState.configuredConfigOptions !== undefined &&
+                hasSelectableAcpModelOption(
+                  sessionState.configuredConfigOptions,
+                )
+              ? sessionState.configuredConfigOptions
+              : hasSelectableAcpModelOption(sessionState.catalogConfigOptions)
+                ? sessionState.catalogConfigOptions
+                : (bufferedConfig ??
+                  sessionState.configuredConfigOptions ??
+                  sessionState.catalogConfigOptions);
         if (hasSelectableAcpModelOption(currentConfig)) {
-          if (bufferedConfig !== undefined) {
+          if (bufferedConfig === currentConfig) {
             sessionState.catalogConfigOptions = bufferedConfig;
           }
         } else {
@@ -1603,9 +1618,7 @@ export class AcpAdapter implements HarnessAdapter {
         }
 
         let latestSetConfig: readonly AcpConfigOption[] | undefined =
-          plan.steps.length === 0
-            ? sessionState.configuredConfigOptions
-            : undefined;
+          plan.steps.length === 0 ? currentConfig : undefined;
         let activeConfigForEffort = currentConfig;
 
         for (const step of plan.steps) {

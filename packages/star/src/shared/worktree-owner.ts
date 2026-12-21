@@ -17,6 +17,9 @@ import {
 
 export const worktreeOwnerMarkerFileName = ".star-worktree-owner.json";
 
+export const SHARED_IN_USE_KEEP_WORKTREE_SUFFIX =
+  " keepWorktree is enabled; it will transition to terminal explicit_keep after the last active shared session closes.";
+
 export const worktreeOwnerFileSchema = z.object({
   schemaVersion: z.literal(3),
   stateDirRealpathHash: z.string().min(16),

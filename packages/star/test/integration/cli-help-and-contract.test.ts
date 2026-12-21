@@ -893,6 +893,24 @@ void describe("star CLI help, structured schema contracts, and runtime behavior 
           });
           assert.equal(h.exitCode, 0);
           assert.match(h.stdout, /refs\/star\/sessions/u);
+          if (cmd === "close" || cmd === "kill") {
+            assert.doesNotMatch(
+              h.stdout,
+              /worker is shared|shares a worker|execution is shared/iu,
+              `${cmd} --help must not retain obsolete shared-worker wording`,
+            );
+            const f = await runSourceCliCommand({
+              args: [cmd, "--schema=failures:structured"],
+              cwd: envCtx.repoDir,
+              env: envCtx.env,
+            });
+            assert.equal(f.exitCode, 0);
+            assert.doesNotMatch(
+              f.stdout,
+              /worker is shared|shares a worker|execution is shared/iu,
+              `${cmd} --schema=failures:structured must not retain obsolete shared-worker wording`,
+            );
+          }
         }
 
         // 3. Runtime parity: worktree only checks out committed HEAD, excluding uncommitted files.
