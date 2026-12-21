@@ -14,7 +14,6 @@ import {
 import {
   daemonDiagnosticsSchema,
   daemonStopBlockerSchema,
-  doctorArchiveSummarySchema,
   doctorConfigReportSchema,
   doctorHarnessesSummarySchema,
   doctorNodeSummarySchema,
@@ -522,7 +521,6 @@ export const doctorResponseSchema = z.object({
   harnessesSummary: doctorHarnessesSummarySchema.optional(),
   storageCheck: doctorStorageSummarySchema.optional(),
   configReport: doctorConfigReportSchema.optional(),
-  archiveSummary: doctorArchiveSummarySchema.optional(),
   diagnostics: daemonDiagnosticsSchema.optional(),
 });
 export type DoctorResponse = z.output<typeof doctorResponseSchema>;
@@ -1062,6 +1060,7 @@ export const nodeSetupResultSchema = z.strictObject({
   pendingOutboxCount: z.number().int().nonnegative().optional(),
   activeArchivedSessionIds: z.array(sessionIdSchema).optional(),
   retainedArchivedWorktreeSessionIds: z.array(sessionIdSchema).optional(),
+  backfillNote: z.string().min(1).optional(),
 });
 export type NodeSetupResult = z.output<typeof nodeSetupResultSchema>;
 

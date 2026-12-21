@@ -288,7 +288,6 @@ export type DoctorOverallStatus = z.output<typeof doctorOverallStatusSchema>;
 
 export const doctorNodeSummarySchema = z.object({
   nodeId: nodeIdSchema.optional(),
-  daemonRunning: z.boolean(),
   pid: z.number().int().positive().optional(),
   daemonInstanceId: z.string().min(1).optional(),
   startedAt: isoTimestampSchema.optional(),
@@ -307,7 +306,6 @@ export const doctorHarnessesSummarySchema = z.object({
   allReady: z.boolean(),
   anyReady: z.boolean(),
   canDispatch: z.boolean(),
-  harnesses: z.array(harnessHealthSchema),
 });
 export type DoctorHarnessesSummary = z.output<
   typeof doctorHarnessesSummarySchema
@@ -390,11 +388,3 @@ export const doctorConfigReportSchema = z.object({
   hasPendingConfigChanges: z.boolean(),
 });
 export type DoctorConfigReport = z.output<typeof doctorConfigReportSchema>;
-
-export const doctorArchiveSummarySchema = z.object({
-  hubUrl: z.string().min(1).optional(),
-  paused: z.boolean().optional(),
-  sync: hubOutboxSyncStatusSchema.optional(),
-  scopeNote: z.string().min(1).optional(),
-});
-export type DoctorArchiveSummary = z.output<typeof doctorArchiveSummarySchema>;

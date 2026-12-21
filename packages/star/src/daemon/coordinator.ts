@@ -1308,7 +1308,14 @@ export class DaemonCoordinator {
   }
 
   #buildDiagnostics(catalog: RawCatalog): DaemonDiagnostics {
-    const storageStats = this.#storage.getStorageAndOutboxStats();
+    const archive = this.getArchiveConfig();
+    const configuredHubUrl =
+      archive.ok && archive.archiveMode === "hub"
+        ? archive.archiveHubUrl
+        : undefined;
+    const storageStats = this.#storage.getStorageAndOutboxStats(
+      configuredHubUrl ?? null,
+    );
     let hits = 0;
     let misses = 0;
     let evictions = 0;
@@ -1324,12 +1331,10 @@ export class DaemonCoordinator {
       evictions += adapterStats.evictions;
       managedProcesses.push(...adapterStats.managedProcesses);
     }
-    const archive = this.getArchiveConfig();
-    const configuredHubUrl =
-      archive.ok && archive.archiveMode === "hub"
-        ? archive.archiveHubUrl
+    const syncCtx =
+      configuredHubUrl !== undefined
+        ? this.#storage.getHubSyncContext(configuredHubUrl)
         : undefined;
-    const syncCtx = this.#storage.getHubSyncContext(configuredHubUrl);
     let sync: HubOutboxSyncStatus | undefined;
     if (syncCtx !== undefined) {
       const entry = syncCtx.status;
@@ -2814,7 +2819,6 @@ export class DaemonCoordinator {
       allReady,
       anyReady,
       canDispatch,
-      harnesses: [...catalog.harnesses],
     };
 
     const dbPath = path.join(this.#stateDirRealpath, "star.sqlite");
@@ -2874,7 +2878,6 @@ export class DaemonCoordinator {
           : {}),
         node: {
           nodeId: this.#storage.nodeId,
-          daemonRunning: true,
           pid: process.pid,
           daemonInstanceId: this.#daemonInstanceId,
           startedAt: this.#startedAt,
@@ -2885,19 +2888,6 @@ export class DaemonCoordinator {
         harnessesSummary,
         storageCheck,
         configReport: configResult.configReport,
-        archiveSummary: {
-          ...(configuredHubUrl !== undefined
-            ? { hubUrl: configuredHubUrl }
-            : diagnostics.outbox.sync !== undefined
-              ? { hubUrl: diagnostics.outbox.sync.hubUrl }
-              : {}),
-          paused: this.#persistedPaused,
-          ...(diagnostics.outbox.sync !== undefined
-            ? { sync: diagnostics.outbox.sync }
-            : {}),
-          scopeNote:
-            "sync reflects single-hub pending archive queue delivery and node heartbeat contact; turn outcomes are scoped per turn.",
-        },
         diagnostics,
       },
     };
@@ -3218,10 +3208,13 @@ export class DaemonCoordinator {
         const keep =
           options.forceKeepWorktree || options.workspace.keepWorktree;
         const userSummary = activeUsers.map((u) => u.sessionId).join(", ");
+        const keepSuffix = keep
+          ? " keepWorktree is enabled; it will transition to terminal explicit_keep after the last active shared session closes."
+          : "";
         const detail =
           activeUsers.length > 0
-            ? `Retained worktree at '${wtPath}': still in use by active session(s) ${userSummary}.`
-            : `Retained worktree at '${wtPath}': a new inherit session is currently being created in it.`;
+            ? `Retained worktree at '${wtPath}': still in use by active session(s) ${userSummary}.${keepSuffix}`
+            : `Retained worktree at '${wtPath}': a new inherit session is currently being created in it.${keepSuffix}`;
         return {
           worktreeRetained: true,
           removed: false,
@@ -3229,7 +3222,7 @@ export class DaemonCoordinator {
           ...(options.workspace.reclamation !== undefined
             ? { reclamation: options.workspace.reclamation }
             : {}),
-          retentionReason: keep ? "explicit_keep" : "shared_in_use",
+          retentionReason: "shared_in_use",
           retentionDetail: detail,
         };
       }

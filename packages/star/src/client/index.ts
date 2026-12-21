@@ -29,7 +29,6 @@ export type {
   DaemonStopResult,
   DispatchAndWaitCallOptions,
   DispatchOrigin,
-  DoctorArchiveSummary,
   DoctorCallerEnvSummary,
   DoctorConfigReport,
   DoctorEffectiveConfigSummary,

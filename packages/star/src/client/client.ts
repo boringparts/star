@@ -109,7 +109,6 @@ import type {
   GetToolCallInput,
   GetTranscriptEntryInput,
   GetTurnStatusInput,
-  HubOutboxSyncStatus,
   InterruptInput,
   InterruptResponse,
   InvokeAndWaitInput,
@@ -2283,7 +2282,6 @@ export function createStarClient(options?: StarClientOptions): StarClient {
         snapshotAvailable && totalCount > 0 && readyCount === totalCount,
       anyReady: snapshotAvailable && readyCount > 0,
       canDispatch: false,
-      harnesses,
     };
 
     const storageCheck: DoctorStorageSummary = {
@@ -2311,22 +2309,6 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       warnings: configResult.warnings,
     };
 
-    let sync: HubOutboxSyncStatus | undefined;
-    if (persistedDiag?.outbox.sync !== undefined) {
-      sync = persistedDiag.outbox.sync;
-    } else if (diskConfig.kind === "ok" && diskConfig.config.hub !== null) {
-      const hasToken = diskConfig.config.hub.ingestToken.trim().length > 0;
-      sync = {
-        hubUrl: diskConfig.config.hub.url,
-        authState: hasToken ? "ok" : "missing_token",
-        authAvailable: hasToken,
-        authSource: hasToken ? "persisted" : "none",
-        pendingCount: 0,
-        pendingBytes: 0,
-        ackedCount: 0,
-      };
-    }
-
     return {
       ok: false,
       overallStatus: "unhealthy",
@@ -2344,24 +2326,12 @@ export function createStarClient(options?: StarClientOptions): StarClient {
         : {}),
       node: {
         ...(expectedNodeId !== undefined ? { nodeId: expectedNodeId } : {}),
-        daemonRunning: false,
         stateDirRealpath: paths.stateDirRealpath,
         worktreesDir: paths.worktreesDir,
       },
       harnessesSummary,
       storageCheck,
       configReport: configResult.configReport,
-      archiveSummary: {
-        ...(effectiveDefaultHubUrl !== undefined
-          ? { hubUrl: effectiveDefaultHubUrl }
-          : sync !== undefined
-            ? { hubUrl: sync.hubUrl }
-            : {}),
-        paused: persistedPaused,
-        ...(sync !== undefined ? { sync } : {}),
-        scopeNote:
-          "daemon is stopped; no live hub contact performed in passive mode.",
-      },
       ...(persistedDiag !== undefined ? { diagnostics: persistedDiag } : {}),
     };
   };

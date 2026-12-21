@@ -3037,7 +3037,11 @@ exec ${JSON.stringify(realGit)} "$@"
           keepWorktree: true,
         });
         assert.equal(closeKeepB1.worktreeRetained, true);
-        assert.equal(closeKeepB1.worktreeRetainedReason, "explicit_keep");
+        assert.equal(closeKeepB1.worktreeRetainedReason, "shared_in_use");
+        assert.match(
+          closeKeepB1.worktreeRetainedDetail ?? "",
+          /explicit_keep/u,
+        );
         const closeKeepB2 = await sdk.closeSession({
           sessionId: keepB2.sessionId,
         });
