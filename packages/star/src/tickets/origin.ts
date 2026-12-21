@@ -134,8 +134,15 @@ function resolveCandidateDaemonSockets(
 
   try {
     const paths = resolveStarPaths(baseEnv, home);
-    addCandidate(readDaemonEndpointRecord(paths.stateDirRealpath));
-    addCandidate(paths.ipcEndpoint);
+    const hasExplicitSocket =
+      (baseEnv.STAR_SOCKET_PATH?.trim().length ?? 0) > 0;
+    if (hasExplicitSocket) {
+      addCandidate(paths.ipcEndpoint);
+      addCandidate(readDaemonEndpointRecord(paths.stateDirRealpath));
+    } else {
+      addCandidate(readDaemonEndpointRecord(paths.stateDirRealpath));
+      addCandidate(paths.ipcEndpoint);
+    }
   } catch {
     // An invalid STAR_SOCKET_PATH should not hide a valid daemon.endpoint record.
     try {

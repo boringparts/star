@@ -45,7 +45,7 @@ import {
 import { inspectWorktreesDirOwnership } from "../../src/shared/worktree-owner.ts";
 import { StarStorage } from "../../src/storage/sqlite.ts";
 import {
-  createTicketsClient,
+  createStarTicketsClient,
   isStarTicketsError,
 } from "../../src/tickets/index.ts";
 
@@ -285,7 +285,7 @@ void describe("node state generation isolation", () => {
 
       // Initialize a local ticket graph into the same fresh gen 3 state dir.
       mkdirSync(projectDir, { recursive: true });
-      const ticketsClient = createTicketsClient({
+      const ticketsClient = createStarTicketsClient({
         cwd: projectDir,
         stateDir: dir,
         env: { PATH: process.env.PATH, HOME: root },
@@ -578,8 +578,8 @@ void describe("node state generation isolation", () => {
         HOME: root,
         STAR_STATE_DIR: legacyStateDir,
       };
-      const newClient = createTicketsClient({ cwd: newProjectDir, env });
-      const existingClient = createTicketsClient({
+      const newClient = createStarTicketsClient({ cwd: newProjectDir, env });
+      const existingClient = createStarTicketsClient({
         cwd: existingProjectDir,
         env,
       });

@@ -22,7 +22,7 @@ import { fileURLToPath } from "node:url";
 
 import { createStarClient } from "../../src/client/client.ts";
 import {
-  createTicketsClient,
+  createStarTicketsClient,
   isStarTicketsError,
 } from "../../src/tickets/index.ts";
 
@@ -48,8 +48,11 @@ void describe("local ticket graph SDK", () => {
     await withTempDir(async (root, stateDir) => {
       const firstDir = path.join(root, "graph-a");
       const secondDir = path.join(root, "graph-b");
-      const firstClient = createTicketsClient({ cwd: firstDir, stateDir });
-      const secondClient = createTicketsClient({ cwd: secondDir, stateDir });
+      const firstClient = createStarTicketsClient({ cwd: firstDir, stateDir });
+      const secondClient = createStarTicketsClient({
+        cwd: secondDir,
+        stateDir,
+      });
 
       const first = await firstClient.initGraph({
         ticketsDir: "./specs/issues/",
@@ -95,7 +98,7 @@ void describe("local ticket graph SDK", () => {
 
   void it("distinguishes frontmatter id 01 from 1 and reports duplicate IDs without modifying originals", async () => {
     await withTempDir(async (root, stateDir) => {
-      const client = createTicketsClient({ cwd: root, stateDir });
+      const client = createStarTicketsClient({ cwd: root, stateDir });
       const graph = await client.initGraph({
         ticketsDir: "issues",
         completedStatuses: ["resolved"],
@@ -168,7 +171,7 @@ void describe("local ticket graph SDK", () => {
 
   void it("finds tickets after body edits, title changes, and subdirectory moves without rewriting files, preserving verbatim references", async () => {
     await withTempDir(async (root, stateDir) => {
-      const client = createTicketsClient({ cwd: root, stateDir });
+      const client = createStarTicketsClient({ cwd: root, stateDir });
       await client.initGraph({
         ticketsDir: "issues",
         completedStatuses: ["done"],
@@ -260,7 +263,10 @@ void describe("local ticket graph SDK", () => {
         2,
       );
       writeFileSync(schemaConfigPath, schemaConfigContent, "utf8");
-      const schemaClient = createTicketsClient({ cwd: schemaDir, stateDir });
+      const schemaClient = createStarTicketsClient({
+        cwd: schemaDir,
+        stateDir,
+      });
       await assert.rejects(
         () => schemaClient.listTickets({ configPath: "ticket-graph.json" }),
         (error: unknown) =>
@@ -288,7 +294,7 @@ void describe("local ticket graph SDK", () => {
       const historyLogPath = `${historyConfigPath}.history.jsonl`;
       writeFileSync(historyConfigPath, '{"tickets":"issues"}\n', "utf8");
       writeFileSync(historyLogPath, '{"event":"created"}\n', "utf8");
-      const historyClient = createTicketsClient({
+      const historyClient = createStarTicketsClient({
         cwd: historySiblingDir,
         stateDir,
       });
@@ -310,7 +316,7 @@ void describe("local ticket graph SDK", () => {
       const legacyTicketContent =
         "---\nstatus: open\nblocked_by: []\n---\n\n# Old Ticket\n";
       writeFileSync(legacyTicketPath, legacyTicketContent, "utf8");
-      const legacyTicketClient = createTicketsClient({
+      const legacyTicketClient = createStarTicketsClient({
         cwd: legacyTicketDir,
         stateDir,
       });
@@ -335,7 +341,7 @@ void describe("local ticket graph SDK", () => {
 
   void it("fails loudly on malformed config, malformed frontmatter, missing tickets, and duplicate IDs", async () => {
     await withTempDir(async (root, stateDir) => {
-      const client = createTicketsClient({ cwd: root, stateDir });
+      const client = createStarTicketsClient({ cwd: root, stateDir });
       await client.initGraph({
         ticketsDir: "issues",
         completedStatuses: ["resolved"],
@@ -406,7 +412,7 @@ void describe("local ticket graph SDK", () => {
 
   void it("computes unfinished direct prerequisites only and filters unblocked/blocked among uncompleted tickets", async () => {
     await withTempDir(async (root, stateDir) => {
-      const client = createTicketsClient({ cwd: root, stateDir });
+      const client = createStarTicketsClient({ cwd: root, stateDir });
       await client.initGraph({
         ticketsDir: "issues",
         completedStatuses: ["done", "resolved"],
@@ -541,7 +547,7 @@ void describe("local ticket graph SDK", () => {
 
   void it("checkGraph diagnoses invalid fields, duplicate IDs, missing refs, self-deps, cycles with cyclePath, and legacy files without rewriting anything", async () => {
     await withTempDir(async (root, stateDir) => {
-      const client = createTicketsClient({ cwd: root, stateDir });
+      const client = createStarTicketsClient({ cwd: root, stateDir });
       const graph = await client.initGraph({
         ticketsDir: "issues",
         completedStatuses: ["resolved"],
@@ -558,6 +564,7 @@ void describe("local ticket graph SDK", () => {
         ticketGraphId: graph.ticketGraphId,
         configPath: graph.configPath,
         ticketCount: 1,
+        skippedMarkdownCount: 0,
         issues: [],
       });
 
@@ -724,7 +731,7 @@ void describe("local ticket graph SDK", () => {
 
   void it("updates status freely, preserves unrelated frontmatter, CRLF/LF, comments, and body, and refuses ambiguous multi-ticket writes", async () => {
     await withTempDir(async (root, stateDir) => {
-      const client = createTicketsClient({ cwd: root, stateDir });
+      const client = createStarTicketsClient({ cwd: root, stateDir });
       await client.initGraph({
         ticketsDir: "issues",
         completedStatuses: ["shipped"],
@@ -784,8 +791,8 @@ void describe("local ticket graph SDK", () => {
         {
           ticketId: "B",
           filePath: bPath,
-          beforeStatus: "open",
-          afterStatus: "shipped",
+          statusBefore: "open",
+          statusAfter: "shipped",
           completed: true,
           fileWritten: true,
           fileState: "written",
@@ -873,21 +880,21 @@ void describe("local ticket graph SDK", () => {
       assert.deepStrictEqual(
         updatedAC.items.map((item) => ({
           ticketId: item.ticketId,
-          beforeStatus: item.beforeStatus,
-          afterStatus: item.afterStatus,
+          statusBefore: item.statusBefore,
+          statusAfter: item.statusAfter,
           completed: item.completed,
         })),
         [
           {
             ticketId: "A",
-            beforeStatus: "open",
-            afterStatus: "reviewing",
+            statusBefore: "open",
+            statusAfter: "reviewing",
             completed: false,
           },
           {
             ticketId: "C",
-            beforeStatus: "open",
-            afterStatus: "reviewing",
+            statusBefore: "open",
+            statusAfter: "reviewing",
             completed: false,
           },
         ],
@@ -916,7 +923,7 @@ void describe("local ticket graph SDK", () => {
 
   void it("updates or clears dependencies with cycle/self/missing/ambiguity protection while tolerating unrelated graph errors", async () => {
     await withTempDir(async (root, stateDir) => {
-      const client = createTicketsClient({ cwd: root, stateDir });
+      const client = createStarTicketsClient({ cwd: root, stateDir });
       await client.initGraph({
         ticketsDir: "issues",
         completedStatuses: ["resolved"],
@@ -1000,8 +1007,8 @@ void describe("local ticket graph SDK", () => {
         configPath: setRes.configPath,
         ticketId: "15",
         filePath: path15,
-        beforeBlockedBy: ["14"],
-        afterBlockedBy: ["16"],
+        blockedByBefore: ["14"],
+        blockedByAfter: ["16"],
         fileWritten: true,
         fileState: "written",
         historyRecorded: true,
@@ -1056,15 +1063,15 @@ void describe("local ticket graph SDK", () => {
         ticketId: "15",
         blockedBy: ["70"],
       });
-      assert.deepStrictEqual(pointIntoUnrelated.afterBlockedBy, ["70"]);
+      assert.deepStrictEqual(pointIntoUnrelated.blockedByAfter, ["70"]);
 
       // Clearing 70 breaks the pre-existing cycle; re-checking reports only the remaining unrelated errors.
       const clear70 = await client.updateTicketDeps({
         ticketId: "70",
         blockedBy: [],
       });
-      assert.deepStrictEqual(clear70.beforeBlockedBy, ["71"]);
-      assert.deepStrictEqual(clear70.afterBlockedBy, []);
+      assert.deepStrictEqual(clear70.blockedByBefore, ["71"]);
+      assert.deepStrictEqual(clear70.blockedByAfter, []);
 
       // Clear 15's deps; also test inserting blocked_by when omitted in frontmatter.
       const clear15 = await client.updateTicketDeps({
@@ -1123,7 +1130,7 @@ void describe("local ticket graph SDK", () => {
       const projectDir = path.join(root, "project");
       const stateDir = path.join(root, "state");
       mkdirSync(projectDir, { recursive: true });
-      const client = createTicketsClient({ cwd: projectDir, stateDir });
+      const client = createStarTicketsClient({ cwd: projectDir, stateDir });
 
       const initRes = await client.initGraph({
         ticketsDir: "issues",
@@ -1208,7 +1215,7 @@ void describe("local ticket graph SDK", () => {
 
   void it("records before/after status and deps changes without capturing prerequisite tickets read during validation", async () => {
     await withTempDir(async (root, stateDir) => {
-      const client = createTicketsClient({ cwd: root, stateDir });
+      const client = createStarTicketsClient({ cwd: root, stateDir });
       await client.initGraph({
         ticketsDir: "issues",
         completedStatuses: ["resolved"],
@@ -1371,8 +1378,16 @@ void describe("local ticket graph SDK", () => {
       mkdirSync(graphADir, { recursive: true });
       mkdirSync(graphBDir, { recursive: true });
 
-      const clientA = createTicketsClient({ cwd: graphADir, stateDir, env });
-      const clientB = createTicketsClient({ cwd: graphBDir, stateDir, env });
+      const clientA = createStarTicketsClient({
+        cwd: graphADir,
+        stateDir,
+        env,
+      });
+      const clientB = createStarTicketsClient({
+        cwd: graphBDir,
+        stateDir,
+        env,
+      });
 
       const graphA = await clientA.initGraph({
         ticketsDir: "issues",
@@ -1405,7 +1420,7 @@ void describe("local ticket graph SDK", () => {
 
         // Move graph A directory and update ticket 01 from the new path.
         renameSync(graphADir, movedADir);
-        const movedClientA = createTicketsClient({
+        const movedClientA = createStarTicketsClient({
           cwd: movedADir,
           stateDir,
           env,
@@ -1417,7 +1432,7 @@ void describe("local ticket graph SDK", () => {
 
         // Copy graph A to a fresh stateDir environment: current files visible, zero old history.
         cpSync(movedADir, copiedADir, { recursive: true });
-        const freshClient = createTicketsClient({
+        const freshClient = createStarTicketsClient({
           cwd: copiedADir,
           stateDir: freshStateDir,
         });
@@ -1439,7 +1454,7 @@ void describe("local ticket graph SDK", () => {
         assert.equal(existsSync(movedADir), false);
 
         const histA01 = await movedClientA.listHistory({
-          graphId: graphA.ticketGraphId,
+          ticketGraphId: graphA.ticketGraphId,
           ticketId: "01",
           includeContent: true,
         });
@@ -1453,7 +1468,7 @@ void describe("local ticket graph SDK", () => {
 
         // Distinct ticket 1 (unpadded) and distinct graph B ticket 01 never collide.
         const histA1 = await movedClientA.listHistory({
-          graphId: graphA.ticketGraphId,
+          ticketGraphId: graphA.ticketGraphId,
           ticketId: "1",
           includeContent: true,
         });
@@ -1502,7 +1517,7 @@ void describe("local ticket graph SDK", () => {
 
   void it("splits manual ID renames, resumes manually reused IDs, and paginates with scoped cursors", async () => {
     await withTempDir(async (root, stateDir) => {
-      const client = createTicketsClient({ cwd: root, stateDir });
+      const client = createStarTicketsClient({ cwd: root, stateDir });
       const graph = await client.initGraph({
         ticketsDir: "issues",
         completedStatuses: ["resolved"],
@@ -1582,7 +1597,7 @@ void describe("local ticket graph SDK", () => {
       for (;;) {
         const page = await client.listHistory({ limit: 2, cursor });
         for (const obs of page.items) {
-          pagedIds.push(obs.observationId);
+          pagedIds.push(obs.factId);
         }
         if (page.nextCursor === undefined) {
           break;
@@ -1591,7 +1606,7 @@ void describe("local ticket graph SDK", () => {
       }
       assert.deepStrictEqual(
         pagedIds,
-        fullHistory.items.map((obs) => obs.observationId),
+        fullHistory.items.map((obs) => obs.factId),
       );
 
       // Reject malformed cursor and cursor reused with a different ticketId or graphId.
@@ -1618,7 +1633,7 @@ void describe("local ticket graph SDK", () => {
       await assert.rejects(
         () =>
           client.listHistory({
-            graphId: "tg_000000000000000000000000",
+            ticketGraphId: "tg_000000000000000000000000",
             cursor: firstPage.nextCursor,
           }),
         (error: unknown) =>
@@ -1630,7 +1645,7 @@ void describe("local ticket graph SDK", () => {
         () =>
           client.listHistory({
             configPath: "star-tickets.json",
-            graphId: graph.ticketGraphId,
+            ticketGraphId: graph.ticketGraphId,
           }),
         (error: unknown) =>
           isStarTicketsError(error) &&
@@ -1646,7 +1661,7 @@ void describe("local ticket graph SDK", () => {
       const initFailDir = path.join(root, "init-fail");
       mkdirSync(initFailDir, { recursive: true });
       writeFileSync(path.join(initFailDir, "not-a-dir"), "blocker\n", "utf8");
-      const initFailClient = createTicketsClient({
+      const initFailClient = createStarTicketsClient({
         cwd: initFailDir,
         stateDir,
       });
@@ -1673,7 +1688,7 @@ void describe("local ticket graph SDK", () => {
       );
       assert.ok(failedInitGraphId !== undefined);
       const failedInitHistory = await initFailClient.listHistory({
-        graphId: failedInitGraphId,
+        ticketGraphId: failedInitGraphId,
       });
       assert.equal(failedInitHistory.items.length, 1);
       assert.equal(failedInitHistory.items[0]?.operation, "init");
@@ -1686,7 +1701,7 @@ void describe("local ticket graph SDK", () => {
       // 2. Corrupt tickets.sqlite: file writes succeed, files stay on disk, historyGap reported, corrupt DB untouched.
       const projectDir = path.join(root, "project");
       mkdirSync(projectDir, { recursive: true });
-      const client = createTicketsClient({ cwd: projectDir, stateDir });
+      const client = createStarTicketsClient({ cwd: projectDir, stateDir });
       const graph = await client.initGraph({
         ticketsDir: "issues",
         completedStatuses: ["resolved"],
@@ -1709,7 +1724,7 @@ void describe("local ticket graph SDK", () => {
       const corruptDbPath = path.join(corruptStateDir, "tickets.sqlite");
       const corruptBytes = "this-is-not-a-valid-sqlite-database";
       writeFileSync(corruptDbPath, corruptBytes, "utf8");
-      const corruptClient = createTicketsClient({
+      const corruptClient = createStarTicketsClient({
         cwd: projectDir,
         stateDir: corruptStateDir,
       });
@@ -1753,7 +1768,7 @@ void describe("local ticket graph SDK", () => {
         "resolved",
       );
       await assert.rejects(
-        () => corruptClient.listHistory({ graphId: graph.ticketGraphId }),
+        () => corruptClient.listHistory({ ticketGraphId: graph.ticketGraphId }),
         (error: unknown) =>
           isStarTicketsError(error) &&
           error.category === "storage_error" &&
@@ -1773,7 +1788,7 @@ void describe("local ticket graph SDK", () => {
         initializedAt: "2026-01-01T00:00:00.000Z",
       });
       writeFileSync(legacyIdentityPath, legacyIdentityRaw, "utf8");
-      const legacyClient = createTicketsClient({
+      const legacyClient = createStarTicketsClient({
         cwd: projectDir,
         stateDir: legacyStateDir,
       });
@@ -1799,7 +1814,7 @@ void describe("local ticket graph SDK", () => {
       ]);
       assert.equal(readFileSync(legacyIdentityPath, "utf8"), legacyIdentityRaw);
       await assert.rejects(
-        () => legacyClient.listHistory({ graphId: graph.ticketGraphId }),
+        () => legacyClient.listHistory({ ticketGraphId: graph.ticketGraphId }),
         (error: unknown) =>
           isStarTicketsError(error) &&
           error.category === "state_conflict" &&
@@ -1809,7 +1824,7 @@ void describe("local ticket graph SDK", () => {
       // 4. tickets.sqlite target is a directory (unwritable history target): file stays written with gap.
       const dirDbState = path.join(root, "dir-db-state");
       mkdirSync(path.join(dirDbState, "tickets.sqlite"), { recursive: true });
-      const dirDbClient = createTicketsClient({
+      const dirDbClient = createStarTicketsClient({
         cwd: projectDir,
         stateDir: dirDbState,
       });
@@ -1832,7 +1847,7 @@ void describe("local ticket graph SDK", () => {
 
   void it("checks handwritten ticket batches for leading-zero IDs, forward/backward prerequisites, missing references, cycles, and manual backfill without recording history", async () => {
     await withTempDir(async (root, stateDir) => {
-      const client = createTicketsClient({ cwd: root, stateDir });
+      const client = createStarTicketsClient({ cwd: root, stateDir });
       await client.initGraph({
         ticketsDir: "issues",
         completedStatuses: ["resolved"],
@@ -1916,7 +1931,7 @@ void describe("local ticket graph SDK", () => {
 
   void it("reports per-ticket written/failed/not_attempted and error on mid-execution updateTicketStatus failure and recovers cleanly", async () => {
     await withTempDir(async (root, stateDir) => {
-      const client = createTicketsClient({ cwd: root, stateDir });
+      const client = createStarTicketsClient({ cwd: root, stateDir });
       await client.initGraph({
         ticketsDir: "issues",
         completedStatuses: ["resolved"],
@@ -1945,8 +1960,8 @@ void describe("local ticket graph SDK", () => {
         };
       } => {
         const script = [
-          `import { createTicketsClient, isStarTicketsError } from ${JSON.stringify(TICKETS_SDK_ENTRY)};`,
-          `const client = createTicketsClient({ cwd: ${JSON.stringify(root)}, stateDir: ${JSON.stringify(stateDir)} });`,
+          `import { createStarTicketsClient, isStarTicketsError } from ${JSON.stringify(TICKETS_SDK_ENTRY)};`,
+          `const client = createStarTicketsClient({ cwd: ${JSON.stringify(root)}, stateDir: ${JSON.stringify(stateDir)} });`,
           "try {",
           '  await client.updateTicketStatus({ ticketIds: ["00", "01", "02", "03"], status: "resolved" });',
           "  process.stdout.write(JSON.stringify({ ok: true }));",
@@ -2008,8 +2023,8 @@ void describe("local ticket graph SDK", () => {
         assert.equal(outcome.error?.details?.fileWritten, undefined);
         const items = outcome.error?.details?.items as ReadonlyArray<{
           readonly ticketId: string;
-          readonly beforeStatus: string;
-          readonly afterStatus: string;
+          readonly statusBefore: string;
+          readonly statusAfter: string;
           readonly fileWritten: boolean;
           readonly fileState: string;
           readonly historyState: string;
@@ -2018,8 +2033,8 @@ void describe("local ticket graph SDK", () => {
         assert.deepStrictEqual(
           items.map((item) => ({
             ticketId: item.ticketId,
-            beforeStatus: item.beforeStatus,
-            afterStatus: item.afterStatus,
+            statusBefore: item.statusBefore,
+            statusAfter: item.statusAfter,
             fileWritten: item.fileWritten,
             fileState: item.fileState,
             historyState: item.historyState,
@@ -2028,8 +2043,8 @@ void describe("local ticket graph SDK", () => {
           [
             {
               ticketId: "00",
-              beforeStatus: "resolved",
-              afterStatus: "resolved",
+              statusBefore: "resolved",
+              statusAfter: "resolved",
               fileWritten: false,
               fileState: "unchanged",
               historyState: "recorded",
@@ -2037,8 +2052,8 @@ void describe("local ticket graph SDK", () => {
             },
             {
               ticketId: "01",
-              beforeStatus: "open",
-              afterStatus: "resolved",
+              statusBefore: "open",
+              statusAfter: "resolved",
               fileWritten: true,
               fileState: "written",
               historyState: "recorded",
@@ -2046,8 +2061,8 @@ void describe("local ticket graph SDK", () => {
             },
             {
               ticketId: "02",
-              beforeStatus: "open",
-              afterStatus: "resolved",
+              statusBefore: "open",
+              statusAfter: "resolved",
               fileWritten: false,
               fileState: "failed",
               historyState: "recorded",
@@ -2055,8 +2070,8 @@ void describe("local ticket graph SDK", () => {
             },
             {
               ticketId: "03",
-              beforeStatus: "open",
-              afterStatus: "resolved",
+              statusBefore: "open",
+              statusAfter: "resolved",
               fileWritten: false,
               fileState: "not_attempted",
               historyState: "not_attempted",
@@ -2146,7 +2161,7 @@ void describe("local ticket graph SDK", () => {
       const copyA = path.join(root, "copy-a");
       const copyB = path.join(root, "copy-b");
       const copyC = path.join(root, "copy-c");
-      const clientA = createTicketsClient({ cwd: copyA, stateDir });
+      const clientA = createStarTicketsClient({ cwd: copyA, stateDir });
       const init = await clientA.initGraph({
         ticketsDir: "issues",
         completedStatuses: ["resolved"],
@@ -2176,7 +2191,7 @@ void describe("local ticket graph SDK", () => {
         status: "in-progress",
       });
 
-      const clientB = createTicketsClient({ cwd: copyB, stateDir });
+      const clientB = createStarTicketsClient({ cwd: copyB, stateDir });
       const ticketBPath = path.join(copyB, "issues", "01.md");
       writeFileSync(
         ticketBPath,
@@ -2274,7 +2289,7 @@ void describe("local ticket graph SDK", () => {
       assert.equal(replicaAPage2.nextCursor, undefined);
 
       const replicaB = await clientA.listHistory({
-        graphId: init.ticketGraphId,
+        ticketGraphId: init.ticketGraphId,
         copyRoot: copyB,
         ticketId: "01",
         includeContent: true,
@@ -2289,7 +2304,7 @@ void describe("local ticket graph SDK", () => {
 
       // Move copyB to copyC; ticketGraphId stays intact and old observations remain queryable.
       renameSync(copyB, copyC);
-      const clientC = createTicketsClient({ cwd: copyC, stateDir });
+      const clientC = createStarTicketsClient({ cwd: copyC, stateDir });
       const afterMove = await clientC.listHistory({
         ticketId: "01",
         copyRoot: copyB,
@@ -2314,7 +2329,7 @@ void describe("local ticket graph SDK", () => {
       const copyShared = path.join(root, "copy-shared");
       const copyReused = path.join(root, "copy-reused");
       const emptyDir = path.join(root, "empty-graph");
-      const clientA = createTicketsClient({ cwd: copyA, stateDir });
+      const clientA = createStarTicketsClient({ cwd: copyA, stateDir });
       const init = await clientA.initGraph({
         ticketsDir: "issues",
         completedStatuses: ["done"],
@@ -2328,13 +2343,13 @@ void describe("local ticket graph SDK", () => {
       assert.deepStrictEqual(initHistory.items[0]?.items, []);
 
       // Empty directory sync explicitly confirms an empty manifest.
-      const emptyClient = createTicketsClient({ cwd: emptyDir, stateDir });
+      const emptyClient = createStarTicketsClient({ cwd: emptyDir, stateDir });
       await emptyClient.initGraph({
         ticketsDir: "issues",
         completedStatuses: ["done"],
       });
       const emptySync = await emptyClient.syncGraph();
-      assert.equal(emptySync.complete, true);
+      assert.equal(emptySync.completeness, "complete");
       assert.equal(emptySync.completeness, "complete");
       assert.deepStrictEqual(emptySync.manifestTicketIds, []);
       assert.deepStrictEqual(emptySync.ticketIds, []);
@@ -2356,27 +2371,30 @@ void describe("local ticket graph SDK", () => {
       const origT1Raw = readFileSync(t1Path, "utf8");
       const origT2Raw = readFileSync(t2Path, "utf8");
       const origHistoryBefore = await clientA.listHistory({
-        graphId: init.ticketGraphId,
+        ticketGraphId: init.ticketGraphId,
         copyRoot: copyA,
         includeContent: true,
       });
 
       // Mode 1: Copy config + tickets dir -> retains shared ticketGraphId and separate replica observations.
       cpSync(copyA, copyShared, { recursive: true });
-      const clientShared = createTicketsClient({ cwd: copyShared, stateDir });
+      const clientShared = createStarTicketsClient({
+        cwd: copyShared,
+        stateDir,
+      });
       await clientShared.updateTicketStatus({
         ticketIds: ["01"],
         status: "in_progress",
       });
       const sharedHistory = await clientShared.listHistory({
-        graphId: init.ticketGraphId,
+        ticketGraphId: init.ticketGraphId,
         copyRoot: copyShared,
       });
       assert.equal(sharedHistory.items.length, 1);
       assert.equal(sharedHistory.items[0]?.copyRoot, copyShared);
       assert.equal(sharedHistory.items[0]?.operation, "status");
       const origReplicaHistory = await clientA.listHistory({
-        graphId: init.ticketGraphId,
+        ticketGraphId: init.ticketGraphId,
         copyRoot: copyA,
       });
       assert.equal(origReplicaHistory.items.length, 2);
@@ -2389,7 +2407,10 @@ void describe("local ticket graph SDK", () => {
       cpSync(path.join(copyA, "issues"), path.join(copyReused, "issues"), {
         recursive: true,
       });
-      const clientReused = createTicketsClient({ cwd: copyReused, stateDir });
+      const clientReused = createStarTicketsClient({
+        cwd: copyReused,
+        stateDir,
+      });
       const reusedInit = await clientReused.initGraph({
         ticketsDir: "issues",
         completedStatuses: ["resolved"],
@@ -2460,7 +2481,7 @@ void describe("local ticket graph SDK", () => {
         ["status", "init"],
       );
       const origHistoryAfter = await clientA.listHistory({
-        graphId: init.ticketGraphId,
+        ticketGraphId: init.ticketGraphId,
         copyRoot: copyA,
         includeContent: true,
       });
@@ -2472,7 +2493,7 @@ void describe("local ticket graph SDK", () => {
     await withTempDir(async (root, stateDir) => {
       const copyA = path.join(root, "copy-a");
       const copyB = path.join(root, "copy-b");
-      const clientA = createTicketsClient({ cwd: copyA, stateDir });
+      const clientA = createStarTicketsClient({ cwd: copyA, stateDir });
       const init = await clientA.initGraph({
         ticketsDir: "issues",
         completedStatuses: ["done"],
@@ -2494,7 +2515,7 @@ void describe("local ticket graph SDK", () => {
 
       // Copy replica A to B before editor edits so B retains its own state.
       cpSync(copyA, copyB, { recursive: true });
-      const clientB = createTicketsClient({ cwd: copyB, stateDir });
+      const clientB = createStarTicketsClient({ cwd: copyB, stateDir });
       writeFileSync(
         path.join(copyB, "issues", "02.md"),
         '---\nid: "02"\nstatus: "open"\nblocked_by: []\n---\n\n# Two on B\n\nReplica B keeps 02.\n',
@@ -2528,14 +2549,12 @@ void describe("local ticket graph SDK", () => {
       const sync1 = await clientA.syncGraph();
       assert.equal(sync1.ticketGraphId, init.ticketGraphId);
       assert.equal(sync1.copyRoot, copyA);
-      assert.equal(sync1.complete, true);
       assert.equal(sync1.completeness, "complete");
       assert.deepStrictEqual(sync1.ticketIds, ["01", "02"]);
       assert.deepStrictEqual(sync1.manifestTicketIds, ["01", "02"]);
       assert.deepStrictEqual(sync1.gaps, []);
       assert.equal(sync1.historyRecorded, true);
-      assert.match(sync1.observationId ?? "", /^obs_[0-9a-f]{24}$/u);
-      assert.equal(sync1.factId, sync1.observationId);
+      assert.match(sync1.factId ?? "", /^obs_[0-9a-f]{24}$/u);
 
       const sync1Obs = (
         await clientA.listHistory({ copyRoot: copyA, includeContent: true })
@@ -2543,7 +2562,6 @@ void describe("local ticket graph SDK", () => {
       assert.equal(sync1Obs.operation, "sync");
       assert.equal(sync1Obs.completeness, "complete");
       assert.equal(sync1Obs.resultStatus, "succeeded");
-      assert.equal(sync1Obs.observationId, sync1.observationId);
       assert.equal(sync1Obs.factId, sync1.factId);
       assert.equal(sync1Obs.observedAt, sync1.observedAt);
       assert.deepStrictEqual(sync1Obs.details?.manifestTicketIds, ["01", "02"]);
@@ -2584,9 +2602,7 @@ void describe("local ticket graph SDK", () => {
       rmSync(editorTwoPath);
       await new Promise((resolve) => setTimeout(resolve, 10));
       const sync2 = await clientA.syncGraph();
-      assert.equal(sync2.complete, true);
       assert.equal(sync2.completeness, "complete");
-      assert.notEqual(sync2.observationId, sync1.observationId);
       assert.notEqual(sync2.factId, sync1.factId);
       assert.notEqual(sync2.observedAt, sync1.observedAt);
       assert.deepStrictEqual(sync2.manifestTicketIds, ["01"]);
@@ -2600,7 +2616,7 @@ void describe("local ticket graph SDK", () => {
 
       // Replica B still sees its own 02 on sync.
       const syncB = await clientB.syncGraph();
-      assert.equal(syncB.complete, true);
+      assert.equal(syncB.completeness, "complete");
       assert.deepStrictEqual(syncB.manifestTicketIds, ["01", "02"]);
 
       // Introduce invalid, legacy, and duplicate files; sync must become incomplete and omit manifestTicketIds.
@@ -2630,7 +2646,6 @@ void describe("local ticket graph SDK", () => {
       );
 
       const syncIncomplete = await clientA.syncGraph();
-      assert.equal(syncIncomplete.complete, false);
       assert.equal(syncIncomplete.completeness, "incomplete");
       assert.equal(syncIncomplete.manifestTicketIds, undefined);
       assert.deepStrictEqual(syncIncomplete.ticketIds, ["01", "03", "09"]);
@@ -2675,29 +2690,28 @@ void describe("local ticket graph SDK", () => {
         2,
       );
 
-      // Missing ticketsDir records a failed incomplete sync without claiming an empty manifest.
+      // Missing ticketsDir throws TICKETS_DIR_NOT_FOUND instead of recording an empty/incomplete sync.
       const copyEmpty = path.join(root, "copy-empty");
-      const clientEmpty = createTicketsClient({ cwd: copyEmpty, stateDir });
+      const clientEmpty = createStarTicketsClient({ cwd: copyEmpty, stateDir });
       await clientEmpty.initGraph({
         ticketsDir: "issues",
         completedStatuses: ["done"],
       });
       const emptyComplete = await clientEmpty.syncGraph();
-      assert.equal(emptyComplete.complete, true);
+      assert.equal(emptyComplete.completeness, "complete");
       assert.deepStrictEqual(emptyComplete.manifestTicketIds, []);
       rmSync(path.join(copyEmpty, "issues"), { recursive: true, force: true });
-      const missingDirSync = await clientEmpty.syncGraph();
-      assert.equal(missingDirSync.complete, false);
-      assert.equal(missingDirSync.completeness, "incomplete");
-      assert.equal(missingDirSync.manifestTicketIds, undefined);
-      assert.equal(missingDirSync.gaps[0]?.code, "TICKET_STORAGE_ERROR");
-      const missingDirObs = (await clientEmpty.listHistory()).items[0]!;
-      assert.equal(missingDirObs.resultStatus, "failed");
+      await assert.rejects(
+        () => clientEmpty.syncGraph(),
+        (error: unknown) =>
+          isStarTicketsError(error) && error.code === "TICKETS_DIR_NOT_FOUND",
+      );
+      mkdirSync(path.join(copyEmpty, "issues"), { recursive: true });
 
       // Real EACCES unreadable file and subdirectory (uid 65534) + read-only history store decoupling.
       const copyPerm = path.join(root, "copy-perm");
       const roStateDir = path.join(root, "ro-state");
-      const clientPerm = createTicketsClient({ cwd: copyPerm, stateDir });
+      const clientPerm = createStarTicketsClient({ cwd: copyPerm, stateDir });
       await clientPerm.initGraph({
         ticketsDir: "issues",
         completedStatuses: ["done"],
@@ -2743,8 +2757,8 @@ void describe("local ticket graph SDK", () => {
       }
       try {
         const permScript = [
-          `import { createTicketsClient } from ${JSON.stringify(TICKETS_SDK_ENTRY)};`,
-          `const client = createTicketsClient({ cwd: ${JSON.stringify(copyPerm)}, stateDir: ${JSON.stringify(stateDir)} });`,
+          `import { createStarTicketsClient } from ${JSON.stringify(TICKETS_SDK_ENTRY)};`,
+          `const client = createStarTicketsClient({ cwd: ${JSON.stringify(copyPerm)}, stateDir: ${JSON.stringify(stateDir)} });`,
           "const res = await client.syncGraph();",
           "process.stdout.write(JSON.stringify(res));",
         ].join("\n");
@@ -2764,7 +2778,6 @@ void describe("local ticket graph SDK", () => {
           },
         );
         const permRes = JSON.parse(permRaw) as {
-          readonly complete: boolean;
           readonly completeness: string;
           readonly ticketIds: readonly string[];
           readonly manifestTicketIds?: readonly string[];
@@ -2774,7 +2787,6 @@ void describe("local ticket graph SDK", () => {
             readonly filePath?: string;
           }>;
         };
-        assert.equal(permRes.complete, false);
         assert.equal(permRes.completeness, "incomplete");
         assert.equal(permRes.manifestTicketIds, undefined);
         assert.deepStrictEqual(permRes.ticketIds, ["01"]);
@@ -2797,8 +2809,8 @@ void describe("local ticket graph SDK", () => {
         );
 
         const roScript = [
-          `import { createTicketsClient } from ${JSON.stringify(TICKETS_SDK_ENTRY)};`,
-          `const client = createTicketsClient({ cwd: ${JSON.stringify(copyEmpty)}, stateDir: ${JSON.stringify(roStateDir)} });`,
+          `import { createStarTicketsClient } from ${JSON.stringify(TICKETS_SDK_ENTRY)};`,
+          `const client = createStarTicketsClient({ cwd: ${JSON.stringify(copyEmpty)}, stateDir: ${JSON.stringify(roStateDir)} });`,
           "const res = await client.syncGraph();",
           "process.stdout.write(JSON.stringify(res));",
         ].join("\n");
@@ -2819,12 +2831,10 @@ void describe("local ticket graph SDK", () => {
         );
         const roRes = JSON.parse(roRaw) as {
           readonly historyRecorded: boolean;
-          readonly observationId?: string;
           readonly factId?: string;
           readonly historyGap?: { readonly code: string };
         };
         assert.equal(roRes.historyRecorded, false);
-        assert.equal(roRes.observationId, undefined);
         assert.equal(roRes.factId, undefined);
         assert.equal(roRes.historyGap?.code, "TICKET_HISTORY_WRITE_FAILED");
       } finally {
@@ -2868,7 +2878,7 @@ void describe("local ticket graph SDK", () => {
           cleanEnv[key] = value;
         }
       }
-      const uninitClient = createTicketsClient({
+      const uninitClient = createStarTicketsClient({
         cwd: emptyCwd,
         stateDir,
         env: cleanEnv,
@@ -2882,7 +2892,7 @@ void describe("local ticket graph SDK", () => {
       assert.equal(existsSync(path.join(stateDir, "tickets.sqlite")), false);
 
       // Managed callers without verifiable nested dispatch credentials are rejected before touching DB or config.
-      const bareManagedClient = createTicketsClient({
+      const bareManagedClient = createStarTicketsClient({
         cwd: emptyCwd,
         stateDir,
         env: { ...process.env, STAR_MANAGED: "1" },
@@ -2963,12 +2973,12 @@ void describe("local ticket graph SDK", () => {
       });
 
       try {
-        const plainA = createTicketsClient({
+        const plainA = createStarTicketsClient({
           cwd: graphADir,
           stateDir,
           env: cleanEnv,
         });
-        const plainB = createTicketsClient({
+        const plainB = createStarTicketsClient({
           cwd: graphBDir,
           stateDir,
           env: cleanEnv,
@@ -3013,12 +3023,12 @@ void describe("local ticket graph SDK", () => {
           STAR_MANAGED_STATE_DIR: stateDir,
           STAR_MANAGED_WORKER_TOKEN: "wtok_test",
         };
-        const managedA = createTicketsClient({
+        const managedA = createStarTicketsClient({
           cwd: graphADir,
           stateDir,
           env: managedEnv,
         });
-        const managedB = createTicketsClient({
+        const managedB = createStarTicketsClient({
           cwd: graphBDir,
           stateDir,
           env: managedEnv,
@@ -3127,7 +3137,7 @@ void describe("local ticket graph SDK", () => {
 
         // Combine turnId with graphId, reject mismatched cursor.
         const byTurnAndGraph = await uninitClient.listHistory({
-          graphId: graphB.ticketGraphId,
+          ticketGraphId: graphB.ticketGraphId,
           turnId: "trn_alpha",
         });
         assert.equal(byTurnAndGraph.items.length, 1);
@@ -3135,7 +3145,7 @@ void describe("local ticket graph SDK", () => {
         await assert.rejects(
           () =>
             uninitClient.listHistory({
-              graphId: graphB.ticketGraphId,
+              ticketGraphId: graphB.ticketGraphId,
               turnId: "trn_alpha",
               cursor: byTurnAll.nextCursor,
             }),
@@ -3160,7 +3170,7 @@ void describe("local ticket graph SDK", () => {
         assert.equal(hist07.items[2]?.originTurnId, undefined);
 
         // Managed caller with credentials is still denied when daemon returns 403, allowed when 200.
-        const credManagedClient = createTicketsClient({
+        const credManagedClient = createStarTicketsClient({
           cwd: emptyCwd,
           stateDir,
           env: {
@@ -3188,7 +3198,7 @@ void describe("local ticket graph SDK", () => {
           () =>
             uninitClient.listHistory({
               configPath: graphA.configPath,
-              graphId: graphA.ticketGraphId,
+              ticketGraphId: graphA.ticketGraphId,
               turnId: "trn_alpha",
             }),
           (error: unknown) =>
@@ -3204,7 +3214,7 @@ void describe("local ticket graph SDK", () => {
 
   void it("rejects ambiguous prerequisite references despite unrelated broken or duplicate tickets", async () => {
     await withTempDir(async (root, stateDir) => {
-      const client = createTicketsClient({ cwd: root, stateDir });
+      const client = createStarTicketsClient({ cwd: root, stateDir });
       const graph = await client.initGraph({
         ticketsDir: "issues",
         completedStatuses: ["done"],
@@ -3305,7 +3315,7 @@ void describe("local ticket graph SDK", () => {
       });
 
       try {
-        const managed = createTicketsClient({
+        const managed = createStarTicketsClient({
           cwd: projectDir,
           stateDir,
           env: {
@@ -3354,7 +3364,7 @@ void describe("local ticket graph SDK", () => {
           ],
         );
 
-        const reader = createTicketsClient({
+        const reader = createStarTicketsClient({
           cwd: projectDir,
           stateDir,
           env: {},
@@ -3441,7 +3451,7 @@ void describe("local ticket graph SDK", () => {
         mkdirSync(path.join(issuesDir, "area"), { recursive: true });
         const missingLocalRef = path.join(root, "missing-dir", "spec.md");
 
-        const client = createTicketsClient({ cwd: projectDir, stateDir });
+        const client = createStarTicketsClient({ cwd: projectDir, stateDir });
         await client.initGraph({
           ticketsDir: "issues",
           completedStatuses: ["resolved"],
@@ -3564,7 +3574,7 @@ void describe("local ticket graph SDK", () => {
 
         // Explicit sync captures current raw files verbatim.
         const synced = await client.syncGraph();
-        assert.equal(synced.complete, true);
+        assert.equal(synced.completeness, "complete");
         assert.deepStrictEqual(synced.manifestTicketIds, ["01", "02", "1"]);
         const hist02 = await client.listHistory({
           ticketId: "02",

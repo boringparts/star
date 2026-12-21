@@ -69,6 +69,7 @@ export type {
 export type StarTicketsClientOptions = {
   readonly cwd?: string | undefined;
   readonly stateDir?: string | undefined;
+  readonly socketPath?: string | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
 };
 
@@ -102,7 +103,7 @@ export type UpdateTicketDepsInput = {
 
 export type ListTicketHistoryInput = {
   readonly configPath?: string | undefined;
-  readonly graphId?: string | undefined;
+  readonly ticketGraphId?: string | undefined;
   readonly turnId?: string | undefined;
   readonly copyRoot?: string | undefined;
   readonly ticketId?: string | undefined;

@@ -359,7 +359,7 @@ function buildObservationFactPayloadAndBlobs(
   const blobsByHash = new Map<string, Uint8Array>();
   const items: ArchivedTicketItem[] = obs.items.map((item) => {
     const seq1Based = item.seq + 1;
-    const changeId = `tch_${sha256StringHex(`${obs.observationId}:${String(seq1Based)}`).slice(0, 24)}`;
+    const changeId = `tch_${sha256StringHex(`${obs.factId}:${String(seq1Based)}`).slice(0, 24)}`;
     let contentBlobHash: string | undefined;
     if (item.content !== undefined) {
       const bytes = Buffer.from(item.content, "utf8");
@@ -460,7 +460,8 @@ function buildObservationFactPayloadAndBlobs(
   const ticketChangeOrigin = resolveHubTicketChangeOrigin(obs, items);
 
   const payload = ticketGraphObservationFactPayloadSchema.parse({
-    observationId: obs.observationId,
+    // Hub observation fact schema retains observationId until Ticket 04 migrates it.
+    observationId: obs.factId,
     operation: obs.operation,
     replica: {
       copyRoot: obs.copyRoot,

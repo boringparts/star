@@ -4708,8 +4708,8 @@ void describe("@star/protocol domain contracts", () => {
       configPath: "/repo/star-tickets.json",
       ticketId: "02",
       filePath: "/repo/issues/02.md",
-      beforeBlockedBy: ["01"],
-      afterBlockedBy: ["01", "03"],
+      blockedByBefore: ["01"],
+      blockedByAfter: ["01", "03"],
       fileWritten: true,
       historyRecorded: true,
     };
@@ -4724,7 +4724,7 @@ void describe("@star/protocol domain contracts", () => {
     assert.equal(
       protocolExports.updateTicketDepsResultSchema.safeParse({
         ...base,
-        afterBlockedBy: ["01"],
+        blockedByAfter: ["01"],
         fileWritten: false,
         fileState: "unchanged",
       }).success,

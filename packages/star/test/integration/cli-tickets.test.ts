@@ -17,7 +17,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { createTicketsClient } from "../../src/tickets/index.ts";
+import { createStarTicketsClient } from "../../src/tickets/index.ts";
 import {
   runSourceCliCommand,
   withIsolatedTestEnv,
@@ -167,7 +167,7 @@ void describe("star tickets CLI", () => {
           "utf8",
         );
 
-        const sdk = createTicketsClient({
+        const sdk = createStarTicketsClient({
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
@@ -306,7 +306,7 @@ void describe("star tickets CLI", () => {
     { timeout: 60_000 },
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
-        const sdk = createTicketsClient({
+        const sdk = createStarTicketsClient({
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
@@ -435,11 +435,11 @@ void describe("star tickets CLI", () => {
           parseJson<{
             readonly items: ReadonlyArray<{
               readonly ticketId: string;
-              readonly afterStatus: string;
+              readonly statusAfter: string;
             }>;
           }>(multiStatus.stdout).data.items.map((item) => [
             item.ticketId,
-            item.afterStatus,
+            item.statusAfter,
           ]),
           [
             ["A", "reviewing"],
@@ -513,12 +513,12 @@ void describe("star tickets CLI", () => {
         });
         assert.equal(setDepsRes.exitCode, 0, setDepsRes.stderr);
         const setDepsJson = parseJson<{
-          readonly beforeBlockedBy: readonly string[];
-          readonly afterBlockedBy: readonly string[];
+          readonly blockedByBefore: readonly string[];
+          readonly blockedByAfter: readonly string[];
           readonly fileWritten: boolean;
           readonly fileState: string;
         }>(setDepsRes.stdout).data;
-        assert.deepStrictEqual(setDepsJson.afterBlockedBy, ["16"]);
+        assert.deepStrictEqual(setDepsJson.blockedByAfter, ["16"]);
         assert.equal(setDepsJson.fileWritten, true);
         assert.equal(setDepsJson.fileState, "written");
 
@@ -796,7 +796,7 @@ void describe("star tickets CLI", () => {
           readonly items: readonly unknown[];
         }>(cliHist.stdout).data;
 
-        const movedSdk = createTicketsClient({
+        const movedSdk = createStarTicketsClient({
           cwd: movedDir,
           env: envWithSecrets,
         });
@@ -809,14 +809,14 @@ void describe("star tickets CLI", () => {
         assert.equal(cliHist.stdout.includes(privateEnvCanary), false);
         assert.equal(cliHist.stdout.includes("--include-content"), false);
 
-        // Mutually exclusive --config and --graph-id must exit 2.
+        // Mutually exclusive --config and --graph must exit 2.
         const bothFlags = await runSourceCliCommand({
           args: [
             "tickets",
             "history",
             "--config",
             "star-tickets.json",
-            "--graph-id",
+            "--graph",
             graphId,
           ],
           cwd: movedDir,
@@ -832,7 +832,7 @@ void describe("star tickets CLI", () => {
         });
         assert.equal(page1Res.exitCode, 0, page1Res.stderr);
         const page1 = parseJson<{
-          readonly items: ReadonlyArray<{ readonly observationId: string }>;
+          readonly items: ReadonlyArray<{ readonly factId: string }>;
           readonly nextCursor?: string;
         }>(page1Res.stdout).data;
         assert.equal(page1.items.length, 2);
@@ -852,11 +852,11 @@ void describe("star tickets CLI", () => {
         });
         assert.equal(page2Res.exitCode, 0, page2Res.stderr);
         const page2 = parseJson<{
-          readonly items: ReadonlyArray<{ readonly observationId: string }>;
+          readonly items: ReadonlyArray<{ readonly factId: string }>;
         }>(page2Res.stdout).data;
         assert.deepStrictEqual(
-          [...page1.items, ...page2.items].map((obs) => obs.observationId),
-          sdkHistData.items.slice(0, 4).map((obs) => obs.observationId),
+          [...page1.items, ...page2.items].map((obs) => obs.factId),
+          sdkHistData.items.slice(0, 4).map((obs) => obs.factId),
         );
 
         // Copy to fresh STAR_STATE_DIR: current state readable, history empty.
@@ -874,13 +874,13 @@ void describe("star tickets CLI", () => {
           [],
         );
 
-        // Delete original worktree completely; --graph-id still returns full history in original stateDir.
+        // Delete original worktree completely; --graph still returns full history in original stateDir.
         rmSync(movedDir, { recursive: true, force: true });
         const afterDelete = await runSourceCliCommand({
           args: [
             "tickets",
             "history",
-            "--graph-id",
+            "--graph",
             graphId,
             "--ticket",
             "02",
@@ -906,7 +906,7 @@ void describe("star tickets CLI", () => {
           args: [
             "tickets",
             "history",
-            "--graph-id",
+            "--graph",
             graphId,
             "--ticket",
             "02",
@@ -965,7 +965,7 @@ void describe("star tickets CLI", () => {
         );
 
         const corruptHistRes = await runSourceCliCommand({
-          args: ["tickets", "history", "--graph-id", graphId],
+          args: ["tickets", "history", "--graph", graphId],
           cwd: envCtx.repoDir,
           env: corruptEnv,
         });
@@ -995,7 +995,7 @@ void describe("star tickets CLI", () => {
     { timeout: 60_000 },
     async (t) => {
       await withIsolatedTestEnv(t, {}, async (envCtx) => {
-        const sdk = createTicketsClient({
+        const sdk = createStarTicketsClient({
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
@@ -1186,8 +1186,8 @@ void describe("star tickets CLI", () => {
           readonly historyRecorded?: boolean;
           readonly items?: ReadonlyArray<{
             readonly ticketId: string;
-            readonly beforeStatus: string;
-            readonly afterStatus: string;
+            readonly statusBefore: string;
+            readonly statusAfter: string;
             readonly fileWritten: boolean;
             readonly fileState: string;
             readonly historyState: string;
@@ -1199,8 +1199,8 @@ void describe("star tickets CLI", () => {
         assert.deepStrictEqual(
           structuredFailure.data.items?.map((item) => ({
             ticketId: item.ticketId,
-            beforeStatus: item.beforeStatus,
-            afterStatus: item.afterStatus,
+            statusBefore: item.statusBefore,
+            statusAfter: item.statusAfter,
             fileWritten: item.fileWritten,
             fileState: item.fileState,
             historyState: item.historyState,
@@ -1209,8 +1209,8 @@ void describe("star tickets CLI", () => {
           [
             {
               ticketId: "00",
-              beforeStatus: "resolved",
-              afterStatus: "resolved",
+              statusBefore: "resolved",
+              statusAfter: "resolved",
               fileWritten: false,
               fileState: "unchanged",
               historyState: "recorded",
@@ -1218,8 +1218,8 @@ void describe("star tickets CLI", () => {
             },
             {
               ticketId: "04",
-              beforeStatus: "open",
-              afterStatus: "resolved",
+              statusBefore: "open",
+              statusAfter: "resolved",
               fileWritten: true,
               fileState: "written",
               historyState: "recorded",
@@ -1227,8 +1227,8 @@ void describe("star tickets CLI", () => {
             },
             {
               ticketId: "02",
-              beforeStatus: "open",
-              afterStatus: "resolved",
+              statusBefore: "open",
+              statusAfter: "resolved",
               fileWritten: false,
               fileState: "failed",
               historyState: "recorded",
@@ -1236,8 +1236,8 @@ void describe("star tickets CLI", () => {
             },
             {
               ticketId: "03",
-              beforeStatus: "open",
-              afterStatus: "resolved",
+              statusBefore: "open",
+              statusAfter: "resolved",
               fileWritten: false,
               fileState: "not_attempted",
               historyState: "not_attempted",
@@ -1357,7 +1357,7 @@ void describe("star tickets CLI", () => {
           args: [
             "tickets",
             "history",
-            "--graph-id",
+            "--graph",
             initJson.data.ticketGraphId,
             "--replica",
             copyA,
@@ -1416,12 +1416,7 @@ void describe("star tickets CLI", () => {
 
         // Re-initialize copyFork (copied issues dir only) into an independent ticketGraphId.
         const origAHistory = await runSourceCliCommand({
-          args: [
-            "tickets",
-            "history",
-            "--graph-id",
-            initJson.data.ticketGraphId,
-          ],
+          args: ["tickets", "history", "--graph", initJson.data.ticketGraphId],
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
@@ -1487,12 +1482,7 @@ void describe("star tickets CLI", () => {
         assert.equal(forkHistText.stdout.includes("Manifest: empty"), false);
 
         const afterForkOrigHistory = await runSourceCliCommand({
-          args: [
-            "tickets",
-            "history",
-            "--graph-id",
-            initJson.data.ticketGraphId,
-          ],
+          args: ["tickets", "history", "--graph", initJson.data.ticketGraphId],
           cwd: envCtx.repoDir,
           env: envCtx.env,
         });
@@ -1545,16 +1535,13 @@ void describe("star tickets CLI", () => {
         });
         assert.equal(sync1Res.exitCode, 0, sync1Res.stderr);
         const sync1Json = parseJson<{
-          readonly complete: boolean;
           readonly completeness: string;
-          readonly observationId?: string;
           readonly factId?: string;
           readonly observedAt: string;
           readonly ticketIds: readonly string[];
           readonly manifestTicketIds?: readonly string[];
           readonly gaps: readonly unknown[];
         }>(sync1Res.stdout);
-        assert.equal(sync1Json.data.complete, true);
         assert.equal(sync1Json.data.completeness, "complete");
         assert.deepStrictEqual(sync1Json.data.manifestTicketIds, ["01", "02"]);
         assert.deepStrictEqual(sync1Json.data.gaps, []);
@@ -1675,7 +1662,6 @@ void describe("star tickets CLI", () => {
             readonly filePath?: string;
           }>;
         }>(incompleteStdout);
-        assert.equal(incompleteJson.data.complete, false);
         assert.equal(incompleteJson.data.completeness, "incomplete");
         assert.equal(incompleteJson.data.manifestTicketIds, undefined);
         assert.deepStrictEqual(incompleteJson.data.ticketIds, ["01"]);
@@ -1711,7 +1697,7 @@ void describe("star tickets CLI", () => {
               args: [
                 "tickets",
                 "history",
-                "--graph-id",
+                "--graph",
                 initJson.data.ticketGraphId,
                 "--replica",
                 copyA,
@@ -1741,7 +1727,7 @@ void describe("star tickets CLI", () => {
           args: [
             "tickets",
             "history",
-            "--graph-id",
+            "--graph",
             initJson.data.ticketGraphId,
             "--replica",
             copyA,
@@ -1771,6 +1757,356 @@ void describe("star tickets CLI", () => {
           "tickets.sqlite",
         ]);
         assert.equal(existsSync(envCtx.socketPath), false);
+      });
+    },
+  );
+
+  void it(
+    "rejects missing or non-directory ticketsDir across all five operations, reports skipped plain Markdown count on check, and gives clear missing-id errors",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        const initRes = await runSourceCliCommand({
+          args: ["tickets", "init", "--completed-status", "done"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(initRes.exitCode, 0, initRes.stderr);
+
+        const issuesDir = path.join(envCtx.repoDir, "issues");
+        writeFileSync(
+          path.join(issuesDir, "01.md"),
+          '---\nid: "01"\nstatus: "open"\n---\n\n# Valid\n',
+          "utf8",
+        );
+        writeFileSync(
+          path.join(issuesDir, "README.md"),
+          "# Notes without frontmatter\n\nPlain documentation.\n",
+          "utf8",
+        );
+
+        // Plain Markdown file without frontmatter is skipped safely and counted.
+        const checkOk = await runSourceCliCommand({
+          args: ["tickets", "check"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(checkOk.exitCode, 0, checkOk.stderr);
+        const checkOkJson = parseJson<{
+          readonly ok: boolean;
+          readonly ticketCount: number;
+          readonly skippedMarkdownCount: number;
+        }>(checkOk.stdout);
+        assert.equal(checkOkJson.data.ok, true);
+        assert.equal(checkOkJson.data.ticketCount, 1);
+        assert.equal(checkOkJson.data.skippedMarkdownCount, 1);
+
+        const checkOkText = await runSourceCliCommand({
+          args: ["tickets", "check", "--output", "text"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(checkOkText.exitCode, 0, checkOkText.stderr);
+        assert.match(checkOkText.stdout, /skipped=1/u);
+
+        // Missing string `id` in frontmatter with `status` stays read-only and drops "Tickets 2.0" wording.
+        const noIdPath = path.join(issuesDir, "no-id.md");
+        const noIdContent =
+          '---\nstatus: "open"\nblocked_by: []\n---\n\n# Missing ID\n';
+        writeFileSync(noIdPath, noIdContent, "utf8");
+        const checkNoId = await runSourceCliCommand({
+          args: ["tickets", "check"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(checkNoId.exitCode, 1);
+        const checkNoIdJson = parseJson<{
+          readonly ok: boolean;
+          readonly issues: ReadonlyArray<{
+            readonly code: string;
+            readonly message: string;
+          }>;
+        }>(checkNoId.stderr);
+        const noIdIssue = checkNoIdJson.data.issues.find(
+          (issue) => issue.code === "UNSUPPORTED_LEGACY_TICKET_FORMAT",
+        );
+        assert.ok(noIdIssue !== undefined);
+        assert.match(noIdIssue.message, /missing required string field 'id'/iu);
+        assert.equal(noIdIssue.message.includes("Tickets 2.0"), false);
+        assert.equal(readFileSync(noIdPath, "utf8"), noIdContent);
+        rmSync(noIdPath, { force: true });
+
+        // Missing ticketsDir fails loudly across check, list, sync, status, and deps.
+        rmSync(issuesDir, { recursive: true, force: true });
+        const ops: readonly (readonly string[])[] = [
+          ["tickets", "check"],
+          ["tickets", "list"],
+          ["tickets", "sync"],
+          ["tickets", "status", "01", "--status", "done"],
+          ["tickets", "deps", "01", "--clear"],
+        ];
+        for (const args of ops) {
+          const res = await runSourceCliCommand({
+            args: [...args],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(
+            res.exitCode,
+            1,
+            `Expected ${args.join(" ")} to fail for missing ticketsDir`,
+          );
+          const err = parseJson<{ readonly code: string }>(res.stderr);
+          assert.equal(err.data.code, "TICKETS_DIR_NOT_FOUND");
+        }
+
+        // Non-directory ticketsDir fails loudly across check, list, sync, status, and deps.
+        writeFileSync(issuesDir, "not a directory\n", "utf8");
+        for (const args of ops) {
+          const res = await runSourceCliCommand({
+            args: [...args],
+            cwd: envCtx.repoDir,
+            env: envCtx.env,
+          });
+          assert.equal(
+            res.exitCode,
+            1,
+            `Expected ${args.join(" ")} to fail for non-directory ticketsDir`,
+          );
+          const err = parseJson<{ readonly code: string }>(res.stderr);
+          assert.equal(err.data.code, "TICKETS_DIR_INVALID");
+        }
+      });
+    },
+  );
+
+  void it(
+    "uses unified local ticket contracts, rejects legacy --graph-id, and routes createStarTicketsClient through options.socketPath",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        const ticketsMod =
+          (await import("../../src/tickets/index.ts")) as Record<
+            string,
+            unknown
+          >;
+        assert.equal(typeof ticketsMod.createStarTicketsClient, "function");
+        assert.equal("createTicketsClient" in ticketsMod, false);
+
+        const http = await import("node:http");
+        const receivedRequests: string[] = [];
+        const customSocketPath = path.join(envCtx.stateDir, "custom.sock");
+        const fakeDaemon = http.createServer((req, res) => {
+          receivedRequests.push(`${req.method ?? "GET"} ${req.url ?? "/"}`);
+          req.resume();
+          res.setHeader("content-type", "application/json");
+          if (req.url === "/v1/tickets/resolve-archive") {
+            res.end(
+              JSON.stringify({
+                ok: true,
+                archiveMode: "local_only",
+              }),
+            );
+            return;
+          }
+          res.end(JSON.stringify({ ok: true }));
+        });
+        await new Promise<void>((resolve, reject) => {
+          fakeDaemon.once("error", reject);
+          fakeDaemon.listen(customSocketPath, () => resolve());
+        });
+        t.after(async () => {
+          await new Promise<void>((resolve) => {
+            fakeDaemon.close(() => resolve());
+          });
+        });
+
+        const envWithoutSocket = { ...envCtx.env };
+        delete envWithoutSocket.STAR_SOCKET_PATH;
+        const createFn = ticketsMod.createStarTicketsClient as (opts: {
+          readonly cwd: string;
+          readonly stateDir: string;
+          readonly socketPath: string;
+          readonly env: Readonly<Record<string, string | undefined>>;
+        }) => {
+          initGraph(input: {
+            readonly ticketsDir: string;
+            readonly completedStatuses: readonly string[];
+          }): Promise<{ readonly ticketGraphId: string }>;
+          updateTicketStatus(input: {
+            readonly ticketIds: readonly string[];
+            readonly status: string;
+          }): Promise<{
+            readonly items: ReadonlyArray<Record<string, unknown>>;
+          }>;
+          updateTicketDeps(input: {
+            readonly ticketId: string;
+            readonly blockedBy: readonly string[];
+          }): Promise<Record<string, unknown>>;
+          syncGraph(): Promise<Record<string, unknown>>;
+          listHistory(input: { readonly ticketGraphId: string }): Promise<{
+            readonly items: ReadonlyArray<Record<string, unknown>>;
+          }>;
+        };
+
+        // Write a decoy daemon.endpoint pointing to an unreachable socket so the test proves explicit socketPath wins.
+        mkdirSync(envCtx.stateDir, { recursive: true });
+        writeFileSync(
+          path.join(envCtx.stateDir, "daemon.endpoint"),
+          path.join(envCtx.stateDir, "stale.sock"),
+          "utf8",
+        );
+
+        const sdk = createFn({
+          cwd: envCtx.repoDir,
+          stateDir: envCtx.stateDir,
+          socketPath: customSocketPath,
+          env: envWithoutSocket,
+        });
+        const init = await sdk.initGraph({
+          ticketsDir: "issues",
+          completedStatuses: ["done"],
+        });
+        assert.ok(
+          receivedRequests.includes("POST /v1/tickets/resolve-archive"),
+          `Expected custom socketPath to receive resolve-archive, got: ${JSON.stringify(receivedRequests)}`,
+        );
+
+        const issuesDir = path.join(envCtx.repoDir, "issues");
+        writeFileSync(
+          path.join(issuesDir, "01.md"),
+          '---\nid: "01"\nstatus: "open"\n---\n\n# First\n',
+          "utf8",
+        );
+        writeFileSync(
+          path.join(issuesDir, "02.md"),
+          '---\nid: "02"\nstatus: "open"\n---\n\n# Second\n',
+          "utf8",
+        );
+
+        const statusRes = await sdk.updateTicketStatus({
+          ticketIds: ["01"],
+          status: "in_progress",
+        });
+        assert.equal(statusRes.items[0]?.statusBefore, "open");
+        assert.equal(statusRes.items[0]?.statusAfter, "in_progress");
+        assert.equal("beforeStatus" in (statusRes.items[0] ?? {}), false);
+        assert.equal("afterStatus" in (statusRes.items[0] ?? {}), false);
+
+        const depsRes = await sdk.updateTicketDeps({
+          ticketId: "02",
+          blockedBy: ["01"],
+        });
+        assert.deepStrictEqual(depsRes.blockedByBefore, []);
+        assert.deepStrictEqual(depsRes.blockedByAfter, ["01"]);
+        assert.equal("beforeBlockedBy" in depsRes, false);
+        assert.equal("afterBlockedBy" in depsRes, false);
+
+        const syncRes = await sdk.syncGraph();
+        assert.equal(syncRes.completeness, "complete");
+        assert.equal(typeof syncRes.factId, "string");
+        assert.match(syncRes.factId as string, /^obs_[0-9a-f]{24}$/u);
+        assert.equal("observationId" in syncRes, false);
+        assert.equal("complete" in syncRes, false);
+
+        const historyRes = await sdk.listHistory({
+          ticketGraphId: init.ticketGraphId,
+        });
+        assert.ok(historyRes.items.length >= 3);
+        for (const obs of historyRes.items) {
+          assert.equal(typeof obs.factId, "string");
+          assert.match(obs.factId as string, /^obs_[0-9a-f]{24}$/u);
+          assert.equal("observationId" in obs, false);
+        }
+
+        const cliGraphOk = await runSourceCliCommand({
+          args: ["tickets", "history", "--graph", init.ticketGraphId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(cliGraphOk.exitCode, 0, cliGraphOk.stderr);
+
+        const cliOldFlag = await runSourceCliCommand({
+          args: ["tickets", "history", "--graph-id", init.ticketGraphId],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(cliOldFlag.exitCode, 2);
+      });
+    },
+  );
+
+  void it(
+    "polishes tickets --help, init/status/history constraints, and queued factId text summaries",
+    { timeout: 60_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (envCtx) => {
+        const groupHelp = await runSourceCliCommand({
+          args: ["tickets", "--help"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(groupHelp.exitCode, 0, groupHelp.stderr);
+        assert.equal(groupHelp.stdout.includes("Tickets 2.0"), false);
+        assert.equal(
+          groupHelp.stdout.includes(
+            '---\n      id: "01"\n      status: "open"\n      ---',
+          ),
+          true,
+          `Expected 4-line minimal ticket example in tickets --help:\n${groupHelp.stdout}`,
+        );
+        const leadingZeroMentions =
+          groupHelp.stdout.match(/01`? and `?1`? are distinct/gu) ?? [];
+        assert.equal(
+          leadingZeroMentions.length,
+          1,
+          `Expected deduplicated leading-zero note, found ${String(leadingZeroMentions.length)}`,
+        );
+
+        const initHelp = await runSourceCliCommand({
+          args: ["tickets", "init", "--help"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(initHelp.exitCode, 0, initHelp.stderr);
+        assert.equal(initHelp.stdout.includes("Specify exactly 1"), false);
+        assert.equal(initHelp.stdout.includes("Tickets 2.0"), false);
+
+        const initMissing = await runSourceCliCommand({
+          args: ["tickets", "init"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(initMissing.exitCode, 2);
+        assert.equal(initMissing.stderr.includes("Specify exactly 1"), false);
+
+        const statusHelp = await runSourceCliCommand({
+          args: ["tickets", "status", "--help"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(statusHelp.exitCode, 0, statusHelp.stderr);
+        assert.equal(statusHelp.stdout.includes("Specify exactly 1"), false);
+        assert.equal(statusHelp.stdout.includes("Tickets 2.0"), false);
+
+        const statusMissing = await runSourceCliCommand({
+          args: ["tickets", "status", "01"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(statusMissing.exitCode, 2);
+        assert.equal(statusMissing.stderr.includes("Specify exactly 1"), false);
+
+        const historyHelp = await runSourceCliCommand({
+          args: ["tickets", "history", "--help"],
+          cwd: envCtx.repoDir,
+          env: envCtx.env,
+        });
+        assert.equal(historyHelp.exitCode, 0, historyHelp.stderr);
+        assert.match(historyHelp.stdout, /descending/iu);
+        assert.match(historyHelp.stdout, /newest observation first/iu);
+        assert.equal(historyHelp.stdout.includes("--graph-id"), false);
+        assert.equal(historyHelp.stdout.includes("Tickets 2.0"), false);
       });
     },
   );

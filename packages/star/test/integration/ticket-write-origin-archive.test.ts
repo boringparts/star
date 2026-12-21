@@ -15,7 +15,7 @@ import {
 } from "@star/protocol";
 
 import { createStarClient } from "../../src/client/index.ts";
-import { createTicketsClient } from "../../src/tickets/index.ts";
+import { createStarTicketsClient } from "../../src/tickets/index.ts";
 import {
   assertHubProtocolV2,
   createHubReadClient,
@@ -271,7 +271,7 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
 
           const issuesDir = path.join(projectDir, "issues");
           mkdirSync(issuesDir, { recursive: true });
-          const tickets = createTicketsClient({
+          const tickets = createStarTicketsClient({
             cwd: projectDir,
             env: cleanEnv,
           });
@@ -777,7 +777,7 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
           });
           const issuesDir = path.join(projectDir, "issues");
           mkdirSync(issuesDir, { recursive: true });
-          const tickets = createTicketsClient({
+          const tickets = createStarTicketsClient({
             cwd: projectDir,
             env: cleanEnv,
           });
@@ -1098,7 +1098,7 @@ void describe("ticket 23: write-origin Hub archiving and bidirectional queries",
 
           const issuesDir = path.join(projectDir, "issues");
           mkdirSync(issuesDir, { recursive: true });
-          const tickets = createTicketsClient({
+          const tickets = createStarTicketsClient({
             cwd: projectDir,
             env: cleanEnv,
           });

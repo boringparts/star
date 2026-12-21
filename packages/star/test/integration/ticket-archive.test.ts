@@ -30,7 +30,7 @@ import {
 
 import { createStarClient } from "../../src/client/index.ts";
 import { StarStorage } from "../../src/storage/sqlite.ts";
-import { createTicketsClient } from "../../src/tickets/index.ts";
+import { createStarTicketsClient } from "../../src/tickets/index.ts";
 import {
   assertHubProtocolV2,
   createHubReadClient,
@@ -335,8 +335,8 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
     };
 
     const starClient = createStarClient({ cwd: repoA, env: baseEnv });
-    const sdkA = createTicketsClient({ cwd: repoA, env: baseEnv });
-    const sdkB = createTicketsClient({ cwd: repoB, env: baseEnv });
+    const sdkA = createStarTicketsClient({ cwd: repoA, env: baseEnv });
+    const sdkB = createStarTicketsClient({ cwd: repoB, env: baseEnv });
     let gapClient: ReturnType<typeof createStarClient> | undefined;
 
     try {
@@ -504,8 +504,9 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
         deps07TextRes.stdout.includes("  07  blocked_by: none -> 08"),
         true,
       );
+      assert.equal(deps07TextRes.stdout.includes("Archive: queued"), true);
+      assert.equal(deps07TextRes.stdout.includes("factId="), true);
       for (const forbidden of [
-        "Archive: queued",
         "fileWritten=",
         "fileState=",
         "BeforeBlockedBy:",
@@ -518,7 +519,7 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
       // Pure queries and pre-check rejections must create ZERO observations
       await sdkA.checkGraph();
       await sdkA.listTickets();
-      await sdkA.listHistory({ graphId: graphA });
+      await sdkA.listHistory({ ticketGraphId: graphA });
       await assert.rejects(() =>
         sdkA.updateTicketStatus({
           ticketIds: ["07", "999"],
@@ -548,8 +549,9 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
         status07TextRes.stdout.includes("  07  open -> in_progress"),
         true,
       );
+      assert.equal(status07TextRes.stdout.includes("Archive: queued"), true);
+      assert.equal(status07TextRes.stdout.includes("factId="), true);
       for (const forbidden of [
-        "Archive: queued",
         "fileWritten=",
         "fileState=",
         "historyState=",
@@ -634,8 +636,8 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
           }
         }
         const script = [
-          `import { createTicketsClient, isStarTicketsError } from ${JSON.stringify(TICKETS_SDK_ENTRY)};`,
-          `const client = createTicketsClient({ cwd: ${JSON.stringify(repoB)}, env: ${JSON.stringify(baseEnv)} });`,
+          `import { createStarTicketsClient, isStarTicketsError } from ${JSON.stringify(TICKETS_SDK_ENTRY)};`,
+          `const client = createStarTicketsClient({ cwd: ${JSON.stringify(repoB)}, env: ${JSON.stringify(baseEnv)} });`,
           "try {",
           '  await client.updateTicketStatus({ ticketIds: ["02", "03", "04"], status: "in_progress" });',
           "  process.stdout.write(JSON.stringify({ ok: true }));",
@@ -766,7 +768,7 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
         hubUrl,
         ingestToken: INGEST_TOKEN,
       });
-      const gapSdk = createTicketsClient({
+      const gapSdk = createStarTicketsClient({
         cwd: repoB,
         env: {
           ...baseEnv,
@@ -1121,7 +1123,7 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
       await ephClient.listModels();
       await localClient.listModels();
 
-      const ticketsEph = createTicketsClient({
+      const ticketsEph = createStarTicketsClient({
         cwd: repo,
         stateDir: stateEph,
         env: {
@@ -1158,7 +1160,7 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
         ephDb.close();
       }
 
-      const ticketsLocal = createTicketsClient({
+      const ticketsLocal = createStarTicketsClient({
         cwd: repo,
         stateDir: stateLocal,
         env: {
@@ -1275,7 +1277,7 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
           '---\nid: "42"\nstatus: "open"\nblocked_by: []\n---\n\n# Written under ephemeral env\n',
           "utf8",
         );
-        const tickets = createTicketsClient({
+        const tickets = createStarTicketsClient({
           cwd: ctx.repoDir,
           stateDir: ctx.stateDir,
           env: ephEnv,
@@ -1411,7 +1413,7 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
     });
     try {
       // 1. Stopped daemon + incomplete STAR_HUB_INGEST_* env: succeeds locally, explicit failed status, no star.sqlite or daemon.
-      const incompleteTickets = createTicketsClient({
+      const incompleteTickets = createStarTicketsClient({
         cwd: repo,
         stateDir: stateIncomplete,
         env: {
@@ -1435,7 +1437,7 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
       );
 
       // 2. Stopped daemon + corrupt config.json: succeeds locally, explicit failed status.
-      const corruptTickets = createTicketsClient({
+      const corruptTickets = createStarTicketsClient({
         cwd: repo,
         stateDir: stateCorrupt,
         env: {
@@ -1510,7 +1512,7 @@ void describe("ticket 20: headless daily ticket write archiving without sessions
         }),
         "utf8",
       );
-      const unappliedTickets = createTicketsClient({
+      const unappliedTickets = createStarTicketsClient({
         cwd: repo,
         stateDir: stateUnapplied,
         env: {

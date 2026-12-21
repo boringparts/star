@@ -318,7 +318,7 @@ type InstalledTicketsClient = {
   }>;
   listHistory(input?: {
     readonly configPath?: string;
-    readonly graphId?: string;
+    readonly ticketGraphId?: string;
     readonly ticketId?: string;
     readonly includeContent?: boolean;
   }): Promise<{
@@ -326,7 +326,6 @@ type InstalledTicketsClient = {
   }>;
   syncGraph(input?: { readonly configPath?: string }): Promise<{
     readonly ticketGraphId: string;
-    readonly complete: boolean;
     readonly completeness: string;
     readonly manifestTicketIds?: readonly string[];
     readonly historyRecorded: boolean;
@@ -340,10 +339,11 @@ type InstalledTicketsClient = {
 type InstalledStarSdkModule = {
   readonly createRootStarClient: InstalledStarSdkFactory;
   readonly createStarClient: InstalledStarSdkFactory;
-  readonly createTicketsClient: (options: {
+  readonly createStarTicketsClient: (options: {
     readonly cwd?: string;
     readonly env?: Readonly<Record<string, string | undefined>>;
     readonly stateDir?: string;
+    readonly socketPath?: string;
   }) => InstalledTicketsClient;
   readonly isStarClientError: (
     error: unknown,
@@ -462,15 +462,15 @@ async function loadInstalledStarSdk(
   assert.equal(typeof clientMod.createStarClient, "function");
   assert.equal(typeof clientMod.isStarClientError, "function");
   assert.equal(typeof clientMod.StarClientError, "function");
-  assert.equal(typeof ticketsMod.createTicketsClient, "function");
+  assert.equal(typeof ticketsMod.createStarTicketsClient, "function");
   assert.equal(rootMod.createStarClient, clientMod.createStarClient);
   assert.equal(rootMod.isStarClientError, clientMod.isStarClientError);
   assert.equal(rootMod.StarClientError, clientMod.StarClientError);
   return {
     createRootStarClient: rootMod.createStarClient as InstalledStarSdkFactory,
     createStarClient: clientMod.createStarClient as InstalledStarSdkFactory,
-    createTicketsClient:
-      ticketsMod.createTicketsClient as InstalledStarSdkModule["createTicketsClient"],
+    createStarTicketsClient:
+      ticketsMod.createStarTicketsClient as InstalledStarSdkModule["createStarTicketsClient"],
     isStarClientError:
       clientMod.isStarClientError as InstalledStarSdkModule["isStarClientError"],
   };
@@ -1338,7 +1338,7 @@ export async function runJointArtifactAcceptance(
       ["check", "deps", "history", "init", "list", "status", "sync"],
     );
 
-    const ticketsSdk = sdkModule.createTicketsClient({
+    const ticketsSdk = sdkModule.createStarTicketsClient({
       cwd: ticketsRepoDir,
       env: nodeCtx.starEnv,
       stateDir: nodeCtx.stateDir,
@@ -1451,7 +1451,7 @@ export async function runJointArtifactAcceptance(
       assert.notEqual(reusedGraph.ticketGraphId, ticketGraphId);
       const reusedInitHistoryRes = await runCliSubprocess(
         starBinPath,
-        ["tickets", "history", "--graph-id", reusedGraph.ticketGraphId],
+        ["tickets", "history", "--graph", reusedGraph.ticketGraphId],
         { cwd: reuseOnlyDir, env: nodeCtx.starEnv, redactSecrets: secrets },
       );
       assert.equal(
@@ -1559,7 +1559,7 @@ export async function runJointArtifactAcceptance(
       assert.equal(parallelSyncRes.exitCode, 0, parallelSyncRes.stderr);
       const sharedGraphHistoryRes = await runCliSubprocess(
         starBinPath,
-        ["tickets", "history", "--graph-id", ticketGraphId],
+        ["tickets", "history", "--graph", ticketGraphId],
         { cwd: parallelCopyDir, env: nodeCtx.starEnv, redactSecrets: secrets },
       );
       assert.equal(
@@ -1601,7 +1601,7 @@ export async function runJointArtifactAcceptance(
       "utf8",
     );
     const preEnableSync = await ticketsSdk.syncGraph();
-    assert.equal(preEnableSync.complete, true);
+    assert.equal(preEnableSync.completeness, "complete");
     assert.equal(preEnableSync.historyRecorded, true);
     assert.equal(preEnableSync.archiveStatus, undefined);
     assert.ok(preEnableSync.manifestTicketIds?.includes("05"));
@@ -1804,7 +1804,7 @@ export async function runJointArtifactAcceptance(
     assert.equal(hubReusedGraph.queued, true);
     const hubReuseLocalHistRes = await runCliSubprocess(
       starBinPath,
-      ["tickets", "history", "--graph-id", hubReusedGraphId],
+      ["tickets", "history", "--graph", hubReusedGraphId],
       { cwd: hubReuseOnlyDir, env: nodeCtx.starEnv, redactSecrets: secrets },
     );
     assert.equal(hubReuseLocalHistRes.exitCode, 0, hubReuseLocalHistRes.stderr);

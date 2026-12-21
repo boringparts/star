@@ -34,7 +34,7 @@ import {
 import { deliverTicketArchiveExport } from "@star/protocol/export-delivery";
 
 import { createStarClient } from "../../src/client/index.ts";
-import { createTicketsClient } from "../../src/tickets/index.ts";
+import { createStarTicketsClient } from "../../src/tickets/index.ts";
 import {
   assertHubProtocolV2,
   createHubReadClient,
@@ -304,9 +304,9 @@ void describe("ticket 21: full graph sync, tickets-dir-only re-init, multi-repli
     };
 
     const starClient = createStarClient({ cwd: wtA, env: baseEnv });
-    const sdkA = createTicketsClient({ cwd: wtA, env: baseEnv });
-    const sdkB = createTicketsClient({ cwd: wtB, env: baseEnv });
-    const sdkFork = createTicketsClient({ cwd: wtFork, env: baseEnv });
+    const sdkA = createStarTicketsClient({ cwd: wtA, env: baseEnv });
+    const sdkB = createStarTicketsClient({ cwd: wtB, env: baseEnv });
+    const sdkFork = createStarTicketsClient({ cwd: wtFork, env: baseEnv });
     const eaccesRoot = path.join(root, "eacces-case");
     const eaccesState = path.join(eaccesRoot, "state");
     const eaccesWt = path.join(eaccesRoot, "wt-eacces");
@@ -370,7 +370,7 @@ void describe("ticket 21: full graph sync, tickets-dir-only re-init, multi-repli
       );
 
       const localHistoryBefore = await sdkA.listHistory({
-        graphId,
+        ticketGraphId: graphId,
         ticketId: "01",
         includeContent: true,
       });
@@ -399,7 +399,7 @@ void describe("ticket 21: full graph sync, tickets-dir-only re-init, multi-repli
       );
       const wtEmpty = path.join(root, "wt-empty");
       mkdirSync(wtEmpty, { recursive: true });
-      const sdkEmpty = createTicketsClient({ cwd: wtEmpty, env: baseEnv });
+      const sdkEmpty = createStarTicketsClient({ cwd: wtEmpty, env: baseEnv });
 
       // Enable Hub reporting (must NOT backfill 甲, 乙, or prior timestamps/origins).
       await starClient.configureNode({
@@ -512,7 +512,7 @@ void describe("ticket 21: full graph sync, tickets-dir-only re-init, multi-repli
       // --- AC3: partial_write (07 only) vs complete_manifest (missing 08) vs incomplete_gap (corrupt + real EACCES) ---
       // First sync wtB while 08 is healthy so wtB has a live head for 08 on Hub.
       const wtBHealthySync = await sdkB.syncGraph();
-      assert.equal(wtBHealthySync.complete, true);
+      assert.equal(wtBHealthySync.completeness, "complete");
       assert.deepStrictEqual(wtBHealthySync.manifestTicketIds, [
         "01",
         "07",
@@ -530,7 +530,7 @@ void describe("ticket 21: full graph sync, tickets-dir-only re-init, multi-repli
 
       rmSync(path.join(wtA, "issues", "08.md"));
       const syncWithout08 = await sdkA.syncGraph();
-      assert.equal(syncWithout08.complete, true);
+      assert.equal(syncWithout08.completeness, "complete");
       assert.deepStrictEqual(syncWithout08.manifestTicketIds, ["01", "07"]);
       assert.ok(syncWithout08.factId !== undefined);
 
@@ -541,7 +541,7 @@ void describe("ticket 21: full graph sync, tickets-dir-only re-init, multi-repli
         "utf8",
       );
       const syncCorrupt = await sdkB.syncGraph();
-      assert.equal(syncCorrupt.complete, false);
+      assert.equal(syncCorrupt.completeness, "incomplete");
       assert.equal(syncCorrupt.manifestTicketIds, undefined);
       assert.ok(syncCorrupt.gaps.length >= 1);
       assert.ok(syncCorrupt.factId !== undefined);
@@ -605,14 +605,14 @@ void describe("ticket 21: full graph sync, tickets-dir-only re-init, multi-repli
         const eaccesParsed = (
           JSON.parse(eaccesSyncRes.stdout) as {
             data: {
-              complete: boolean;
+              completeness: string;
               manifestTicketIds?: string[];
               gaps: { code: string; filePath?: string }[];
               factId?: string;
             };
           }
         ).data;
-        assert.equal(eaccesParsed.complete, false);
+        assert.equal(eaccesParsed.completeness, "incomplete");
         assert.equal(eaccesParsed.manifestTicketIds, undefined);
         assert.ok(eaccesParsed.gaps.length >= 2);
         eaccesFactId = eaccesParsed.factId;
@@ -643,7 +643,7 @@ void describe("ticket 21: full graph sync, tickets-dir-only re-init, multi-repli
       const emptyInitFactId = emptyInit.archiveStatus?.factId;
       assert.ok(emptyInitFactId !== undefined);
       const emptySync = await sdkEmpty.syncGraph();
-      assert.equal(emptySync.complete, true);
+      assert.equal(emptySync.completeness, "complete");
       assert.deepStrictEqual(emptySync.manifestTicketIds, []);
       assert.ok(emptySync.factId !== undefined);
 

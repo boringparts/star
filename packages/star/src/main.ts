@@ -5820,12 +5820,16 @@ function createStarCliContract(identity: CliCommandIdentity) {
         helpSupplement: text.lines([
           "Local-only operation:",
           "  All `star tickets` subcommands read and write the graph configuration (`star-tickets.json` by default) and Markdown ticket files inside `ticketsDir`, storing local operation history outside the project in this node's local ticket history storage. They never require node setup, a running daemon, harnesses, or a Hub.",
-          "  Author ticket Markdown files directly inside `ticketsDir` with YAML frontmatter containing string `id` (leading zeros preserved: `01` and `1` are distinct tickets), `status`, and optional `blocked_by`. Run `star tickets check` to validate IDs, references, and cycles; run `star tickets list` (with optional `--filter unblocked|blocked`) to locate each ticket's `filePath` and read the file directly; run `star tickets sync` on demand after manual edits to record the current copy (sync records when a version was observed and does not prove initial authorship).",
+          "  Author ticket Markdown files directly inside `ticketsDir` with YAML frontmatter containing string `id` (leading zeros preserved: `01` and `1` are distinct tickets), `status`, and optional `blocked_by`. Minimal example:",
+          "    ---",
+          '    id: "01"',
+          '    status: "open"',
+          "    ---",
+          "  Run `star tickets check` to validate IDs, references, and cycles; run `star tickets list` (with optional `--filter unblocked|blocked`) to locate each ticket's `filePath` and read the file directly; run `star tickets sync` on demand after manual edits to record the current copy (sync records when a version was observed and does not prove initial authorship).",
           "  Hub reporting & transcript boundary: ticket changes upload according to the node reporting setting active when each write runs; a write-origin link (`ticketChangeOrigin`) uploads only when both the originating turn/session and the ticket write report to the same Hub (never backfilled after later setting changes). Ticket text pasted into prompts or emitted by harness tool output is archived verbatim inside that session's transcript; Star never rewrites transcript text or infers `ticketChangeOrigin` from it.",
           "  Managed sub-agents (`STAR_MANAGED=1`) may run `star tickets` directly without `--allow-nested-dispatch` (except `history --turn`, which requires nested dispatch authorization); doing so never grants session control, `setup`/`daemon` access, or `star-hub` access.",
-          "  Queries (`check`, `list`, `history`) are strictly read-only and never add history observations.",
-          "  Ticket IDs are preserved verbatim as strings (leading zeros matter: `01` and `1` are distinct tickets). References inside ticket bodies (paths, URLs, commit hashes) are preserved unchanged and never accessed.",
-          "  Legacy Tickets 2.0 configurations and ticket files lacking `id` are rejected with `UNSUPPORTED_LEGACY_TICKET_FORMAT` without modifying original files.",
+          "  Queries (`check`, `list`, `history`) are strictly read-only and never add history observations. References inside ticket bodies (paths, URLs, commit hashes) are preserved unchanged and never accessed.",
+          "  External ticket graph configs and frontmatter files lacking required string field `id` are rejected with `UNSUPPORTED_LEGACY_TICKET_FORMAT` without modifying original files.",
           "  Run `star tickets --schema` for this group directory or `star tickets <subcommand> --schema` for a command summary.",
         ]),
       },
@@ -5837,7 +5841,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
         description:
           "Validate ticket graph integrity without modifying any file.",
         helpSupplement: text.lines([
-          "Strictly read-only: checks all Markdown files inside `ticketsDir` for invalid fields, malformed frontmatter, duplicate ticket IDs, missing prerequisites, self-dependencies, dependency cycles (with `cyclePath`), and unsupported legacy Tickets 2.0 files.",
+          "Strictly read-only: checks all Markdown files inside `ticketsDir` for invalid fields, malformed frontmatter, duplicate ticket IDs, missing prerequisites, self-dependencies, dependency cycles (with `cyclePath`), and unsupported frontmatter files lacking required string field `id`.",
           "Exits 0 when `ok` is true and 1 (`issuesFound`) when structural issues are detected.",
         ]),
         fields: {
@@ -5885,7 +5889,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
               },
               unsupportedFormat: {
                 description:
-                  "Legacy Tickets 2.0 configuration file is unsupported",
+                  "External ticket graph configuration file is unsupported",
                 exitCode: 1,
                 schema: ticketFailurePayloadSchema,
               },
@@ -5957,7 +5961,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "Initialize a new local Markdown ticket graph configuration and tickets directory.",
         helpSupplement: text.lines([
           "Creates a new Star ticket graph configuration with a unique stable `ticketGraphId` (`tg_*`), normalized `ticketsDir`, and caller-declared `completedStatuses`.",
-          "Refuses to overwrite an existing graph config or adopt a legacy Tickets 2.0 configuration or ticket file.",
+          "Refuses to overwrite an existing graph config or adopt an external graph configuration or ticket file lacking `id`.",
         ]),
         fields: {
           config: {
@@ -5982,13 +5986,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
               "Status value that counts as completed in this graph (repeat to add multiple; at least one required).",
           },
         },
-        usageConstraints: [
-          {
-            kind: "count",
-            fields: ["completedStatus"],
-            min: 1,
-          },
-        ],
         examples: [
           {
             input: {
@@ -6025,7 +6022,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
               },
               unsupportedFormat: {
                 description:
-                  "Existing legacy Tickets 2.0 configuration or ticket file is unsupported",
+                  "Existing external configuration or ticket file lacking `id` is unsupported",
                 exitCode: 1,
                 schema: ticketFailurePayloadSchema,
               },
@@ -6152,7 +6149,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
               },
               unsupportedFormat: {
                 description:
-                  "Legacy Tickets 2.0 configuration or ticket file is unsupported",
+                  "External configuration or ticket file lacking `id` is unsupported",
                 exitCode: 1,
                 schema: ticketFailurePayloadSchema,
               },
@@ -6238,14 +6235,6 @@ function createStarCliContract(identity: CliCommandIdentity) {
               "Target status string (any non-empty single-line value; completion follows graph config).",
           },
         },
-        usageConstraints: [
-          {
-            kind: "count",
-            fields: ["status"],
-            min: 1,
-            max: 1,
-          },
-        ],
         examples: [
           {
             input: {
@@ -6286,7 +6275,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
               },
               unsupportedFormat: {
                 description:
-                  "Legacy Tickets 2.0 configuration or target file is unsupported",
+                  "External configuration or target file lacking `id` is unsupported",
                 exitCode: 1,
                 schema: ticketFailurePayloadSchema,
               },
@@ -6436,7 +6425,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
               },
               unsupportedFormat: {
                 description:
-                  "Legacy Tickets 2.0 configuration or target file is unsupported",
+                  "External configuration or target file lacking `id` is unsupported",
                 exitCode: 1,
                 schema: ticketFailurePayloadSchema,
               },
@@ -6500,8 +6489,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "Query local ticket graph or single-ticket observation history without adding new records.",
         helpSupplement: text.lines([
           "Strictly read-only: reads this node's local ticket history storage without starting a daemon or adding observations.",
-          "Use `--config <path>` (default: `star-tickets.json` in cwd) or `--graph-id <id>` (mutually exclusive) so history remains queryable even after moving or deleting the original worktree.",
-          "Pass `--turn <turnId>` to reverse-lookup ticket writes confirmed from a specific turn (works with or without `--config`/`--graph-id`; in managed sessions, `--turn` requires nested dispatch authorization and fails with `MANAGED_RECURSION_FORBIDDEN` otherwise).",
+          "Observations are returned in descending `observedAt` order (newest observation first, tie-broken deterministically by insertion order).",
+          "Use `--config <path>` (default: `star-tickets.json` in cwd) or `--graph <id>` (mutually exclusive) so history remains queryable even after moving or deleting the original worktree.",
+          "Pass `--turn <turnId>` to reverse-lookup ticket writes confirmed from a specific turn (works with or without `--config`/`--graph`; in managed sessions, `--turn` requires nested dispatch authorization and fails with `MANAGED_RECURSION_FORBIDDEN` otherwise).",
           "Pass `--replica <copyRoot>` to filter observations to a single replica directory, `--ticket <ticketId>` to filter to one exact ticket ID (leading zeros preserved), `--include-content` to include saved Markdown snapshots, and `--limit`/`--cursor` for opaque cursor pagination.",
         ]),
         fields: {
@@ -6510,11 +6500,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
             longOption: "--config",
             placeholder: "path",
             description:
-              "Path to the ticket graph config file (mutually exclusive with --graph-id; default: star-tickets.json in cwd).",
+              "Path to the ticket graph config file (mutually exclusive with --graph; default: star-tickets.json in cwd).",
           },
-          graphId: {
+          graph: {
             kind: "valueOption",
-            longOption: "--graph-id",
+            longOption: "--graph",
             placeholder: "ticketGraphId",
             description:
               "Stable ticket graph identifier `tg_*` (mutually exclusive with --config; works after worktree deletion).",
@@ -6524,7 +6514,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             longOption: "--turn",
             placeholder: "turnId",
             description:
-              "Optional origin turn ID filter to reverse-lookup writes confirmed from that turn (works without --config or --graph-id).",
+              "Optional origin turn ID filter to reverse-lookup writes confirmed from that turn (works without --config or --graph).",
           },
           replica: {
             kind: "valueOption",
@@ -6566,7 +6556,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
             kind: "forbiddenCombination",
             all: [
               { kind: "present", field: "config" },
-              { kind: "present", field: "graphId" },
+              { kind: "present", field: "graph" },
             ],
           },
         ],
@@ -6576,7 +6566,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
           },
           {
             input: {
-              graphId: "tg_0123456789abcdef01234567",
+              graph: "tg_0123456789abcdef01234567",
               ticket: "01",
               includeContent: true,
               limit: "20",
@@ -6615,7 +6605,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
               },
               unsupportedFormat: {
                 description:
-                  "Legacy Tickets 2.0 configuration file is unsupported",
+                  "External ticket graph configuration file is unsupported",
                 exitCode: 1,
                 schema: ticketFailurePayloadSchema,
               },
@@ -6731,7 +6721,7 @@ function createStarCliContract(identity: CliCommandIdentity) {
               },
               unsupportedFormat: {
                 description:
-                  "Legacy Tickets 2.0 configuration file is unsupported",
+                  "External ticket graph configuration file is unsupported",
                 exitCode: 1,
                 schema: ticketFailurePayloadSchema,
               },

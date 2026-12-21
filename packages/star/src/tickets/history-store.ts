@@ -86,7 +86,6 @@ export function hasWrittenTicketChange(
 }
 
 export type PendingArchiveObservationHook = {
-  readonly observationId: TicketObservationId;
   readonly factId: TicketObservationId;
   readonly observedAt: string;
   readonly ticketGraphId: string;
@@ -139,7 +138,7 @@ export type TicketObservationItemInput = {
 };
 
 export type RecordTicketObservationInput = {
-  readonly observationId?: TicketObservationId | undefined;
+  readonly factId?: TicketObservationId | undefined;
   readonly ticketGraphId: string;
   readonly ticketsDir: string;
   readonly completedStatuses: readonly string[];
@@ -157,7 +156,6 @@ export type RecordTicketObservationInput = {
 };
 
 export type RecordedTicketObservation = {
-  readonly observationId: TicketObservationId;
   readonly factId: TicketObservationId;
   readonly observedAt: string;
   readonly archiveMeta: ResolvedObservationArchiveMeta;
@@ -166,7 +164,7 @@ export type RecordedTicketObservation = {
 const historyCursorSchema = z.strictObject({
   v: z.literal(1),
   kind: z.literal("ticket_history"),
-  graphId: z.string().min(1).nullable(),
+  ticketGraphId: z.string().min(1).nullable(),
   turnId: z.string().min(1).nullable().optional(),
   copyRoot: z.string().min(1).nullable(),
   ticketId: z.string().min(1).nullable(),
@@ -722,8 +720,7 @@ export function recordTicketObservation(
   const archiveMeta =
     context.resolvedArchiveMeta ??
     resolveTicketObservationArchiveMeta(stateDirRealpath, env);
-  const observationId = input.observationId ?? generateObservationId();
-  const factId = observationId;
+  const factId = input.factId ?? generateObservationId();
   const observedAt = input.observedAt ?? new Date().toISOString();
   const cleanDetails = sanitizeObservationDetails(input.details);
   const cleanGaps =
@@ -807,7 +804,7 @@ export function recordTicketObservation(
         details_json
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
-      observationId,
+      factId,
       factId,
       input.ticketGraphId,
       input.operation,
@@ -862,7 +859,7 @@ export function recordTicketObservation(
       const cleanMeta = sanitizeItemMetadata(item.metadata);
       const cleanErr = sanitizeHistoryError(item.error);
       insertItem.run(
-        observationId,
+        factId,
         item.seq,
         item.ticketId,
         item.filePath ?? null,
@@ -884,7 +881,7 @@ export function recordTicketObservation(
 
     db.exec("COMMIT;");
     inTx = false;
-    return { observationId, factId, observedAt, archiveMeta };
+    return { factId, observedAt, archiveMeta };
   } catch (error) {
     if (inTx && db !== undefined) {
       try {
@@ -985,7 +982,7 @@ export function listTicketHistory(
     cursorPayload = decodeHistoryCursor(options.cursor);
     if (
       cursorPayload === undefined ||
-      cursorPayload.graphId !== (options.ticketGraphId ?? null) ||
+      cursorPayload.ticketGraphId !== (options.ticketGraphId ?? null) ||
       (cursorPayload.turnId ?? null) !== (options.turnId ?? null) ||
       cursorPayload.copyRoot !== (options.copyRoot ?? null) ||
       cursorPayload.ticketId !== (options.ticketId ?? null)
@@ -1169,7 +1166,6 @@ export function listTicketHistory(
         row.details_json,
       );
       return {
-        observationId: obsId as `obs_${string}`,
         factId: String(row.fact_id) as `obs_${string}`,
         ticketGraphId: String(row.ticket_graph_id) as `tg_${string}`,
         operation: String(row.operation) as TicketObservationOperation,
@@ -1212,7 +1208,7 @@ export function listTicketHistory(
         ? encodeHistoryCursor({
             v: 1,
             kind: "ticket_history",
-            graphId: options.ticketGraphId ?? null,
+            ticketGraphId: options.ticketGraphId ?? null,
             turnId: options.turnId ?? null,
             copyRoot: options.copyRoot ?? null,
             ticketId: options.ticketId ?? null,

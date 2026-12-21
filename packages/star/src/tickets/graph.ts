@@ -80,10 +80,48 @@ function compareAscii(left: string, right: string): number {
   return 0;
 }
 
-function collectMarkdownFiles(ticketsDirPath: string): string[] {
-  if (!existsSync(ticketsDirPath)) {
-    return [];
+function isNodeErrorWithCode(error: unknown, code: string): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { readonly code?: unknown }).code === code
+  );
+}
+
+function assertTicketsDirExists(ticketsDirPath: string): void {
+  let dirStat;
+  try {
+    dirStat = statSync(ticketsDirPath);
+  } catch (error) {
+    if (isNodeErrorWithCode(error, "ENOENT")) {
+      throw new StarTicketsError({
+        category: "not_found",
+        code: "TICKETS_DIR_NOT_FOUND",
+        message: `Tickets directory not found at '${ticketsDirPath}'.`,
+        details: { ticketsDir: ticketsDirPath },
+        cause: error,
+      });
+    }
+    throw new StarTicketsError({
+      category: "storage_error",
+      code: "TICKET_STORAGE_ERROR",
+      message: `Failed to access tickets directory '${ticketsDirPath}'.`,
+      details: { ticketsDir: ticketsDirPath },
+      cause: error,
+    });
   }
+  if (!dirStat.isDirectory()) {
+    throw new StarTicketsError({
+      category: "invalid_argument",
+      code: "TICKETS_DIR_INVALID",
+      message: `Tickets path '${ticketsDirPath}' is not a directory.`,
+      details: { ticketsDir: ticketsDirPath },
+    });
+  }
+}
+
+function collectMarkdownFiles(ticketsDirPath: string): string[] {
+  assertTicketsDirExists(ticketsDirPath);
   const files: string[] = [];
   const walk = (dir: string): void => {
     const entries = readdirSync(dir, { withFileTypes: true }).toSorted((a, b) =>
@@ -116,10 +154,14 @@ function collectMarkdownFiles(ticketsDirPath: string): string[] {
 }
 
 /**
- * Scans `ticketsDirPath` for legacy Tickets 2.0 Markdown files before initializing
- * a new graph so existing legacy tickets are rejected without modification.
+ * Scans an existing `ticketsDirPath` for frontmatter ticket files lacking `id`
+ * before initializing a new graph so existing incompatible tickets are rejected
+ * without modification.
  */
 export function assertNoLegacyTicketFiles(ticketsDirPath: string): void {
+  if (!existsSync(ticketsDirPath)) {
+    return;
+  }
   for (const filePath of collectMarkdownFiles(ticketsDirPath)) {
     let content: string;
     try {
@@ -220,6 +262,7 @@ function toTicketSummary(ticket: ScannedTicketRecord): TicketSummary {
 
 type ScannedGraph = {
   readonly validTickets: ScannedTicketRecord[];
+  readonly skippedMarkdownCount: number;
   readonly filesById: Map<string, string[]>;
   readonly validById: Map<string, ScannedTicketRecord[]>;
   readonly errorByFile: Map<string, StarTicketsError>;
@@ -232,6 +275,7 @@ function scanTicketsLenient(
 ): ScannedGraph {
   const completedSet = new Set(completedStatuses);
   const validTickets: ScannedTicketRecord[] = [];
+  let skippedMarkdownCount = 0;
   const filesById = new Map<string, string[]>();
   const validById = new Map<string, ScannedTicketRecord[]>();
   const errorByFile = new Map<string, StarTicketsError>();
@@ -296,6 +340,7 @@ function scanTicketsLenient(
     }
 
     if (parsed === undefined) {
+      skippedMarkdownCount += 1;
       continue;
     }
 
@@ -318,7 +363,14 @@ function scanTicketsLenient(
     validById.set(parsed.id, idRecords);
   }
 
-  return { validTickets, filesById, validById, errorByFile, issues };
+  return {
+    validTickets,
+    skippedMarkdownCount,
+    filesById,
+    validById,
+    errorByFile,
+    issues,
+  };
 }
 
 function canonicalizeCyclePath(rawCycle: readonly string[]): string[] {
@@ -456,6 +508,7 @@ export function checkGraph(
     ticketGraphId: loaded.config.ticketGraphId,
     configPath: loaded.configPath,
     ticketCount: scanned.validTickets.length,
+    skippedMarkdownCount: scanned.skippedMarkdownCount,
     issues,
   };
 }
@@ -471,7 +524,7 @@ function tryRecordObservation(
   if (historyContext === undefined) {
     return { historyRecorded: false };
   }
-  const observationId = input.observationId ?? generateObservationId();
+  const factId = input.factId ?? generateObservationId();
   const observedAt = input.observedAt ?? new Date().toISOString();
   const origin = hasWrittenTicketChange(input.operation, input.items)
     ? (input.writeOrigin ?? historyContext.writeOrigin)
@@ -484,8 +537,7 @@ function tryRecordObservation(
     >;
   }): void => {
     historyContext.onObservationRecorded?.({
-      observationId,
-      factId: observationId,
+      factId,
       observedAt,
       ticketGraphId: input.ticketGraphId,
       ticketsDir: input.ticketsDir,
@@ -522,7 +574,7 @@ function tryRecordObservation(
   try {
     const observation = recordTicketObservation(historyContext, {
       ...input,
-      observationId,
+      factId,
       observedAt,
     });
     emitPending({
@@ -590,25 +642,7 @@ function scanTicketsForSync(
   const filesById = new Map<string, string[]>();
   const gaps: TicketHistoryGap[] = [];
 
-  let dirStat;
-  try {
-    dirStat = statSync(ticketsDirPath);
-  } catch (error) {
-    gaps.push({
-      code: "TICKET_STORAGE_ERROR",
-      filePath: ticketsDirPath,
-      message: `Failed to access tickets directory '${ticketsDirPath}': ${error instanceof Error ? error.message : String(error)}`,
-    });
-    return { entries, gaps };
-  }
-  if (!dirStat.isDirectory()) {
-    gaps.push({
-      code: "TICKET_STORAGE_ERROR",
-      filePath: ticketsDirPath,
-      message: `Tickets path '${ticketsDirPath}' is not a directory.`,
-    });
-    return { entries, gaps };
-  }
+  assertTicketsDirExists(ticketsDirPath);
 
   const walk = (dir: string): void => {
     let dirEntries;
@@ -806,12 +840,10 @@ export function syncGraph(
     completedStatuses: [...loaded.config.completedStatuses],
     ...(recorded.observation !== undefined
       ? {
-          observationId: recorded.observation.observationId,
           factId: recorded.observation.factId,
         }
       : {}),
     observedAt,
-    complete,
     completeness,
     ticketIds,
     ...(complete ? { manifestTicketIds: ticketIds } : {}),
@@ -920,25 +952,25 @@ export function listHistory(
   historyContext: TicketHistoryContext,
 ): ListTicketHistoryResult {
   assertSupportedStateDir(historyContext.stateDirRealpath);
-  if (input?.configPath !== undefined && input.graphId !== undefined) {
+  if (input?.configPath !== undefined && input.ticketGraphId !== undefined) {
     throw new StarTicketsError({
       category: "invalid_argument",
       code: "INVALID_ARGUMENT",
-      message: "Specify either configPath or graphId, not both.",
-      details: { field: "graphId" },
+      message: "Specify either configPath or ticketGraphId, not both.",
+      details: { field: "ticketGraphId" },
     });
   }
 
   let ticketGraphId: string | undefined;
-  if (input?.graphId !== undefined) {
-    const parsedGraphId = ticketGraphIdSchema.safeParse(input.graphId);
+  if (input?.ticketGraphId !== undefined) {
+    const parsedGraphId = ticketGraphIdSchema.safeParse(input.ticketGraphId);
     if (!parsedGraphId.success) {
       throw new StarTicketsError({
         category: "invalid_argument",
         code: "INVALID_ARGUMENT",
         message:
           parsedGraphId.error.issues[0]?.message ?? "Invalid ticket graph ID.",
-        details: { field: "graphId" },
+        details: { field: "ticketGraphId" },
       });
     }
     ticketGraphId = parsedGraphId.data;
@@ -1290,8 +1322,8 @@ export function updateTicketStatus(
   const results: Array<{
     readonly ticketId: string;
     readonly filePath: string;
-    readonly beforeStatus: string;
-    readonly afterStatus: string;
+    readonly statusBefore: string;
+    readonly statusAfter: string;
     readonly completed: boolean;
     readonly fileWritten: boolean;
     readonly fileState: "written" | "unchanged" | "failed" | "not_attempted";
@@ -1308,8 +1340,8 @@ export function updateTicketStatus(
       results.push({
         ticketId: record.id,
         filePath: record.filePath,
-        beforeStatus: record.status,
-        afterStatus: nextStatus,
+        statusBefore: record.status,
+        statusAfter: nextStatus,
         completed: record.completed,
         fileWritten: false,
         fileState: "not_attempted",
@@ -1338,8 +1370,8 @@ export function updateTicketStatus(
         results.push({
           ticketId: record.id,
           filePath: record.filePath,
-          beforeStatus: record.status,
-          afterStatus: nextStatus,
+          statusBefore: record.status,
+          statusAfter: nextStatus,
           completed: record.completed,
           fileWritten: false,
           fileState: "failed",
@@ -1356,8 +1388,8 @@ export function updateTicketStatus(
     results.push({
       ticketId: record.id,
       filePath: record.filePath,
-      beforeStatus: record.status,
-      afterStatus: nextStatus,
+      statusBefore: record.status,
+      statusAfter: nextStatus,
       completed: completedSet.has(nextStatus),
       fileWritten,
       fileState: fileWritten ? "written" : "unchanged",
@@ -1394,9 +1426,9 @@ export function updateTicketStatus(
       fileState: item.fileState,
       historyState:
         item.fileState === "not_attempted" ? "not_attempted" : "recorded",
-      statusBefore: item.beforeStatus,
+      statusBefore: item.statusBefore,
       ...(item.fileState !== "not_attempted"
-        ? { statusAfter: item.afterStatus }
+        ? { statusAfter: item.statusAfter }
         : {}),
       blockedByBefore: item.blockedBy,
       blockedByAfter: item.blockedBy,
@@ -1405,8 +1437,8 @@ export function updateTicketStatus(
         ...(item.title !== undefined ? { title: item.title } : {}),
         status:
           item.fileState === "written" || item.fileState === "unchanged"
-            ? item.afterStatus
-            : item.beforeStatus,
+            ? item.statusAfter
+            : item.statusBefore,
         completed: item.completed,
         blockedBy: [...item.blockedBy],
       },
@@ -1424,8 +1456,8 @@ export function updateTicketStatus(
     return {
       ticketId: item.ticketId,
       filePath: item.filePath,
-      beforeStatus: item.beforeStatus,
-      afterStatus: item.afterStatus,
+      statusBefore: item.statusBefore,
+      statusAfter: item.statusAfter,
       completed: item.completed,
       fileWritten: item.fileWritten,
       fileState: item.fileState,
@@ -1703,8 +1735,8 @@ export function updateTicketDeps(
     configPath: loaded.configPath,
     ticketId: targetId,
     filePath: target.filePath,
-    beforeBlockedBy: [...target.blockedBy],
-    afterBlockedBy: [...nextBlockedBy],
+    blockedByBefore: [...target.blockedBy],
+    blockedByAfter: [...nextBlockedBy],
     fileWritten: !unchanged,
     fileState: unchanged ? "unchanged" : "written",
     historyRecorded: recorded.historyRecorded,
