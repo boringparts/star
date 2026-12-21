@@ -1576,7 +1576,11 @@ void describe("Isolated interruption, close, kill, and gc via SDK and CLI", () =
             force: true,
           });
           assert.equal(closedExclusive.session.lifecycle, "aborted");
-          assert.equal(isPidAlive(pid3), false);
+          // Wait briefly for the test runner itself to reap the child process it spawned.
+          assert.equal(
+            await waitFor(() => (!isPidAlive(pid3) ? true : undefined), 2000),
+            true,
+          );
         } finally {
           for (const p of [pid1, pid2, pid3]) {
             try {
@@ -1788,7 +1792,14 @@ void describe("Isolated interruption, close, kill, and gc via SDK and CLI", () =
             force: true,
           });
           assert.equal(closedUnknown.session.lifecycle, "aborted");
-          assert.equal(isPidAlive(unknownPid), false);
+          // Wait briefly for the test runner itself to reap the child process it spawned.
+          assert.equal(
+            await waitFor(
+              () => (!isPidAlive(unknownPid) ? true : undefined),
+              2000,
+            ),
+            true,
+          );
           const reverifiedStaleUnknown = await client.getTurnStatus({
             turnId: staleTurnForUnknownId,
           });
