@@ -41,7 +41,7 @@ function createLegacyTicketFileError(filePath: string): StarTicketsError {
   return new StarTicketsError({
     category: "unsupported_format",
     code: "UNSUPPORTED_LEGACY_TICKET_FORMAT",
-    message: `Unsupported legacy ticket format at '${filePath}': frontmatter contains 'status' or 'blocked_by' without a required string 'id' field. Star does not modify, backfill, or adopt legacy Tickets 2.0 files.`,
+    message: `Ticket file '${filePath}' is missing required string field 'id' in frontmatter (found 'status' or 'blocked_by'). Star does not modify, backfill, or migrate files without 'id'.`,
     details: { filePath, field: "id" },
   });
 }
@@ -285,7 +285,7 @@ function extractLeadingTitle(body: string): string | undefined {
 /**
  * Parses a Star ticket Markdown file. Returns `undefined` when the file has no
  * leading YAML frontmatter block (so plain notes like `README.md` are skipped).
- * Throws `UNSUPPORTED_LEGACY_TICKET_FORMAT` for Tickets 2.0 files lacking `id`.
+ * Throws `UNSUPPORTED_LEGACY_TICKET_FORMAT` for frontmatter files lacking `id` while declaring `status` or `blocked_by`.
  */
 export function parseTicketMarkdown(
   content: string,
@@ -421,7 +421,7 @@ export function parseTicketMarkdown(
     }
   }
 
-  // Legacy Tickets 2.0 files omit `id` while declaring `status` or `blocked_by`.
+  // Files that omit `id` while declaring `status` or `blocked_by` are rejected read-only.
   if (!hasId && (hasStatus || hasBlockedBy)) {
     throw createLegacyTicketFileError(filePath);
   }

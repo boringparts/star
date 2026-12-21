@@ -48,7 +48,7 @@ function createLegacyConfigError(configPath: string): StarTicketsError {
   return new StarTicketsError({
     category: "unsupported_format",
     code: "UNSUPPORTED_LEGACY_TICKET_FORMAT",
-    message: `Unsupported legacy Tickets 2.0 graph configuration at '${configPath}'. Star uses its own '${TICKET_GRAPH_FORMAT}' format and does not import, modify, or adopt legacy ticket graphs or history. Original files were left untouched.`,
+    message: `Unsupported ticket graph configuration at '${configPath}'. Star uses its own '${TICKET_GRAPH_FORMAT}' format and does not import, modify, or migrate external ticket graphs or history. Original files were left untouched.`,
     details: { configPath },
   });
 }
@@ -209,7 +209,7 @@ export function initTicketGraph(
   }
 
   if (existsSync(configPath)) {
-    // Check legacy format first so existing Tickets 2.0 configs produce a clear diagnostic without modification.
+    // Check legacy format first so existing external configs produce a clear diagnostic without modification.
     try {
       const existingRaw = readFileSync(configPath, "utf8");
       const existingParsed: unknown = JSON.parse(existingRaw);

@@ -37,7 +37,7 @@ import {
 } from "../client/index.ts";
 import { parseIngestTokenFromStdin } from "../shared/node-config.ts";
 import {
-  createTicketsClient,
+  createStarTicketsClient,
   isStarTicketsError,
   type CheckTicketGraphResult,
   type InitTicketGraphResult,
@@ -1985,10 +1985,10 @@ export type TicketsCliResult<T> =
 
 async function runTicketsSdkCall<T>(
   deps: StarCliDependencies,
-  fn: (client: ReturnType<typeof createTicketsClient>) => Promise<T>,
+  fn: (client: ReturnType<typeof createStarTicketsClient>) => Promise<T>,
 ): Promise<TicketsCliResult<T>> {
   try {
-    const client = createTicketsClient({ cwd: deps.cwd, env: deps.env });
+    const client = createStarTicketsClient({ cwd: deps.cwd, env: deps.env });
     const data = await fn(client);
     return { kind: "ok", data };
   } catch (error) {
@@ -2091,7 +2091,7 @@ export function executeTicketsHistoryCommand(
   deps: StarCliDependencies,
   input: {
     readonly config?: string | undefined;
-    readonly graphId?: string | undefined;
+    readonly graph?: string | undefined;
     readonly turn?: string | undefined;
     readonly replica?: string | undefined;
     readonly ticket?: string | undefined;
@@ -2105,7 +2105,7 @@ export function executeTicketsHistoryCommand(
   return runTicketsSdkCall(deps, (client) =>
     client.listHistory({
       ...(input.config !== undefined ? { configPath: input.config } : {}),
-      ...(input.graphId !== undefined ? { graphId: input.graphId } : {}),
+      ...(input.graph !== undefined ? { ticketGraphId: input.graph } : {}),
       ...(input.turn !== undefined ? { turnId: input.turn } : {}),
       ...(input.replica !== undefined ? { copyRoot: input.replica } : {}),
       ...(input.ticket !== undefined ? { ticketId: input.ticket } : {}),

@@ -17,7 +17,7 @@ import {
 import { deliverArchiveExportBundleToDirectory } from "@star/protocol/export-delivery";
 
 import { createStarClient } from "../../src/client/index.ts";
-import { createTicketsClient } from "../../src/tickets/index.ts";
+import { createStarTicketsClient } from "../../src/tickets/index.ts";
 import {
   assertHubProtocolV2,
   createHubReadClient,
@@ -200,7 +200,7 @@ void describe("ticket 25: real node to offline star-hub tickets export --include
             ingestToken: INGEST_TOKEN,
           });
 
-          const tickets = createTicketsClient({
+          const tickets = createStarTicketsClient({
             cwd: projectDir,
             env: cleanEnv,
           });

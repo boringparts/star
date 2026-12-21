@@ -268,7 +268,6 @@ export const ticketHistoryItemSchema = z.object({
 export type TicketHistoryItem = z.output<typeof ticketHistoryItemSchema>;
 
 export const ticketHistoryObservationSchema = z.object({
-  observationId: ticketObservationIdSchema,
   factId: ticketObservationIdSchema,
   ticketGraphId: ticketGraphIdSchema,
   operation: ticketObservationOperationSchema,
@@ -339,6 +338,7 @@ export const checkTicketGraphResultSchema = z.object({
   ticketGraphId: ticketGraphIdSchema,
   configPath: z.string().min(1),
   ticketCount: z.number().int().nonnegative(),
+  skippedMarkdownCount: z.number().int().nonnegative(),
   issues: z.array(ticketGraphIssueSchema),
 });
 export type CheckTicketGraphResult = z.output<
@@ -366,8 +366,8 @@ export type UpdateTicketStatusFileState = z.output<
 export const updateTicketStatusItemResultSchema = z.object({
   ticketId: ticketIdSchema,
   filePath: z.string().min(1),
-  beforeStatus: ticketStatusSchema,
-  afterStatus: ticketStatusSchema,
+  statusBefore: ticketStatusSchema,
+  statusAfter: ticketStatusSchema,
   completed: z.boolean(),
   fileWritten: z.boolean(),
   fileState: updateTicketStatusFileStateSchema,
@@ -398,8 +398,8 @@ export const updateTicketDepsResultSchema = z.object({
   configPath: z.string().min(1),
   ticketId: ticketIdSchema,
   filePath: z.string().min(1),
-  beforeBlockedBy: z.array(ticketIdSchema),
-  afterBlockedBy: z.array(ticketIdSchema),
+  blockedByBefore: z.array(ticketIdSchema),
+  blockedByAfter: z.array(ticketIdSchema),
   fileWritten: z.boolean(),
   fileState: z.enum(["written", "unchanged"]),
   historyRecorded: z.boolean(),
@@ -417,10 +417,8 @@ export const syncTicketGraphResultSchema = z.object({
   copyRoot: z.string().min(1),
   ticketsDir: ticketRelativeDirSchema,
   completedStatuses: ticketCompletedStatusesSchema,
-  observationId: ticketObservationIdSchema.optional(),
   factId: ticketObservationIdSchema.optional(),
   observedAt: isoTimestampSchema,
-  complete: z.boolean(),
   completeness: z.enum(["complete", "incomplete"]),
   ticketIds: z.array(ticketIdSchema),
   manifestTicketIds: z.array(ticketIdSchema).optional(),

@@ -1,3 +1,5 @@
+import path from "node:path";
+
 import { StarTicketsError } from "./errors.ts";
 import {
   checkGraph,
@@ -96,11 +98,21 @@ export type {
  * effective archive setting targets a Hub, accepted observations are enqueued
  * into `star.sqlite`'s outbox and delivery is woken asynchronously.
  */
-export function createTicketsClient(
+export function createStarTicketsClient(
   options?: StarTicketsClientOptions,
 ): StarTicketsClient {
   const cwd = options?.cwd ?? process.cwd();
-  const env = options?.env ?? process.env;
+  const baseEnv = options?.env ?? process.env;
+  const trimmedSocketPath = options?.socketPath?.trim();
+  const env: Readonly<Record<string, string | undefined>> =
+    trimmedSocketPath !== undefined && trimmedSocketPath.length > 0
+      ? {
+          ...baseEnv,
+          STAR_SOCKET_PATH: path.isAbsolute(trimmedSocketPath)
+            ? trimmedSocketPath
+            : path.resolve(cwd, trimmedSocketPath),
+        }
+      : baseEnv;
   const resolveHistoryContext = (): TicketHistoryContext => ({
     stateDirRealpath: resolveTicketsStateDirRealpath(
       cwd,
