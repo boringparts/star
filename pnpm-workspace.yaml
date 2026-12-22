@@ -32,7 +32,7 @@ catalog:
   "@changesets/cli": 3.1.0
   "@hono/node-server": ^2.1.11
   "@types/node": ^26.0.0
-  hono: ^4.13.23
+  hono: ^5.0.3
   oxfmt: ^0.81.0
   oxlint: 1.96.0
   tsrs: 7.1.0-beta.tsrs6
