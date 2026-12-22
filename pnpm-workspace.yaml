@@ -29,7 +29,7 @@ packages:
 catalog:
   "@boringparts/cli-contract": 0.8.0
   "@boringparts/verule": 0.2.1
-  "@changesets/cli": 3.1.0
+  "@changesets/cli": 3.2.0
   "@hono/node-server": ^2.1.11
   "@types/node": ^26.0.0
   hono: ^4.13.23
