@@ -1916,6 +1916,9 @@ rl.on("line", (line) => {
       nextCursor: null,
     });
   }
+  if (msg.method === "thread/read") {
+    return reply(msg.id, { thread: { id: msg.params.threadId, turns: [] } });
+  }
   if (msg.method === "thread/start") {
     thr += 1;
     return reply(msg.id, {

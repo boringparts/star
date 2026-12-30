@@ -1758,6 +1758,7 @@ exec ${JSON.stringify(mcodeRealPath)} "$@"
         rmSync(gitGateRelease, { force: true });
 
         // 6. Inherit user with an `unknown` turn after daemon crash protects closed creator's worktree across `gc`.
+        const borrowerStarted = path.join(ctx.rootDir, "borrower-started");
         ctx.writeFakeConfig({
           harnessVersion: "0.8.8",
           authenticated: true,
@@ -1773,6 +1774,7 @@ exec ${JSON.stringify(mcodeRealPath)} "$@"
           turns: [
             {
               matchPrompt: "hang-for-unknown",
+              turnStartedFile: borrowerStarted,
               hangUntilInterrupt: true,
               ignoreInterrupt: true,
               keepAliveOnStdinEof: true,
@@ -1822,8 +1824,8 @@ exec ${JSON.stringify(mcodeRealPath)} "$@"
           readonly turnId: string;
         }>(invBorrowerUnk.stdout).data;
 
-        // Wait for worker attachment, close owner A, then crash daemon so B enters `unknown`.
-        await new Promise((r) => setTimeout(r, 150));
+        // The worker has a recorded PID by the time it receives the prompt.
+        await waitForFile(borrowerStarted);
         assert.equal(
           (
             await runSourceCliCommand({
