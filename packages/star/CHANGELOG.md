@@ -1,5 +1,17 @@
 # @boringparts/star
 
+## 0.2.1
+
+### Patch Changes
+
+- Keep the daemon and active turns running when an owner probe disconnects before the reply. An inconclusive probe no longer permits another daemon to claim the state directory. `star daemon status` reports the local failure count and most recent error code for the current daemon instance.
+- Reduce stalls when folding streamed messages by indexing references to transcript content and lookups for gaps. Star adds the indexes when it opens the database. If space runs out during index creation, Star keeps the existing history accessible and retries missing indexes on the next open.
+- Enforce the overall deadline for `star wait --timeout-ms` and SDK waits across connection setup, polling and response reads. Timeouts preserve the last complete snapshot without interrupting the turn. If no status arrived, `timedOut` is true and the turn and ID arrays are empty. For `invokeAndWait` and `sendTurnAndWait`, the deadline starts at acceptance and includes session refresh.
+
+### Upgrading from 0.2.0
+
+Keep your existing state directory and Hub deployment. Upgrade the CLI and any SDK dependencies to 0.2.1. Once active turns have finished and any unresolved workers have been checked, run `star daemon restart` with the updated CLI to activate the daemon fixes. The first startup may take longer while Star indexes existing history.
+
 ## 0.2.0
 
 ### Upgrade & Compatibility Boundaries
