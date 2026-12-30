@@ -290,7 +290,7 @@ function seedDevV2NodeDir(stateDir: string, hubUrl: string): void {
 
 void describe("Public CLI & Hub generation isolation journey", () => {
   void it(
-    "defaults to <xdgData>/star-v3, reads/archives valid project tickets, restarts cleanly, and blocks both 0.2.0 and 9ee7329 state dirs without side effects",
+    "defaults to <xdgData>/star-v3, reads/archives valid project tickets, restarts cleanly, and blocks generation 1 and 2 state dirs without side effects",
     { timeout: 60_000 },
     async () => {
       const rootDir = mkdtempSync(path.join(tmpdir(), "star-gen-journey-"));
@@ -523,7 +523,7 @@ void describe("Public CLI & Hub generation isolation journey", () => {
         });
         assert.equal(stopRes2.exitCode, 0, stopRes2.stderr);
 
-        // 5. Explicit STAR_STATE_DIR pointing to 0.2.0 or 9ee7329 fails before write/reclaim/send,
+        // 5. Explicit STAR_STATE_DIR pointing to generation 1 or 2 fails before write/reclaim/send,
         // while pure project read-only tickets check/list still work.
         const ticketSnapshotBeforeLegacy = sha256File(ticketFile);
         for (const [targetDir, snap] of [

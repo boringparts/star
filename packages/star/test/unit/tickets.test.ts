@@ -1775,7 +1775,7 @@ void describe("local ticket graph SDK", () => {
           error.code === "TICKET_HISTORY_CORRUPT",
       );
 
-      // 3. Legacy 0.2.0 state dir: rejected upfront before modifying Markdown or touching legacy files.
+      // 3. Legacy generation 1 state dir: rejected upfront before modifying Markdown or touching legacy files.
       const legacyStateDir = path.join(root, "legacy-state");
       mkdirSync(legacyStateDir, { recursive: true });
       const legacyIdentityPath = path.join(

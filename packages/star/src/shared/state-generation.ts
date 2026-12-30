@@ -39,7 +39,7 @@ export const STATE_DIR_GENERATION_MISMATCH =
   "STATE_DIR_GENERATION_MISMATCH" as const;
 
 export const UPGRADE_ORDER_HINT =
-  "Upgrade order: (1) finish active turns, handle worktrees, and flush pending archive uploads with your previous Star installation (0.2.0 or development v2), then stop the old daemon and Hub; (2) deploy the new Hub with a fresh STAR_HUB_DB_PATH (default /data/hub-v3.sqlite); (3) start the new node with a fresh STAR_STATE_DIR (default <xdgData>/star-v3) and configure reporting; (4) switch readers to the new star-hub client.";
+  "Upgrade order: (1) finish active turns, handle worktrees, and flush pending archive uploads with your previous Star installation, then stop the old daemon and Hub; (2) deploy the new Hub with a fresh STAR_HUB_DB_PATH (default /data/hub-v3.sqlite); (3) start the new node with a fresh STAR_STATE_DIR (default <xdgData>/star-v3) and configure reporting; (4) switch readers to the new star-hub client.";
 
 const legacyNodeTableNames = new Set([
   "sessions",
@@ -188,7 +188,7 @@ function classifyJsonSchemaMarker(options: {
       daemonDiagnosticsSchema.safeParse(probe.value).success
     ) {
       legacyReasons.push(
-        `${label} uses an unversioned legacy diagnostics snapshot (Star 0.2.0)`,
+        `${label} uses an unversioned legacy diagnostics snapshot`,
       );
     }
     return false;
@@ -197,7 +197,7 @@ function classifyJsonSchemaMarker(options: {
     return true;
   }
   if (probe.version === 1 || probe.version === 2) {
-    const genLabel = probe.version === 1 ? "Star 0.2.0" : "development v2";
+    const genLabel = probe.version === 1 ? "generation 1" : "development v2";
     legacyReasons.push(
       `${label} has schemaVersion ${String(probe.version)} (${genLabel})`,
     );
@@ -263,7 +263,7 @@ function inspectOpenedNodeSqlite(
     if (legacyNodeTableNames.has(table)) {
       return {
         status: "legacy_unsupported",
-        reason: `'${dbPath}' uses an unsupported Star 0.2.0 storage format`,
+        reason: `'${dbPath}' uses an unsupported legacy storage format`,
       };
     }
   }
@@ -588,7 +588,7 @@ export function inspectStateDirGeneration(
 }
 
 /**
- * Throws `StateGenerationError` when `stateDirRealpath` belongs to Star 0.2.0,
+ * Throws `StateGenerationError` when `stateDirRealpath` belongs to generation 1,
  * development v2, or an unsupported storage generation, leaving all files untouched.
  */
 export function assertSupportedStateDirGeneration(

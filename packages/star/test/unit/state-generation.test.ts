@@ -332,7 +332,7 @@ void describe("node state generation isolation", () => {
     }
   });
 
-  void it("detects every 0.2.0 (gen 1) and 9ee7329 (gen 2) marker including tickets.sqlite-only, last-diagnostics.json, and unknown versions read-only", () => {
+  void it("detects every generation 1 and 2 marker including tickets.sqlite-only, last-diagnostics.json, and unknown versions read-only", () => {
     const root = path.join(
       tmpdir(),
       `star-gen-legacy-${String(process.pid)}-${String(Date.now())}`,
@@ -388,7 +388,7 @@ void describe("node state generation isolation", () => {
         assert.deepEqual(snapshotDir(cfgDir), snap);
       }
 
-      // 3. last-diagnostics.json unversioned (0.2.0) & schemaVersion 2 (9ee7329)
+      // 3. last-diagnostics.json unversioned and schemaVersion 2
       const diagUnverDir = path.join(root, "legacy-diag-unver");
       mkdirSync(diagUnverDir, { recursive: true });
       writeFileSync(
@@ -839,7 +839,7 @@ void describe("node state generation isolation", () => {
     }
   });
 
-  void it("rejects running 0.2.0 (protocolVersion 3) and 9ee7329 (protocolVersion 4) daemons with PROTOCOL_INCOMPATIBLE without replacing them", async () => {
+  void it("rejects running protocol v3 and v4 daemons with PROTOCOL_INCOMPATIBLE without replacing them", async () => {
     for (const legacyProtocol of [3, 4] as const) {
       const root = path.join(
         tmpdir(),

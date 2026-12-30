@@ -934,6 +934,10 @@ function encodeCanonicalCursor(payload: Record<string, unknown>): string {
   return Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
 }
 
+// Gap queries and their partial indexes must use the same predicate for SQLite to match them.
+const TRANSCRIPT_GAP_PREDICATE =
+  "kind = 'gap' OR role = 'gap' OR completeness = 'missing_gap'";
+
 /**
  * Local SQLite persistence for `@boringparts/star` daemon using Node 24.0.0 `DatabaseSync`
  * intersection (`WAL`, `STRICT` tables, explicit plain-object row projection).
@@ -1005,6 +1009,14 @@ export class StarStorage {
     const nodeIdentity = this.#resolveOrPersistNodeId(options.nodeId);
     this.#nodeId = nodeIdentity.nodeId;
     this.#wasNodeInitializedBeforeOpen = nodeIdentity.existedBefore;
+    try {
+      this.#initializeTranscriptIndexes();
+    } catch (error) {
+      // A full disk must not block access to existing history. Retry missing indexes on next open.
+      if (!isDiskFullError(error)) {
+        throw error;
+      }
+    }
   }
 
   get nodeId(): string {
@@ -1372,6 +1384,26 @@ export class StarStorage {
 
       CREATE INDEX IF NOT EXISTS idx_usage_ledger_turn_order
         ON usage_ledger (turn_id, observed_at_ms ASC, ledger_id ASC);
+    `);
+  }
+
+  #initializeTranscriptIndexes(): void {
+    // Folding checks all references for each old hash, including SQLite's own foreign key checks.
+    this.#db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_transcript_blob
+        ON transcript_entries (blob_hash) WHERE blob_hash IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_attachment_blob
+        ON transcript_attachments (blob_hash) WHERE blob_hash IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_turn_prompt_blob
+        ON turns (prompt_blob_hash) WHERE prompt_blob_hash IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_turn_result_blob
+        ON turns (result_blob_hash) WHERE result_blob_hash IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_outbox_blob
+        ON outbox (fact_id) WHERE fact_kind = 'blob';
+      CREATE INDEX IF NOT EXISTS idx_transcript_gap_session
+        ON transcript_entries (session_id) WHERE ${TRANSCRIPT_GAP_PREDICATE};
+      CREATE INDEX IF NOT EXISTS idx_transcript_gap_turn
+        ON transcript_entries (turn_id) WHERE ${TRANSCRIPT_GAP_PREDICATE};
     `);
   }
 
@@ -5719,7 +5751,7 @@ export class StarStorage {
   #hasGapEntryForTurnInTx(turnId: string): boolean {
     const row = this.#db
       .prepare(
-        "SELECT 1 FROM transcript_entries WHERE turn_id = ? AND (kind = 'gap' OR role = 'gap' OR completeness = 'missing_gap') LIMIT 1",
+        `SELECT 1 FROM transcript_entries WHERE turn_id = ? AND (${TRANSCRIPT_GAP_PREDICATE}) LIMIT 1`,
       )
       .get(turnId);
     return row !== undefined;
@@ -7581,7 +7613,7 @@ export class StarStorage {
     const gapsRow = asPlainRow(
       this.#db
         .prepare(
-          "SELECT COUNT(*) AS cnt FROM transcript_entries WHERE session_id = ? AND (kind = 'gap' OR role = 'gap' OR completeness = 'missing_gap')",
+          `SELECT COUNT(*) AS cnt FROM transcript_entries WHERE session_id = ? AND (${TRANSCRIPT_GAP_PREDICATE})`,
         )
         .get(sessionId),
     );
@@ -8661,7 +8693,7 @@ export class StarStorage {
     const gapRow = asPlainRow(
       this.#db
         .prepare(
-          "SELECT COUNT(*) AS cnt FROM transcript_entries WHERE kind = 'gap' OR role = 'gap' OR completeness = 'missing_gap'",
+          `SELECT COUNT(*) AS cnt FROM transcript_entries WHERE ${TRANSCRIPT_GAP_PREDICATE}`,
         )
         .get(),
     );

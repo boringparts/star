@@ -95,7 +95,7 @@ function ownershipConflict(options: {
 /**
  * Inspects ownership of `worktreesDir` without modifying files on disk.
  * Resolves symlink aliases on both `worktreesDir` and `stateDir`, rejects
- * Star 0.2.0 (`schemaVersion: 1`) and development v2 (`schemaVersion: 2`)
+ * generation 1 (`schemaVersion: 1`) and development v2 (`schemaVersion: 2`)
  * ownership markers and unmarked non-empty worktrees directories, and never
  * auto-adopts legacy worktrees.
  */
@@ -172,7 +172,7 @@ export function inspectWorktreesDirOwnership(options: {
         (raw.schemaVersion === 1 || raw.schemaVersion === 2)
       ) {
         const genLabel =
-          raw.schemaVersion === 1 ? "Star 0.2.0" : "development v2";
+          raw.schemaVersion === 1 ? "generation 1" : "development v2";
         return conflict(
           `Worktrees root '${realWorktreesDir}' uses a ${genLabel} ownership marker ('${worktreeOwnerMarkerFileName}' schemaVersion=${String(raw.schemaVersion)}); refusing to adopt, modify, or reclaim legacy worktrees. ${UPGRADE_ORDER_HINT}`,
           undefined,
