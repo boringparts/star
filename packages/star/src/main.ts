@@ -1396,6 +1396,17 @@ function formatDaemonStatusText(payload: DaemonStatusResult) {
     lines.push(
       `Runtime: startedAt=${payload.runtime.startedAt} openSessions=${String(payload.runtime.openSessionsCount)} activeTurns=${String(payload.runtime.activeTurnsCount)} unknownTurns=${String(payload.runtime.unknownTurnsCount)} subscribers=${String(payload.runtime.activeLogSubscribers)} workers=${String(payload.runtime.managedWorkersCount)}`,
     );
+    const { ownerWriteFailuresCount, lastOwnerWriteErrorCode } =
+      payload.runtime;
+    if (ownerWriteFailuresCount !== undefined) {
+      const last =
+        lastOwnerWriteErrorCode === undefined
+          ? ""
+          : ` (last: ${toSingleSafeLine(lastOwnerWriteErrorCode, "unknown")})`;
+      lines.push(
+        `Owner write failures: ${String(ownerWriteFailuresCount)}${last}`,
+      );
+    }
     for (const blocker of payload.runtime.stopBlockers) {
       const reasonPart =
         blocker.reason !== undefined ? ` reason=${blocker.reason}` : "";

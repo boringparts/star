@@ -568,18 +568,18 @@ function throwForOwnerManagedElsewhere(
 ): never {
   const rec = ownerProbe.record;
   const nodeDesc = rec?.nodeId !== undefined ? `nodeId='${rec.nodeId}', ` : "";
-  const endpointInfo =
+  const ownership =
     rec !== undefined
-      ? `pid ${String(rec.pid)} (${nodeDesc}instance='${rec.daemonInstanceId}') on IPC endpoint '${rec.ipcEndpoint}'`
-      : "an active daemon process";
+      ? `is already managed by pid ${String(rec.pid)} (${nodeDesc}instance='${rec.daemonInstanceId}') on IPC endpoint '${rec.ipcEndpoint}', which differs from requested endpoint '${paths.ipcEndpoint}'`
+      : "may still be managed by another daemon";
   const recommendedAction =
     rec !== undefined
       ? `Connect using STAR_SOCKET_PATH='${rec.ipcEndpoint}' or unset STAR_SOCKET_PATH if targeting the default endpoint.`
-      : "Wait for the active daemon to finish initializing or connect using its active STAR_SOCKET_PATH.";
+      : "Check access to the state directory and retry after the daemon responds.";
   throw new DaemonRpcError({
     category: "node_conflict",
     code: "STATE_DIR_ALREADY_MANAGED",
-    message: `State directory '${paths.stateDirRealpath}' is already managed by ${endpointInfo}, which differs from requested endpoint '${paths.ipcEndpoint}'. ${recommendedAction}`,
+    message: `State directory '${paths.stateDirRealpath}' ${ownership}. ${recommendedAction}`,
     details: {
       status: "node_conflict",
       ...(rec !== undefined

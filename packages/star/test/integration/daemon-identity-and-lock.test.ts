@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readlinkSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -301,6 +302,23 @@ void describe("Daemon lifetime owner lock, IPC v2 handshake payloads, and stable
       }
       assert.equal(existsSync(turnStartedFile), true);
 
+      // Queue two probes whose peers leave before the daemon can write its owner record.
+      process.kill(daemon1Pid, "SIGSTOP");
+      try {
+        for (let i = 0; i < 2; i++) {
+          const probe = await probeOwnerSocket(paths1.ownerSocketPath, 50);
+          assert.equal(probe.errorCode, "ETIMEDOUT");
+        }
+      } finally {
+        process.kill(daemon1Pid, "SIGCONT");
+      }
+      const nextProbe = await probeOwnerSocket(paths1.ownerSocketPath);
+      assert.ok(nextProbe.raw, nextProbe.errorCode);
+      assert.equal(
+        daemonOwnerRecordSchema.parse(JSON.parse(nextProbe.raw)).pid,
+        daemon1Pid,
+      );
+
       // Reproduce findings §1.4: spawn a second daemon targeting the canonical realStateDir
       // with a DIFFERENT STAR_SOCKET_PATH and DIFFERENT TMPDIR.
       const envSameDirDiffSock = {
@@ -349,6 +367,11 @@ void describe("Daemon lifetime owner lock, IPC v2 handshake payloads, and stable
         await statusDuringTurnRes.json(),
       );
       assert.equal(statusDuringTurn.runtime?.activeTurnsCount, 1);
+      assert.equal(statusDuringTurn.runtime?.ownerWriteFailuresCount, 2);
+      assert.match(
+        statusDuringTurn.runtime?.lastOwnerWriteErrorCode ?? "",
+        /^(?:EPIPE|ECONNRESET)$/u,
+      );
       assert.equal(
         statusDuringTurn.runtime?.stopBlockers.some(
           (b) => b.turnId === accepted.turn.turnId && b.status === "running",
@@ -501,6 +524,37 @@ void describe("Daemon lifetime owner lock, IPC v2 handshake payloads, and stable
       assert.equal(loserErr.data.ownerIpcEndpoint, winnerData.ipcEndpoint);
     },
   );
+
+  void it("refuses to claim the state directory when the owner probe cannot establish absence", async (t) => {
+    const rootDir = mkdtempSync(path.join(tmpdir(), "star-owner-"));
+    const env = sanitizeIsolatedBaseEnv(process.env, {
+      HOME: rootDir,
+      STAR_STATE_DIR: path.join(rootDir, "state"),
+      STAR_SOCKET_PATH: path.join(rootDir, "main.sock"),
+    });
+    const { ownerSocketPath, stateDir } = resolveStarPaths(env, rootDir);
+    mkdirSync(path.dirname(ownerSocketPath), { recursive: true, mode: 0o700 });
+    // ELOOP is deterministic even for root, unlike a permission-denied socket.
+    symlinkSync(ownerSocketPath, ownerSocketPath);
+    t.after(() => {
+      rmSync(ownerSocketPath, { force: true });
+      rmSync(rootDir, { recursive: true, force: true });
+    });
+    const sdk = createStarClient({ env, cwd: rootDir });
+    for (const request of [
+      () => sdk.getDaemonStatus(),
+      () => sdk.startDaemon(),
+    ]) {
+      await assert.rejects(
+        request,
+        (error: unknown) =>
+          isStarClientError(error) &&
+          error.code === "STATE_DIR_ALREADY_MANAGED",
+      );
+    }
+    assert.equal(readlinkSync(ownerSocketPath), ownerSocketPath);
+    assert.equal(existsSync(stateDir), false);
+  });
 
   void it(
     "generates cwd-independent nodeIds for same-named repos, preserves identity across restarts, and rejects conflicting STAR_NODE_NAME",
@@ -710,6 +764,8 @@ void describe("Daemon lifetime owner lock, IPC v2 handshake payloads, and stable
       assert.equal(running.nodeId, "sdk-daemon-node");
       assert.equal(running.config.archiveMode, "local_only");
       assert.equal(running.runtime?.openSessionsCount, 0);
+      assert.equal(running.runtime?.ownerWriteFailuresCount, 0);
+      assert.equal(running.runtime?.lastOwnerWriteErrorCode, undefined);
 
       // 4. Same stateDir + different STAR_SOCKET_PATH -> STATE_DIR_ALREADY_MANAGED on both status & start.
       const altSockClient = createStarClient({

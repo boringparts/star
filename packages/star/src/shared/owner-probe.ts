@@ -6,8 +6,12 @@ import {
 } from "@star/protocol";
 
 export type OwnerSocketProbeResult =
-  | { readonly alive: true; readonly record?: DaemonOwnerRecord }
-  | { readonly alive: false; readonly errorCode?: string };
+  | {
+      readonly alive: true;
+      readonly record?: DaemonOwnerRecord;
+      readonly errorCode?: string;
+    }
+  | { readonly alive: false; readonly errorCode: "ENOENT" | "ECONNREFUSED" };
 
 function getSocketErrnoCode(error: unknown): string | undefined {
   if (typeof error !== "object" || error === null) {
@@ -33,6 +37,24 @@ function getSocketErrnoCode(error: unknown): string | undefined {
 export async function probeOwnerSocket(
   ownerSocketPath: string,
   timeoutMs = 800,
+  signal?: AbortSignal,
+): Promise<OwnerSocketProbeResult> {
+  const deadline = performance.now() + timeoutMs;
+  const result = await probeOnce(ownerSocketPath, timeoutMs, signal);
+  // A draining daemon can reset queued probes as it releases the socket. Confirm
+  // the handoff with a fresh connection before treating the directory as free.
+  if (result.errorCode === "ECONNRESET" || result.errorCode === "EPIPE") {
+    const remainingMs = deadline - performance.now();
+    if (remainingMs > 0) {
+      return await probeOnce(ownerSocketPath, remainingMs, signal);
+    }
+  }
+  return result;
+}
+
+async function probeOnce(
+  ownerSocketPath: string,
+  timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<OwnerSocketProbeResult> {
   if (signal?.aborted) {
@@ -119,10 +141,13 @@ export async function probeOwnerSocket(
       }
       settled = true;
       const errorCode = getSocketErrnoCode(error);
-      resolve({
-        alive: false,
-        ...(errorCode !== undefined ? { errorCode } : {}),
-      });
+      // Only a missing or stale socket permits takeover. A reset or denied probe
+      // leaves ownership uncertain, just like a timeout.
+      resolve(
+        errorCode === "ENOENT" || errorCode === "ECONNREFUSED"
+          ? { alive: false, errorCode }
+          : { alive: true, ...(errorCode !== undefined ? { errorCode } : {}) },
+      );
     });
   });
 }

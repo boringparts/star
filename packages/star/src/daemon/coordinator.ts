@@ -479,6 +479,11 @@ function formatTargetDivergenceSummary(divergence: TargetDivergence): string {
   );
 }
 
+export type OwnerWriteStats = {
+  ownerWriteFailuresCount: number;
+  lastOwnerWriteErrorCode?: string;
+};
+
 /**
  * Single-node daemon coordinator managing harness probing, worker pool lifecycle,
  * SQLite persistence, milestone pub/sub, and wait/interrupt coordination.
@@ -493,6 +498,7 @@ export class DaemonCoordinator {
   readonly #worktreesDir: string;
   readonly #ipcEndpoint: string;
   readonly #ownerSocketPath: string;
+  readonly #ownerWriteStats: Readonly<OwnerWriteStats> | undefined;
   #configState: "ok" | "corrupt";
   #configError: string | undefined;
   #loadedConfigDigest: string | null;
@@ -576,6 +582,7 @@ export class DaemonCoordinator {
     readonly storage: StarStorage;
     readonly daemonEnv: Readonly<Record<string, string | undefined>>;
     readonly dbInitMs: number;
+    readonly ownerWriteStats?: Readonly<OwnerWriteStats>;
     readonly daemonInstanceId?: string | undefined;
     readonly enableBackgroundTelemetry?: boolean | undefined;
     readonly configState?: "ok" | "corrupt" | undefined;
@@ -604,6 +611,7 @@ export class DaemonCoordinator {
     this.#worktreesDir = paths.worktreesDir;
     this.#ipcEndpoint = paths.ipcEndpoint;
     this.#ownerSocketPath = paths.ownerSocketPath;
+    this.#ownerWriteStats = options.ownerWriteStats;
 
     if (options.configState !== undefined) {
       this.#configState = options.configState;
@@ -2249,6 +2257,7 @@ export class DaemonCoordinator {
         unknownTurnsCount: counts.unknownTurnsCount,
         activeLogSubscribers: this.activeLogSubscribersCount,
         managedWorkersCount,
+        ...this.#ownerWriteStats,
         stopBlockers: [...safety.blockingTurns],
       },
     };

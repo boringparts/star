@@ -136,6 +136,8 @@ export const daemonRuntimeSummarySchema = z.object({
   unknownTurnsCount: z.number().int().nonnegative(),
   activeLogSubscribers: z.number().int().nonnegative(),
   managedWorkersCount: z.number().int().nonnegative(),
+  ownerWriteFailuresCount: z.number().int().nonnegative().optional(),
+  lastOwnerWriteErrorCode: z.string().min(1).optional(),
   stopBlockers: z.array(daemonStopBlockerSchema),
 });
 export type DaemonRuntimeSummary = z.output<typeof daemonRuntimeSummarySchema>;

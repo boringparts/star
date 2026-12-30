@@ -42,7 +42,7 @@ import {
 } from "../shared/state-generation.ts";
 import { StarStorage } from "../storage/sqlite.ts";
 import { createDaemonApp } from "./app.ts";
-import { DaemonCoordinator } from "./coordinator.ts";
+import { DaemonCoordinator, type OwnerWriteStats } from "./coordinator.ts";
 
 const require = createRequire(import.meta.url);
 
@@ -449,6 +449,7 @@ async function runDaemon(): Promise<void> {
     shuttingDown: false,
   };
   const activeOwnerSockets = new Set<net.Socket>();
+  const ownerWriteStats: OwnerWriteStats = { ownerWriteFailuresCount: 0 };
 
   let storage: StarStorage | undefined;
   let coordinator: DaemonCoordinator | undefined;
@@ -638,6 +639,12 @@ async function runDaemon(): Promise<void> {
         }
         const candidateServer = net.createServer((socket) => {
           activeOwnerSockets.add(socket);
+          // A probe can time out and leave before the daemon accepts its connection.
+          socket.once("error", (error: NodeJS.ErrnoException) => {
+            ownerWriteStats.ownerWriteFailuresCount++;
+            ownerWriteStats.lastOwnerWriteErrorCode = error.code ?? "UNKNOWN";
+            socket.destroy();
+          });
           socket.once("close", () => {
             activeOwnerSockets.delete(socket);
           });
@@ -848,6 +855,7 @@ async function runDaemon(): Promise<void> {
       storage,
       daemonEnv,
       dbInitMs,
+      ownerWriteStats,
       daemonInstanceId,
       configState: configAfterSync.kind === "corrupt" ? "corrupt" : "ok",
       ...(configAfterSync.kind === "corrupt"
