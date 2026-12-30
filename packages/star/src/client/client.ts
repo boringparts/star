@@ -264,6 +264,63 @@ function assertNotAborted(signal?: AbortSignal): void {
   }
 }
 
+function waitDeadline(timeoutMs: number | undefined): number {
+  return timeoutMs === undefined ? Infinity : performance.now() + timeoutMs;
+}
+
+function timedOutWait(
+  mode: WaitResponse["mode"],
+  snapshot?: WaitResponse,
+): WaitResponse {
+  if (snapshot !== undefined) return { ...snapshot, timedOut: true };
+  return {
+    satisfied: false,
+    mode,
+    timedOut: true,
+    turns: [],
+    pendingTurnIds: [],
+    unknownTurnIds: [],
+    blockedByUnknown: false,
+  };
+}
+
+/** Cancel in-flight IPC at the wait deadline without treating it as caller cancellation. */
+async function beforeWaitDeadline<T>(
+  deadline: number,
+  caller: AbortSignal | undefined,
+  request: (signal: AbortSignal | undefined) => Promise<T>,
+): Promise<T | undefined> {
+  if (deadline === Infinity) return await request(caller);
+  if (performance.now() >= deadline) return undefined;
+
+  const timeout = new AbortController();
+  const signal = combineSignals(caller, timeout.signal);
+  let timer: NodeJS.Timeout | undefined;
+  const arm = () => {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) {
+      timeout.abort();
+      return;
+    }
+    // Node truncates delays above the signed 32-bit limit to one millisecond.
+    timer = setTimeout(arm, Math.min(Math.ceil(remaining), 2_147_483_647));
+  };
+  arm();
+  try {
+    const result = await request(signal);
+    return performance.now() < deadline ? result : undefined;
+  } catch (error) {
+    if (signal?.aborted && signal.reason === timeout.signal.reason) {
+      return undefined;
+    }
+    assertNotAborted(caller);
+    if (performance.now() >= deadline) return undefined;
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function validateUrlSafeIdentifier(id: string, label: string): void {
   const parsed = urlSafeIdSchema.safeParse(id);
   if (!parsed.success) {
@@ -1571,55 +1628,46 @@ export function createStarClient(options?: StarClientOptions): StarClient {
   const waitForTurnsFn = async (
     input: WaitForTurnsInput,
     callOptions?: RequestCallOptions,
+    sharedDeadline?: number,
   ): Promise<WaitResponse> => {
     assertManagedCallerRoutable(resolveEffectiveEnv());
     assertNotAborted(callOptions?.signal);
     validateWaitInput(input);
 
+    const deadline = sharedDeadline ?? waitDeadline(input.timeoutMs);
     const mode = input.mode ?? "all";
     const maxSliceMs = Math.min(input.pollSliceMs ?? 30_000, 300_000);
-    const overallDeadline =
-      input.timeoutMs !== undefined ? Date.now() + input.timeoutMs : undefined;
     let currentTargets: readonly string[] = [...input.ids];
     let lastResult: WaitResponse | undefined;
 
     while (true) {
       assertNotAborted(callOptions?.signal);
-      const remainingMs =
-        overallDeadline !== undefined
-          ? overallDeadline - Date.now()
-          : undefined;
-      if (
-        remainingMs !== undefined &&
-        remainingMs <= 0 &&
-        lastResult !== undefined
-      ) {
-        return lastResult.timedOut
-          ? lastResult
-          : { ...lastResult, timedOut: true };
-      }
-      const sliceTimeoutMs =
-        remainingMs !== undefined
-          ? Math.max(1, Math.min(maxSliceMs, remainingMs))
-          : maxSliceMs;
-
-      const body = await withRpcTransport(
+      const body = await beforeWaitDeadline(
+        deadline,
         callOptions?.signal,
-        (daemon) =>
-          daemon.v1.turns.wait.$post(
-            {
-              json: {
-                targets: [...currentTargets],
-                mode,
-                timeoutMs: sliceTimeoutMs,
-              },
+        (signal) =>
+          withRpcTransport(
+            signal,
+            (daemon, requestSignal) => {
+              const remainingMs = Math.ceil(deadline - performance.now());
+              // Get a snapshot before a long poll can exhaust the entire budget.
+              const timeoutMs =
+                lastResult === undefined && deadline !== Infinity
+                  ? 1
+                  : Math.max(1, Math.min(maxSliceMs, remainingMs));
+              return daemon.v1.turns.wait.$post(
+                { json: { targets: [...currentTargets], mode, timeoutMs } },
+                requestSignal !== undefined
+                  ? { init: { signal: requestSignal } }
+                  : undefined,
+              );
             },
-            callOptions?.signal !== undefined
-              ? { init: { signal: callOptions.signal } }
-              : undefined,
+            waitResponseSchema,
           ),
-        waitResponseSchema,
       );
+      if (body === undefined) {
+        return timedOutWait(mode, lastResult);
+      }
       lastResult = body;
 
       if (body.turns.length > 0) {
@@ -1634,35 +1682,6 @@ export function createStarClient(options?: StarClientOptions): StarClient {
       ) {
         return body;
       }
-
-      if (overallDeadline !== undefined && Date.now() >= overallDeadline) {
-        return body.timedOut ? body : { ...body, timedOut: true };
-      }
-    }
-  };
-
-  const refreshSessionAfterSettle = async (
-    session: AgentSession,
-    settleSignal?: AbortSignal,
-  ): Promise<AgentSession> => {
-    const refreshSignal = combineSignals(
-      settleSignal,
-      AbortSignal.timeout(1000),
-    );
-    if (refreshSignal !== undefined && refreshSignal.aborted) {
-      return session;
-    }
-    try {
-      const status = await getSessionStatus(
-        { sessionId: session.sessionId },
-        refreshSignal !== undefined ? { signal: refreshSignal } : undefined,
-      );
-      return status.session;
-    } catch (error) {
-      if (isStarClientError(error) && error.category === "aborted") {
-        return session;
-      }
-      throw error;
     }
   };
 
@@ -1712,6 +1731,35 @@ export function createStarClient(options?: StarClientOptions): StarClient {
             }
           : undefined;
     const accepted = await dispatch(acceptOptions);
+    const deadline = waitDeadline(input.timeoutMs);
+    const refreshSession = async (wait: WaitResponse) => {
+      if (wait.timedOut) return accepted.session;
+      const interruptible = input.interruptOnAbort === true;
+      const refreshSignal = interruptible
+        ? combineSignals(callOptions?.settleSignal, AbortSignal.timeout(1000))
+        : callOptions?.signal;
+      try {
+        const status = await beforeWaitDeadline(
+          deadline,
+          refreshSignal,
+          (signal) =>
+            getSessionStatus(
+              { sessionId: accepted.session.sessionId },
+              signal === undefined ? undefined : { signal },
+            ),
+        );
+        return status?.session ?? accepted.session;
+      } catch (error) {
+        if (
+          interruptible &&
+          isStarClientError(error) &&
+          error.category === "aborted"
+        ) {
+          return accepted.session;
+        }
+        throw error;
+      }
+    };
 
     const waitSignal =
       input.interruptOnAbort === true
@@ -1725,14 +1773,12 @@ export function createStarClient(options?: StarClientOptions): StarClient {
         {
           ids: [accepted.turn.turnId],
           mode: "all",
-          ...(input.timeoutMs !== undefined
-            ? { timeoutMs: input.timeoutMs }
-            : {}),
           ...(input.pollSliceMs !== undefined
             ? { pollSliceMs: input.pollSliceMs }
             : {}),
         },
         waitSignal !== undefined ? { signal: waitSignal } : undefined,
+        deadline,
       );
     } catch (error) {
       if (isStarClientError(error) && error.category === "aborted") {
@@ -1740,12 +1786,19 @@ export function createStarClient(options?: StarClientOptions): StarClient {
         if (input.interruptOnAbort === true && !accepted.reused) {
           let interruptReceipt: InterruptResponse;
           try {
-            interruptReceipt = await interruptFn(
-              { id: accepted.turn.turnId },
-              callOptions?.settleSignal !== undefined
-                ? { signal: callOptions.settleSignal }
-                : undefined,
+            const receipt = await beforeWaitDeadline(
+              deadline,
+              callOptions?.settleSignal,
+              (signal) =>
+                interruptFn(
+                  { id: accepted.turn.turnId },
+                  signal === undefined ? undefined : { signal },
+                ),
             );
+            if (receipt === undefined) {
+              return { ...accepted, wait: timedOutWait("all") };
+            }
+            interruptReceipt = receipt;
           } catch (interruptError) {
             if (
               isStarClientError(interruptError) &&
@@ -1772,14 +1825,12 @@ export function createStarClient(options?: StarClientOptions): StarClient {
               {
                 ids: [accepted.turn.turnId],
                 mode: "all",
-                ...(input.timeoutMs !== undefined
-                  ? { timeoutMs: input.timeoutMs }
-                  : {}),
                 pollSliceMs: input.pollSliceMs ?? 15_000,
               },
               callOptions?.settleSignal !== undefined
                 ? { signal: callOptions.settleSignal }
                 : undefined,
+              deadline,
             );
           } catch (settleError) {
             if (
@@ -1848,10 +1899,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
             ...accepted.turn,
             status: interruptReceipt.status,
           };
-          const refreshedSession = await refreshSessionAfterSettle(
-            accepted.session,
-            callOptions?.settleSignal,
-          );
+          const refreshedSession = await refreshSession(settleWait);
           return {
             session: refreshedSession,
             turn: settledTurn,
@@ -1879,20 +1927,7 @@ export function createStarClient(options?: StarClientOptions): StarClient {
     }
 
     const finalTurn = waitResult.turns[0] ?? accepted.turn;
-    const refreshedSession =
-      input.interruptOnAbort === true
-        ? await refreshSessionAfterSettle(
-            accepted.session,
-            callOptions?.settleSignal,
-          )
-        : (
-            await getSessionStatus(
-              { sessionId: accepted.session.sessionId },
-              callOptions?.signal !== undefined
-                ? { signal: callOptions.signal }
-                : undefined,
-            )
-          ).session;
+    const refreshedSession = await refreshSession(waitResult);
     return {
       session: refreshedSession,
       turn: finalTurn,

@@ -424,6 +424,7 @@ export type SendTurnResult = {
 
 /** Input for dispatching a prompt turn and waiting for its completion or cancellation. */
 export type SendTurnAndWaitInput = SendTurnInput & {
+  /** Overall budget in milliseconds after acceptance, including the session refresh. Expiry never interrupts the turn. */
   readonly timeoutMs?: number;
   readonly pollSliceMs?: number;
   /**
@@ -434,7 +435,7 @@ export type SendTurnAndWaitInput = SendTurnInput & {
   readonly interruptOnAbort?: boolean;
 };
 
-/** Combined receipt, refreshed session summary, and wait outcome from `StarClient.sendTurnAndWait`. */
+/** Combined receipt, latest available session summary, and wait outcome from `StarClient.sendTurnAndWait`. */
 export type SendTurnAndWaitResult = {
   readonly session: AgentSession;
   readonly turn: Turn;
@@ -465,6 +466,7 @@ export type InvokeResult = {
 
 /** Input for creating a session, dispatching its first turn, and waiting for settlement. */
 export type InvokeAndWaitInput = InvokeInput & {
+  /** Overall budget in milliseconds after acceptance, including the session refresh. Expiry never interrupts the turn. */
   readonly timeoutMs?: number;
   readonly pollSliceMs?: number;
   /**
@@ -475,7 +477,7 @@ export type InvokeAndWaitInput = InvokeInput & {
   readonly interruptOnAbort?: boolean;
 };
 
-/** Combined receipt, refreshed session summary, and wait outcome from `StarClient.invokeAndWait`. */
+/** Combined receipt, latest available session summary, and wait outcome from `StarClient.invokeAndWait`. */
 export type InvokeAndWaitResult = {
   readonly session: AgentSession;
   readonly turn: Turn;
@@ -570,7 +572,11 @@ export type WaitForTurnsInput = {
   readonly ids: readonly (SessionId | TurnId)[];
   /** Completion rule across targets (`"all"` waits for all targets; `"any"` returns when any settles). */
   readonly mode?: "all" | "any";
-  /** Optional overall wait deadline in milliseconds across multi-slice long polling. */
+  /**
+   * Overall deadline in milliseconds, including connection and response reads.
+   * A timeout returns the last complete snapshot. If none arrived, the turn
+   * and ID arrays are empty and no session-to-turn mapping is known.
+   */
   readonly timeoutMs?: number;
   /** Optional per-request long-poll slice duration in milliseconds (defaults to `30_000`, capped at `300_000`). */
   readonly pollSliceMs?: number;

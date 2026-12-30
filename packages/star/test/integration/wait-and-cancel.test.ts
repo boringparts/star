@@ -1594,7 +1594,7 @@ void describe("Fixed-target turn waiting, combined dispatch-wait, and exit vs in
   );
 
   void it(
-    "aborts before dispatch POST during /healthz handshake and converges immediately on settleSignal when dispatch POST, interrupt, or settle status readbacks hang",
+    "enforces deadlines on stalled IPC, aborts before dispatch POST during handshake and honors settleSignal during dispatch, interrupt and refresh",
     { timeout: 15_000 },
     async (t) => {
       const rootDir = mkdtempSync(path.join(tmpdir(), "star-stub-"));
@@ -1650,7 +1650,7 @@ void describe("Fixed-target turn waiting, combined dispatch-wait, and exit vs in
       let statusBehavior: "ok" | "hang" = "ok";
       let onHealthzHit: (() => void) | undefined;
       let onDispatchHit: (() => void) | undefined;
-      let onWaitHit: (() => void) | undefined;
+      let onWaitHit: ((res: http.ServerResponse) => void) | undefined;
       let onInterruptHit: (() => void) | undefined;
       let onHealthzAbortThenOk: (() => void) | undefined;
 
@@ -1706,8 +1706,8 @@ void describe("Fixed-target turn waiting, combined dispatch-wait, and exit vs in
         }
 
         if (pathname === "/v1/turns/wait") {
-          onWaitHit?.();
-          pendingResponses.push(res);
+          onWaitHit?.(res);
+          if (!res.writableEnded) pendingResponses.push(res);
           return;
         }
 
@@ -1805,6 +1805,137 @@ void describe("Fixed-target turn waiting, combined dispatch-wait, and exit vs in
       };
       delete env.STAR_MANAGED;
       const sdk = createStarClientFromSubpath({ env, cwd: rootDir });
+
+      const unobserved = {
+        satisfied: false,
+        mode: "any",
+        timedOut: true,
+        turns: [],
+        pendingTurnIds: [],
+        unknownTurnIds: [],
+        blockedByUnknown: false,
+      };
+      for (const stage of ["health", "wait"] as const) {
+        healthzBehavior = stage === "health" ? "hang" : "ok";
+        seenRequests = [];
+        const result = await sdk.waitForTurns(
+          { ids: [stubSession.sessionId], mode: "any", timeoutMs: 150 },
+          { signal: AbortSignal.timeout(1500) },
+        );
+        assert.deepStrictEqual(result, unobserved);
+        assert.ok(seenRequests.includes("GET /healthz"));
+        assert.equal(
+          seenRequests.includes("POST /v1/turns/wait"),
+          stage === "wait",
+        );
+        assert.ok(!seenRequests.includes("POST /v1/interrupt"));
+        await waitForCondition(() =>
+          pendingResponses.length === 0 ? true : undefined,
+        );
+      }
+
+      const snapshot = {
+        ...unobserved,
+        mode: "all",
+        turns: [stubTurn],
+        pendingTurnIds: [stubTurn.turnId],
+      };
+      let partialSent = false;
+      onWaitHit = (res) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(snapshot));
+        onWaitHit = (next) => {
+          partialSent = true;
+          next.writeHead(200, { "content-type": "application/json" });
+          next.write('{"turns":[');
+        };
+      };
+      const partial = await sdk.waitForTurns(
+        { ids: [stubSession.sessionId], pollSliceMs: 20, timeoutMs: 250 },
+        { signal: AbortSignal.timeout(1500) },
+      );
+      assert.deepStrictEqual(partial, snapshot);
+      assert.ok(partialSent);
+      await waitForCondition(() =>
+        pendingResponses.length === 0 ? true : undefined,
+      );
+      onWaitHit = undefined;
+
+      statusBehavior = "hang";
+      seenRequests = [];
+      const accepted = await sdk.invokeAndWait(
+        {
+          ...stubSession.executionTarget,
+          workspace: "inherit",
+          prompt: "wait-timeout",
+          timeoutMs: 150,
+          interruptOnAbort: true,
+        },
+        { settleSignal: AbortSignal.timeout(1500) },
+      );
+      assert.equal(accepted.session.sessionId, stubSession.sessionId);
+      assert.deepStrictEqual(accepted.turn, stubTurn);
+      assert.deepStrictEqual(accepted.wait, { ...unobserved, mode: "all" });
+      assert.ok(!seenRequests.includes("POST /v1/interrupt"));
+      assert.ok(!seenRequests.some((req) => req.endsWith("/status")));
+
+      onWaitHit = (res) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ...snapshot,
+            satisfied: true,
+            timedOut: false,
+            pendingTurnIds: [],
+            turns: [
+              {
+                ...stubTurn,
+                status: "completed",
+                replyDeliveryStatus: "delivered",
+                resultText: "done",
+              },
+            ],
+          }),
+        );
+      };
+      const completed = await sdk.sendTurnAndWait(
+        {
+          sessionId: stubSession.sessionId,
+          prompt: "refresh-timeout",
+          timeoutMs: 200,
+        },
+        { signal: AbortSignal.timeout(1500) },
+      );
+      assert.ok(
+        seenRequests.includes(
+          `GET /v1/sessions/${stubSession.sessionId}/status`,
+        ),
+      );
+      assert.equal(completed.session.sessionId, stubSession.sessionId);
+      assert.equal(completed.turn.resultText, "done");
+      assert.equal(completed.wait.timedOut, false);
+      assert.equal(completed.wait.satisfied, true);
+      onWaitHit = undefined;
+      statusBehavior = "ok";
+
+      const cliTimeout = await runSourceCliCommand({
+        args: ["wait", stubSession.sessionId, "--any", "--timeout-ms", "150"],
+        cwd: rootDir,
+        env,
+        signal: AbortSignal.timeout(4000),
+      });
+      assert.equal(cliTimeout.exitCode, 1);
+      assert.equal(cliTimeout.stdout, "");
+      const { variant, data } = JSON.parse(cliTimeout.stderr) as {
+        variant: string;
+        data: { recommendedAction: string };
+      };
+      assert.equal(variant, "unsettled");
+      assert.match(data.recommendedAction, /No turn status was received/);
+      assert.deepStrictEqual(data, {
+        ...unobserved,
+        recommendedAction: data.recommendedAction,
+      });
 
       // 1a. Signal aborting while /healthz is stalled MUST abort without sending POST /v1/sessions/invoke.
       seenRequests = [];
@@ -1971,8 +2102,26 @@ void describe("Fixed-target turn waiting, combined dispatch-wait, and exit vs in
           err.details?.existingSessionId === stubSession.sessionId,
       );
       assert.ok(Date.now() - intS2Start < 500);
-      onWaitHit = undefined;
       onInterruptHit = undefined;
+
+      // The caller requested an interrupt, but the daemon never acknowledged it.
+      const cancel = new AbortController();
+      onWaitHit = () => cancel.abort();
+      seenRequests = [];
+      const expired = await sdk.invokeAndWait(
+        {
+          ...stubSession.executionTarget,
+          workspace: "inherit",
+          prompt: "interrupt-deadline",
+          interruptOnAbort: true,
+          timeoutMs: 250,
+        },
+        { signal: cancel.signal, settleSignal: AbortSignal.timeout(2000) },
+      );
+      assert.ok(seenRequests.includes("POST /v1/interrupt"));
+      assert.deepStrictEqual(expired.turn, stubTurn);
+      assert.deepStrictEqual(expired.wait, { ...unobserved, mode: "all" });
+      onWaitHit = undefined;
 
       // 4. When settleWait is aborted by settleSignal AND status endpoints hang,
       //    dispatchAndWait MUST NOT hang on unguarded blocking status readbacks.

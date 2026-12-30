@@ -2748,8 +2748,8 @@ function createStarCliContract(identity: CliCommandIdentity) {
           "Starts the local node daemon on demand if stopped.",
           "Target pinning: passing a session ID resolves to that session's latest turn when polling starts and remains pinned to that turn ID; a session with no turns fails with conflict (NO_TURNS_IN_SESSION).",
           "Completion semantics: exit code 0 (satisfied: true) means the stop condition was met because target turn(s) reached any terminal status (completed, failed, interrupted, or lost) — it does not guarantee task success or gap-free reply delivery; always inspect turns[].status, replyDeliveryStatus, observationGaps, error, and targetDivergence.",
-          "Deadline semantics: passing `--timeout-ms <ms>` sets an overall wait deadline in positive integer milliseconds across multi-slice polls; if targets remain unsettled when the deadline expires, `wait` exits 1 (`unsettled`, `timedOut: true`, `pendingTurnIds`) without sending an interrupt request to running turns.",
-          "Unknown turns & resolution: turns enter 'unknown' when execution state cannot be confirmed (`daemon_restarted`, `dispatch_ack_timeout`, `adapter_stream_disconnected`) while the worker may still be alive or unverified. Exit code 1 (unsettled, `blockedByUnknown: true`) returns `unknownTurnIds` and `unknownReasons` when `--all` includes an `unknown` turn (or `--any` has no terminal/pending turn left), or when waiting times out or the daemon shuts down. Calling `wait` or `status` re-verifies worker liveness and settles `unknown` turns automatically (to a recovered terminal outcome or `lost`) once the worker process and group have exited; inspect `star status <id>` (`unknownReason`/`unknownDetail`), or run `star close <sessionId> --force` / `star kill <sessionId>` to stop that session's exclusive worker and settle the turn as `lost` (refusing with `ACTIVE_TURN_UNCONFIRMED` if stop cannot be confirmed).",
+          "`--timeout-ms <ms>` sets an overall wait deadline including connection time and all polls. At the deadline, `wait` exits 1 (`unsettled`, `timedOut: true`) without interrupting running turns. The result contains the last complete response. If no status was received, `turns`, `pendingTurnIds` and `unknownTurnIds` are empty.",
+          "Unknown turns & resolution: turns enter 'unknown' when execution state cannot be confirmed (`daemon_restarted`, `dispatch_ack_timeout`, `adapter_stream_disconnected`) while the worker may still be alive or unverified. Exit code 1 (unsettled, `blockedByUnknown: true`) returns `unknownTurnIds` and `unknownReasons` when `--all` includes an `unknown` turn (or `--any` has no terminal/pending turn left). Calling `wait` or `status` re-verifies worker liveness and settles `unknown` turns automatically (to a recovered terminal outcome or `lost`) once the worker process and group have exited; inspect `star status <id>` (`unknownReason`/`unknownDetail`), or run `star close <sessionId> --force` / `star kill <sessionId>` to stop that session's exclusive worker and settle the turn as `lost` (refusing with `ACTIVE_TURN_UNCONFIRMED` if stop cannot be confirmed).",
         ]),
         examples: [
           { input: { targets: ["ses_example", "trn_example"] } },
@@ -2881,7 +2881,9 @@ function createStarCliContract(identity: CliCommandIdentity) {
                 const recommendedAction = res.result.blockedByUnknown
                   ? "Inspect UnknownTurns with 'star status <turnId>' (or force-stop that session's exclusive worker with 'star kill <sessionId>')."
                   : res.result.timedOut
-                    ? "Re-run 'star wait' to keep waiting or inspect PendingTurns with 'star status <turnId>'."
+                    ? res.result.turns.length === 0
+                      ? "No turn status was received before the deadline. Check 'star status <id>' before waiting again. Use a turn ID to follow the same turn."
+                      : "Re-run 'star wait' to keep waiting or inspect PendingTurns with 'star status <turnId>'."
                     : undefined;
                 return outcome.failure.unsettled({
                   ...res.result,
