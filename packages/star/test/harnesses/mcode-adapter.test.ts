@@ -377,7 +377,7 @@ void describe(`Real mcode ${expectedHarnessVersion("mcode")} ACP adapter against
               "Cold session/resume must carry Turn 1 assistant message back to the LLM",
             );
 
-            // 2b. Verify real mcode 0.8.8 `session/load` pushes Turn 1 history replay chunks AND AcpAdapter isolates them from Turn 2b transcript.
+            // 2b. Verify real mcode `session/load` pushes Turn 1 history replay chunks AND AcpAdapter isolates them from Turn 2b transcript.
             const loadProbeClient = new JsonRpcStdioClient({
               command: ctx.mcodePath,
               args: ["acp"],
@@ -418,7 +418,7 @@ void describe(`Real mcode ${expectedHarnessVersion("mcode")} ACP adapter against
             assert.equal(
               serializedLoadReplay.includes("REPLY:FIRST_TURN_CONTEXT"),
               true,
-              "Expected real mcode 0.8.8 session/load to emit Turn 1 assistant replay notification",
+              `Expected real mcode ${ctx.mcodeVersion} session/load to emit Turn 1 assistant replay notification`,
             );
 
             const adapterLoad = createMcodeAdapter({

@@ -1344,7 +1344,7 @@ void describe(`Real star CLI + daemon driving real codex-cli ${expectedHarnessVe
             assert.ok(codexModel !== undefined);
             await envCtx.stopDaemonGracefully();
 
-            // Case 1 & 2: Real codex app-server (0.177.0) stays alive in the background across daemon restart,
+            // Case 1 & 2: Real codex app-server stays alive in the background across daemon restart,
             // then completes normally with non-null completedAt and exits -> runtime re-verification settles `completed`.
             let releaseBgLlm: (() => void) | undefined;
             const bgLlmGate = new Promise<void>((resolve) => {
@@ -1469,7 +1469,7 @@ void describe(`Real star CLI + daemon driving real codex-cli ${expectedHarnessVe
               await bgTurnStarted;
               await bgRequestArrived;
 
-              // Even though real codex 0.177.0 reconstructs an unclosed rollout as status="interrupted", completedAt=null,
+              // Even though real codex reconstructs an unclosed rollout as status="interrupted", completedAt=null,
               // both extractCodexTurnRecoveryOutcome and daemon startup recovery MUST keep the live worker turn `unknown`.
               const probeAdapter = new CodexAdapter({
                 daemonEnv: envCtx.env,
@@ -1539,7 +1539,7 @@ void describe(`Real star CLI + daemon driving real codex-cli ${expectedHarnessVe
                 storage.close();
               }
 
-              // ① While real codex 0.177.0 is still running in background, daemon startup & queries keep `unknown`.
+              // ① While real codex is still running in background, daemon startup & queries keep `unknown`.
               const daemon1 = await envCtx.getDaemonClient();
               const statusUnknown = await daemon1.v1.turns[
                 ":turnId"
@@ -1633,7 +1633,7 @@ void describe(`Real star CLI + daemon driving real codex-cli ${expectedHarnessVe
               await bgClient.terminate();
             }
 
-            // ③ Real codex 0.177.0 killed with SIGKILL mid-flight (completedAt: null on disk, worker dead)
+            // ③ Real codex killed with SIGKILL mid-flight (completedAt: null on disk, worker dead)
             // MUST converge to `lost`, never `interrupted`.
             let crashRequestArrived: (() => void) | undefined;
             const crashArrivedPromise = new Promise<void>((resolve) => {
@@ -1680,7 +1680,7 @@ void describe(`Real star CLI + daemon driving real codex-cli ${expectedHarnessVe
             await waitForPidExit(diagMidflight.pid);
             await waitForPidExit(codexWorkerPid!);
 
-            // Confirm directly against real codex 0.177.0 that raw thread/read returns status="interrupted", completedAt=null.
+            // Confirm directly against real codex that raw thread/read returns status="interrupted", completedAt=null.
             const crashPaths = resolveStarPaths(
               envCtx.env,
               envCtx.env.HOME ?? os.homedir(),

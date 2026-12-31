@@ -183,7 +183,7 @@ void it("reports every missing installation, scopes explicit selection, and exit
   try {
     for (const args of [
       ["--channel", "pinned"],
-      ["--harness", "opencode", "--model", "example/foo", "--version", "2.7.0"],
+      ["--harness", "opencode", "--model", "example/foo", "--version", "2.4.5"],
     ]) {
       const result = spawnSync(
         process.execPath,
@@ -230,7 +230,7 @@ void it("reports every missing installation, scopes explicit selection, and exit
         assert.equal(item.stage, "preparation");
         assert.ok(item.error?.includes(cwd));
         if (args.includes("--harness")) {
-          assert.equal(item.expectedVersion, "2.7.0");
+          assert.equal(item.expectedVersion, "2.4.5");
           assert.equal(item.requestedModel, "example/foo");
         }
       }

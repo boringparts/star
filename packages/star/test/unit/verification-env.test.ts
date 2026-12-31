@@ -339,14 +339,14 @@ void describe("stable harness selection", () => {
       "4.0.0",
     );
     assert.equal(
-      (await resolveHarnessVersion("opencode", "2.7.0")).version,
-      "2.7.0",
+      (await resolveHarnessVersion("opencode", "2.4.5")).version,
+      "2.4.5",
     );
     assert.equal(
       (await resolveHarnessVersion("opencode", "pinned")).version,
       pinnedHarnessVersions.opencode.version,
     );
-    await assert.rejects(resolveHarnessVersion("opencode", "../2.7.0"));
+    await assert.rejects(resolveHarnessVersion("opencode", "../2.4.5"));
     assert.equal(request.mock.callCount(), 1);
   });
   void it("keeps the official source and failure for unavailable or invalid stable metadata", async (t) => {
@@ -375,7 +375,7 @@ void describe("stable harness selection", () => {
   void it("probes two versions side by side and only exposes the selected executable", () => {
     withTempDir((root) => {
       const env = { [VERIFICATION_HARNESS_DIR_ENV]: root };
-      for (const version of [pinnedHarnessVersions.opencode.version, "2.7.0"]) {
+      for (const version of [pinnedHarnessVersions.opencode.version, "2.4.5"]) {
         writeExecutableScript(
           path.join(root, "opencode", version, "bin"),
           "opencode",
@@ -386,7 +386,7 @@ void describe("stable harness selection", () => {
         env,
         scratchRoot: path.join(root, "scratch"),
         verified: [
-          verifyIsolatedHarness("opencode", env, { version: "2.7.0" }),
+          verifyIsolatedHarness("opencode", env, { version: "2.4.5" }),
         ],
       });
       assert.equal(
@@ -394,7 +394,7 @@ void describe("stable harness selection", () => {
           env: { PATH: isolated },
           encoding: "utf8",
         }).trim(),
-        "2.7.0",
+        "2.4.5",
       );
       assert.equal(
         verifyIsolatedHarness("opencode", env).version,

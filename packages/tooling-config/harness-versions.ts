@@ -5,22 +5,22 @@
 export const pinnedHarnessVersions = {
   codex: {
     npmPackage: "@openai/codex",
-    version: "0.177.0",
+    version: "0.180.0",
   },
   opencode: {
     npmPackage: "@opencode/cli",
-    version: "2.4.5",
+    version: "2.7.0",
   },
   mcode: {
     npmPackage: "@minimax-ai/code",
-    version: "0.8.8",
+    version: "0.9.4",
   },
   agy: {
-    version: "1.5.30",
+    version: "1.6.6",
     linuxAmd64ArchiveUrl:
-      "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.30-6546581994995712/linux-x64/cli_linux_x64.tar.gz",
+      "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.6-5246849309868032/linux-x64/cli_linux_x64.tar.gz",
     linuxAmd64Sha512:
-      "de52a594377781005cf96e28736e15f9e198abec6c473a366ada3c96072798d37a6327c8af4e6297e9bada5f3a1419c686588d85d09ac59a38335525d99dc868",
+      "c094bc26f28e5fe1808ad9dc68362cb1e3d3baa02ddbc7431da85aee76a240887556cb34f412810cc953851b32e5cb9667013795d574b1bcfbb637c89f49c96a",
     archiveBinaryName: "antigravity",
   },
 } as const;
