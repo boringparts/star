@@ -2,6 +2,9 @@ name: Check
 
 on:
   workflow_call:
+    outputs:
+      baseline:
+        value: ${{ jobs.check.outputs.baseline }}
   pull_request:
   push:
     branches:
@@ -17,6 +20,8 @@ concurrency:
 jobs:
   check:
     name: Full Check
+    outputs:
+      baseline: ${{ steps.baseline.outputs.verified }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -40,6 +45,9 @@ jobs:
         run: pnpm run setup:verification-env
       - name: Run Full Check
         run: STAR_VERIFY_PLATFORMS=dual pnpm run check:full
+      - name: Record the run and commit that passed the baseline
+        id: baseline
+        run: echo "verified=$GITHUB_RUN_ID:$GITHUB_SHA" >> "$GITHUB_OUTPUT"
       - name: Upload Check diagnostics
         id: upload-diagnostics
         if: failure()

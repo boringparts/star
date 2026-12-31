@@ -40,6 +40,8 @@ jobs:
         run: pnpm exec changeset pack --out-dir "$RUNNER_TEMP/changeset-pack"
       - name: Check latest harnesses when publishing Star
         id: compatibility
+        env:
+          STAR_VERIFIED_BASELINE: ${{ needs.check.outputs.baseline }}
         run: pnpm exec node --conditions=source scripts/harness-compatibility.ts pack "$RUNNER_TEMP/changeset-pack"
       - name: Save compatibility diagnostics
         if: failure()

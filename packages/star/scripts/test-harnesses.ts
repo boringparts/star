@@ -3,8 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
 import { pinnedHarnessVersions } from "@star/tooling-config/harness-versions";
 import {
-  ALL_VERIFICATION_HARNESSES,
-  assertStableVersion,
+  parseHarnessManifest,
   HarnessVersionMismatch,
   parseHarnessSelection,
   resolveHarnessVersionResult,
@@ -12,51 +11,21 @@ import {
   type HarnessVersionResult,
   type VerificationHarnessName,
 } from "@star/tooling-config/verification-env";
-import { z } from "zod";
 
 const { selected, selection, manifest, reusePinned } =
   parseHarnessSelection("test");
 
-function readManifest(file: string): HarnessVersionResult[] {
-  const query = z.object({
-    harness: z.enum(ALL_VERIFICATION_HARNESSES),
-    source: z.string().min(1),
-    queriedAt: z.iso.datetime(),
-  });
-  const entries = z
-    .array(
-      z.union([
-        query.extend({
-          error: z.string().min(1),
-          version: z.string().optional(),
-          actualVersion: z.string().optional(),
-        }),
-        query.extend({ version: z.string(), error: z.never().optional() }),
-      ]),
-    )
-    .nonempty()
-    .parse(JSON.parse(readFileSync(file, "utf8")));
+if (reusePinned) {
+  const { STAR_VERIFIED_BASELINE, GITHUB_SHA, GITHUB_RUN_ID } = process.env;
   if (
-    new Set(entries.map((entry) => entry.harness)).size !== entries.length ||
-    (reusePinned && entries.length !== ALL_VERIFICATION_HARNESSES.length)
-  )
-    throw new Error("Duplicate or missing harness in version manifest");
-  return entries.map((entry) => {
-    if (entry.version !== undefined) assertStableVersion(entry.version);
-    const { harness, source, queriedAt } = entry;
-    if (entry.error !== undefined)
-      return {
-        harness,
-        source,
-        queriedAt,
-        error: entry.error,
-        ...(entry.version ? { version: entry.version } : {}),
-        ...("actualVersion" in entry && entry.actualVersion
-          ? { actualVersion: entry.actualVersion }
-          : {}),
-      };
-    return { harness, source, queriedAt, version: entry.version };
-  });
+    !GITHUB_SHA ||
+    !GITHUB_RUN_ID ||
+    STAR_VERIFIED_BASELINE !== `${GITHUB_RUN_ID}:${GITHUB_SHA}`
+  ) {
+    throw new Error(
+      "Missing same-run, same-commit baseline evidence for --reuse-pinned",
+    );
+  }
 }
 
 function contracts(harness: VerificationHarnessName) {
@@ -159,7 +128,10 @@ function verify(entry: HarnessVersionResult) {
 }
 
 const entries = manifest
-  ? readManifest(manifest)
+  ? parseHarnessManifest(
+      JSON.parse(readFileSync(manifest, "utf8")),
+      reusePinned,
+    )
   : await Promise.all(
       selected.map((harness) =>
         resolveHarnessVersionResult(harness, selection),

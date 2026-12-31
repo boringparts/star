@@ -1,45 +1,51 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { appendFileSync, mkdirSync, readFileSync, rmSync } from "node:fs";
-import { join, resolve } from "node:path";
+import {
+  appendFileSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
-  ALL_VERIFICATION_HARNESSES,
-  assertStableVersion,
+  parseHarnessManifest,
   resolveHarnessVersionResult,
   type HarnessVersion,
 } from "@star/tooling-config/verification-env";
 
 function checkedVersions(versions: unknown): HarnessVersion[] {
-  assert(Array.isArray(versions), "Missing latest harness manifest");
-  const results = ALL_VERIFICATION_HARNESSES.map((harness) => {
-    const item = versions.find((entry) => entry?.harness === harness);
+  return parseHarnessManifest(versions, true).map((entry) => {
     assert(
-      item &&
-        !("error" in item) &&
-        typeof item.source === "string" &&
-        item.source.length > 0 &&
-        typeof item.queriedAt === "string" &&
-        Number.isFinite(Date.parse(item.queriedAt)),
-      `Missing or unverified latest version of ${harness}`,
+      !("error" in entry),
+      `Unverified latest version of ${entry.harness}`,
     );
-    assertStableVersion(item.version);
-    return {
-      harness,
-      version: item.version,
-      source: item.source,
-      queriedAt: item.queriedAt,
-    };
+    return entry;
   });
-  assert.equal(versions.length, results.length, "Unexpected harness versions");
-  return results;
 }
 
 function verifyLatest(reusePinned: boolean) {
-  const directory = resolve("test-results");
-  mkdirSync(directory, { recursive: true });
+  const directory = mkdtempSync(join(tmpdir(), "star-harnesses-"));
   const manifest = join(directory, "latest-harnesses.json");
-  rmSync(manifest, { force: true });
+  try {
+    return runChecks(manifest, reusePinned);
+  } finally {
+    try {
+      if (existsSync(manifest)) {
+        mkdirSync("test-results", { recursive: true });
+        copyFileSync(manifest, "test-results/latest-harnesses.json");
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }
+}
+
+function runChecks(manifest: string, reusePinned: boolean) {
   const setup = spawnSync(
     "pnpm",
     [

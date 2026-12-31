@@ -56,7 +56,12 @@
       "inputs": [],
       "outputs": [],
       "cache": false,
-      "passThroughEnv": ["STAR_VERIFICATION_HARNESS_DIR"],
+      "passThroughEnv": [
+        "STAR_VERIFICATION_HARNESS_DIR",
+        "STAR_VERIFIED_BASELINE",
+        "GITHUB_SHA",
+        "GITHUB_RUN_ID"
+      ],
       "tags": ["quality:heavy"]
     },
     "typecheck": {

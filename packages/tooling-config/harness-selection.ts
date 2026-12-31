@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { parseArgs } from "node:util";
 
 import { pinnedHarnessVersions } from "./harness-versions.ts";
@@ -189,4 +190,55 @@ export async function resolveHarnessVersion(
   if ("error" in result)
     throw new Error(`${harness} (${result.source}): ${result.error}`);
   return result;
+}
+
+/** Setup can produce partial results. Release evidence must cover every harness. */
+export function parseHarnessManifest(
+  input: unknown,
+  requireAll: boolean,
+): HarnessVersionResult[] {
+  assert(Array.isArray(input) && input.length > 0, "Missing harness manifest");
+  const entries: HarnessVersionResult[] = [];
+  for (const harness of ALL_VERIFICATION_HARNESSES) {
+    const item: Record<string, unknown> | undefined = input.find(
+      (entry) => entry?.harness === harness,
+    );
+    if (!item && !requireAll) continue;
+    assert(
+      item &&
+        typeof item.source === "string" &&
+        item.source.length > 0 &&
+        typeof item.queriedAt === "string" &&
+        Number.isFinite(Date.parse(item.queriedAt)) &&
+        new Date(item.queriedAt).toISOString() === item.queriedAt,
+      `Missing or invalid metadata for ${harness}`,
+    );
+    const { source, queriedAt, version } = item;
+    if ("error" in item) {
+      assert(
+        typeof item.error === "string" && item.error.length > 0,
+        `Invalid error for ${harness}`,
+      );
+      if (version !== undefined) assertStableVersion(version);
+      entries.push({
+        harness,
+        source,
+        queriedAt,
+        error: item.error,
+        ...(version ? { version } : {}),
+        ...(typeof item.actualVersion === "string"
+          ? { actualVersion: item.actualVersion }
+          : {}),
+      });
+    } else {
+      assertStableVersion(version);
+      entries.push({ harness, source, queriedAt, version });
+    }
+  }
+  assert.equal(
+    input.length,
+    entries.length,
+    "Duplicate or unknown harness in manifest",
+  );
+  return entries;
 }

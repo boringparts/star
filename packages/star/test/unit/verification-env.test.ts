@@ -452,17 +452,30 @@ void describe("test:harnesses", () => {
         [VERIFICATION_HARNESS_DIR_ENV]: root,
       };
       delete env.NODE_TEST_CONTEXT;
-      const run = spawnSync(
-        process.execPath,
-        [
-          path.resolve("scripts/test-harnesses.ts"),
-          "--manifest",
-          manifest,
-          "--reuse-pinned",
-        ],
-        { cwd: root, env, encoding: "utf8" },
-      );
-      assert.equal(run.status, 1, run.stderr);
+      env.GITHUB_SHA = "abc123";
+      env.GITHUB_RUN_ID = "901";
+      const run = (evidence: string) =>
+        spawnSync(
+          process.execPath,
+          [
+            path.resolve("scripts/test-harnesses.ts"),
+            "--manifest",
+            manifest,
+            "--reuse-pinned",
+          ],
+          {
+            cwd: root,
+            env: { ...env, STAR_VERIFIED_BASELINE: evidence },
+            encoding: "utf8",
+          },
+        );
+      for (const evidence of ["", "902:abc123", "901:def456"]) {
+        const invalid = run(evidence);
+        assert.notEqual(invalid.status, 0);
+        assert.match(invalid.stderr, /baseline evidence/u);
+      }
+      const valid = run("901:abc123");
+      assert.equal(valid.status, 1, valid.stderr);
       const { results } = JSON.parse(
         readFileSync(
           path.join(root, "test-results/harness-report.json"),
