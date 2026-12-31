@@ -89,6 +89,8 @@ import type {
   HarnessProbeOutcome,
   HarnessQuotaProbeOutcome,
   HarnessStreamEvent,
+  HarnessTurnOutcome,
+  SettledHarnessTurn,
 } from "../adapters/types.ts";
 import {
   createAbortError,
@@ -4630,7 +4632,12 @@ export class DaemonCoordinator {
     });
   }
 
-  #dispatchTurnAsync(session: AgentSession, turn: Turn, prompt: string): void {
+  #dispatchTurnAsync(
+    session: AgentSession,
+    initialTurn: Turn,
+    prompt: string,
+  ): void {
+    let turn = initialTurn;
     const adapter = this.#adapters.get(session.executionTarget.harness);
     if (adapter === undefined) {
       const settled = this.#storage.settleTurn({
@@ -4649,7 +4656,7 @@ export class DaemonCoordinator {
       return;
     }
 
-    const turnStart = performance.now();
+    let turnStart = performance.now();
     const toolInputEntries = new Map<string, RecordedToolInputState>();
     const toolStartedAt = new Map<string, number>();
     const turnRuntime: {
@@ -4682,7 +4689,59 @@ export class DaemonCoordinator {
       callerToken: this.#getOrIssueSessionCallerToken(session.sessionId),
     };
 
-    const promise = adapter
+    const observeOutcome = (outcome: HarnessTurnOutcome) => {
+      const settledObserved =
+        outcome.observedTarget !== undefined
+          ? turnRuntime.observedTarget !== undefined
+            ? mergeObservedTarget(
+                turnRuntime.observedTarget,
+                outcome.observedTarget,
+              )
+            : outcome.observedTarget
+          : turnRuntime.observedTarget;
+      const finalDivergence =
+        detectTargetDivergence(turn.requestedTarget, settledObserved) ??
+        turnRuntime.confirmedDivergence;
+      if (finalDivergence !== undefined) {
+        this.#recordAndEmitDivergence(
+          session.sessionId,
+          turn.turnId,
+          finalDivergence,
+          turnRuntime,
+        );
+      }
+
+      return { settledObserved, finalDivergence };
+    };
+    const buildSettlement = (
+      outcome: SettledHarnessTurn,
+      settledObserved: ObservedTarget | undefined,
+      finalDivergence: TargetDivergence | undefined,
+    ): SettleTurnInput => {
+      return {
+        turnId: turn.turnId,
+        status: outcome.status,
+        ...(settledObserved !== undefined
+          ? { observedTarget: settledObserved }
+          : {}),
+        ...(finalDivergence !== undefined
+          ? { targetDivergence: finalDivergence }
+          : {}),
+        ...(outcome.resultText !== undefined
+          ? { resultText: outcome.resultText }
+          : {}),
+        ...(outcome.error !== undefined ? { error: outcome.error } : {}),
+        nativeContextRecoverable: outcome.nativeContextRecoverable,
+        ...(outcome.hasTranscriptGap === true || turnRuntime.hasTranscriptGap
+          ? { hasTranscriptGap: true }
+          : {}),
+        ...(turnRuntime.observationGaps.length > 0
+          ? { observationGaps: turnRuntime.observationGaps }
+          : {}),
+      };
+    };
+
+    const promise: Promise<void> = adapter
       .runTurn(
         {
           sessionId: session.sessionId,
@@ -4764,30 +4823,37 @@ export class DaemonCoordinator {
             void adapter.interruptTurn(turn.turnId);
           }
         },
+        (outcome) => {
+          const { settledObserved, finalDivergence } = observeOutcome(outcome);
+          const { backgroundTurn } = this.#storage.settleTurn(
+            buildSettlement(outcome, settledObserved, finalDivergence),
+            { startBackgroundTurn: true },
+          );
+          if (backgroundTurn === undefined)
+            throw new Error("Could not start a background turn.");
+          const previousId = turn.turnId;
+          this.#pendingInterruptTurnIds.delete(previousId);
+          this.#inflightTurnPromiseByTurnId.delete(previousId);
+          turn = backgroundTurn;
+          this.#inflightTurnPromiseByTurnId.set(turn.turnId, promise);
+          turnStart = performance.now();
+          toolInputEntries.clear();
+          toolStartedAt.clear();
+          turnRuntime.observedTarget = settledObserved;
+          turnRuntime.confirmedDivergence = undefined;
+          turnRuntime.lastReportedDivergenceKey = undefined;
+          turnRuntime.hasTranscriptGap = false;
+          turnRuntime.observationGaps = [];
+          turnRuntime.dispatchConfirmed = true;
+          turnRuntime.dispatchUncertain = false;
+          this.#notifySessionMilestones(session.sessionId);
+          this.#notifyTurnWaiters(previousId);
+          return turn.turnId;
+        },
       )
       .then(async (outcome) => {
         this.#pendingInterruptTurnIds.delete(turn.turnId);
-        const settledObserved =
-          outcome.observedTarget !== undefined
-            ? turnRuntime.observedTarget !== undefined
-              ? mergeObservedTarget(
-                  turnRuntime.observedTarget,
-                  outcome.observedTarget,
-                )
-              : outcome.observedTarget
-            : turnRuntime.observedTarget;
-        const finalDivergence =
-          detectTargetDivergence(turn.requestedTarget, settledObserved) ??
-          turnRuntime.confirmedDivergence;
-        if (finalDivergence !== undefined) {
-          this.#recordAndEmitDivergence(
-            session.sessionId,
-            turn.turnId,
-            finalDivergence,
-            turnRuntime,
-          );
-        }
-
+        const { settledObserved, finalDivergence } = observeOutcome(outcome);
         const persistObserved = () => {
           const target = settledObserved ?? finalDivergence?.observed;
           if (target === undefined) {
@@ -4845,27 +4911,11 @@ export class DaemonCoordinator {
           return;
         }
 
-        let settlementInput: SettleTurnInput = {
-          turnId: turn.turnId,
-          status: outcome.status,
-          ...(settledObserved !== undefined
-            ? { observedTarget: settledObserved }
-            : {}),
-          ...(finalDivergence !== undefined
-            ? { targetDivergence: finalDivergence }
-            : {}),
-          ...(outcome.resultText !== undefined
-            ? { resultText: outcome.resultText }
-            : {}),
-          ...(outcome.error !== undefined ? { error: outcome.error } : {}),
-          nativeContextRecoverable: outcome.nativeContextRecoverable,
-          ...(outcome.hasTranscriptGap === true || turnRuntime.hasTranscriptGap
-            ? { hasTranscriptGap: true }
-            : {}),
-          ...(turnRuntime.observationGaps.length > 0
-            ? { observationGaps: turnRuntime.observationGaps }
-            : {}),
-        };
+        let settlementInput = buildSettlement(
+          outcome,
+          settledObserved,
+          finalDivergence,
+        );
 
         if (outcome.status === "lost" && !this.#shuttingDown) {
           const ownership = this.#storage.getTurnOwnership(turn.turnId);
@@ -7583,6 +7633,28 @@ export class DaemonCoordinator {
                   }
 
                   terminatedActiveTurn = afterGentle?.status !== "completed";
+                }
+
+                // The interrupted turn may have handed off to a native continuation
+                // while we waited. Its worker still owns the session and worktree.
+                const current =
+                  this.#storage.getActiveTurnForSession(sessionId);
+                if (
+                  current !== undefined &&
+                  current.turnId !== activeTurn.turnId
+                ) {
+                  return {
+                    ok: false,
+                    error: {
+                      status: 409,
+                      body: {
+                        code: "ACTIVE_TURN_RUNNING",
+                        message: `Session '${sessionId}' started background turn '${current.turnId}' during close. Wait for it to finish or retry the forced close.`,
+                        existingSessionId: sessionId,
+                        existingTurnId: current.turnId,
+                      },
+                    },
+                  };
                 }
               }
             }

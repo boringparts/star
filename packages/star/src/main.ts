@@ -2962,6 +2962,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
               lines.push(
                 `${turn.turnId} (${turn.sessionId}): ${turn.status}${suffix}`,
               );
+              if (turn.backgroundOfTurnId !== undefined) {
+                lines.push(
+                  `  Background work from turn ${turn.backgroundOfTurnId}`,
+                );
+              }
               lines.push(
                 `  ${formatReplyDeliveryLine(turn.replyDeliveryStatus, turn.replyDeliveryDetail)}`,
               );
@@ -3170,6 +3175,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
                           payload.latestTurn.observationGaps,
                         ),
                       );
+                      if (payload.latestTurn.backgroundOfTurnId !== undefined) {
+                        lines.push(
+                          `Background work from turn ${payload.latestTurn.backgroundOfTurnId}`,
+                        );
+                      }
                       lines.push(
                         ...formatDispatchOriginLines(
                           payload.latestTurn.dispatchOrigin,
@@ -3218,6 +3228,11 @@ function createStarCliContract(identity: CliCommandIdentity) {
                         : "none";
                     const lines: [string, ...string[]] = [
                       `Turn ${payload.turn.turnId} (session ${payload.session.sessionId}): status=${payload.turn.status} open=${String(isOpen)} lifecycle=${payload.session.lifecycle} activeTurn=${activeTurnLabel} turnCount=${String(payload.session.turnCount)} archive=${formatArchiveLabel(payload.session.archiveMode, payload.session.archiveHubUrl)} nestedDispatch=${String(payload.session.allowNestedDispatch)} sessionSync=${syncSummary}`,
+                      ...(payload.turn.backgroundOfTurnId !== undefined
+                        ? [
+                            `Background work from turn ${payload.turn.backgroundOfTurnId}`,
+                          ]
+                        : []),
                       ...formatDispatchOriginLines(payload.turn.dispatchOrigin),
                       ...formatDispatchOriginLines(
                         payload.session.dispatchOrigin,

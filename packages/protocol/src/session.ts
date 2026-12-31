@@ -317,6 +317,8 @@ export function mergeObservationGaps(
 
 export const turnSchema = z.object({
   turnId: turnIdSchema,
+  /** A native continuation of this session's previous turn, without a new user prompt. */
+  backgroundOfTurnId: turnIdSchema.optional(),
   sessionId: sessionIdSchema,
   turnSeq: z.number().int().positive(),
   status: turnStatusSchema,
@@ -351,6 +353,9 @@ export type TurnSummary = z.output<typeof turnSummarySchema>;
 export function toTurnSummary(turn: Turn): TurnSummary {
   return {
     turnId: turn.turnId,
+    ...(turn.backgroundOfTurnId !== undefined
+      ? { backgroundOfTurnId: turn.backgroundOfTurnId }
+      : {}),
     sessionId: turn.sessionId,
     turnSeq: turn.turnSeq,
     status: turn.status,

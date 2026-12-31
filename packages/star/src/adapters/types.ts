@@ -198,6 +198,11 @@ export type HarnessTurnOutcome =
       readonly hasTranscriptGap?: boolean | undefined;
     };
 
+export type SettledHarnessTurn = Exclude<
+  HarnessTurnOutcome,
+  { status: "unknown" }
+>;
+
 export type ForceStopTurnWorkerResult =
   | { readonly kind: "not_found" }
   | { readonly kind: "stopped"; readonly confirmed: boolean };
@@ -242,6 +247,8 @@ export type HarnessAdapter = {
       dispatchInfo?: HarnessTurnDispatchInfo,
     ) => void,
     onPromptSubmitted?: (worker: HarnessWorkerHandle) => void,
+    /** Persist the finished reply and return the ID that will own further native events. */
+    onBackgroundTurn?: (outcome: SettledHarnessTurn) => string,
   ): Promise<HarnessTurnOutcome>;
   recoverTurnOutcome?(
     request: HarnessTurnRecoveryRequest,

@@ -256,6 +256,80 @@ void describe("Session lifecycle storage and coordinator state machine", () => {
     }
   });
 
+  void it("retains the worktree if a native continuation starts during forced close", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "star-sm-handoff-"));
+    const repo = path.join(root, "repo");
+    const stateDir = path.join(root, "state");
+    const worktreesDir = path.join(root, "worktrees");
+    const storage = new StarStorage({
+      dbPath: path.join(stateDir, "star.sqlite"),
+      stateDir,
+      nodeId: "node-handoff",
+    });
+    const coordinator = new DaemonCoordinator({
+      storage,
+      daemonEnv: {
+        HOME: root,
+        STAR_STATE_DIR: stateDir,
+        STAR_WORKTREES_DIR: worktreesDir,
+      },
+      dbInitMs: 1,
+    });
+    try {
+      initGitRepo(repo);
+      const sessionId = storage.allocateSessionId();
+      const prepared = await prepareWorkspace({
+        mode: "worktree",
+        requestedCwd: repo,
+        sessionId,
+        worktreesDir,
+        ownership: { stateDir, nodeId: storage.nodeId },
+      });
+      assert.ok(prepared.ok);
+      const accepted = storage.acceptInvoke({
+        sessionId,
+        requestHash: "handoff",
+        requestedTarget: { harness: "opencode", model: "acme/m1" },
+        effortSelection: "harness_default",
+        workspace: prepared.workspace,
+        prompt: "start a command",
+        archiveMode: "local_only",
+      });
+      assert.equal(accepted.kind, "accepted");
+      const { turnId } = accepted.turn;
+      storage.markTurnDispatchConfirmed(turnId);
+      const unsubscribe = coordinator.subscribeMilestoneWakeup(
+        sessionId,
+        () => {
+          unsubscribe();
+          assert.equal(storage.getTurn(turnId)?.status, "stopping");
+          storage.settleTurn(
+            { turnId, status: "completed", resultText: "waiting" },
+            { startBackgroundTurn: true },
+          );
+        },
+      );
+
+      const close = await coordinator.closeSession(sessionId, { force: true });
+      assert.equal(close.ok, false);
+      assert.equal(close.error.body.code, "ACTIVE_TURN_RUNNING");
+      const active = storage.getActiveTurnForSession(sessionId);
+      assert.ok(active);
+      assert.equal(active.backgroundOfTurnId, turnId);
+      assert.equal(close.error.body.existingTurnId, active.turnId);
+      assert.equal(storage.getSession(sessionId)?.lifecycle, "open");
+      assert.ok(existsSync(prepared.workspace.effectiveCwd));
+
+      storage.settleTurn({ turnId: active.turnId, status: "completed" });
+      const retry = await coordinator.closeSession(sessionId, { force: true });
+      assert.ok(retry.ok);
+      assert.equal(existsSync(prepared.workspace.effectiveCwd), false);
+    } finally {
+      await coordinator.shutdown();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   void it(
     "respects maxIdleMs in StdioWorkerPool.evictIdleWorkers and coordinator create/send/close-force/gc invariants",
     { timeout: 30_000 },

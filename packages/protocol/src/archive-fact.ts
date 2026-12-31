@@ -244,10 +244,13 @@ export const worktreeReclamationFactSchema = z.strictObject({
   payload: worktreeReclamationFactPayloadSchema,
 });
 
-export const turnObservationPayloadSchema = turnSchema.extend({
-  promptBlobHash: sha256HexSchema.optional(),
-  resultBlobHash: sha256HexSchema.optional(),
-});
+// Archive protocol v3 carries the background link in the acceptance milestone.
+export const turnObservationPayloadSchema = turnSchema
+  .omit({ backgroundOfTurnId: true })
+  .extend({
+    promptBlobHash: sha256HexSchema.optional(),
+    resultBlobHash: sha256HexSchema.optional(),
+  });
 export type TurnObservationPayload = z.output<
   typeof turnObservationPayloadSchema
 >;

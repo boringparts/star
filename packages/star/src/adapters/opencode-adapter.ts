@@ -71,6 +71,7 @@ import type {
   HarnessWorkerHandle,
   HarnessWorkerPoolStats,
   ManagedWorkerLifecycleCallbacks,
+  SettledHarnessTurn,
 } from "./types.ts";
 
 const execFileAsync = promisify(execFile);
@@ -133,6 +134,10 @@ type ActiveOpenCodeTurn = {
   readonly request: HarnessTurnRequest;
   readonly onEvent: (event: HarnessStreamEvent) => void;
   readonly baselineAssistantMessageIds: Set<string>;
+  readonly pendingShells: Set<string>;
+  readonly deliveredShells: Set<string>;
+  readonly shellByInbox: Map<string, string>;
+  readonly background: boolean;
   readonly stepModels: Map<
     string,
     {
@@ -157,6 +162,7 @@ type ActiveOpenCodeTurn = {
   hasStreamedTranscript: boolean;
   hasTranscriptGap: boolean;
   interruptRequested: boolean;
+  shellCancellation: "checking" | "interrupted" | undefined;
   interruptCascadePromise: Promise<void> | undefined;
   interruptCascadePending: boolean;
   dispatchUncertain: boolean;
@@ -174,6 +180,19 @@ type ActiveOpenCodeTurn = {
   ) => void;
   finish: (outcome: HarnessTurnOutcome) => void;
 };
+
+function observeRunningShell(
+  turn: ActiveOpenCodeTurn,
+  metadata: Readonly<Record<string, unknown>> | undefined,
+): void {
+  if (
+    metadata?.status === "running" &&
+    typeof metadata.shellID === "string" &&
+    !turn.deliveredShells.has(metadata.shellID)
+  ) {
+    turn.pendingShells.add(metadata.shellID);
+  }
+}
 
 export type OpenCodeLeaseTerminationInfo = {
   readonly code: number | null;
@@ -1909,21 +1928,28 @@ export class OpenCodeAdapter implements HarnessAdapter {
     turn.activeTools.clear();
   }
 
+  #recordReconnectGap(
+    lease: OpenCodeServerLease,
+    turn: ActiveOpenCodeTurn,
+  ): void {
+    if (!turn.hasTranscriptGap) {
+      turn.hasTranscriptGap = true;
+      turn.hasStreamedTranscript = true;
+      turn.onEvent({
+        kind: "transcript_item",
+        harnessVersion: lease.harnessVersion,
+        itemKind: "gap",
+        role: "gap",
+        observedAt: new Date().toISOString(),
+        completeness: "missing_gap",
+        summary: "OpenCode SSE event stream disconnected during active turn.",
+      });
+    }
+  }
+
   #markActiveTurnTranscriptGaps(lease: OpenCodeServerLease): void {
     for (const turn of lease.activeTurnsByTurnId.values()) {
-      if (!turn.hasTranscriptGap) {
-        turn.hasTranscriptGap = true;
-        turn.hasStreamedTranscript = true;
-        turn.onEvent({
-          kind: "transcript_item",
-          harnessVersion: lease.harnessVersion,
-          itemKind: "gap",
-          role: "gap",
-          observedAt: new Date().toISOString(),
-          completeness: "missing_gap",
-          summary: "OpenCode SSE event stream disconnected during active turn.",
-        });
-      }
+      this.#recordReconnectGap(lease, turn);
       if (turn.sseDisconnectTimer === undefined) {
         turn.sseDisconnectTimer = setTimeout(() => {
           turn.sseDisconnectTimer = undefined;
@@ -1970,341 +1996,416 @@ export class OpenCodeAdapter implements HarnessAdapter {
           continue;
         }
 
-        const outcome = sessionRes.data.outcome;
-        const isTurnTerminal = outcome !== undefined && outcome !== null;
-        const normalizedDir = normalizeWorkspaceDir(turn.request.cwd);
-
-        for (const rawMsg of msgRes.data) {
-          if (!isTurnStillActive(turn)) {
-            break;
-          }
-          if (
-            rawMsg.type !== "assistant" ||
-            turn.baselineAssistantMessageIds.has(rawMsg.id)
-          ) {
-            continue;
-          }
-          const parsedMsg = openCodeAssistantMessageSchema.safeParse(rawMsg);
-          if (!parsedMsg.success) {
-            continue;
-          }
-          const msg = parsedMsg.data;
-          const isMsgFinished = msg.finish !== undefined;
-          let textOrd = 0;
-          let reasonOrd = 0;
-
-          for (const part of msg.content) {
-            if (!isTurnStillActive(turn)) {
-              break;
-            }
-            if (part.type === "text") {
-              const text = part.text ?? "";
-              const itemId = `${msg.id}:text:${String(textOrd)}`;
-              textOrd += 1;
-              if (!isMsgFinished && !isTurnTerminal) {
-                continue;
-              }
-              const hash = sha256Text(text);
-              if (turn.finalizedPartHashes.get(itemId) !== hash) {
-                turn.finalizedPartHashes.set(itemId, hash);
-                turn.hasStreamedTranscript = true;
-                if (text.length > 0) {
-                  turn.resultText = text;
-                }
-                const completeness: TranscriptCompleteness =
-                  outcome === "interrupted"
-                    ? "partial_interrupted"
-                    : !isMsgFinished ||
-                        msg.finish === "error" ||
-                        msg.finish === "unknown" ||
-                        (isTurnTerminal && outcome !== "succeeded")
-                      ? "unknown"
-                      : msg.finish === "length"
-                        ? "truncated_by_harness"
-                        : text.length > 0
-                          ? "complete"
-                          : "empty";
-                turn.onEvent({
-                  kind: "transcript_item",
-                  harnessVersion: lease.harnessVersion,
-                  itemKind: "assistant_message",
-                  role: isMsgFinished ? "final" : "standalone",
-                  observedAt: new Date().toISOString(),
-                  nativeType: "session.text.ended",
-                  nativeItemId: itemId,
-                  contentText: text,
-                  completeness,
-                  nativePayload: sanitizeOpenCodeRawEvent({
-                    reconciledAfterReconnect: true,
-                    ...(msg.finish !== undefined ? { finish: msg.finish } : {}),
-                    part,
-                  }),
-                });
-              }
-            } else if (part.type === "reasoning") {
-              const text = part.text ?? "";
-              const itemId = `${msg.id}:reasoning:${String(reasonOrd)}`;
-              reasonOrd += 1;
-              if (!isMsgFinished && !isTurnTerminal) {
-                continue;
-              }
-              const hash = sha256Text(text);
-              if (turn.finalizedPartHashes.get(itemId) !== hash) {
-                turn.finalizedPartHashes.set(itemId, hash);
-                turn.hasStreamedTranscript = true;
-                const completeness: TranscriptCompleteness =
-                  outcome === "interrupted"
-                    ? "partial_interrupted"
-                    : !isMsgFinished ||
-                        msg.finish === "error" ||
-                        msg.finish === "unknown" ||
-                        (isTurnTerminal && outcome !== "succeeded")
-                      ? "unknown"
-                      : msg.finish === "length"
-                        ? "truncated_by_harness"
-                        : text.length > 0
-                          ? "complete"
-                          : "empty";
-                turn.onEvent({
-                  kind: "transcript_item",
-                  harnessVersion: lease.harnessVersion,
-                  itemKind: "thought",
-                  role: isMsgFinished ? "final" : "standalone",
-                  observedAt: new Date().toISOString(),
-                  nativeType: "session.reasoning.ended",
-                  nativeItemId: itemId,
-                  contentText: text,
-                  completeness,
-                  nativePayload: sanitizeOpenCodeRawEvent({
-                    reconciledAfterReconnect: true,
-                    ...(msg.finish !== undefined ? { finish: msg.finish } : {}),
-                    part,
-                  }),
-                });
-              }
-            } else if (part.type === "tool" && part.id !== undefined) {
-              const toolCallId = part.id;
-              const toolStateStatus = part.state?.status ?? part.status;
-              const existingMeta = turn.activeTools.get(toolCallId);
-              const toolName = part.name ?? existingMeta?.toolName ?? "tool";
-              const nativeItemId =
-                existingMeta?.nativeItemId ?? `${msg.id}:tool:${toolCallId}`;
-
-              if (
-                toolStateStatus === "running" &&
-                !turn.activeTools.has(toolCallId) &&
-                !turn.settledToolIds.has(toolCallId)
-              ) {
-                turn.executionStarted = true;
-                turn.reportDispatched();
-                turn.activeTools.set(toolCallId, { toolName, nativeItemId });
-                turn.hasStreamedTranscript = true;
-                turn.onEvent({
-                  kind: "tool_call",
-                  harnessVersion: lease.harnessVersion,
-                  toolCallId,
-                  nativeType: "session.tool.called",
-                  nativeItemId,
-                  toolName,
-                  status: "started",
-                  observedAt: new Date().toISOString(),
-                  completeness: "unknown",
-                  inputPayload: sanitizeOpenCodeToolPayload(
-                    part.state?.input ?? part.input ?? {},
-                  ),
-                  nativePayload: sanitizeOpenCodeRawEvent({
-                    reconciledAfterReconnect: true,
-                    part,
-                  }),
-                });
-              } else if (
-                (toolStateStatus === "completed" ||
-                  toolStateStatus === "error") &&
-                !turn.settledToolIds.has(toolCallId)
-              ) {
-                const wasActive = turn.activeTools.has(toolCallId);
-                turn.settledToolIds.add(toolCallId);
-                turn.activeTools.delete(toolCallId);
-                turn.hasStreamedTranscript = true;
-                const isSuccess = toolStateStatus === "completed";
-                const contentArr = Array.isArray(part.state?.content)
-                  ? part.state.content
-                  : [];
-                const extracted = extractOpenCodeToolContent(contentArr);
-                const outputText =
-                  extracted.outputText.length > 0
-                    ? extracted.outputText
-                    : (part.state?.error?.message ?? "");
-                const inputObj = part.state?.input ?? part.input;
-
-                if (!wasActive && inputObj !== undefined) {
-                  turn.onEvent({
-                    kind: "tool_call",
-                    harnessVersion: lease.harnessVersion,
-                    toolCallId,
-                    nativeType: "session.tool.called",
-                    nativeItemId,
-                    toolName,
-                    status: "started",
-                    observedAt: new Date().toISOString(),
-                    completeness: "complete",
-                    inputPayload: sanitizeOpenCodeToolPayload(inputObj),
-                  });
-                }
-
-                for (const [attIdx, att] of extracted.attachments.entries()) {
-                  turn.onEvent({
-                    kind: "transcript_item",
-                    harnessVersion: lease.harnessVersion,
-                    itemKind: "attachment",
-                    role: "standalone",
-                    observedAt: new Date().toISOString(),
-                    nativeType: isSuccess
-                      ? "session.tool.success"
-                      : "session.tool.failed",
-                    nativeItemId:
-                      attIdx === 0
-                        ? `${nativeItemId}:attachment`
-                        : `${nativeItemId}:attachment:${String(attIdx)}`,
-                    toolCallId,
-                    completeness: "complete",
-                    attachment: att,
-                  });
-                }
-
-                turn.onEvent({
-                  kind: "tool_call",
-                  harnessVersion: lease.harnessVersion,
-                  toolCallId,
-                  nativeType: isSuccess
-                    ? "session.tool.success"
-                    : "session.tool.failed",
-                  nativeItemId,
-                  toolName,
-                  status: isSuccess ? "completed" : "failed",
-                  observedAt: new Date().toISOString(),
-                  completeness: "complete",
-                  ...(outputText.length > 0 ? { outputText } : {}),
-                  outputPayload: sanitizeOpenCodeToolPayload({
-                    content: contentArr,
-                    ...(part.state?.metadata !== undefined
-                      ? { metadata: part.state.metadata }
-                      : {}),
-                    ...(part.state?.error !== undefined
-                      ? { error: part.state.error }
-                      : {}),
-                  }),
-                  nativePayload: sanitizeOpenCodeRawEvent({
-                    reconciledAfterReconnect: true,
-                    part,
-                  }),
-                });
-              }
-            }
-          }
-
-          if (
-            isTurnStillActive(turn) &&
-            msg.tokens !== undefined &&
-            !turn.recordedStepUsageIds.has(msg.id) &&
-            (isMsgFinished || isTurnTerminal)
-          ) {
-            turn.recordedStepUsageIds.add(msg.id);
-            const providerID = msg.model?.providerID;
-            const modelRefId = msg.model?.id;
-            const qualifiedModel =
-              providerID !== undefined && modelRefId !== undefined
-                ? formatOpenCodeModelRef(providerID, modelRefId)
-                : undefined;
-            const hasCostTable =
-              qualifiedModel !== undefined
-                ? (this.#modelHasCostByDirAndModel.get(
-                    `${normalizedDir}\0${qualifiedModel}`,
-                  ) ?? false)
-                : false;
-            const cost = classifyOpenCodeStepCost({
-              cost: msg.cost,
-              modelHasCostTable: hasCostTable,
-            });
-            turn.onEvent({
-              kind: "usage",
-              harnessVersion: lease.harnessVersion,
-              observedAt: new Date().toISOString(),
-              ...(providerID !== undefined ? { provider: providerID } : {}),
-              ...(qualifiedModel !== undefined
-                ? { model: qualifiedModel }
-                : {}),
-              nativeStepId: msg.id,
-              tokens: mapOpenCodeStepTokens(msg.tokens),
-              ...(cost !== undefined ? { cost } : {}),
-              ...(msg.error !== undefined ? { usageIncomplete: true } : {}),
-            });
-          }
-        }
-
-        if (!isTurnStillActive(turn)) {
+        // OpenCode returns messages newest first and retains the last outcome
+        // while waiting for a notification. Scope replay to the current prompt
+        // or its shell wakeup, then apply each idle boundary in execution order.
+        const history = msgRes.data;
+        const start = turn.background
+          ? history.findLastIndex((message) => {
+              if (message.type !== "synthetic") return false;
+              const shellID = asPlainRecord(message.metadata)?.shellID;
+              return (
+                typeof shellID === "string" &&
+                (turn.pendingShells.has(shellID) ||
+                  turn.deliveredShells.has(shellID))
+              );
+            })
+          : history.findIndex((message) => message.type === "user");
+        if (turn.background && start < 0) {
+          turn.markDispatchUncertain(
+            "adapter_stream_disconnected",
+            "Could not confirm delivery of the background shell notification after reconnecting.",
+          );
           continue;
         }
-        if (isTurnTerminal) {
-          turn.reportDispatched();
-          if (outcome === "succeeded") {
-            this.#closeDanglingTools(turn, "completed", "unknown");
-            turn.finish({
-              status: "completed",
-              observedTarget: turn.observedTarget,
-              ...(turn.resultText !== undefined
-                ? { resultText: turn.resultText }
-                : {}),
-              nativeContextRecoverable: true,
-              hasTranscriptGap: turn.hasTranscriptGap,
-            });
-          } else if (outcome === "interrupted") {
-            this.#closeDanglingTools(
-              turn,
-              "interrupted",
-              "partial_interrupted",
-            );
-            turn.finish({
-              status: "interrupted",
-              observedTarget: turn.observedTarget,
-              ...(turn.resultText !== undefined
-                ? { resultText: turn.resultText }
-                : {}),
-              nativeContextRecoverable: true,
-              hasTranscriptGap: turn.hasTranscriptGap,
-            });
-          } else if (outcome === "failed") {
-            this.#closeDanglingTools(turn, "failed", "unknown");
-            turn.finish({
-              status: "failed",
-              observedTarget: turn.observedTarget,
-              error: {
-                code: "harness_error",
-                message: "OpenCode session failed during SSE disconnection.",
-              },
-              nativeContextRecoverable: true,
-              hasTranscriptGap: turn.hasTranscriptGap,
-            });
-          } else {
-            this.#closeDanglingTools(turn, "failed", "unknown");
-            turn.finish({
-              status: "failed",
-              observedTarget: turn.observedTarget,
-              ...(turn.resultText !== undefined
-                ? { resultText: turn.resultText }
-                : {}),
-              error: {
-                code: "harness_error",
-                message: `OpenCode session reported unrecognized terminal outcome '${outcome}'.`,
-                detail: `outcome=${outcome}`,
-              },
-              nativeContextRecoverable: true,
-              hasTranscriptGap: turn.hasTranscriptGap,
-            });
-          }
+
+        const messages = history
+          .slice(0, start < 0 ? history.length : start + 1)
+          .reverse();
+        const time = asPlainRecord(sessionRes.data.time);
+        const busy =
+          typeof time?.busy === "number" &&
+          (typeof time.idle !== "number" || time.busy > time.idle);
+        let current = turn;
+        let offset = 0;
+        for (const [index, marker] of messages.entries()) {
+          if (marker.type !== "idle" || typeof marker.outcome !== "string")
+            continue;
+          this.#replayExecution(
+            lease,
+            current,
+            messages.slice(offset, index),
+            marker.outcome,
+          );
+          // Only a synchronous handoff can own more messages from this snapshot.
+          const next = this.#findActiveTurnBySession(
+            lease,
+            turn.nativeSessionId,
+          );
+          if (
+            next === undefined ||
+            next === current ||
+            index + 1 === messages.length
+          )
+            break;
+          current = next;
+          this.#recordReconnectGap(lease, current);
+          offset = index + 1;
+        }
+        if (isTurnStillActive(current) && messages.at(-1)?.type !== "idle") {
+          // Older servers may only expose a session outcome. A continuation
+          // requires its own idle marker so the parent cannot settle it.
+          this.#replayExecution(
+            lease,
+            current,
+            messages.slice(offset),
+            current.background || busy ? undefined : sessionRes.data.outcome,
+          );
         }
       } catch {
         // Keep waiting for further SSE events or server exit if reconnect probe races.
+      }
+    }
+  }
+
+  #replayExecution(
+    lease: OpenCodeServerLease,
+    turn: ActiveOpenCodeTurn,
+    messages: z.output<typeof openCodeMessageListResponseSchema>["data"],
+    outcome: string | null | undefined,
+  ): void {
+    const isTurnStillActive = (candidate: ActiveOpenCodeTurn): boolean =>
+      lease.activeTurnsByTurnId.get(candidate.request.turnId) === candidate;
+    const isTurnTerminal = outcome !== undefined && outcome !== null;
+    const normalizedDir = normalizeWorkspaceDir(turn.request.cwd);
+
+    for (const rawMsg of messages) {
+      if (rawMsg.type === "synthetic") {
+        const shellID = asPlainRecord(rawMsg.metadata)?.shellID;
+        if (typeof shellID === "string" && turn.pendingShells.delete(shellID)) {
+          turn.deliveredShells.add(shellID);
+          turn.executionStarted = true;
+          turn.inboxDelivered = true;
+        }
+      }
+      if (!isTurnStillActive(turn)) {
+        break;
+      }
+      if (
+        rawMsg.type !== "assistant" ||
+        turn.baselineAssistantMessageIds.has(rawMsg.id)
+      ) {
+        continue;
+      }
+      const parsedMsg = openCodeAssistantMessageSchema.safeParse(rawMsg);
+      if (!parsedMsg.success) {
+        continue;
+      }
+      const msg = parsedMsg.data;
+      const isMsgFinished = msg.finish !== undefined;
+      let textOrd = 0;
+      let reasonOrd = 0;
+
+      for (const part of msg.content) {
+        if (!isTurnStillActive(turn)) {
+          break;
+        }
+        if (part.type === "text") {
+          const text = part.text ?? "";
+          const itemId = `${msg.id}:text:${String(textOrd)}`;
+          textOrd += 1;
+          if (!isMsgFinished && !isTurnTerminal) {
+            continue;
+          }
+          const hash = sha256Text(text);
+          if (turn.finalizedPartHashes.get(itemId) !== hash) {
+            turn.finalizedPartHashes.set(itemId, hash);
+            turn.hasStreamedTranscript = true;
+            if (text.length > 0) {
+              turn.resultText = text;
+            }
+            const completeness: TranscriptCompleteness =
+              outcome === "interrupted"
+                ? "partial_interrupted"
+                : !isMsgFinished ||
+                    msg.finish === "error" ||
+                    msg.finish === "unknown" ||
+                    (isTurnTerminal && outcome !== "succeeded")
+                  ? "unknown"
+                  : msg.finish === "length"
+                    ? "truncated_by_harness"
+                    : text.length > 0
+                      ? "complete"
+                      : "empty";
+            turn.onEvent({
+              kind: "transcript_item",
+              harnessVersion: lease.harnessVersion,
+              itemKind: "assistant_message",
+              role: isMsgFinished ? "final" : "standalone",
+              observedAt: new Date().toISOString(),
+              nativeType: "session.text.ended",
+              nativeItemId: itemId,
+              contentText: text,
+              completeness,
+              nativePayload: sanitizeOpenCodeRawEvent({
+                reconciledAfterReconnect: true,
+                ...(msg.finish !== undefined ? { finish: msg.finish } : {}),
+                part,
+              }),
+            });
+          }
+        } else if (part.type === "reasoning") {
+          const text = part.text ?? "";
+          const itemId = `${msg.id}:reasoning:${String(reasonOrd)}`;
+          reasonOrd += 1;
+          if (!isMsgFinished && !isTurnTerminal) {
+            continue;
+          }
+          const hash = sha256Text(text);
+          if (turn.finalizedPartHashes.get(itemId) !== hash) {
+            turn.finalizedPartHashes.set(itemId, hash);
+            turn.hasStreamedTranscript = true;
+            const completeness: TranscriptCompleteness =
+              outcome === "interrupted"
+                ? "partial_interrupted"
+                : !isMsgFinished ||
+                    msg.finish === "error" ||
+                    msg.finish === "unknown" ||
+                    (isTurnTerminal && outcome !== "succeeded")
+                  ? "unknown"
+                  : msg.finish === "length"
+                    ? "truncated_by_harness"
+                    : text.length > 0
+                      ? "complete"
+                      : "empty";
+            turn.onEvent({
+              kind: "transcript_item",
+              harnessVersion: lease.harnessVersion,
+              itemKind: "thought",
+              role: isMsgFinished ? "final" : "standalone",
+              observedAt: new Date().toISOString(),
+              nativeType: "session.reasoning.ended",
+              nativeItemId: itemId,
+              contentText: text,
+              completeness,
+              nativePayload: sanitizeOpenCodeRawEvent({
+                reconciledAfterReconnect: true,
+                ...(msg.finish !== undefined ? { finish: msg.finish } : {}),
+                part,
+              }),
+            });
+          }
+        } else if (part.type === "tool" && part.id !== undefined) {
+          const toolCallId = part.id;
+          const toolStateStatus = part.state?.status ?? part.status;
+          observeRunningShell(turn, part.state?.metadata);
+          const existingMeta = turn.activeTools.get(toolCallId);
+          const toolName = part.name ?? existingMeta?.toolName ?? "tool";
+          const nativeItemId =
+            existingMeta?.nativeItemId ?? `${msg.id}:tool:${toolCallId}`;
+
+          if (
+            toolStateStatus === "running" &&
+            !turn.activeTools.has(toolCallId) &&
+            !turn.settledToolIds.has(toolCallId)
+          ) {
+            turn.executionStarted = true;
+            turn.reportDispatched();
+            turn.activeTools.set(toolCallId, { toolName, nativeItemId });
+            turn.hasStreamedTranscript = true;
+            turn.onEvent({
+              kind: "tool_call",
+              harnessVersion: lease.harnessVersion,
+              toolCallId,
+              nativeType: "session.tool.called",
+              nativeItemId,
+              toolName,
+              status: "started",
+              observedAt: new Date().toISOString(),
+              completeness: "unknown",
+              inputPayload: sanitizeOpenCodeToolPayload(
+                part.state?.input ?? part.input ?? {},
+              ),
+              nativePayload: sanitizeOpenCodeRawEvent({
+                reconciledAfterReconnect: true,
+                part,
+              }),
+            });
+          } else if (
+            (toolStateStatus === "completed" || toolStateStatus === "error") &&
+            !turn.settledToolIds.has(toolCallId)
+          ) {
+            const wasActive = turn.activeTools.has(toolCallId);
+            turn.settledToolIds.add(toolCallId);
+            turn.activeTools.delete(toolCallId);
+            turn.hasStreamedTranscript = true;
+            const isSuccess = toolStateStatus === "completed";
+            const contentArr = Array.isArray(part.state?.content)
+              ? part.state.content
+              : [];
+            const extracted = extractOpenCodeToolContent(contentArr);
+            const outputText =
+              extracted.outputText.length > 0
+                ? extracted.outputText
+                : (part.state?.error?.message ?? "");
+            const inputObj = part.state?.input ?? part.input;
+
+            if (!wasActive && inputObj !== undefined) {
+              turn.onEvent({
+                kind: "tool_call",
+                harnessVersion: lease.harnessVersion,
+                toolCallId,
+                nativeType: "session.tool.called",
+                nativeItemId,
+                toolName,
+                status: "started",
+                observedAt: new Date().toISOString(),
+                completeness: "complete",
+                inputPayload: sanitizeOpenCodeToolPayload(inputObj),
+              });
+            }
+
+            for (const [attIdx, att] of extracted.attachments.entries()) {
+              turn.onEvent({
+                kind: "transcript_item",
+                harnessVersion: lease.harnessVersion,
+                itemKind: "attachment",
+                role: "standalone",
+                observedAt: new Date().toISOString(),
+                nativeType: isSuccess
+                  ? "session.tool.success"
+                  : "session.tool.failed",
+                nativeItemId:
+                  attIdx === 0
+                    ? `${nativeItemId}:attachment`
+                    : `${nativeItemId}:attachment:${String(attIdx)}`,
+                toolCallId,
+                completeness: "complete",
+                attachment: att,
+              });
+            }
+
+            turn.onEvent({
+              kind: "tool_call",
+              harnessVersion: lease.harnessVersion,
+              toolCallId,
+              nativeType: isSuccess
+                ? "session.tool.success"
+                : "session.tool.failed",
+              nativeItemId,
+              toolName,
+              status: isSuccess ? "completed" : "failed",
+              observedAt: new Date().toISOString(),
+              completeness: "complete",
+              ...(outputText.length > 0 ? { outputText } : {}),
+              outputPayload: sanitizeOpenCodeToolPayload({
+                content: contentArr,
+                ...(part.state?.metadata !== undefined
+                  ? { metadata: part.state.metadata }
+                  : {}),
+                ...(part.state?.error !== undefined
+                  ? { error: part.state.error }
+                  : {}),
+              }),
+              nativePayload: sanitizeOpenCodeRawEvent({
+                reconciledAfterReconnect: true,
+                part,
+              }),
+            });
+          }
+        }
+      }
+
+      if (
+        isTurnStillActive(turn) &&
+        msg.tokens !== undefined &&
+        !turn.recordedStepUsageIds.has(msg.id) &&
+        (isMsgFinished || isTurnTerminal)
+      ) {
+        turn.recordedStepUsageIds.add(msg.id);
+        const providerID = msg.model?.providerID;
+        const modelRefId = msg.model?.id;
+        const qualifiedModel =
+          providerID !== undefined && modelRefId !== undefined
+            ? formatOpenCodeModelRef(providerID, modelRefId)
+            : undefined;
+        const hasCostTable =
+          qualifiedModel !== undefined
+            ? (this.#modelHasCostByDirAndModel.get(
+                `${normalizedDir}\0${qualifiedModel}`,
+              ) ?? false)
+            : false;
+        const cost = classifyOpenCodeStepCost({
+          cost: msg.cost,
+          modelHasCostTable: hasCostTable,
+        });
+        turn.onEvent({
+          kind: "usage",
+          harnessVersion: lease.harnessVersion,
+          observedAt: new Date().toISOString(),
+          ...(providerID !== undefined ? { provider: providerID } : {}),
+          ...(qualifiedModel !== undefined ? { model: qualifiedModel } : {}),
+          nativeStepId: msg.id,
+          tokens: mapOpenCodeStepTokens(msg.tokens),
+          ...(cost !== undefined ? { cost } : {}),
+          ...(msg.error !== undefined ? { usageIncomplete: true } : {}),
+        });
+      }
+    }
+
+    if (!isTurnStillActive(turn)) return;
+    if (isTurnTerminal) {
+      turn.reportDispatched();
+      if (outcome === "succeeded") {
+        this.#closeDanglingTools(turn, "completed", "unknown");
+        turn.finish({
+          status: "completed",
+          observedTarget: turn.observedTarget,
+          ...(turn.resultText !== undefined
+            ? { resultText: turn.resultText }
+            : {}),
+          nativeContextRecoverable: true,
+          hasTranscriptGap: turn.hasTranscriptGap,
+        });
+      } else if (outcome === "interrupted") {
+        this.#closeDanglingTools(turn, "interrupted", "partial_interrupted");
+        turn.finish({
+          status: "interrupted",
+          observedTarget: turn.observedTarget,
+          ...(turn.resultText !== undefined
+            ? { resultText: turn.resultText }
+            : {}),
+          nativeContextRecoverable: true,
+          hasTranscriptGap: turn.hasTranscriptGap,
+        });
+      } else if (outcome === "failed") {
+        this.#closeDanglingTools(turn, "failed", "unknown");
+        turn.finish({
+          status: "failed",
+          observedTarget: turn.observedTarget,
+          error: {
+            code: "harness_error",
+            message: "OpenCode session failed during SSE disconnection.",
+          },
+          nativeContextRecoverable: true,
+          hasTranscriptGap: turn.hasTranscriptGap,
+        });
+      } else {
+        this.#closeDanglingTools(turn, "failed", "unknown");
+        turn.finish({
+          status: "failed",
+          observedTarget: turn.observedTarget,
+          ...(turn.resultText !== undefined
+            ? { resultText: turn.resultText }
+            : {}),
+          error: {
+            code: "harness_error",
+            message: `OpenCode session reported unrecognized terminal outcome '${outcome}'.`,
+            detail: `outcome=${outcome}`,
+          },
+          nativeContextRecoverable: true,
+          hasTranscriptGap: turn.hasTranscriptGap,
+        });
       }
     }
   }
@@ -2338,6 +2439,10 @@ export class OpenCodeAdapter implements HarnessAdapter {
       const info = asPlainRecord(data.info);
       const sessionID =
         typeof info?.sessionID === "string" ? info.sessionID : undefined;
+      if (sessionID !== undefined && info?.kind === "shell") {
+        const active = this.#findActiveTurnBySession(lease, sessionID);
+        if (active !== undefined) observeRunningShell(active, info);
+      }
       const childSessionID =
         typeof info?.childSessionID === "string"
           ? info.childSessionID
@@ -2422,6 +2527,29 @@ export class OpenCodeAdapter implements HarnessAdapter {
       const inboxID =
         typeof data.inboxID === "string" ? data.inboxID : undefined;
       const item = asPlainRecord(data.item);
+      if (inboxID !== undefined && item?.type === "synthetic") {
+        const payload = asPlainRecord(item.payload);
+        const metadata = asPlainRecord(payload?.metadata);
+        const shellID = metadata?.shellID;
+        if (typeof shellID === "string" && turn.pendingShells.has(shellID)) {
+          turn.shellByInbox.set(inboxID, shellID);
+          turn.onEvent({
+            kind: "transcript_item",
+            harnessVersion: lease.harnessVersion,
+            itemKind: "native_other",
+            role: "standalone",
+            observedAt,
+            nativeType: envelope.type,
+            nativeItemId: inboxID,
+            summary: "Background shell notification",
+            completeness: "complete",
+            ...(typeof payload?.text === "string"
+              ? { contentText: payload.text }
+              : {}),
+            nativePayload: sanitizeOpenCodeRawEvent(envelope),
+          });
+        }
+      }
       if (
         turn.interruptRequested &&
         inboxID !== undefined &&
@@ -2440,6 +2568,17 @@ export class OpenCodeAdapter implements HarnessAdapter {
     if (envelope.type === "session.inbox.delivered") {
       const inboxID =
         typeof data.inboxID === "string" ? data.inboxID : undefined;
+      // A job can finish before its notification reaches the model. Keep the
+      // session occupied until that notification is consumed by an execution.
+      const shellID =
+        inboxID === undefined ? undefined : turn.shellByInbox.get(inboxID);
+      if (inboxID !== undefined && shellID !== undefined) {
+        turn.pendingShells.delete(shellID);
+        turn.deliveredShells.add(shellID);
+        turn.shellByInbox.delete(inboxID);
+        turn.executionStarted = true;
+        turn.inboxDelivered = true;
+      }
       if (inboxID !== undefined && inboxID === turn.inboxID) {
         turn.inboxDelivered = true;
         turn.executionStarted = true;
@@ -2479,6 +2618,8 @@ export class OpenCodeAdapter implements HarnessAdapter {
     }
 
     if (envelope.type === "session.execution.started") {
+      if (turn.shellCancellation !== undefined)
+        turn.shellCancellation = "checking";
       turn.executionStarted = true;
       turn.reportDispatched();
       return;
@@ -2771,6 +2912,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
       const nativeItemId =
         meta?.nativeItemId ?? `${assistantMessageID}:tool:${toolCallId}`;
       const isSuccess = envelope.type === "session.tool.success";
+      if (isSuccess) observeRunningShell(turn, asPlainRecord(data.metadata));
       const contentArr = Array.isArray(data.content) ? data.content : [];
       const extracted = extractOpenCodeToolContent(contentArr);
       const structuredErr = !isSuccess
@@ -2986,6 +3128,8 @@ export class OpenCodeAdapter implements HarnessAdapter {
     onEvent: (event: HarnessStreamEvent) => void,
     onWorkerAttached?: (worker: HarnessWorkerHandle) => void,
     onTurnDispatched?: (worker: HarnessWorkerHandle) => void,
+    _onPromptSubmitted?: (worker: HarnessWorkerHandle) => void,
+    onBackgroundTurn?: (outcome: SettledHarnessTurn) => string,
   ): Promise<HarnessTurnOutcome> {
     const resolvedDir = normalizeWorkspaceDir(request.cwd);
     const resumedFromNative = request.nativeSessionId !== undefined;
@@ -3035,7 +3179,8 @@ export class OpenCodeAdapter implements HarnessAdapter {
       };
     }
 
-    lease.activeTurnIds.add(request.turnId);
+    let activeTurnId = request.turnId;
+    lease.activeTurnIds.add(activeTurnId);
     lease.idleSince = undefined;
 
     const workerHandle = lease.toWorkerHandle();
@@ -3170,80 +3315,148 @@ export class OpenCodeAdapter implements HarnessAdapter {
       onEvent({ kind: "observed_target", observedTarget: initialObserved });
 
       return await new Promise<HarnessTurnOutcome>((resolve) => {
-        let settled = false;
-        let dispatchReported = false;
-        const reportDispatched = () => {
-          if (dispatchReported) {
-            return;
-          }
-          dispatchReported = true;
-          onTurnDispatched?.(workerHandle);
-        };
-        const turnState: ActiveOpenCodeTurn = {
-          request,
-          onEvent,
-          baselineAssistantMessageIds: baselineIds,
-          stepModels: new Map(),
-          activeTools: new Map(),
-          settledToolIds: new Set(),
-          finalizedPartHashes: new Map(),
-          recordedStepUsageIds: new Set(),
-          emittedDivergences: new Set(),
-          nativeSessionId,
-          promptPosted: false,
-          inboxID: undefined,
-          inboxDelivered: false,
-          executionStarted: false,
-          hasStreamedTranscript: false,
-          hasTranscriptGap: false,
-          interruptRequested: lease.preDispatchInterruptTurnIds.delete(
-            request.turnId,
-          ),
-          interruptCascadePromise: undefined,
-          interruptCascadePending: false,
-          dispatchUncertain: false,
-          unknownReason: undefined,
-          unknownDetail: undefined,
-          ackTimer: undefined,
-          sseDisconnectTimer: undefined,
-          promptAbortController: new AbortController(),
-          resultText: undefined,
-          observedTarget: initialObserved,
-          reportDispatched,
-          markDispatchUncertain: (reason, detail) => {
-            if (settled) {
+        const pendingShells = new Set<string>();
+        const shellByInbox = new Map<string, string>();
+        const createState = (
+          current: HarnessTurnRequest,
+          observed: ObservedTarget,
+          background: boolean,
+        ): ActiveOpenCodeTurn => {
+          let settled = false;
+          let dispatchReported = background;
+          const reportDispatched = () => {
+            if (dispatchReported) {
               return;
             }
-            turnState.dispatchUncertain = true;
-            turnState.hasTranscriptGap = true;
-            turnState.hasStreamedTranscript = true;
-            turnState.unknownReason ??= reason;
-            turnState.unknownDetail ??= detail;
-            onEvent({
-              kind: "dispatch_uncertain",
-              reason,
-              detail,
-              observedAt: new Date().toISOString(),
-            });
-          },
-          finish: (outcome) => {
-            if (settled) {
-              return;
-            }
-            settled = true;
-            if (turnState.ackTimer !== undefined) {
-              clearTimeout(turnState.ackTimer);
-              turnState.ackTimer = undefined;
-            }
-            if (turnState.sseDisconnectTimer !== undefined) {
-              clearTimeout(turnState.sseDisconnectTimer);
-              turnState.sseDisconnectTimer = undefined;
-            }
-            turnState.promptAbortController?.abort();
-            lease.activeTurnsByTurnId.delete(request.turnId);
-            resolve(outcome);
-          },
+            dispatchReported = true;
+            onTurnDispatched?.(workerHandle);
+          };
+          const turnState: ActiveOpenCodeTurn = {
+            request: current,
+            pendingShells,
+            deliveredShells: new Set(),
+            shellByInbox,
+            background,
+            onEvent,
+            baselineAssistantMessageIds: baselineIds,
+            stepModels: new Map(),
+            activeTools: new Map(),
+            settledToolIds: new Set(),
+            finalizedPartHashes: new Map(),
+            recordedStepUsageIds: new Set(),
+            emittedDivergences: new Set(),
+            nativeSessionId,
+            promptPosted: background,
+            inboxID: undefined,
+            inboxDelivered: false,
+            executionStarted: false,
+            hasStreamedTranscript: false,
+            hasTranscriptGap: false,
+            interruptRequested: lease.preDispatchInterruptTurnIds.delete(
+              current.turnId,
+            ),
+            shellCancellation: undefined,
+            interruptCascadePromise: undefined,
+            interruptCascadePending: false,
+            dispatchUncertain: false,
+            unknownReason: undefined,
+            unknownDetail: undefined,
+            ackTimer: undefined,
+            sseDisconnectTimer: undefined,
+            promptAbortController: background
+              ? undefined
+              : new AbortController(),
+            resultText: undefined,
+            observedTarget: observed,
+            reportDispatched,
+            markDispatchUncertain: (reason, detail) => {
+              if (settled) {
+                return;
+              }
+              turnState.dispatchUncertain = true;
+              turnState.hasTranscriptGap = true;
+              turnState.hasStreamedTranscript = true;
+              turnState.unknownReason ??= reason;
+              turnState.unknownDetail ??= detail;
+              onEvent({
+                kind: "dispatch_uncertain",
+                reason,
+                detail,
+                observedAt: new Date().toISOString(),
+              });
+            },
+            finish: (outcome) => {
+              if (settled) {
+                return;
+              }
+              // Each cancelled shell may wake and interrupt a separate execution.
+              // Keep the owner until the entire batch and its inbox are clear.
+              if (
+                outcome.status === "interrupted" &&
+                turnState.shellCancellation !== undefined
+              ) {
+                turnState.shellCancellation = "interrupted";
+                return;
+              }
+              let nextId: string | undefined;
+              if (
+                (outcome.status === "completed" ||
+                  outcome.status === "failed") &&
+                pendingShells.size > 0 &&
+                onBackgroundTurn !== undefined
+              ) {
+                try {
+                  nextId = onBackgroundTurn(outcome);
+                } catch {
+                  // Never route another execution into a turn whose handoff failed.
+                  outcome = {
+                    status: "unknown",
+                    unknownReason: "adapter_stream_disconnected",
+                    unknownDetail:
+                      "Unable to persist the transition to background work. The session may still be active.",
+                    observedTarget: turnState.observedTarget,
+                    nativeContextRecoverable: outcome.nativeContextRecoverable,
+                    hasTranscriptGap: true,
+                  };
+                }
+              }
+              settled = true;
+              if (turnState.ackTimer !== undefined) {
+                clearTimeout(turnState.ackTimer);
+                turnState.ackTimer = undefined;
+              }
+              if (turnState.sseDisconnectTimer !== undefined) {
+                clearTimeout(turnState.sseDisconnectTimer);
+                turnState.sseDisconnectTimer = undefined;
+              }
+              turnState.promptAbortController?.abort();
+              lease.activeTurnsByTurnId.delete(current.turnId);
+              if (nextId !== undefined) {
+                // Switch owners synchronously. The next SSE block can be in the
+                // same read, and must never be handled as a newly posted prompt.
+                for (const id of turnState.stepModels.keys())
+                  baselineIds.add(id);
+                for (const id of turnState.recordedStepUsageIds)
+                  baselineIds.add(id);
+                lease.activeTurnIds.delete(current.turnId);
+                activeTurnId = nextId;
+                lease.activeTurnIds.add(nextId);
+                const next = createState(
+                  { ...current, turnId: nextId, nativeSessionId, prompt: "" },
+                  turnState.observedTarget,
+                  true,
+                );
+                lease.activeTurnsByTurnId.set(nextId, next);
+                return;
+              }
+              resolve(outcome);
+            },
+          };
+          return turnState;
         };
+        const turnState = createState(request, initialObserved, false);
+        const initialSettled = () =>
+          lease.activeTurnsByTurnId.get(request.turnId) !== turnState;
 
         if (
           sessionModelProvider !== undefined &&
@@ -3263,13 +3476,13 @@ export class OpenCodeAdapter implements HarnessAdapter {
 
         void this.#awaitPendingInterrupts(request.sessionId, nativeSessionId)
           .then(async () => {
-            if (settled) {
+            if (initialSettled()) {
               return;
             }
             turnState.ackTimer = setTimeout(() => {
               turnState.ackTimer = undefined;
               if (
-                !settled &&
+                !initialSettled() &&
                 !turnState.promptPosted &&
                 !turnState.executionStarted &&
                 !turnState.inboxDelivered
@@ -3296,7 +3509,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
               clearTimeout(turnState.ackTimer);
               turnState.ackTimer = undefined;
             }
-            if (settled) {
+            if (initialSettled()) {
               return;
             }
             turnState.inboxID = promptRes.data.id;
@@ -3311,7 +3524,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
               clearTimeout(turnState.ackTimer);
               turnState.ackTimer = undefined;
             }
-            if (settled) {
+            if (initialSettled()) {
               return;
             }
             if (
@@ -3378,7 +3591,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
                   ),
                 ]);
                 if (
-                  !settled &&
+                  !initialSettled() &&
                   !turnState.executionStarted &&
                   !turnState.inboxDelivered &&
                   sesCheck.data.outcome == null &&
@@ -3400,7 +3613,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
               }
             }
 
-            if (settled) {
+            if (initialSettled()) {
               return;
             }
             const reason: TurnUnknownReason =
@@ -3432,8 +3645,8 @@ export class OpenCodeAdapter implements HarnessAdapter {
       };
     } finally {
       lease.preDispatchInterruptTurnIds.delete(request.turnId);
-      lease.activeTurnsByTurnId.delete(request.turnId);
-      lease.activeTurnIds.delete(request.turnId);
+      lease.activeTurnsByTurnId.delete(activeTurnId);
+      lease.activeTurnIds.delete(activeTurnId);
       lease.releaseBorrow();
       if (lease.activeTurnIds.size === 0) {
         lease.idleSince = new Date().toISOString();
@@ -3514,6 +3727,9 @@ export class OpenCodeAdapter implements HarnessAdapter {
       return;
     }
 
+    if (turn.background || turn.pendingShells.size > 0) {
+      turn.shellCancellation ??= "checking";
+    }
     const runner = (async () => {
       do {
         turn.interruptCascadePending = false;
@@ -3629,6 +3845,21 @@ export class OpenCodeAdapter implements HarnessAdapter {
           });
         }
 
+        // During the gap there may be no execution to interrupt. Re-check jobs
+        // after cancelling them, before looking for any notification they queued.
+        if (turn.shellCancellation !== undefined) {
+          const remaining = await lease
+            .getJson(
+              "/api/experimental/job",
+              openCodeJobListResponseSchema,
+              jobQuery,
+            )
+            .catch(() => undefined);
+          if (!isTurnActive()) break;
+          jobsOk = remaining !== undefined;
+          jobsList = remaining?.data ?? [];
+        }
+
         // 4. Final sweep in case a late synthetic item raced with parent interrupt.
         const finalInbox = await this.#withdrawInboxItems(
           lease,
@@ -3647,16 +3878,22 @@ export class OpenCodeAdapter implements HarnessAdapter {
           });
         }
 
-        // Only synthesize `interrupted` when ALL checks succeeded and proved zero queued
-        // inbox items, zero active descendant jobs, and no execution ever started.
         if (
-          !turn.executionStarted &&
-          !turn.inboxDelivered &&
-          interruptRes?.interrupted === false &&
-          jobsOk &&
-          jobsList.length === 0 &&
-          finalInbox.ok &&
-          finalInbox.remainingCount === 0
+          !jobsOk ||
+          jobsList.length !== 0 ||
+          !finalInbox.ok ||
+          finalInbox.remainingCount !== 0
+        ) {
+          continue;
+        }
+        const interrupted = turn.shellCancellation === "interrupted";
+        turn.shellCancellation = undefined;
+        // Without an interrupt event we need proof that no execution started.
+        if (
+          interrupted ||
+          (!turn.executionStarted &&
+            !turn.inboxDelivered &&
+            interruptRes?.interrupted === false)
         ) {
           turn.finish({
             status: "interrupted",

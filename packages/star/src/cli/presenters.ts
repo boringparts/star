@@ -915,6 +915,9 @@ export function presentLocalTurnsText(payload: TurnsPageResponse) {
         `prompt=${t.hasPromptText ? "yes" : "no"}`,
         `result=${t.hasResultText ? "yes" : "no"}`,
       ];
+      if (t.backgroundOfTurnId !== undefined) {
+        parts.push(`backgroundOf=${t.backgroundOfTurnId}`);
+      }
       if (t.dispatchOrigin !== undefined) {
         const originLabel =
           t.dispatchOrigin.turnId !== undefined

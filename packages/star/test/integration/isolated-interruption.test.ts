@@ -52,6 +52,7 @@ function writeMockOpenCodeSharedBinary(options: {
   readonly binDir: string;
   readonly gateBFile: string;
   readonly interruptLogPath: string;
+  readonly promptLogPath?: string;
 }): string {
   const binPath = path.join(options.binDir, "opencode");
   const script = `#!${process.execPath} --disable-warning=ExperimentalWarning
@@ -72,6 +73,7 @@ const password = process.env.OPENCODE_PASSWORD || "";
 const expectedAuth = "Basic " + Buffer.from("opencode:" + password, "utf8").toString("base64");
 const gateBFile = ${JSON.stringify(options.gateBFile)};
 const interruptLogPath = ${JSON.stringify(options.interruptLogPath)};
+const promptLogPath = ${JSON.stringify(options.promptLogPath ?? null)};
 const sseClients = new Set();
 let seq = 0;
 
@@ -94,6 +96,7 @@ function readJson(req) {
 }
 
 const prompts = new Map();
+let background;
 const server = http.createServer(async (req, res) => {
   if (req.headers.authorization !== expectedAuth) {
     res.statusCode = 401;
@@ -145,8 +148,30 @@ const server = http.createServer(async (req, res) => {
     const sid = "ses_mock_oc_" + String(seq);
     return res.end(JSON.stringify({ data: { id: sid, model: body.model, location: body.location } }));
   }
+  if (req.method === "GET" && prompts.get(u.pathname.split("/")[3]) === "oc-background-reconnect") {
+    const id = u.pathname.split("/")[3];
+    if (u.pathname === "/api/session/" + id) return res.end(JSON.stringify({ data: { id, outcome: "succeeded" } }));
+    if (u.pathname === "/api/session/" + id + "/message") {
+      const reply = (text) => ({ id: "msg_" + text, type: "assistant", finish: "stop", content: [{ type: "text", text }] });
+      return res.end(JSON.stringify({ data: [
+        { id: "idle_2", type: "idle", outcome: "succeeded" }, reply("ready"),
+        { id: "msg_wake", type: "synthetic", metadata: { source: "shell", shellID: "sh_sleep" } },
+        { id: "idle_1", type: "idle", outcome: "succeeded" }, reply("waiting"),
+        { id: "msg_user", type: "user" },
+      ] }));
+    }
+  }
   if (req.method === "GET" && u.pathname === "/api/experimental/job") {
-    return res.end(JSON.stringify({ data: [] }));
+    return res.end(JSON.stringify({ data: background ? [...background.jobs.values()] : [] }));
+  }
+  if (req.method === "POST" && /^\\/api\\/experimental\\/job\\/[^/]+\\/cancel$/.test(u.pathname) && background) {
+    const id = u.pathname.split("/")[4];
+    if (background.jobs.delete(id)) {
+      fs.appendFileSync(interruptLogPath + ".cancel", id + "\\n");
+      background.cancel(id);
+      if (!background.jobs.size) background = undefined;
+    }
+    return res.end("{}");
   }
   if (req.method === "GET" && /^\\/api\\/session\\/([^/]+)\\/inbox$/.test(u.pathname)) {
     return res.end(JSON.stringify({ data: [] }));
@@ -156,6 +181,11 @@ const server = http.createServer(async (req, res) => {
     const log = fs.existsSync(interruptLogPath) ? JSON.parse(fs.readFileSync(interruptLogPath, "utf8")) : [];
     log.push({ sid, promptText: prompts.get(sid) ?? "" });
     fs.writeFileSync(interruptLogPath, JSON.stringify(log));
+    if (prompts.get(sid) === "oc-background-quiet" || prompts.get(sid) === "oc-background-cancel-all") return res.end(JSON.stringify({ interrupted: false }));
+    if (prompts.get(sid) === "oc-background-shell" && !background) {
+      emitSse({ id: "cancel_" + sid, type: "session.execution.interrupted", data: { sessionID: sid } });
+      return res.end(JSON.stringify({ interrupted: true }));
+    }
     // Intentionally ignore interrupt for prompt "oc-a-ignore-interrupt" so force close must arbitrate.
     return res.end(JSON.stringify({ data: { interrupted: false } }));
   }
@@ -163,10 +193,80 @@ const server = http.createServer(async (req, res) => {
     const sid = u.pathname.split("/")[3];
     const body = await readJson(req);
     prompts.set(sid, body.text);
+    if (promptLogPath) fs.appendFileSync(promptLogPath, body.text + "\\n");
     const inb = "inb_" + sid;
     res.end(JSON.stringify({ data: { id: inb, sessionID: sid } }));
     emitSse({ id: "e1_" + sid, type: "session.execution.started", data: { sessionID: sid } });
     emitSse({ id: "e2_" + sid, type: "session.inbox.delivered", data: { sessionID: sid, inboxID: inb } });
+    if (body.text.startsWith("oc-background-")) {
+      let index = 0;
+      const emit = (type, data = {}) => emitSse({ id: "bg_" + sid + "_" + (++index), type, data });
+      const session = (type, data = {}) => emit("session." + type, { sessionID: sid, ...data });
+      const job = (id, status) => ({ kind: "shell", sessionID: sid, id, shellID: id, status });
+      const jobs = new Map();
+      const shell = (id, command, status) => {
+        const call = { assistantMessageID: "msg_" + id, id: "call_" + id };
+        session("tool.input.started", { ...call, name: "shell" });
+        session("tool.called", { ...call, input: { command } });
+        if (status === "running") {
+          jobs.set(id, job(id, status));
+          emit("experimental.job.updated", { info: jobs.get(id) });
+        }
+        const metadata = status === "running" ? { shellID: id, status } : { status, exit: 0 };
+        session("tool.success", { ...call, metadata, content: [] });
+        if (status === "completed") emit("experimental.job.updated", { info: job(id, status) });
+      };
+      const reply = (text) => {
+        session("text.ended", { assistantMessageID: "msg_reply_" + index, ordinal: 0, text });
+        session("execution.succeeded");
+      };
+      const wake = (id, state, alreadyRunning = false) => {
+        const inboxID = "inb_" + id;
+        const metadata = { source: "shell", jobID: id, shellID: id, state };
+        session("inbox.enqueued", { inboxID, item: { type: "synthetic", delivery: "steer", payload: { metadata, text: state } } });
+        emit("experimental.job.updated", { info: job(id, state) });
+        if (!alreadyRunning) session("execution.started");
+        session("inbox.delivered", { inboxID });
+      };
+      shell("sh_sleep", "sleep 16", "running");
+      if (body.text === "oc-background-reconnect") {
+        for (const stream of sseClients) stream.end();
+        return;
+      }
+      if (body.text === "oc-background-early") {
+        wake("sh_sleep", "completed", true);
+      } else {
+        const multi = body.text === "oc-background-multi";
+        const cancelAll = body.text === "oc-background-cancel-all";
+        if (multi || cancelAll) shell("sh_fast", "sleep 8", "running");
+        background = {
+          jobs,
+          cancel: (id) => {
+            if (body.text === "oc-background-quiet" || (cancelAll && !jobs.size)) {
+              emit("experimental.job.updated", { info: job(id, "cancelled") });
+              return;
+            }
+            wake(id, "cancelled");
+            if (cancelAll) session("execution.interrupted");
+          }
+        };
+        reply("waiting");
+        if (multi) {
+          jobs.delete("sh_fast");
+          wake("sh_fast", "completed");
+          shell("sh_write_fast", "date > fast.txt", "completed");
+          reply("fast");
+        }
+        while (background && !fs.existsSync(gateBFile)) await new Promise(resolve => setTimeout(resolve, 20));
+        if (!background) return;
+        background = undefined;
+        emit("shell.exited", { id: "sh_sleep", status: "exited", exit: 0 });
+        wake("sh_sleep", "completed");
+      }
+      shell("sh_write", "date > completed.txt", "completed");
+      reply("ready");
+      return;
+    }
     if (body.text === "oc-b-gated-survive") {
       const poll = setInterval(() => {
         if (fs.existsSync(gateBFile)) {
@@ -1275,6 +1375,222 @@ void describe("Isolated interruption, close, kill, and gc via SDK and CLI", () =
       });
     },
   );
+
+  const backgroundTarget = {
+    harness: "opencode",
+    model: "acme/shared-model",
+    workspace: "inherit",
+    timeoutMs: 10_000,
+  } as const;
+
+  void it(
+    "keeps an OpenCode background shell busy across replies and records its automatic continuation without another prompt",
+    { timeout: 30_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (ctx) => {
+        const wake = path.join(ctx.rootDir, "wake");
+        const promptLogPath = path.join(ctx.rootDir, "prompts");
+        writeMockOpenCodeSharedBinary({
+          binDir: ctx.binDir,
+          gateBFile: wake,
+          interruptLogPath: path.join(ctx.rootDir, "interrupts"),
+          promptLogPath,
+        });
+        const client = createStarClient({ env: ctx.env, cwd: ctx.repoDir });
+        const { turn: first } = await client.invokeAndWait({
+          ...backgroundTarget,
+          prompt: "oc-background-shell",
+        });
+        const { sessionId } = first;
+        assert.equal(first.status, "completed");
+        assert.equal(first.replyDeliveryStatus, "delivered");
+        assert.equal(first.resultText, "waiting");
+        assert.ok(first.endedAt);
+
+        const busy = await client.getSessionStatus({ sessionId });
+        assert.equal(busy.session.summaryStatus, "running");
+        const next = busy.latestTurn;
+        assert.ok(next);
+        assert.equal(next.backgroundOfTurnId, first.turnId);
+        assert.equal(next.promptText, undefined);
+        assert.equal(next.status, "running");
+        await assert.rejects(
+          client.sendTurn({ sessionId, prompt: "must not overlap" }),
+          { code: "ACTIVE_TURN_RUNNING" },
+        );
+        await assert.rejects(client.closeSession({ sessionId }), {
+          code: "ACTIVE_TURN_RUNNING",
+        });
+
+        writeFileSync(wake, "done");
+        const wait = await client.waitForTurns({
+          ids: [next.turnId],
+          timeoutMs: 10_000,
+        });
+        assert.equal(wait.turns[0]?.status, "completed");
+        assert.equal(wait.turns[0]?.resultText, "ready");
+        assert.equal(wait.turns[0]?.replyDeliveryStatus, "delivered");
+        const { turn } = await client.getTurnStatus({ turnId: first.turnId });
+        assert.equal(turn.resultText, first.resultText);
+        assert.equal(turn.endedAt, first.endedAt);
+        const idle = await client.getSessionStatus({ sessionId });
+        assert.equal(idle.session.summaryStatus, "idle");
+        assert.equal(idle.session.turnCount, 2);
+        assert.equal(idle.transcriptGapsCount, 0);
+        const turns = await client.listTurns({ sessionId });
+        assert.equal(turns.items[1]?.backgroundOfTurnId, first.turnId);
+        assert.equal(turns.items[1]?.hasPromptText, false);
+        const tools = await client.listToolCalls({ sessionId });
+        assert.equal(tools.items.length, 2);
+        const write = await client.getToolCall({
+          sessionId,
+          toolCallId: "call_sh_write",
+        });
+        assert.equal(write.turnId, next.turnId);
+        assert.match(write.input.contentText ?? "", /date > completed\.txt/u);
+        assert.equal(
+          readFileSync(promptLogPath, "utf8"),
+          "oc-background-shell\n",
+        );
+        await client.closeSession({ sessionId });
+      });
+    },
+  );
+
+  void it(
+    "recovers separate replies when the SSE disconnect spans two OpenCode background shell executions",
+    { timeout: 30_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (ctx) => {
+        writeMockOpenCodeSharedBinary({
+          binDir: ctx.binDir,
+          gateBFile: path.join(ctx.rootDir, "wake"),
+          interruptLogPath: path.join(ctx.rootDir, "interrupts"),
+        });
+        const client = createStarClient({ env: ctx.env, cwd: ctx.repoDir });
+        const { turn: first } = await client.invokeAndWait({
+          ...backgroundTarget,
+          prompt: "oc-background-reconnect",
+        });
+        const { sessionId } = first;
+        assert.equal(first.resultText, "waiting");
+        const second = (await client.getSessionStatus({ sessionId }))
+          .latestTurn;
+        assert.equal(second?.backgroundOfTurnId, first.turnId);
+        const result = await client.waitForTurns({
+          ids: [second.turnId],
+          timeoutMs: 10_000,
+        });
+        assert.equal(result.turns[0]?.resultText, "ready");
+        await client.closeSession({ sessionId });
+      });
+    },
+  );
+
+  void it(
+    "starts a continuation only for OpenCode background shells still awaiting delivery at the end of each execution",
+    { timeout: 30_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (ctx) => {
+        const wake = path.join(ctx.rootDir, "wake");
+        writeMockOpenCodeSharedBinary({
+          binDir: ctx.binDir,
+          gateBFile: wake,
+          interruptLogPath: path.join(ctx.rootDir, "interrupts"),
+        });
+        const client = createStarClient({ env: ctx.env, cwd: ctx.repoDir });
+        const { turn: early } = await client.invokeAndWait({
+          ...backgroundTarget,
+          prompt: "oc-background-early",
+        });
+        assert.equal(early.resultText, "ready");
+        const { session } = await client.getSessionStatus({
+          sessionId: early.sessionId,
+        });
+        assert.equal(session.summaryStatus, "idle");
+        assert.equal(session.turnCount, 1);
+        await client.closeSession({ sessionId: early.sessionId });
+
+        const { turn: first } = await client.invokeAndWait({
+          ...backgroundTarget,
+          prompt: "oc-background-multi",
+        });
+        const { sessionId } = first;
+        assert.equal(first.resultText, "waiting");
+        const second = (await client.listTurns({ sessionId })).items[1];
+        assert.equal(second?.backgroundOfTurnId, first.turnId);
+        const fast = await client.waitForTurns({
+          ids: [second.turnId],
+          timeoutMs: 10_000,
+        });
+        assert.equal(fast.turns[0]?.resultText, "fast");
+        const { latestTurn } = await client.getSessionStatus({ sessionId });
+        assert.equal(latestTurn?.status, "running");
+        assert.equal(latestTurn.backgroundOfTurnId, second.turnId);
+        writeFileSync(wake, "done");
+        const slow = await client.waitForTurns({
+          ids: [latestTurn.turnId],
+          timeoutMs: 10_000,
+        });
+        assert.equal(slow.turns[0]?.resultText, "ready");
+        const idle = await client.getSessionStatus({ sessionId });
+        assert.equal(idle.session.summaryStatus, "idle");
+        assert.equal(idle.session.turnCount, 3);
+        await client.closeSession({ sessionId });
+      });
+    },
+  );
+
+  for (const prompt of [
+    "oc-background-quiet",
+    "oc-background-shell",
+    "oc-background-cancel-all",
+  ]) {
+    void it(
+      `interrupts the pending OpenCode background shell by turn ID (${prompt})`,
+      { timeout: 30_000 },
+      async (t) => {
+        await withIsolatedTestEnv(t, {}, async (ctx) => {
+          const interruptLogPath = path.join(ctx.rootDir, "interrupts");
+          writeMockOpenCodeSharedBinary({
+            binDir: ctx.binDir,
+            gateBFile: path.join(ctx.rootDir, "wake"),
+            interruptLogPath,
+          });
+          const client = createStarClient({ env: ctx.env, cwd: ctx.repoDir });
+          const { turn: first } = await client.invokeAndWait({
+            ...backgroundTarget,
+            prompt,
+          });
+          const { sessionId } = first;
+          const late = await client.interrupt({ turnId: first.turnId });
+          assert.equal(late.status, "completed");
+          assert.equal(existsSync(interruptLogPath), false);
+          const { latestTurn } = await client.getSessionStatus({ sessionId });
+          assert.equal(latestTurn?.status, "running");
+          await client.interrupt({ turnId: latestTurn.turnId });
+          const result = await client.waitForTurns({
+            ids: [latestTurn.turnId],
+            timeoutMs: 10_000,
+          });
+          assert.equal(result.turns[0]?.status, "interrupted");
+          const cancelled = readFileSync(interruptLogPath + ".cancel", "utf8")
+            .trim()
+            .split("\n");
+          assert.deepEqual(
+            cancelled.sort(),
+            prompt === "oc-background-cancel-all"
+              ? ["sh_fast", "sh_sleep"]
+              : ["sh_sleep"],
+          );
+          const { turn } = await client.getTurnStatus({ turnId: first.turnId });
+          assert.equal(turn.status, "completed");
+          assert.equal(turn.resultText, "waiting");
+          await client.closeSession({ sessionId });
+        });
+      },
+    );
+  }
 
   void it(
     "force-closes an exclusive OpenCode server while sibling session B continues running undisturbed and limits gentle cancel to A",

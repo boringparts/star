@@ -1005,8 +1005,7 @@ export class StarStorage {
       PRAGMA foreign_keys = ON;
       PRAGMA busy_timeout = 5000;
     `);
-    this.#initializeSchema();
-    const nodeIdentity = this.#resolveOrPersistNodeId(options.nodeId);
+    const nodeIdentity = this.#initializeNode(options.nodeId);
     this.#nodeId = nodeIdentity.nodeId;
     this.#wasNodeInitializedBeforeOpen = nodeIdentity.existedBefore;
     try {
@@ -1171,6 +1170,7 @@ export class StarStorage {
         worker_start_ticks INTEGER,
         worker_started_at TEXT,
         native_turn_id TEXT,
+        background_of_turn_id TEXT REFERENCES turns(turn_id),
         UNIQUE(session_id, turn_seq)
       ) STRICT;
 
@@ -1385,6 +1385,17 @@ export class StarStorage {
       CREATE INDEX IF NOT EXISTS idx_usage_ledger_turn_order
         ON usage_ledger (turn_id, observed_at_ms ASC, ledger_id ASC);
     `);
+    if (
+      this.#db
+        .prepare(
+          "SELECT 1 FROM pragma_table_info('turns') WHERE name = 'background_of_turn_id'",
+        )
+        .get() === undefined
+    ) {
+      this.#db.exec(
+        "ALTER TABLE turns ADD COLUMN background_of_turn_id TEXT REFERENCES turns(turn_id)",
+      );
+    }
   }
 
   #initializeTranscriptIndexes(): void {
@@ -1407,11 +1418,13 @@ export class StarStorage {
     `);
   }
 
-  #resolveOrPersistNodeId(preferredNodeId: string): {
+  #initializeNode(preferredNodeId: string): {
     readonly nodeId: string;
     readonly existedBefore: boolean;
   } {
     return this.#inImmediateTransaction(() => {
+      // Keep the column check and upgrade atomic when opening an existing node.
+      this.#initializeSchema();
       this.#db
         .prepare(
           "INSERT OR IGNORE INTO node_meta (key, value) VALUES ('storage_generation', '3')",
@@ -1999,7 +2012,12 @@ export class StarStorage {
         optStr(row, "dispatch_origin_archive_hub_url"),
         canonicalTargetHubUrl,
       );
-    const { dispatchOrigin: _omittedOrigin, ...turnWithoutOrigin } = turn;
+    // The accepted milestone carries the background link without changing v3 fact hashes.
+    const {
+      dispatchOrigin: _omittedOrigin,
+      backgroundOfTurnId: _localBackgroundOf,
+      ...turnWithoutOrigin
+    } = turn;
     const payload: TurnObservationPayload = {
       ...turnWithoutOrigin,
       ...(allowOriginForHub ? { dispatchOrigin: turn.dispatchOrigin } : {}),
@@ -2445,6 +2463,7 @@ export class StarStorage {
 
   #projectTurnMetadata(row: SqlRow): Omit<Turn, "promptText" | "resultText"> {
     const turnId = reqStr(row, "turn_id");
+    const backgroundOfTurnId = optStr(row, "background_of_turn_id");
     const requestedEffort = optStr(row, "requested_effort");
     const observedTarget = this.#projectObservedTarget(row);
     const persistedDivergence = parseJsonWithSchema(
@@ -2523,6 +2542,7 @@ export class StarStorage {
       sessionId: reqStr(row, "session_id"),
       turnSeq: reqNum(row, "turn_seq"),
       status: effectiveStatus,
+      ...(backgroundOfTurnId !== undefined ? { backgroundOfTurnId } : {}),
       ...(daemonVersion !== undefined ? { daemonVersion } : {}),
       replyDeliveryStatus: effectiveReplyDeliveryStatus,
       ...(effectiveReplyDeliveryDetail !== undefined
@@ -5148,8 +5168,49 @@ export class StarStorage {
     });
   }
 
-  settleTurn(input: SettleTurnInput): {
+  #startBackgroundTurnInTx(parentTurnId: string, startedAt: string): Turn {
+    // The harness is already working. Copy its ownership evidence without recording
+    // another prompt, idempotency key or nested dispatch.
+    const row = this.#db
+      .prepare(
+        `INSERT INTO turns (
+          turn_id, session_id, turn_seq, background_of_turn_id,
+          status, daemon_version, reply_delivery_status, started_at,
+          requested_harness, requested_model, requested_effort, effort_selection,
+          observed_harness_version, observed_provider, observed_model, observed_effort,
+          observed_native_session_id, target_divergence_json, owner_daemon_instance_id,
+          worker_pid, worker_pgid, worker_start_ticks, worker_started_at, dispatch_state
+        )
+        SELECT ?, session_id, turn_seq + 1, turn_id,
+          'running', daemon_version, 'pending', ?,
+          requested_harness, requested_model, requested_effort, effort_selection,
+          observed_harness_version, observed_provider, observed_model, observed_effort,
+          observed_native_session_id, target_divergence_json, owner_daemon_instance_id,
+          worker_pid, worker_pgid, worker_start_ticks, worker_started_at, 'confirmed'
+        FROM turns WHERE turn_id = ? RETURNING *`,
+      )
+      .get(makeId("trn"), startedAt, parentTurnId);
+    const turn = this.#projectTurn(asPlainRow(row));
+    this.#db
+      .prepare("UPDATE sessions SET turn_seq_counter = ? WHERE session_id = ?")
+      .run(turn.turnSeq, turn.sessionId);
+    this.#insertMilestoneInTx({
+      sessionId: turn.sessionId,
+      turnId: turn.turnId,
+      kind: "turn.accepted",
+      observedAt: startedAt,
+      turnStatus: "running",
+      summary: `Background work from turn ${parentTurnId}`,
+    });
+    return turn;
+  }
+
+  settleTurn(
+    input: SettleTurnInput,
+    options?: { readonly startBackgroundTurn: boolean },
+  ): {
     readonly turn: Turn;
+    readonly backgroundTurn?: Turn;
     readonly session: AgentSession;
     readonly changed: boolean;
     readonly milestone?: MilestoneEvent;
@@ -5332,6 +5393,9 @@ export class StarStorage {
               : `Turn ${String(reqNum(existing, "turn_seq"))} ${input.status}`,
         });
 
+        const backgroundTurn = options?.startBackgroundTurn
+          ? this.#startBackgroundTurnInTx(input.turnId, endedAt)
+          : undefined;
         const updatedTurn = asPlainRow(
           this.#db
             .prepare("SELECT * FROM turns WHERE turn_id = ?")
@@ -5344,15 +5408,20 @@ export class StarStorage {
         );
         this.#enqueueSessionByIdInTx(sessionId, endedAt);
         this.#enqueueTurnByIdInTx(input.turnId, endedAt);
+        if (backgroundTurn !== undefined) {
+          this.#enqueueTurnByIdInTx(backgroundTurn.turnId, endedAt);
+        }
         return {
           turn: this.#projectTurn(updatedTurn),
+          ...(backgroundTurn !== undefined ? { backgroundTurn } : {}),
           session: this.#projectSession(updatedSession),
           changed: true,
           milestone,
         };
       });
     } catch (error) {
-      if (!isDiskFullError(error)) {
+      // A deferred settlement alone would expose an idle session with a live worker.
+      if (options?.startBackgroundTurn || !isDiskFullError(error)) {
         throw error;
       }
 
@@ -7416,6 +7485,7 @@ export class StarStorage {
           t.turn_id,
           t.session_id,
           t.turn_seq,
+          t.background_of_turn_id,
           t.status,
           t.daemon_version,
           t.reply_delivery_status,
