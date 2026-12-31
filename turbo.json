@@ -48,6 +48,10 @@
       "inputs": ["$TURBO_DEFAULT$"],
       "tags": ["quality:light"]
     },
+    "//#test:release": {
+      "outputs": [],
+      "tags": ["quality:light"]
+    },
     "//#verule": {
       "dependsOn": [
         "@star/api#build",

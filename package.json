@@ -8,6 +8,7 @@
     "lint": "oxlint --quiet --format=unix --no-error-on-unmatched-pattern *.config.ts scripts",
     "lint:fix": "oxlint --format=unix --no-error-on-unmatched-pattern *.config.ts scripts --fix",
     "typecheck": "tsc --build --noEmit --pretty false",
+    "test:release": "node --test scripts/harness-compatibility.test.ts",
     "check": "node --conditions=source scripts/task-gates.ts check",
     "check:heavy": "node --conditions=source scripts/task-gates.ts check:heavy",
     "check:full": "node --conditions=source scripts/task-gates.ts check:full",

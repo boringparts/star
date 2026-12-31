@@ -1,0 +1,36 @@
+name: Latest harness compatibility
+
+on:
+  schedule:
+    - cron: "23 4 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  compatibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
+        with:
+          node-version-file: false
+          install: false
+          cache: true
+      - run: pnpm install --frozen-lockfile
+      - name: Check all latest stable harnesses
+        run: pnpm exec node --conditions=source scripts/harness-compatibility.ts daily
+      - name: Save compatibility results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: daily-compatibility-${{ github.run_attempt }}
+          path: |
+            test-results/latest-harnesses.json
+            **/test-results/harness-report.json
+            !**/node_modules/**
+          if-no-files-found: warn
+          retention-days: 7

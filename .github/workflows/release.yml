@@ -23,7 +23,8 @@ jobs:
     permissions:
       contents: read
     outputs:
-      artifact: ${{ steps.pack.outputs.pack-dir-artifact-id }}
+      artifact: ${{ steps.pack.outputs.artifact-id }}
+      evidence: ${{ steps.compatibility.outputs.evidence }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -35,8 +36,30 @@ jobs:
           cache: true
       - run: pnpm install --frozen-lockfile
       - run: pnpm exec turbo run build
-      - id: pack
-        uses: changesets/action/pack@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
+      - name: Pack unpublished packages
+        run: pnpm exec changeset pack --out-dir "$RUNNER_TEMP/changeset-pack"
+      - name: Check latest harnesses when publishing Star
+        id: compatibility
+        run: pnpm exec node --conditions=source scripts/harness-compatibility.ts pack "$RUNNER_TEMP/changeset-pack"
+      - name: Save compatibility diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-diagnostics-${{ github.run_attempt }}
+          path: |
+            test-results/latest-harnesses.json
+            **/test-results/harness-report.json
+            !**/node_modules/**
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Save checked package batch
+        id: pack
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: changeset-pack-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/changeset-pack
+          if-no-files-found: error
+          retention-days: 30
 
   publish:
     needs: pack
@@ -57,12 +80,19 @@ jobs:
           install: false
           cache: false
       - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Recheck stable versions after approval
+        id: recheck
+        env:
+          RELEASE_EVIDENCE: ${{ needs.pack.outputs.evidence }}
+          PACK_ARTIFACT_ID: ${{ needs.pack.outputs.artifact }}
+        run: pnpm exec node --conditions=source scripts/harness-compatibility.ts recheck
       - id: publish
+        if: steps.recheck.outputs.artifact != ''
         uses: changesets/action/publish@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         env:
           PNPM_CONFIG_PUBLISH_WAIT_TIMEOUT: "1200000"
         with:
-          pack-dir-artifact-id: ${{ needs.pack.outputs.artifact }}
+          pack-dir-artifact-id: ${{ steps.recheck.outputs.artifact }}
 
   smoke:
     needs: publish
