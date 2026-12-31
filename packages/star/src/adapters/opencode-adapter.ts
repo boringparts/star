@@ -133,7 +133,7 @@ type CachedWorkspaceCatalog = {
 type ActiveOpenCodeTurn = {
   readonly request: HarnessTurnRequest;
   readonly onEvent: (event: HarnessStreamEvent) => void;
-  readonly baselineAssistantMessageIds: Set<string>;
+  readonly baselineMessageIds: Set<string>;
   readonly pendingShells: Set<string>;
   readonly deliveredShells: Set<string>;
   readonly shellByInbox: Map<string, string>;
@@ -162,7 +162,7 @@ type ActiveOpenCodeTurn = {
   hasStreamedTranscript: boolean;
   hasTranscriptGap: boolean;
   interruptRequested: boolean;
-  shellCancellation: "checking" | "interrupted" | undefined;
+  shellCancellation: "checking" | SettledHarnessTurn | undefined;
   interruptCascadePromise: Promise<void> | undefined;
   interruptCascadePending: boolean;
   dispatchUncertain: boolean;
@@ -1999,7 +1999,25 @@ export class OpenCodeAdapter implements HarnessAdapter {
         // OpenCode returns messages newest first and retains the last outcome
         // while waiting for a notification. Scope replay to the current prompt
         // or its shell wakeup, then apply each idle boundary in execution order.
-        const history = msgRes.data;
+        const history = msgRes.data.filter(
+          (message) => !turn.baselineMessageIds.has(message.id),
+        );
+        // A queued follow-up may not have reached history yet. The old idle
+        // marker and session outcome still describe the preceding execution.
+        if (
+          !turn.background &&
+          turn.request.nativeSessionId !== undefined &&
+          !history.some(
+            (message) =>
+              message.type === "user" || message.type === "assistant",
+          )
+        ) {
+          turn.markDispatchUncertain(
+            "adapter_stream_disconnected",
+            "The current prompt is not yet visible in OpenCode history after reconnecting.",
+          );
+          continue;
+        }
         const start = turn.background
           ? history.findLastIndex((message) => {
               if (message.type !== "synthetic") return false;
@@ -2091,10 +2109,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
       if (!isTurnStillActive(turn)) {
         break;
       }
-      if (
-        rawMsg.type !== "assistant" ||
-        turn.baselineAssistantMessageIds.has(rawMsg.id)
-      ) {
+      if (rawMsg.type !== "assistant") {
         continue;
       }
       const parsedMsg = openCodeAssistantMessageSchema.safeParse(rawMsg);
@@ -3260,9 +3275,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
           openCodeMessageListResponseSchema,
         );
         for (const msg of prevMessages.data) {
-          if (msg.type === "assistant") {
-            baselineIds.add(msg.id);
-          }
+          baselineIds.add(msg.id);
         }
       } else {
         const created = await lease.postJson(
@@ -3338,7 +3351,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
             shellByInbox,
             background,
             onEvent,
-            baselineAssistantMessageIds: baselineIds,
+            baselineMessageIds: baselineIds,
             stepModels: new Map(),
             activeTools: new Map(),
             settledToolIds: new Set(),
@@ -3395,7 +3408,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
                 outcome.status === "interrupted" &&
                 turnState.shellCancellation !== undefined
               ) {
-                turnState.shellCancellation = "interrupted";
+                turnState.shellCancellation = outcome;
                 return;
               }
               let nextId: string | undefined;
@@ -3886,14 +3899,20 @@ export class OpenCodeAdapter implements HarnessAdapter {
         ) {
           continue;
         }
-        const interrupted = turn.shellCancellation === "interrupted";
+        const cancellation = turn.shellCancellation;
         turn.shellCancellation = undefined;
+        if (cancellation !== undefined && cancellation !== "checking") {
+          turn.finish({
+            ...cancellation,
+            ...(turn.hasTranscriptGap ? { hasTranscriptGap: true } : {}),
+          });
+          break;
+        }
         // Without an interrupt event we need proof that no execution started.
         if (
-          interrupted ||
-          (!turn.executionStarted &&
-            !turn.inboxDelivered &&
-            interruptRes?.interrupted === false)
+          !turn.executionStarted &&
+          !turn.inboxDelivered &&
+          interruptRes?.interrupted === false
         ) {
           turn.finish({
             status: "interrupted",

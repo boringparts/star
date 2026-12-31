@@ -148,9 +148,10 @@ const server = http.createServer(async (req, res) => {
     const sid = "ses_mock_oc_" + String(seq);
     return res.end(JSON.stringify({ data: { id: sid, model: body.model, location: body.location } }));
   }
-  if (req.method === "GET" && prompts.get(u.pathname.split("/")[3]) === "oc-background-reconnect") {
+  const previous = prompts.get(u.pathname.split("/")[3]);
+  if (req.method === "GET" && (previous === "oc-background-reconnect" || previous === "oc-queued-before-delivery")) {
     const id = u.pathname.split("/")[3];
-    if (u.pathname === "/api/session/" + id) return res.end(JSON.stringify({ data: { id, outcome: "succeeded" } }));
+    if (u.pathname === "/api/session/" + id) return res.end(JSON.stringify({ data: { id, outcome: "succeeded", ...(previous === "oc-queued-before-delivery" ? {time: {busy: 2, idle: 1}} : {}) } }));
     if (u.pathname === "/api/session/" + id + "/message") {
       const reply = (text) => ({ id: "msg_" + text, type: "assistant", finish: "stop", content: [{ type: "text", text }] });
       return res.end(JSON.stringify({ data: [
@@ -196,6 +197,16 @@ const server = http.createServer(async (req, res) => {
     if (promptLogPath) fs.appendFileSync(promptLogPath, body.text + "\\n");
     const inb = "inb_" + sid;
     res.end(JSON.stringify({ data: { id: inb, sessionID: sid } }));
+    if (body.text === "oc-queued-before-delivery") {
+      for (const stream of sseClients) stream.end();
+      while (!fs.existsSync(gateBFile)) await new Promise(resolve => setTimeout(resolve, 20));
+      const emit = (type, data = {}) => emitSse({ id: type + "_queued", type: "session." + type, data: { sessionID: sid, ...data } });
+      emit("execution.started");
+      emit("inbox.delivered", { inboxID: inb });
+      emit("text.ended", {assistantMessageID: "msg_new", ordinal: 0, text: "new reply"});
+      emit("execution.succeeded");
+      return;
+    }
     emitSse({ id: "e1_" + sid, type: "session.execution.started", data: { sessionID: sid } });
     emitSse({ id: "e2_" + sid, type: "session.inbox.delivered", data: { sessionID: sid, inboxID: inb } });
     if (body.text.startsWith("oc-background-")) {
@@ -247,7 +258,10 @@ const server = http.createServer(async (req, res) => {
               return;
             }
             wake(id, "cancelled");
-            if (cancelAll) session("execution.interrupted");
+            if (cancelAll) {
+              session("text.ended", { assistantMessageID: "msg_cancel", ordinal: 0, text: "Stopping the jobs" });
+              session("execution.interrupted");
+            }
           }
         };
         reply("waiting");
@@ -1488,6 +1502,60 @@ void describe("Isolated interruption, close, kill, and gc via SDK and CLI", () =
   );
 
   void it(
+    "ignores prior idle markers when reconnecting before a queued follow-up reaches native history",
+    { timeout: 30_000 },
+    async (t) => {
+      await withIsolatedTestEnv(t, {}, async (ctx) => {
+        const gateBFile = path.join(ctx.rootDir, "next");
+        writeMockOpenCodeSharedBinary({
+          binDir: ctx.binDir,
+          gateBFile,
+          interruptLogPath: path.join(ctx.rootDir, "interrupts"),
+        });
+        const client = createStarClient({ env: ctx.env, cwd: ctx.repoDir });
+        const { turn: first } = await client.invokeAndWait({
+          ...backgroundTarget,
+          prompt: "oc-background-reconnect",
+        });
+        const sessionId = first.sessionId;
+        const previous = (await client.getSessionStatus({ sessionId }))
+          .latestTurn!;
+        await client.waitForTurns({
+          ids: [previous.turnId],
+          timeoutMs: 10_000,
+        });
+        const { turn: sent } = await client.sendTurn({
+          sessionId,
+          prompt: "oc-queued-before-delivery",
+        });
+        try {
+          const status = await waitFor(async () => {
+            const { turn } = await client.getTurnStatus({
+              turnId: sent.turnId,
+            });
+            return turn.status === "unknown" || turn.status === "completed"
+              ? turn.status
+              : undefined;
+          });
+          assert.equal(status, "unknown");
+          await assert.rejects(
+            client.sendTurn({ sessionId, prompt: "overlap" }),
+            { code: "ACTIVE_TURN_RUNNING" },
+          );
+        } finally {
+          writeFileSync(gateBFile, "deliver");
+        }
+        const completed = await waitFor(async () => {
+          const { turn } = await client.getTurnStatus({ turnId: sent.turnId });
+          return turn.status === "completed" ? turn : undefined;
+        });
+        assert.equal(completed.resultText, "new reply");
+        await client.closeSession({ sessionId });
+      });
+    },
+  );
+
+  void it(
     "starts a continuation only for OpenCode background shells still awaiting delivery at the end of each execution",
     { timeout: 30_000 },
     async (t) => {
@@ -1574,6 +1642,12 @@ void describe("Isolated interruption, close, kill, and gc via SDK and CLI", () =
             timeoutMs: 10_000,
           });
           assert.equal(result.turns[0]?.status, "interrupted");
+          if (prompt === "oc-background-cancel-all") {
+            assert.equal(result.turns[0].resultText, "Stopping the jobs");
+            assert.equal(result.turns[0].replyDeliveryStatus, "delivered");
+          } else {
+            assert.equal(result.turns[0].replyDeliveryStatus, "no_reply_body");
+          }
           const cancelled = readFileSync(interruptLogPath + ".cancel", "utf8")
             .trim()
             .split("\n");
