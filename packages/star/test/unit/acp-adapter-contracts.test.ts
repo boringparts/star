@@ -3415,7 +3415,7 @@ rl.on("line", (line) => {
     },
   );
 
-  void it("waits for async config_option_update during probe and runTurn (with and without explicit effort)", async () => {
+  void it("waits for async config_option_update and validates effort against the newly selected model", async () => {
     const dir = createTempDir("acp-async-cfg-");
     const binDir = path.join(dir, "bin");
     const cfgPath = path.join(dir, "fake-acp.json");
@@ -3484,79 +3484,47 @@ rl.on("line", (line) => {
         ],
       );
 
-      // Explicit non-default model + effort = "low"
-      writeFileSync(rpcLogPath, "", "utf8");
-      const turnWithEffort = await adapter.runTurn(
-        {
-          sessionId: "ses_async_effort",
-          turnId: "trn_async_effort",
-          target: {
-            harness: "agy",
-            model: "gemini-4-carbon",
-            effort: "low",
+      for (const effort of ["low", undefined, "high"]) {
+        writeFileSync(rpcLogPath, "", "utf8");
+        const turn = await adapter.runTurn(
+          {
+            sessionId: `ses_async_${effort ?? "default"}`,
+            turnId: `trn_async_${effort ?? "default"}`,
+            target: {
+              harness: "agy",
+              model: "gemini-4-carbon",
+              ...(effort !== undefined ? { effort } : {}),
+            },
+            prompt: "hello",
+            cwd: dir,
+            tracingEnabled: false,
           },
-          prompt: "hello with effort",
-          cwd: dir,
-          tracingEnabled: false,
-        },
-        () => {},
-      );
-      assert.equal(
-        turnWithEffort.status,
-        "completed",
-        turnWithEffort.error?.message,
-      );
-      assert.equal(turnWithEffort.observedTarget?.model, "gemini-4-carbon");
-      assert.equal(turnWithEffort.observedTarget?.effort, "low");
-      const effortRpcCalls = readRpcLog(rpcLogPath);
-      assert.ok(
-        effortRpcCalls.some(
-          (c) =>
-            c.method === "session/set_config_option" &&
-            c.params?.configId === "model" &&
-            c.params?.value === "gemini-4-carbon",
-        ),
-      );
-      assert.ok(
-        effortRpcCalls.some(
-          (c) =>
-            c.method === "session/set_config_option" &&
-            c.params?.configId === "thinkingEffort" &&
-            c.params?.value === "low",
-        ),
-      );
+          () => {},
+        );
+        const calls = readRpcLog(rpcLogPath);
+        const changes = calls
+          .filter((call) => call.method === "session/set_config_option")
+          .map(({ params }) => [params?.configId, params?.value]);
+        assert.deepEqual(changes, [
+          ["model", "gemini-4-carbon"],
+          ...(effort === "low" ? [["thinkingEffort", "low"]] : []),
+        ]);
 
-      // Explicit non-default model with effort omitted must still switch model
-      writeFileSync(rpcLogPath, "", "utf8");
-      const turnNoEffort = await adapter.runTurn(
-        {
-          sessionId: "ses_async_no_effort",
-          turnId: "trn_async_no_effort",
-          target: {
-            harness: "agy",
-            model: "gemini-4-carbon",
-          },
-          prompt: "hello without effort",
-          cwd: dir,
-          tracingEnabled: false,
-        },
-        () => {},
-      );
-      assert.equal(
-        turnNoEffort.status,
-        "completed",
-        turnNoEffort.error?.message,
-      );
-      assert.equal(turnNoEffort.observedTarget?.model, "gemini-4-carbon");
-      const noEffortRpcCalls = readRpcLog(rpcLogPath);
-      assert.ok(
-        noEffortRpcCalls.some(
-          (c) =>
-            c.method === "session/set_config_option" &&
-            c.params?.configId === "model" &&
-            c.params?.value === "gemini-4-carbon",
-        ),
-      );
+        if (effort === "high") {
+          // Only the original model supports high. Reject it before dispatch.
+          assert.equal(turn.status, "failed");
+          assert.match(
+            turn.error?.message ?? "",
+            /high.*not supported.*gemini-4-carbon/u,
+          );
+          assert.ok(!calls.some((call) => call.method === "session/prompt"));
+        } else {
+          assert.equal(turn.status, "completed", turn.error?.message);
+          assert.equal(turn.observedTarget?.model, "gemini-4-carbon");
+          if (effort !== undefined)
+            assert.equal(turn.observedTarget?.effort, effort);
+        }
+      }
     } finally {
       await adapter.shutdown();
     }
