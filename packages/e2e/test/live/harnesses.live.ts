@@ -62,6 +62,7 @@ import {
 import { moveAndVerifyOfflineArchiveExport } from "../support/verify-export.ts";
 import {
   checkLiveTurn,
+  isStoppedLiveTurn,
   liveStatus,
   selectLiveTarget,
   type LiveCheck,
@@ -384,7 +385,9 @@ async function waitForTurnWithInterruptGuard(options: {
 
   if (!waitRes.timedOut && waitRes.exitCode === 0) {
     const waited = parseWaitOutput(waitRes.stdout, `${options.label} wait`);
-    const turn = waited.turns.find((item) => item.turnId === options.turnId);
+    const turn = waited.turns.find((item) =>
+      isStoppedLiveTurn(options.turnId, item),
+    );
     if (waited.satisfied && turn !== undefined) {
       return turn;
     }
@@ -428,11 +431,7 @@ async function waitForTurnWithInterruptGuard(options: {
         statusRes.stdout,
         `${options.label} interrupt confirm status`,
       );
-      const st = statusData.latestTurn?.status;
-      if (
-        statusData.latestTurn?.turnId === options.turnId &&
-        (st === "interrupted" || st === "completed" || st === "failed")
-      ) {
+      if (isStoppedLiveTurn(options.turnId, statusData.latestTurn)) {
         confirmedStopped = true;
         break;
       }
@@ -593,7 +592,6 @@ async function runLiveSession(
       });
       if (turn === "turn1") report.observedTargetTurn1 = result.observedTarget;
       else report.observedTargetTurn2 = result.observedTarget;
-      if (result.status === "lost") await preserve();
       const check = checkLiveTurn(result, version);
       if (check.status === "UNVERIFIED") throw new Unverified(check.error);
       if (check.status === "FAIL") throw new Error(check.error);

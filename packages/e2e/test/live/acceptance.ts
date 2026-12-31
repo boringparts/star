@@ -1,4 +1,4 @@
-import type { Turn } from "@star/protocol";
+import { isTerminalTurnStatus, type Turn } from "@star/protocol";
 import {
   parseHarnessSelection,
   type VerificationHarnessName,
@@ -113,6 +113,13 @@ export function liveStatus(
     : "UNVERIFIED";
 }
 
+export function isStoppedLiveTurn(
+  expectedTurnId: string,
+  turn: Pick<Turn, "turnId" | "status"> | undefined,
+): boolean {
+  return turn?.turnId === expectedTurnId && isTerminalTurnStatus(turn.status);
+}
+
 export function checkLiveTurn(
   turn: Pick<Turn, "status" | "error" | "observedTarget">,
   expectedVersion: string,
@@ -136,12 +143,13 @@ export function checkLiveTurn(
       "auth_failed",
       "rate_limited",
       "target_unavailable",
-      "not_found",
       "spawn_failed",
       "unknown",
     ].includes(code) ||
+    (code === "not_found" &&
+      turn.observedTarget?.nativeSessionId === undefined) ||
     (code === "harness_error" &&
-      /(?:unauthori[sz]ed|authenticat|quota|credits?|rate.limit|unavailable|timed? ?out|network|connection|\b(?:401|403|429|50[0234])\b)/iu.test(
+      /(?:unauthori[sz]ed|authenticat|quota|credits?|rate.limit|unavailable|model .+ is not available|timed? ?out|network|connection|\b(?:401|403|429|50[0234])\b)/iu.test(
         message,
       ));
   return {

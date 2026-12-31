@@ -14,6 +14,7 @@ import {
   selectLiveTarget,
   liveStatus,
   checkLiveTurn,
+  isStoppedLiveTurn,
 } from "./acceptance.ts";
 
 void it("selects latest for all harnesses by default and scopes overrides to one harness", () => {
@@ -312,4 +313,56 @@ void it("keeps verified versions when shared setup fails and redacts credentials
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
+});
+
+void it("distinguishes a model missing in the worktree from a rejected native session", () => {
+  const unavailable = checkLiveTurn(
+    {
+      status: "failed",
+      error: {
+        code: "harness_error",
+        message:
+          "Model 'example/foo' is not available or enabled in OpenCode workspace '/repo'.",
+      },
+    },
+    "2.7.0",
+  );
+  const resume = checkLiveTurn(
+    {
+      status: "failed",
+      observedTarget: { nativeSessionId: "native-1" },
+      error: { code: "not_found", message: "Session not found" },
+    },
+    "0.9.4",
+  );
+  const missing = checkLiveTurn(
+    {
+      status: "failed",
+      error: {
+        code: "not_found",
+        message: "Executable 'mcode' was not found on daemon PATH.",
+      },
+    },
+    "0.9.4",
+  );
+  assert.deepEqual(
+    [unavailable.status, resume.status, missing.status],
+    ["UNVERIFIED", "FAIL", "UNVERIFIED"],
+  );
+});
+
+void it("accepts a lost turn as stopped for cleanup while failing the crashed session", () => {
+  const lost = {
+    turnId: "first",
+    status: "lost",
+    error: { code: "process_crashed", message: "Worker exited" },
+  } as const;
+  assert.equal(isStoppedLiveTurn("first", lost), true);
+  assert.equal(checkLiveTurn(lost, "2.7.0").status, "FAIL");
+  assert.equal(isStoppedLiveTurn("second", lost), false);
+  assert.equal(
+    isStoppedLiveTurn("first", { ...lost, status: "unknown" }),
+    false,
+  );
+  assert.equal(isStoppedLiveTurn("first", undefined), false);
 });

@@ -19,6 +19,18 @@ type HubImage = {
 
 export type HubImages = Awaited<ReturnType<typeof buildHubImages>>;
 
+// Concurrent callers share one attempt. A failed attempt leaves unfinished work for the next call.
+function retryableCleanup(remove: () => Promise<void>) {
+  let result: Promise<void> | undefined;
+  return () => {
+    result ??= remove().catch((error: unknown) => {
+      result = undefined;
+      throw error;
+    });
+    return result;
+  };
+}
+
 export async function buildHubImages() {
   const mode = process.env.STAR_VERIFY_PLATFORMS ?? "native";
   assert.ok(
@@ -41,17 +53,23 @@ export async function buildHubImages() {
     'require("./package.json").version',
   ]);
   const dir = await mkdtemp(path.join(os.tmpdir(), "star-hub-images-"));
-  const tags: string[] = [];
-  const cleanup = async () => {
-    try {
-      if (tags.length > 0) {
-        const removed = await runDockerCommand(["image", "rm", ...tags]);
+  const tags = new Set<string>();
+  const cleanup = retryableCleanup(async () => {
+    const failures: unknown[] = [];
+    for (const tag of tags) {
+      try {
+        const removed = await runDockerCommand(["image", "rm", tag]);
         assert.equal(removed.exitCode, 0, removed.stderr || removed.stdout);
+        tags.delete(tag);
+      } catch (error) {
+        failures.push(error);
       }
-    } finally {
-      await rm(dir, { recursive: true, force: true });
     }
-  };
+    await rm(dir, { recursive: true, force: true });
+    if (failures.length > 0) {
+      throw new AggregateError(failures, failures.map(String).join("\n"));
+    }
+  });
   async function build(platform: HubImage["platform"]): Promise<HubImage> {
     const tag = `star-hub:test-${randomBytes(8).toString("hex")}`;
     await exec(
@@ -71,7 +89,7 @@ export async function buildHubImages() {
         maxBuffer: 8 * 1024 * 1024,
       },
     );
-    tags.push(tag);
+    tags.add(tag);
     return {
       tag,
       platform,
@@ -342,7 +360,6 @@ export async function startIsolatedHubCompose(options: {
     image.composePath,
   );
   let activeContainerId = "";
-  let cleanedUp = false;
 
   const makeComposeEnv = (port: number): Record<string, string | undefined> =>
     makeStandaloneComposeEnv({
@@ -407,12 +424,9 @@ export async function startIsolatedHubCompose(options: {
     );
   };
 
-  const cleanup = async (): Promise<void> => {
-    if (cleanedUp) {
-      return;
-    }
-    cleanedUp = true;
-    try {
+  let composeDown = false;
+  const cleanup = retryableCleanup(async () => {
+    if (!composeDown) {
       const result = await runCompose(
         ["down", "-v", "--remove-orphans"],
         activePort,
@@ -423,10 +437,10 @@ export async function startIsolatedHubCompose(options: {
         0,
         redactSecrets(result.stderr || result.stdout, secrets),
       );
-    } finally {
-      await composeWorkspace.cleanup();
+      composeDown = true;
     }
-  };
+    await composeWorkspace.cleanup();
+  });
 
   const waitForReady = async (): Promise<void> => {
     const deadline = Date.now() + readyTimeoutMs;
