@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { pinnedHarnessVersions } from "@star/tooling-config/harness-versions";
+import { expectedHarnessVersion } from "@star/tooling-config/verification-env";
 
 import { OpenCodeAdapter } from "../../src/adapters/opencode-adapter.ts";
 import type { HarnessStreamEvent } from "../../src/adapters/types.ts";
@@ -21,7 +21,7 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-void describe(`OpenCodeAdapter driving real opencode v${pinnedHarnessVersions.opencode.version}`, () => {
+void describe(`OpenCodeAdapter driving real opencode v${expectedHarnessVersion("opencode")}`, () => {
   void it(
     "passes shared adapter contract suite and exits cleanly on stdin close",
     { timeout: 60_000 },
@@ -59,7 +59,7 @@ void describe(`OpenCodeAdapter driving real opencode v${pinnedHarnessVersions.op
               | undefined;
 
             fakeServer.setHandler((ctx) => {
-              if (ctx.request.messages.at(-1)?.role === "tool") {
+              if (ctx.latestToolResult !== undefined) {
                 return {
                   text: "Contract tool completed cleanly",
                   usage: {
@@ -300,7 +300,7 @@ void describe(`OpenCodeAdapter driving real opencode v${pinnedHarnessVersions.op
               );
               assert.equal(borrowed.status, "failed");
               assert.equal(
-                fakeServer.recordedRequests.filter((r) => r.hasTools).length,
+                fakeServer.recordedRequests.filter((r) => r.isTask).length,
                 0,
               );
 
@@ -388,7 +388,7 @@ void describe(`OpenCodeAdapter driving real opencode v${pinnedHarnessVersions.op
               assert.equal(outTwo2.observedTarget?.provider, "star-two");
 
               const agentRequests = fakeServer.recordedRequests.filter(
-                (r) => r.hasTools,
+                (r) => r.isTask,
               );
               const oneReqs = agentRequests.filter(
                 (r) => r.providerPrefix === "/one",
@@ -470,7 +470,7 @@ void describe(`OpenCodeAdapter driving real opencode v${pinnedHarnessVersions.op
           { configContent, dbMode: "file" },
           async (envCtx) => {
             fakeServer.setHandler((ctx) => {
-              if (ctx.request.messages.at(-1)?.role === "tool") {
+              if (ctx.latestToolResult !== undefined) {
                 return {
                   hangUntilAborted: true,
                   textDeltas: ["Waiting after launching subagent"],
@@ -670,7 +670,7 @@ void describe(`OpenCodeAdapter driving real opencode v${pinnedHarnessVersions.op
               );
 
               const resumeReqs = fakeServer.recordedRequests.filter(
-                (r) => r.hasTools,
+                (r) => r.isTask,
               );
               assert.equal(resumeReqs.length, 1);
               assert.equal(resumeReqs[0]?.providerPrefix, "/one");

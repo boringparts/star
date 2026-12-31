@@ -51,7 +51,7 @@ import {
   type Workspace,
 } from "@star/protocol";
 import {
-  ALL_VERIFICATION_HARNESSES,
+  type VerifiedIsolatedHarness,
   buildIsolatedVerificationPath,
 } from "@star/tooling-config/verification-env";
 
@@ -326,6 +326,7 @@ function parseArchiveSync(
 function buildIsolatedLivePath(
   currentPath: string | undefined,
   scratchRoot: string,
+  verified: readonly VerifiedIsolatedHarness[],
 ): string {
   const candidates = [
     ...(currentPath !== undefined && currentPath.length > 0
@@ -346,7 +347,7 @@ function buildIsolatedLivePath(
   }
   return buildIsolatedVerificationPath({
     env: { ...process.env, PATH: unique.join(path.delimiter) },
-    allowedHarnesses: new Set(ALL_VERIFICATION_HARNESSES),
+    verified,
     scratchRoot,
   });
 }
@@ -940,13 +941,19 @@ async function seedIsolatedGitRepo(repoDir: string): Promise<string> {
  * Creates an isolated temporary Git repository, daemon state paths, short UNIX
  * IPC socket path (< 96 bytes), and mode-specific environment variables.
  */
-export async function createIsolatedNodeContext(options: {
-  readonly mode: "fake" | "live";
-  readonly hub: RunningHub;
-  readonly fakeBinDir?: string;
-  readonly syncIntervalMs?: number;
-  readonly initialHubMode?: "env" | "unconfigured";
-}): Promise<IsolatedNodeContext> {
+export async function createIsolatedNodeContext(
+  options: {
+    readonly hub: RunningHub;
+    readonly syncIntervalMs?: number;
+    readonly initialHubMode?: "env" | "unconfigured";
+  } & (
+    | { readonly mode: "fake"; readonly fakeBinDir: string }
+    | {
+        readonly mode: "live";
+        readonly verified: readonly VerifiedIsolatedHarness[];
+      }
+  ),
+): Promise<IsolatedNodeContext> {
   // Keep root prefix short so Unix domain socket paths always remain under 96 UTF-8 bytes.
   const rootDir = await mkdtemp(path.join(tmpdir(), "stn-"));
   const repoDir = path.join(rootDir, "repo");
@@ -972,11 +979,23 @@ export async function createIsolatedNodeContext(options: {
           starEnv[key] = value;
         }
       }
-      starEnv.PATH = buildIsolatedLivePath(process.env.PATH, rootDir);
-      // Do not pass STAR_DISABLE_AGY_QUOTA=1 or inject mock model configs in live mode.
+      starEnv.PATH = buildIsolatedLivePath(
+        process.env.PATH,
+        rootDir,
+        options.verified,
+      );
+      // agy can query account quota even when its executable is absent.
+      if (!options.verified.some((item) => item.harness === "agy")) {
+        starEnv.STAR_DISABLE_AGY_QUOTA = "1";
+      } else {
+        for (const key of ["STAR_AGY_APP_DATA_DIR", "STAR_AGY_GEMINI_DIR"]) {
+          const value = process.env[key];
+          if (value !== undefined) starEnv[key] = value;
+        }
+      }
     } else {
       assert.ok(
-        options.fakeBinDir !== undefined && options.fakeBinDir.length > 0,
+        options.fakeBinDir.length > 0,
         "fakeBinDir is required when mode === 'fake'",
       );
       const fakeHomeDir = path.join(rootDir, "fake-home");

@@ -72,6 +72,13 @@
         "OPENAI_API_KEY",
         "OPENCODE_API_KEY",
         "MINIMAX_API_KEY",
+        "MINIMAX_DATA_DIR",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "OPENROUTER_API_KEY",
+        "AZURE_OPENAI_API_KEY",
+        "DEEPSEEK_API_KEY",
         "STAR_AGY_APP_DATA_DIR",
         "STAR_AGY_GEMINI_DIR",
         "STAR_VERIFICATION_HARNESS_DIR"

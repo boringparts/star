@@ -6,7 +6,6 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -14,7 +13,7 @@ import { promisify } from "node:util";
 import type { DaemonDiagnostics } from "@star/protocol";
 import {
   buildIsolatedVerificationPath,
-  verifyIsolatedPinnedHarness,
+  verifyIsolatedHarness,
 } from "@star/tooling-config/verification-env";
 
 import {
@@ -22,28 +21,14 @@ import {
   type DaemonClient,
 } from "../../src/rpc/ensure-daemon.ts";
 import { sanitizeIsolatedBaseEnv, testResultsRoot } from "./codex-test-env.ts";
+import {
+  startFakeChatCompletionsServer,
+  type FakeChatCompletionsServerHandle,
+  type FakeChatResolverContext,
+  type FakeChatStep,
+} from "./fake-chat-completions-server.ts";
 
 const execFileAsync = promisify(execFile);
-
-export type RecordedChatRequest = {
-  readonly method: string;
-  readonly url: string;
-  readonly hasTools: boolean;
-  readonly stream: boolean;
-  readonly messages: readonly Record<string, unknown>[];
-  readonly lastUserText: string;
-  readonly hasToolResult: boolean;
-  readonly model?: string | undefined;
-};
-
-export type FakeMcodeServerController = {
-  readonly baseUrl: string;
-  readonly port: number;
-  readonly requests: RecordedChatRequest[];
-  setMode: (mode: "normal" | "force_400") => void;
-  setOnHttp400: (cb: (() => void) | undefined) => void;
-  close: () => Promise<void>;
-};
 
 export type IsolatedMcodeTestContext = {
   readonly rootDir: string;
@@ -56,7 +41,7 @@ export type IsolatedMcodeTestContext = {
   readonly mcodePath: string;
   readonly mcodeVersion: string;
   readonly env: Record<string, string>;
-  readonly server: FakeMcodeServerController;
+  readonly server: FakeChatCompletionsServerHandle;
   getDaemonClient(): Promise<DaemonClient>;
   readDiagnostics(): Promise<DaemonDiagnostics | undefined>;
   stopDaemonGracefully(): Promise<void>;
@@ -87,40 +72,6 @@ function initIsolatedGitRepo(repoDir: string): void {
   execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
 }
 
-/**
- * Verifies the real `mcode` binary in the isolated verification directory
- * matches `pinnedHarnessVersions.mcode.version` (never searches host `PATH`).
- */
-export async function assertPinnedMcodeBinary(
-  binDirOverride?: string,
-): Promise<{ readonly path: string; readonly version: string }> {
-  const verified = verifyIsolatedPinnedHarness(
-    "mcode",
-    process.env,
-    binDirOverride !== undefined ? { binDirOverride } : undefined,
-  );
-  return { path: verified.executable, version: verified.version };
-}
-
-/**
- * Verifies the real `agy` binary in the isolated verification directory
- * matches `pinnedHarnessVersions.agy.version` (never searches host `PATH`).
- */
-export async function assertPinnedAgyBinary(
-  binDirOverride?: string,
-): Promise<{ readonly path: string; readonly version: string }> {
-  const verified = verifyIsolatedPinnedHarness(
-    "agy",
-    process.env,
-    binDirOverride !== undefined ? { binDirOverride } : undefined,
-  );
-  return { path: verified.executable, version: verified.version };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 async function waitForPidExit(pid: number, timeoutMs = 4000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -133,315 +84,51 @@ async function waitForPidExit(pid: number, timeoutMs = 4000): Promise<void> {
   }
 }
 
-function extractMessageText(content: unknown): string {
-  if (typeof content === "string") {
-    return content;
+export function mcodeReply({
+  seq,
+  latestUserText,
+  latestToolResult,
+}: FakeChatResolverContext): FakeChatStep {
+  if (latestUserText.includes("contract-hang-interrupt")) {
+    return {
+      reasoningDeltas: ["thinking-before-cancel "],
+      text: "partial-before-cancel ",
+      toolCalls: [
+        {
+          id: `tc_hang_${String(seq)}`,
+          name: "run_code",
+          arguments: '{"code":',
+        },
+      ],
+      hangUntilAborted: true,
+    };
   }
-  if (Array.isArray(content)) {
-    return content
-      .map((item) =>
-        isRecord(item) && typeof item.text === "string" ? item.text : "",
-      )
-      .join(" ");
-  }
-  return "";
-}
 
-/**
- * Starts a local `127.0.0.1` OpenAI Completions mock server speaking `mcode`'s
- * `provider add --use` health probe, SSE streaming tool calls (`run_code`), retry, and hang/cancel flows.
- */
-export async function startFakeMcodeCompletionsServer(): Promise<FakeMcodeServerController> {
-  const requests: RecordedChatRequest[] = [];
-  const openSockets = new Set<http.ServerResponse>();
-  let mode: "normal" | "force_400" = "normal";
-  let onHttp400: (() => void) | undefined;
-  let retryFailedOnce = false;
-  let reqSeq = 0;
-
-  const server = http.createServer((req, res) => {
-    if (req.method === "HEAD") {
-      res.writeHead(200);
-      res.end();
-      return;
-    }
-
-    if (req.url?.includes("/responses/input_tokens")) {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ input_tokens: 10 }));
-      return;
-    }
-
-    let body = "";
-    req.setEncoding("utf8");
-    req.on("data", (chunk) => {
-      body += chunk;
-    });
-    req.on("end", () => {
-      reqSeq += 1;
-      let parsed: Record<string, unknown> = {};
-      try {
-        const rawJson: unknown = body.trim().length > 0 ? JSON.parse(body) : {};
-        parsed = isRecord(rawJson) ? rawJson : {};
-      } catch {
-        res.writeHead(400, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: { message: "Invalid JSON" } }));
-        return;
-      }
-
-      const rawMessages = Array.isArray(parsed.messages)
-        ? parsed.messages.filter((m): m is Record<string, unknown> =>
-            isRecord(m),
-          )
-        : [];
-      const hasTools = Array.isArray(parsed.tools) && parsed.tools.length > 0;
-      const stream = parsed.stream === true;
-      const userMsgs = rawMessages.filter((m) => m.role === "user");
-      const lastUserText = extractMessageText(userMsgs.at(-1)?.content);
-      const hasToolResult = rawMessages.some((m) => m.role === "tool");
-      const model =
-        typeof parsed.model === "string" ? parsed.model : "star-local";
-
-      requests.push({
-        method: req.method ?? "POST",
-        url: req.url ?? "/",
-        hasTools,
-        stream,
-        messages: rawMessages,
-        lastUserText,
-        hasToolResult,
-        model,
-      });
-
-      if (!stream) {
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({
-            id: `cmpl_${String(reqSeq)}`,
-            object: "chat.completion",
-            created: Math.floor(Date.now() / 1000),
-            model,
-            choices: [
-              {
-                index: 0,
-                message: { role: "assistant", content: "OK" },
-                finish_reason: "stop",
-              },
-            ],
-            usage: {
-              prompt_tokens: 10,
-              completion_tokens: 2,
-              total_tokens: 12,
-            },
-          }),
-        );
-        return;
-      }
-
-      if (
-        hasTools &&
-        (mode === "force_400" || lastUserText.includes("force-http-400"))
-      ) {
-        res.writeHead(400, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({
-            error: {
-              message: "Simulated HTTP 400 tool schema validation error",
-              type: "invalid_request_error",
-            },
-          }),
-        );
-        onHttp400?.();
-        return;
-      }
-
-      if (
-        hasTools &&
-        !hasToolResult &&
-        lastUserText.includes("contract-will-retry") &&
-        !retryFailedOnce
-      ) {
-        retryFailedOnce = true;
-        res.writeHead(503, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({ error: { message: "Transient 503 retry test" } }),
-        );
-        return;
-      }
-
-      res.writeHead(200, { "content-type": "text/event-stream" });
-      openSockets.add(res);
-      res.on("close", () => {
-        openSockets.delete(res);
-      });
-
-      const chunkId = `cmpl_${String(reqSeq)}`;
-      const sendChunk = (
-        delta: Record<string, unknown>,
-        finishReason: string | null = null,
-        usage?: Record<string, unknown>,
-      ) => {
-        if (res.writableEnded) {
-          return;
-        }
-        res.write(
-          `data: ${JSON.stringify({
-            id: chunkId,
-            object: "chat.completion.chunk",
-            created: 1,
-            model,
-            choices: [{ index: 0, delta, finish_reason: finishReason }],
-            ...(usage !== undefined ? { usage } : {}),
-          })}\n\n`,
-        );
+  if (latestToolResult === undefined) {
+    const code = latestUserText.includes("contract-shell-write")
+      ? 'await tools.write({ path: "shared-contract/file.txt", content: "shared-contract\\n" }); return "wrote";'
+      : latestUserText.includes("read-sample")
+        ? 'const text = await tools.read({ path: "sample.txt" }); return text;'
+        : undefined;
+    if (code !== undefined) {
+      return {
+        toolCalls: [
+          { id: `tc_${String(seq)}`, name: "run_code", arguments: { code } },
+        ],
+        usage: { prompt_tokens: 24, completion_tokens: 11 },
       };
-
-      const baseUsage = {
-        prompt_tokens: 24,
-        completion_tokens: 11,
-        total_tokens: 35,
-      };
-
-      if (!hasTools) {
-        sendChunk({ role: "assistant", content: "Title" });
-        sendChunk({}, "stop", baseUsage);
-        res.write("data: [DONE]\n\n");
-        res.end();
-        return;
-      }
-
-      if (lastUserText.includes("contract-hang-interrupt")) {
-        sendChunk({
-          role: "assistant",
-          reasoning_content: "thinking-before-cancel ",
-          content: "partial-before-cancel ",
-        });
-        sendChunk({
-          tool_calls: [
-            {
-              index: 0,
-              id: `tc_hang_${String(reqSeq)}`,
-              type: "function",
-              function: {
-                name: "run_code",
-                arguments: '{"code":',
-              },
-            },
-          ],
-        });
-        // Hold stream open until client aborts via session/cancel or timeout.
-        const keepAlive = setTimeout(() => {
-          if (!res.writableEnded) {
-            sendChunk({}, "stop", baseUsage);
-            res.write("data: [DONE]\n\n");
-            res.end();
-          }
-        }, 30_000);
-        keepAlive.unref();
-        req.on("close", () => clearTimeout(keepAlive));
-        return;
-      }
-
-      if (!hasToolResult && lastUserText.includes("contract-shell-write")) {
-        sendChunk({
-          role: "assistant",
-          tool_calls: [
-            {
-              index: 0,
-              id: `tc_write_${String(reqSeq)}`,
-              type: "function",
-              function: {
-                name: "run_code",
-                arguments: JSON.stringify({
-                  code: 'await tools.write({ path: "shared-contract/file.txt", content: "shared-contract\\n" }); return "wrote";',
-                }),
-              },
-            },
-          ],
-        });
-        sendChunk({}, "tool_calls", baseUsage);
-        res.write("data: [DONE]\n\n");
-        res.end();
-        return;
-      }
-
-      if (!hasToolResult && lastUserText.includes("read-sample")) {
-        sendChunk({
-          role: "assistant",
-          tool_calls: [
-            {
-              index: 0,
-              id: `tc_read_${String(reqSeq)}`,
-              type: "function",
-              function: {
-                name: "run_code",
-                arguments: JSON.stringify({
-                  code: 'const text = await tools.read({ path: "sample.txt" }); return text;',
-                }),
-              },
-            },
-          ],
-        });
-        sendChunk({}, "tool_calls", baseUsage);
-        res.write("data: [DONE]\n\n");
-        res.end();
-        return;
-      }
-
-      const lastToolMsg = rawMessages.findLast((m) => m.role === "tool");
-      const toolOutput =
-        lastToolMsg !== undefined
-          ? extractMessageText(lastToolMsg.content)
-          : "";
-      const markerMatch = /marker:([A-Za-z0-9_-]+)/u.exec(lastUserText);
-      const reply =
-        markerMatch !== null
-          ? `REPLY:${markerMatch[1]}`
-          : toolOutput.length > 0
-            ? `DONE_TOOL:${toolOutput}`
-            : `REPLY:${lastUserText}`;
-
-      sendChunk({ role: "assistant", content: reply });
-      sendChunk({}, "stop", {
-        prompt_tokens: 30,
-        completion_tokens: 12,
-        total_tokens: 42,
-      });
-      res.write("data: [DONE]\n\n");
-      res.end();
-    });
-  });
-
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => resolve());
-  });
-  const addr = server.address();
-  if (addr === null || typeof addr === "string") {
-    throw new Error("Expected TCP address for FakeMcodeCompletionsServer.");
+    }
   }
 
+  const marker = /marker:([A-Za-z0-9_-]+)/u.exec(latestUserText);
   return {
-    baseUrl: `http://127.0.0.1:${String(addr.port)}`,
-    port: addr.port,
-    requests,
-    setMode: (nextMode) => {
-      mode = nextMode;
-    },
-    setOnHttp400: (cb) => {
-      onHttp400 = cb;
-    },
-    close: async () => {
-      for (const res of openSockets) {
-        if (!res.destroyed) {
-          res.destroy();
-        }
-      }
-      server.closeAllConnections();
-      await new Promise<void>((resolve) => {
-        server.close(() => resolve());
-      });
-    },
+    text:
+      marker !== null
+        ? `REPLY:${marker[1]}`
+        : latestToolResult !== undefined
+          ? `DONE_TOOL:${latestToolResult}`
+          : `REPLY:${latestUserText}`,
+    usage: { prompt_tokens: 30, completion_tokens: 12 },
   };
 }
 
@@ -453,7 +140,7 @@ export async function startFakeMcodeCompletionsServer(): Promise<FakeMcodeServer
 export async function withIsolatedMcodeTestEnv<T>(
   fn: (ctx: IsolatedMcodeTestContext) => Promise<T>,
 ): Promise<T> {
-  const mcode = await assertPinnedMcodeBinary();
+  const mcode = verifyIsolatedHarness("mcode");
   mkdirSync(testResultsRoot, { recursive: true });
   const rootDir = mkdtempSync(path.join(testResultsRoot, "mcode-harness-"));
   const sockDir = mkdtempSync(path.join(tmpdir(), "mc-"));
@@ -474,10 +161,9 @@ export async function withIsolatedMcodeTestEnv<T>(
   mkdirSync(opencodeXdg, { recursive: true });
   initIsolatedGitRepo(repoDir);
 
-  const server = await startFakeMcodeCompletionsServer();
   const isolatedPath = buildIsolatedVerificationPath({
     env: process.env,
-    allowedHarnesses: new Set(["mcode"]),
+    verified: [mcode],
     scratchRoot: rootDir,
   });
   const env = sanitizeIsolatedBaseEnv(process.env, {
@@ -532,9 +218,11 @@ export async function withIsolatedMcodeTestEnv<T>(
     }
   };
 
+  const server = await startFakeChatCompletionsServer();
+  server.setHandler(mcodeReply);
   try {
     await execFileAsync(
-      mcode.path,
+      mcode.executable,
       [
         "provider",
         "add",
@@ -569,7 +257,7 @@ export async function withIsolatedMcodeTestEnv<T>(
       stateDir,
       worktreesDir,
       socketPath,
-      mcodePath: mcode.path,
+      mcodePath: mcode.executable,
       mcodeVersion: mcode.version,
       env,
       server,
@@ -592,7 +280,7 @@ export async function withIsolatedMcodeTestEnv<T>(
 export async function withIsolatedAgyUnauthTestEnv<T>(
   fn: (ctx: IsolatedAgyTestContext) => Promise<T>,
 ): Promise<T> {
-  const agy = await assertPinnedAgyBinary();
+  const agy = verifyIsolatedHarness("agy");
   mkdirSync(testResultsRoot, { recursive: true });
   const rootDir = mkdtempSync(path.join(testResultsRoot, "agy-handshake-"));
   const homeDir = path.join(rootDir, "home");
@@ -607,7 +295,7 @@ export async function withIsolatedAgyUnauthTestEnv<T>(
 
   const isolatedPath = buildIsolatedVerificationPath({
     env: process.env,
-    allowedHarnesses: new Set(["agy"]),
+    verified: [agy],
     scratchRoot: rootDir,
   });
 
@@ -628,7 +316,7 @@ export async function withIsolatedAgyUnauthTestEnv<T>(
       rootDir,
       homeDir,
       repoDir,
-      agyPath: agy.path,
+      agyPath: agy.executable,
       agyVersion: agy.version,
       appDataDir,
       geminiDir,

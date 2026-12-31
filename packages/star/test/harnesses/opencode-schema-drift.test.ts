@@ -5,6 +5,7 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { describe, it } from "node:test";
 
+import { verifyIsolatedHarness } from "@star/tooling-config/verification-env";
 import { z } from "zod";
 
 import {
@@ -12,15 +13,17 @@ import {
   openApiDocSchema,
 } from "../support/adapter-compatibility-checks.ts";
 import { withPackageTempDir } from "../support/codex-test-env.ts";
-import { assertPinnedOpenCodeBinary } from "../support/opencode-test-env.ts";
 
 void describe("OpenCode OpenAPI schema compatibility", () => {
   void it(
-    "fails explicitly when the pinned opencode binary is missing or version-mismatched",
+    "fails explicitly when the selected opencode binary is missing or version-mismatched",
     { timeout: 60_000 },
     async () => {
       assert.throws(
-        () => assertPinnedOpenCodeBinary("/tmp/star-nonexistent-opencode-bin"),
+        () =>
+          verifyIsolatedHarness("opencode", process.env, {
+            binDirOverride: "/tmp/star-nonexistent-opencode-bin",
+          }),
         /Isolated verification harness 'opencode'.*missing.*setup:verification-env/u,
       );
 
@@ -33,7 +36,10 @@ void describe("OpenCode OpenAPI schema compatibility", () => {
         );
         chmodSync(fakeOpenCode, 0o755);
         assert.throws(
-          () => assertPinnedOpenCodeBinary(binDir),
+          () =>
+            verifyIsolatedHarness("opencode", process.env, {
+              binDirOverride: binDir,
+            }),
           /Isolated verification harness 'opencode' version mismatch.*setup:verification-env/u,
         );
       });
@@ -44,7 +50,7 @@ void describe("OpenCode OpenAPI schema compatibility", () => {
     "verifies live /openapi.json contract across consumed endpoints, query params, control APIs, usage limits, and V2Event types",
     { timeout: 60_000 },
     async () => {
-      const { executable, version } = assertPinnedOpenCodeBinary();
+      const { executable, version } = verifyIsolatedHarness("opencode");
 
       await withPackageTempDir("opencode-schema-", async (tempDir) => {
         const homeDir = path.join(tempDir, "home");

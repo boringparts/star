@@ -8,10 +8,13 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, it } from "node:test";
+import { describe } from "node:test";
 
-import { pinnedHarnessVersions } from "@star/tooling-config/harness-versions";
-import { buildIsolatedVerificationPath } from "@star/tooling-config/verification-env";
+import {
+  expectedHarnessVersion,
+  verifyIsolatedHarness,
+  buildIsolatedVerificationPath,
+} from "@star/tooling-config/verification-env";
 
 import {
   createAgyAdapter,
@@ -22,17 +25,15 @@ import {
   JsonRpcStdioClient,
   StdioWorkerPool,
 } from "../../src/adapters/jsonrpc-stdio.ts";
-import {
-  assertPinnedAgyBinary,
-  assertPinnedMcodeBinary,
-  withIsolatedAgyUnauthTestEnv,
-} from "../support/acp-test-env.ts";
+import { withIsolatedAgyUnauthTestEnv } from "../support/acp-test-env.ts";
 import { assertAcpInitializeCompatible } from "../support/adapter-compatibility-checks.ts";
 import { testResultsRoot } from "../support/codex-test-env.ts";
+import { testHarness } from "../support/test-harness.ts";
 
 void describe("Real ACP handshake and version checks for mcode and unauthenticated agy", () => {
-  void it(
-    "verifies pinned agy initialize capabilities and clean unauthenticated auth_failed status without --cloud_code_endpoint",
+  testHarness(
+    "agy",
+    "verifies selected agy initialize capabilities and clean unauthenticated auth_failed status without --cloud_code_endpoint",
     { timeout: 30_000 },
     async () => {
       await withIsolatedAgyUnauthTestEnv(async (ctx) => {
@@ -63,10 +64,7 @@ void describe("Real ACP handshake and version checks for mcode and unauthenticat
             },
             15_000,
           );
-          assertAcpInitializeCompatible(
-            rawInit,
-            pinnedHarnessVersions.agy.version,
-          );
+          assertAcpInitializeCompatible(rawInit, expectedHarnessVersion("agy"));
         } finally {
           await client.terminate();
         }
@@ -81,7 +79,7 @@ void describe("Real ACP handshake and version checks for mcode and unauthenticat
         try {
           const probe = await adapter.probe(ctx.repoDir);
           assert.equal(probe.health.status, "auth_failed");
-          assert.equal(probe.health.version, pinnedHarnessVersions.agy.version);
+          assert.equal(probe.health.version, expectedHarnessVersion("agy"));
           assert.deepEqual(probe.models, []);
         } finally {
           await adapter.shutdown();
@@ -90,11 +88,12 @@ void describe("Real ACP handshake and version checks for mcode and unauthenticat
     },
   );
 
-  void it(
-    "verifies pinned mcode initialize capabilities and clean unauthenticated auth_failed status",
+  testHarness(
+    "mcode",
+    "verifies selected mcode initialize capabilities and clean unauthenticated auth_failed status",
     { timeout: 30_000 },
     async () => {
-      const mcode = await assertPinnedMcodeBinary();
+      const mcode = verifyIsolatedHarness("mcode");
       mkdirSync(testResultsRoot, { recursive: true });
       const rootDir = mkdtempSync(
         path.join(testResultsRoot, "mcode-handshake-"),
@@ -109,14 +108,14 @@ void describe("Real ACP handshake and version checks for mcode and unauthenticat
       const env = {
         PATH: buildIsolatedVerificationPath({
           env: process.env,
-          allowedHarnesses: new Set(["mcode"]),
+          verified: [mcode],
           scratchRoot: rootDir,
         }),
         HOME: homeDir,
         MINIMAX_DATA_DIR: dataDir,
       };
       const client = new JsonRpcStdioClient({
-        command: mcode.path,
+        command: mcode.executable,
         args: ["acp"],
         cwd: workDir,
         env: buildManagedHarnessEnv(env),
@@ -132,10 +131,7 @@ void describe("Real ACP handshake and version checks for mcode and unauthenticat
           },
           15_000,
         );
-        assertAcpInitializeCompatible(
-          rawInit,
-          pinnedHarnessVersions.mcode.version,
-        );
+        assertAcpInitializeCompatible(rawInit, expectedHarnessVersion("mcode"));
 
         const pool = new StdioWorkerPool();
         const adapter = createMcodeAdapter({
@@ -145,10 +141,7 @@ void describe("Real ACP handshake and version checks for mcode and unauthenticat
         try {
           const probe = await adapter.probe(workDir);
           assert.equal(probe.health.status, "auth_failed");
-          assert.equal(
-            probe.health.version,
-            pinnedHarnessVersions.mcode.version,
-          );
+          assert.equal(probe.health.version, expectedHarnessVersion("mcode"));
         } finally {
           await adapter.shutdown();
         }
@@ -159,39 +152,27 @@ void describe("Real ACP handshake and version checks for mcode and unauthenticat
     },
   );
 
-  void it(
-    "fails hard when pinned agy/mcode binary is missing or mismatches expected version (never skips)",
-    { timeout: 15_000 },
-    async () => {
-      const dir = mkdtempSync(path.join(tmpdir(), "acp-pin-mismatch-"));
-      try {
-        await assert.rejects(
-          () => assertPinnedAgyBinary(dir),
-          /Isolated verification harness 'agy'.*missing.*setup:verification-env/u,
+  for (const harness of ["agy", "mcode"] as const) {
+    testHarness(
+      harness,
+      `rejects missing or mismatched ${harness} installations`,
+      {},
+      () => {
+        const binDirOverride = mkdtempSync(
+          path.join(tmpdir(), "acp-mismatch-"),
         );
-        await assert.rejects(
-          () => assertPinnedMcodeBinary(dir),
-          /Isolated verification harness 'mcode'.*missing.*setup:verification-env/u,
-        );
-
-        const fakeAgy = path.join(dir, "agy");
-        writeFileSync(fakeAgy, "#!/bin/sh\necho 0.0.1\n", "utf8");
-        chmodSync(fakeAgy, 0o755);
-        await assert.rejects(
-          () => assertPinnedAgyBinary(dir),
-          /Isolated verification harness 'agy' version mismatch.*setup:verification-env/u,
-        );
-
-        const fakeMcode = path.join(dir, "mcode");
-        writeFileSync(fakeMcode, "#!/bin/sh\necho 0.0.1\n", "utf8");
-        chmodSync(fakeMcode, 0o755);
-        await assert.rejects(
-          () => assertPinnedMcodeBinary(dir),
-          /Isolated verification harness 'mcode' version mismatch.*setup:verification-env/u,
-        );
-      } finally {
-        rmSync(dir, { recursive: true, force: true });
-      }
-    },
-  );
+        try {
+          const check = () =>
+            verifyIsolatedHarness(harness, process.env, { binDirOverride });
+          assert.throws(check, /missing.*setup:verification-env/u);
+          const fake = path.join(binDirOverride, harness);
+          writeFileSync(fake, "#!/bin/sh\necho 0.0.1\n", "utf8");
+          chmodSync(fake, 0o755);
+          assert.throws(check, /version mismatch.*setup:verification-env/u);
+        } finally {
+          rmSync(binDirOverride, { recursive: true, force: true });
+        }
+      },
+    );
+  }
 });

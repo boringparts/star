@@ -497,7 +497,7 @@ void describe("CodexAdapter probe, lifecycle, tools, interrupt, resume, usage, a
                 };
               }
               if (phase === 3) {
-                capturedSmallModelSummary = ctx.latestFunctionCallOutput;
+                capturedSmallModelSummary = ctx.latestToolResult;
                 return {
                   items: [
                     {
@@ -538,7 +538,7 @@ void describe("CodexAdapter probe, lifecycle, tools, interrupt, resume, usage, a
                   },
                 };
               }
-              capturedBigModelSummary = ctx.latestFunctionCallOutput;
+              capturedBigModelSummary = ctx.latestToolResult;
               return {
                 items: [
                   {
@@ -740,13 +740,7 @@ void describe("CodexAdapter probe, lifecycle, tools, interrupt, resume, usage, a
           // A. Shared adapter contract on real Codex (shell write, willRetry, interrupt, cold thread/resume, 5-dim tokens)
           let retryPhase = 0;
           fakeServer.setHandler((ctx) => {
-            const lastItem = ctx.request.input.at(-1);
-            if (
-              typeof lastItem === "object" &&
-              lastItem !== null &&
-              "type" in lastItem &&
-              lastItem.type === "function_call_output"
-            ) {
+            if (ctx.latestToolResult !== undefined) {
               return {
                 items: [
                   {

@@ -43,14 +43,17 @@ export async function buildHubImages() {
   const dir = await mkdtemp(path.join(os.tmpdir(), "star-hub-images-"));
   const tags: string[] = [];
   const cleanup = async () => {
-    for (const tag of tags) {
-      await runDockerCommand(["image", "rm", tag]);
+    try {
+      if (tags.length > 0) {
+        const removed = await runDockerCommand(["image", "rm", ...tags]);
+        assert.equal(removed.exitCode, 0, removed.stderr || removed.stdout);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
-    await rm(dir, { recursive: true, force: true });
   };
   async function build(platform: HubImage["platform"]): Promise<HubImage> {
     const tag = `star-hub:test-${randomBytes(8).toString("hex")}`;
-    tags.push(tag);
     await exec(
       "pnpm",
       [
@@ -68,6 +71,7 @@ export async function buildHubImages() {
         maxBuffer: 8 * 1024 * 1024,
       },
     );
+    tags.push(tag);
     return {
       tag,
       platform,
@@ -84,7 +88,12 @@ export async function buildHubImages() {
     const second = mode === "dual" ? await build("linux/arm64") : first;
     return { first, second, cleanup };
   } catch (error) {
-    await cleanup();
+    await cleanup().catch((cleanupError: unknown) => {
+      throw new AggregateError(
+        [error, cleanupError],
+        `${String(error)}. Cleanup failed. ${String(cleanupError)}`,
+      );
+    });
     throw error;
   }
 }
@@ -403,12 +412,20 @@ export async function startIsolatedHubCompose(options: {
       return;
     }
     cleanedUp = true;
-    await runCompose(
-      ["down", "-v", "--remove-orphans"],
-      activePort,
-      45_000,
-    ).catch(() => undefined);
-    await composeWorkspace.cleanup();
+    try {
+      const result = await runCompose(
+        ["down", "-v", "--remove-orphans"],
+        activePort,
+        45_000,
+      );
+      assert.equal(
+        result.exitCode,
+        0,
+        redactSecrets(result.stderr || result.stdout, secrets),
+      );
+    } finally {
+      await composeWorkspace.cleanup();
+    }
   };
 
   const waitForReady = async (): Promise<void> => {
@@ -531,7 +548,12 @@ export async function startIsolatedHubCompose(options: {
     hubImageId = container.Image;
     platformManifestDigest = container.ImageManifestDescriptor?.Digest ?? null;
   } catch (error) {
-    await cleanup();
+    await cleanup().catch((cleanupError: unknown) => {
+      throw new AggregateError(
+        [error, cleanupError],
+        `${String(error)}. Cleanup failed. ${String(cleanupError)}`,
+      );
+    });
     throw error;
   }
 

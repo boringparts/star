@@ -14,7 +14,7 @@ import type { TestContext } from "node:test";
 import type { DaemonDiagnostics } from "@star/protocol";
 import {
   buildIsolatedVerificationPath,
-  verifyIsolatedPinnedHarness,
+  verifyIsolatedHarness,
 } from "@star/tooling-config/verification-env";
 
 import {
@@ -120,26 +120,6 @@ export function buildOpenCodeConfigContent(options: {
   };
 }
 
-/**
- * Verifies the real `opencode` binary in the isolated verification directory
- * matches the pinned repository version. Fails loudly when absent, unable to
- * start, or mismatched; never searches host `PATH`.
- */
-export function assertPinnedOpenCodeBinary(binDirOverride?: string): {
-  readonly executable: string;
-  readonly version: string;
-} {
-  const verified = verifyIsolatedPinnedHarness(
-    "opencode",
-    process.env,
-    binDirOverride !== undefined ? { binDirOverride } : undefined,
-  );
-  return {
-    executable: verified.executable,
-    version: verified.version,
-  };
-}
-
 export function initIsolatedGitRepo(
   repoDir: string,
   label = "opencode-harness",
@@ -194,7 +174,7 @@ export type IsolatedOpenCodeTestEnv = {
 
 /**
  * Provisions a completely isolated OpenCode XDG + HOME + DB environment inside
- * `packages/star/test-results/` exposing only the isolated pinned `opencode`
+ * `packages/star/test-results/` exposing only the isolated selected `opencode`
  * binary on `PATH`.
  */
 export async function withIsolatedOpenCodeTestEnv(
@@ -209,7 +189,7 @@ export async function withIsolatedOpenCodeTestEnv(
   },
   fn: (ctx: IsolatedOpenCodeTestEnv) => Promise<void>,
 ): Promise<void> {
-  const binary = assertPinnedOpenCodeBinary();
+  const binary = verifyIsolatedHarness("opencode");
   const base = ensurePackageTestResultsDir();
   const rootDir = mkdtempSync(path.join(base, "opencode-harness-"));
   const homeDir = path.join(rootDir, "home");
@@ -247,7 +227,7 @@ export async function withIsolatedOpenCodeTestEnv(
         ? { PATH: options.extraEnv.PATH }
         : {}),
     },
-    allowedHarnesses: new Set(["opencode"]),
+    verified: [binary],
     scratchRoot: rootDir,
   });
 

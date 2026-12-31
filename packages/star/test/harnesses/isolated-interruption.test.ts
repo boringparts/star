@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { describe } from "node:test";
 
-import { pinnedHarnessVersions } from "@star/tooling-config/harness-versions";
+import { expectedHarnessVersion } from "@star/tooling-config/verification-env";
 
 import { createStarClient, isStarClientError } from "../../src/client/index.ts";
 import { withIsolatedMcodeTestEnv } from "../support/acp-test-env.ts";
@@ -16,7 +16,7 @@ import {
   buildOpenCodeConfigContent,
   withIsolatedOpenCodeTestEnv,
 } from "../support/opencode-test-env.ts";
-import { runSourceCliCommand } from "../support/test-harness.ts";
+import { testHarness, runSourceCliCommand } from "../support/test-harness.ts";
 
 function parseJsonStdout<T>(stdout: string): {
   readonly data: T;
@@ -43,7 +43,8 @@ async function waitFor<T>(
 }
 
 void describe("Real harness isolation: opencode, mcode, and codex cancel/recovery", () => {
-  void it(
+  testHarness(
+    "opencode",
     "isolates interrupt on real opencode serve with concurrent session B and preserves follow-up turn recovery",
     { timeout: 120_000 },
     async (t) => {
@@ -53,9 +54,6 @@ void describe("Real harness isolation: opencode, mcode, and codex cancel/recover
         releaseBGate = resolve;
       });
       fakeServer.setHandler(async (ctx) => {
-        if (!ctx.request.hasTools) {
-          return { text: "Test Title" };
-        }
         if (ctx.latestUserText.includes("oc-hang-a")) {
           return { hangUntilAborted: true };
         }
@@ -187,7 +185,9 @@ void describe("Real harness isolation: opencode, mcode, and codex cancel/recover
             );
 
             // Interrupt A gently -> real opencode settles A as interrupted while B remains running on its own worker.
-            const intA = await client.interrupt({ sessionId: dataA.sessionId });
+            const intA = await client.interrupt({
+              sessionId: dataA.sessionId,
+            });
             assert.equal(intA.turnId, dataA.turnId);
 
             const waitA = await runSourceCliCommand({
@@ -254,8 +254,9 @@ void describe("Real harness isolation: opencode, mcode, and codex cancel/recover
     },
   );
 
-  void it(
-    `isolates interrupt and recovery on real mcode ${pinnedHarnessVersions.mcode.version} without affecting concurrent sessions`,
+  testHarness(
+    "mcode",
+    `isolates interrupt and recovery on real mcode ${expectedHarnessVersion("mcode")} without affecting concurrent sessions`,
     { timeout: 120_000 },
     async () => {
       await withIsolatedMcodeTestEnv(async (envCtx) => {
@@ -289,10 +290,10 @@ void describe("Real harness isolation: opencode, mcode, and codex cancel/recover
 
         await waitFor(
           () =>
-            envCtx.server.requests.some(
+            envCtx.server.recordedRequests.some(
               (r) =>
-                r.hasTools &&
-                r.lastUserText.includes("contract-hang-interrupt"),
+                r.isTask &&
+                r.latestUserText.includes("contract-hang-interrupt"),
             )
               ? true
               : undefined,
@@ -388,8 +389,9 @@ void describe("Real harness isolation: opencode, mcode, and codex cancel/recover
     },
   );
 
-  void it(
-    `supports SDK interrupt, dual-ID guard, recovery send, closeSession, and gc on real codex ${pinnedHarnessVersions.codex.version}`,
+  testHarness(
+    "codex",
+    `supports SDK interrupt, dual-ID guard, recovery send, closeSession, and gc on real codex ${expectedHarnessVersion("codex")}`,
     { timeout: 120_000 },
     async (t) => {
       const fakeServer = await startFakeResponsesServer();

@@ -10,10 +10,11 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { TestContext } from "node:test";
+import { it, type TestContext, type TestOptions, type TestFn } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import type { DaemonDiagnostics } from "@star/protocol";
+import type { VerificationHarnessName } from "@star/tooling-config/verification-env";
 
 import type { CliRuntime } from "../../src/main.ts";
 import {
@@ -29,6 +30,18 @@ import {
   installFakeAcpBinaries,
   type FakeAcpConfig,
 } from "./fake-acp-harness.ts";
+
+// Shared test files register only the contracts for the current runner process.
+export function testHarness(
+  harness: VerificationHarnessName,
+  name: string,
+  options: TestOptions,
+  fn: TestFn,
+): void {
+  const selected = process.env.STAR_TEST_HARNESS;
+  if (selected === undefined || selected === harness)
+    void it(name, options, fn);
+}
 
 const supportDir = path.dirname(fileURLToPath(import.meta.url));
 export const packageRoot = path.resolve(supportDir, "..", "..");

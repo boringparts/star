@@ -3,7 +3,7 @@ import { writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 
-import { pinnedHarnessVersions } from "@star/tooling-config/harness-versions";
+import { expectedHarnessVersion } from "@star/tooling-config/verification-env";
 import { z } from "zod";
 
 import { withIsolatedMcodeTestEnv } from "../support/acp-test-env.ts";
@@ -18,7 +18,7 @@ function parseStructuredData<S extends z.ZodType>(
   return schema.parse(envelope.data);
 }
 
-void describe(`Real star CLI + daemon driving real mcode ${pinnedHarnessVersions.mcode.version}`, () => {
+void describe(`Real star CLI + daemon driving real mcode ${expectedHarnessVersion("mcode")}`, () => {
   void it(
     "passes reusable minimal adapter behavior suite through real daemon RPC on mcode",
     { timeout: 120_000 },
@@ -186,9 +186,20 @@ void describe(`Real star CLI + daemon driving real mcode ${pinnedHarnessVersions
         });
         assert.equal(ledgerRes.status, 200);
         const ledger = await ledgerRes.json();
-        assert.equal(ledger.items.length > 0, true);
-        assert.equal(typeof ledger.items[0]?.tokens?.inputTokens, "number");
-        assert.equal(ledger.items[0]?.usageIncomplete, true);
+        assert.equal(ledger.items.length, 1);
+        const entry = ledger.items[0]!;
+        assert.deepEqual(entry.tokens, {
+          inputTokens: 54,
+          outputTokens: 23,
+          totalTokens: 77,
+        });
+        const native = z
+          .object({ turnMeta: z.object({ usageIncomplete: z.boolean() }) })
+          .parse(entry.nativeUsage);
+        assert.equal(
+          entry.usageIncomplete,
+          native.turnMeta.usageIncomplete ? true : undefined,
+        );
 
         const closeCli = await runSourceCliCommand({
           args: ["close", invoked.sessionId],

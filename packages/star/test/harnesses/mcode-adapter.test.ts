@@ -3,7 +3,8 @@ import { writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 
-import { pinnedHarnessVersions } from "@star/tooling-config/harness-versions";
+import { expectedHarnessVersion } from "@star/tooling-config/verification-env";
+import { z } from "zod";
 
 import { createMcodeAdapter } from "../../src/adapters/acp-adapter.ts";
 import { acpSessionCreateOrLoadResultSchema } from "../../src/adapters/acp-protocol.ts";
@@ -13,15 +14,35 @@ import {
   StdioWorkerPool,
 } from "../../src/adapters/jsonrpc-stdio.ts";
 import type { HarnessStreamEvent } from "../../src/adapters/types.ts";
-import { withIsolatedMcodeTestEnv } from "../support/acp-test-env.ts";
+import {
+  mcodeReply,
+  withIsolatedMcodeTestEnv,
+} from "../support/acp-test-env.ts";
 import { runSharedAdapterContractSuite } from "../support/adapter-behavior-suite.ts";
 
-void describe(`Real mcode ${pinnedHarnessVersions.mcode.version} ACP adapter against local Fake OpenAI Completions server`, () => {
+void describe(`Real mcode ${expectedHarnessVersion("mcode")} ACP adapter against local Fake OpenAI Completions server`, () => {
   void it(
     "passes shared adapter contract suite (tool write, HTTP 503 retry, streaming cancel, cold resume)",
     { timeout: 120_000 },
     async () => {
       await withIsolatedMcodeTestEnv(async (ctx) => {
+        let returned503 = false;
+        ctx.server.setHandler((request) => {
+          if (
+            !returned503 &&
+            request.latestUserText.includes("contract-will-retry") &&
+            request.latestToolResult === undefined
+          ) {
+            returned503 = true;
+            return {
+              httpError: {
+                status: 503,
+                body: { error: { message: "Transient 503 retry test" } },
+              },
+            };
+          }
+          return mcodeReply(request);
+        });
         await runSharedAdapterContractSuite({
           harness: "mcode",
           model: "custom_provider:star-local/star-local",
@@ -63,13 +84,27 @@ void describe(`Real mcode ${pinnedHarnessVersions.mcode.version} ACP adapter aga
           },
           assertResumeWorked: (outcome) => {
             assert.equal(outcome.status, "completed");
-            const resumedReq = ctx.server.requests.findLast(
+            const resumedReq = ctx.server.recordedRequests.findLast(
               (r) =>
-                r.hasTools && r.lastUserText.includes("contract-cold-resume"),
+                r.isTask && r.latestUserText.includes("contract-cold-resume"),
             );
             assert.ok(resumedReq !== undefined);
           },
         });
+        const attempts = ctx.server.recordedRequests.filter(
+          (request) =>
+            request.isTask &&
+            request.stream &&
+            request.latestUserText.includes("contract-will-retry"),
+        );
+        assert.deepEqual(
+          attempts.map((request) => request.responseStatus),
+          [503, 200],
+        );
+        assert.ok(
+          attempts[0]?.messages.some((message) => message.role === "tool"),
+        );
+        assert.deepEqual(attempts[1]?.messages, attempts[0]?.messages);
       });
     },
   );
@@ -92,11 +127,11 @@ void describe(`Real mcode ${pinnedHarnessVersions.mcode.version} ACP adapter aga
         });
 
         try {
-          const reqCountBeforeProbe = ctx.server.requests.length;
+          const reqCountBeforeProbe = ctx.server.recordedRequests.length;
           const probe = await adapter.probe(ctx.repoDir);
           assert.equal(probe.health.status, "ready");
           assert.equal(probe.health.version, ctx.mcodeVersion);
-          assert.equal(ctx.server.requests.length, reqCountBeforeProbe);
+          assert.equal(ctx.server.recordedRequests.length, reqCountBeforeProbe);
 
           const localModel = probe.models.find(
             (m) => m.model === "custom_provider:star-local/star-local",
@@ -113,7 +148,7 @@ void describe(`Real mcode ${pinnedHarnessVersions.mcode.version} ACP adapter aga
           assert.equal(m4Model.supportedEfforts.length > 0, true);
 
           // Explicit unsupported effort on a model with no thinkingEffort is rejected cleanly with 0 LLM requests.
-          const reqCountBeforeBadEffort = ctx.server.requests.length;
+          const reqCountBeforeBadEffort = ctx.server.recordedRequests.length;
           const badEffort = await adapter.runTurn(
             {
               sessionId: "s_mcode_bad_effort",
@@ -130,7 +165,10 @@ void describe(`Real mcode ${pinnedHarnessVersions.mcode.version} ACP adapter aga
             () => {},
           );
           assert.equal(badEffort.status, "failed");
-          assert.equal(ctx.server.requests.length, reqCountBeforeBadEffort);
+          assert.equal(
+            ctx.server.recordedRequests.length,
+            reqCountBeforeBadEffort,
+          );
 
           // Omitted effort runs normally, invokes run_code -> tools.read, links parent/child toolCallId, omits missing usage dims.
           const events: HarnessStreamEvent[] = [];
@@ -188,13 +226,19 @@ void describe(`Real mcode ${pinnedHarnessVersions.mcode.version} ACP adapter aga
               ev.kind === "usage",
           );
           assert.ok(usage?.tokens !== undefined);
-          assert.equal(typeof usage.tokens.inputTokens, "number");
-          assert.equal(typeof usage.tokens.outputTokens, "number");
-          assert.equal(typeof usage.tokens.totalTokens, "number");
-          assert.equal(usage.tokens.cachedInputTokens, undefined);
-          assert.equal(usage.tokens.cacheWriteInputTokens, undefined);
-          assert.equal(usage.tokens.reasoningOutputTokens, undefined);
-          assert.equal(usage.usageIncomplete, true);
+          assert.deepEqual(usage.tokens, {
+            inputTokens: 54,
+            outputTokens: 23,
+            totalTokens: 77,
+          });
+          // mcode versions disagree on whether absent cache and reasoning counts make usage incomplete.
+          const native = z
+            .object({ turnMeta: z.object({ usageIncomplete: z.boolean() }) })
+            .parse(usage.nativeUsage);
+          assert.equal(
+            usage.usageIncomplete,
+            native.turnMeta.usageIncomplete ? true : undefined,
+          );
         } finally {
           await adapter.shutdown();
         }
@@ -319,10 +363,10 @@ void describe(`Real mcode ${pinnedHarnessVersions.mcode.version} ACP adapter aga
               "Resumed turn transcript must not replay Turn 1 assistant output",
             );
 
-            const resumedHttpReq = ctx.server.requests.findLast(
+            const resumedHttpReq = ctx.server.recordedRequests.findLast(
               (r) =>
-                r.hasTools &&
-                r.lastUserText.includes("marker:SECOND_TURN_RESUMED"),
+                r.isTask &&
+                r.latestUserText.includes("marker:SECOND_TURN_RESUMED"),
             );
             assert.ok(resumedHttpReq !== undefined);
             assert.equal(
@@ -417,15 +461,26 @@ void describe(`Real mcode ${pinnedHarnessVersions.mcode.version} ACP adapter aga
 
             // 3. HTTP 400 retry loop interrupted once via session/cancel -> stopReason=cancelled & usageIncomplete=true -> resume again!
             let canceled = false;
-            ctx.server.setOnHttp400(() => {
+            ctx.server.setHandler(() => {
               if (!canceled) {
                 canceled = true;
                 setTimeout(() => {
                   void adapterB.interruptTurn("t_http400_cancel");
                 }, 120);
               }
+              return {
+                httpError: {
+                  status: 400,
+                  body: {
+                    error: {
+                      message:
+                        "Simulated HTTP 400 tool schema validation error",
+                      type: "invalid_request_error",
+                    },
+                  },
+                },
+              };
             });
-            ctx.server.setMode("force_400");
 
             const cancelEvents: HarnessStreamEvent[] = [];
             const turn3 = await adapterB.runTurn(
@@ -453,8 +508,7 @@ void describe(`Real mcode ${pinnedHarnessVersions.mcode.version} ACP adapter aga
             assert.equal(cancelUsage.usageIncomplete, true);
 
             await adapterB.shutdown();
-            ctx.server.setOnHttp400(undefined);
-            ctx.server.setMode("normal");
+            ctx.server.setHandler(mcodeReply);
 
             // Restart process and recover the SAME nativeSessionId after HTTP 400 + cancel.
             const adapterC = createMcodeAdapter({

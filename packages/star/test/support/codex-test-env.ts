@@ -16,7 +16,7 @@ import type { DaemonDiagnostics } from "@star/protocol";
 import {
   buildIsolatedPathWithoutHarnesses,
   buildIsolatedVerificationPath,
-  verifyIsolatedPinnedHarness,
+  verifyIsolatedHarness,
 } from "@star/tooling-config/verification-env";
 
 import {
@@ -63,28 +63,6 @@ export async function withPackageTempDir<T>(
       rmSync(dir, { recursive: true, force: true });
     }
   }
-}
-
-/**
- * Verifies the real `codex` binary in the isolated verification directory
- * matches the pinned repository version. Fails loudly when absent, unable to
- * start, or mismatched; never searches host `PATH` and never skips.
- */
-export function assertPinnedCodexBinary(binDirOverride?: string): {
-  readonly executable: string;
-  readonly version: string;
-  readonly rawVersionOutput: string;
-} {
-  const verified = verifyIsolatedPinnedHarness(
-    "codex",
-    process.env,
-    binDirOverride !== undefined ? { binDirOverride } : undefined,
-  );
-  return {
-    executable: verified.executable,
-    version: verified.version,
-    rawVersionOutput: verified.rawVersionOutput,
-  };
 }
 
 /**
@@ -273,7 +251,7 @@ export type IsolatedCodexTestEnv = {
 /**
  * Provisions an empty isolated `CODEX_HOME` inside `packages/star/test-results/`
  * (outside `/tmp`), retains the host `$HOME`, isolates `MINIMAX_DATA_DIR`, exposes
- * only the isolated pinned `codex` binary on `PATH`, initializes an isolated git repo,
+ * only the isolated selected `codex` binary on `PATH`, initializes an isolated git repo,
  * and ensures all daemon-managed `codex` worker processes exit cleanly on teardown.
  */
 export async function withIsolatedCodexTestEnv(
@@ -285,7 +263,7 @@ export async function withIsolatedCodexTestEnv(
   },
   fn: (ctx: IsolatedCodexTestEnv) => Promise<void>,
 ): Promise<void> {
-  const binary = assertPinnedCodexBinary();
+  const binary = verifyIsolatedHarness("codex");
   const base = ensurePackageTestResultsDir();
   const rootDir = mkdtempSync(path.join(base, "codex-home-"));
   const codexHome = path.join(rootDir, "codex-home");
@@ -326,7 +304,7 @@ export async function withIsolatedCodexTestEnv(
         ? { PATH: options.extraEnv.PATH }
         : {}),
     },
-    allowedHarnesses: new Set(["codex"]),
+    verified: [binary],
     scratchRoot: rootDir,
   });
 

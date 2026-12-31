@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import { describe, it } from "node:test";
 
-import { pinnedHarnessVersions } from "@star/tooling-config/harness-versions";
+import { expectedHarnessVersion } from "@star/tooling-config/verification-env";
 import { z } from "zod";
 
+import { createStarClient } from "../../src/client/index.ts";
 import { runMinimalAdapterBehaviorSuite } from "../support/adapter-behavior-suite.ts";
 import { startFakeChatCompletionsServer } from "../support/fake-chat-completions-server.ts";
 import {
@@ -24,7 +27,144 @@ function parseStructuredData<S extends z.ZodType>(
   return dataSchema.parse(envelope.data);
 }
 
-void describe(`Real star CLI + daemon driving real opencode v${pinnedHarnessVersions.opencode.version}`, () => {
+void describe(`Real star CLI + daemon driving real opencode v${expectedHarnessVersion("opencode")}`, () => {
+  for (const background of [true, false]) {
+    void it(
+      background
+        ? "delivers the first reply while a background shell owns the session, then records its automatic follow-up"
+        : "records a foreground shell and subsequent write in one turn",
+      { timeout: 60_000 },
+      async (t) => {
+        const model = await startFakeChatCompletionsServer();
+        t.after(() => model.close());
+        const configContent = buildOpenCodeConfigContent({
+          providers: [
+            {
+              id: "local",
+              baseUrl: `${model.baseUrl}/v1`,
+              models: [{ id: "shell" }],
+            },
+          ],
+        });
+        await withIsolatedOpenCodeTestEnv(
+          t,
+          { configContent },
+          async ({ env, repoDir }) => {
+            const gate = path.join(repoDir, "release");
+            const result = path.join(repoDir, "completed.txt");
+            const write = {
+              toolCalls: [
+                {
+                  id: "write_result",
+                  name: "shell",
+                  arguments: {
+                    command: "printf 'ready\\n' >> completed.txt",
+                    timeout: 5000,
+                  },
+                },
+              ],
+            };
+            model.setQueue([
+              {
+                toolCalls: [
+                  {
+                    id: "wait",
+                    name: "shell",
+                    arguments: {
+                      command: background
+                        ? "i=0; while [ ! -f release ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; test -f release && echo ready"
+                        : "echo ready",
+                      timeout: 1000,
+                    },
+                  },
+                ],
+              },
+              ...(background ? [{ text: "waiting" }] : []),
+              write,
+              { text: "done" },
+            ]);
+            const client = createStarClient({ env, cwd: repoDir });
+            const { turn: first } = await client.invokeAndWait({
+              harness: "opencode",
+              model: "local/shell",
+              workspace: "inherit",
+              prompt: "Check readiness then write the result",
+              timeoutMs: 20_000,
+            });
+            const { sessionId } = first;
+            try {
+              assert.equal(first.status, "completed", first.error?.message);
+              assert.equal(first.replyDeliveryStatus, "delivered");
+              assert.ok(first.endedAt);
+              assert.equal(first.resultText, background ? "waiting" : "done");
+              let writer = first.turnId;
+              if (background) {
+                assert.equal(existsSync(result), false);
+                const busy = await client.getSessionStatus({ sessionId });
+                assert.equal(busy.session.summaryStatus, "running");
+                assert.equal(busy.session.turnCount, 2);
+                assert.equal(busy.toolCallsCount, 1);
+                const next = busy.latestTurn;
+                assert.equal(next?.backgroundOfTurnId, first.turnId);
+                assert.equal(next.status, "running");
+                assert.equal(next.promptText, undefined);
+                await assert.rejects(
+                  client.sendTurn({ sessionId, prompt: "overlap" }),
+                  { code: "ACTIVE_TURN_RUNNING" },
+                );
+                await assert.rejects(client.closeSession({ sessionId }), {
+                  code: "ACTIVE_TURN_RUNNING",
+                });
+                writer = next.turnId;
+                writeFileSync(gate, "go");
+                const wait = await client.waitForTurns({
+                  ids: [writer],
+                  timeoutMs: 20_000,
+                });
+                assert.equal(wait.turns[0]?.status, "completed");
+                assert.equal(wait.turns[0].replyDeliveryStatus, "delivered");
+                assert.equal(wait.turns[0].resultText, "done");
+                const { turn } = await client.getTurnStatus({
+                  turnId: first.turnId,
+                });
+                assert.equal(turn.resultText, first.resultText);
+                assert.equal(turn.endedAt, first.endedAt);
+              }
+              const idle = await client.getSessionStatus({ sessionId });
+              assert.equal(idle.session.summaryStatus, "idle");
+              assert.equal(idle.session.turnCount, background ? 2 : 1);
+              assert.equal(readFileSync(result, "utf8"), "ready\n");
+              const { items } = await client.listToolCalls({ sessionId });
+              assert.equal(items.length, 2);
+              assert.equal(items[0]?.turnId, first.turnId);
+              assert.equal(items[0].toolName, "shell");
+              const last = await client.getToolCall({
+                sessionId,
+                toolCallId: items[1]!.toolCallId,
+              });
+              assert.equal(last.turnId, writer);
+              assert.equal(last.toolCall.status, "completed");
+              assert.match(last.input.contentText ?? "", /completed\.txt/u);
+              const transcript = await client.listTranscript({ sessionId });
+              assert.equal(
+                transcript.items.filter((entry) => entry.kind === "user_prompt")
+                  .length,
+                1,
+              );
+              await client.closeSession({ sessionId });
+            } catch (error) {
+              writeFileSync(gate, "go");
+              await client
+                .closeSession({ sessionId, force: true })
+                .catch(() => {});
+              throw error;
+            }
+          },
+        );
+      },
+    );
+  }
+
   void it(
     "passes the reusable minimal adapter behavior suite against real opencode serve",
     { timeout: 60_000 },
@@ -55,7 +195,7 @@ void describe(`Real star CLI + daemon driving real opencode v${pinnedHarnessVers
           { configContent, dbMode: "memory" },
           async (envCtx) => {
             fakeServer.setHandler((ctx) => {
-              if (ctx.request.messages.at(-1)?.role === "tool") {
+              if (ctx.latestToolResult !== undefined) {
                 return { text: "Wrote generated/opencode-output.txt" };
               }
               if (ctx.latestUserText === "write-opencode-file") {
@@ -285,7 +425,7 @@ void describe(`Real star CLI + daemon driving real opencode v${pinnedHarnessVers
             assert.equal(inv2Data.effortSelection, "harness_default");
 
             const agentReqs = fakeServer.recordedRequests.filter(
-              (r) => r.hasTools,
+              (r) => r.isTask,
             );
             assert.equal(
               agentReqs.filter((r) => r.providerPrefix === "/one").length,

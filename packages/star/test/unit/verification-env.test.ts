@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { spawnSync, execFileSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -7,6 +7,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readlinkSync,
+  readFileSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -22,8 +23,9 @@ import {
   formatVerificationEnvSetupHint,
   resolveVerificationHarnessDir,
   VERIFICATION_HARNESS_DIR_ENV,
-  verifyAllIsolatedPinnedHarnesses,
-  verifyIsolatedPinnedHarness,
+  resolveHarnessVersion,
+  resolveHarnessVersionResult,
+  verifyIsolatedHarness,
 } from "@star/tooling-config/verification-env";
 
 function writeExecutableScript(
@@ -93,7 +95,12 @@ void describe("isolated verification harness environment helpers", () => {
   void it("fails hard for missing, mismatched, and non-starting binaries even when PATH has an exact pinned fake", () => {
     withTempDir((rootDir) => {
       const isolatedDir = path.join(rootDir, "isolated");
-      const isolatedBin = path.join(isolatedDir, "bin");
+      const isolatedBin = path.join(
+        isolatedDir,
+        "codex",
+        pinnedHarnessVersions.codex.version,
+        "bin",
+      );
       const dailyPathDir = path.join(rootDir, "daily-bin");
       mkdirSync(isolatedBin, { recursive: true });
 
@@ -126,7 +133,7 @@ void describe("isolated verification harness environment helpers", () => {
 
       // 1. Missing binary in isolated directory must NOT fall back to PATH.
       assert.throws(
-        () => verifyIsolatedPinnedHarness("codex", env),
+        () => verifyIsolatedHarness("codex", env),
         (error: unknown) => {
           assert.ok(error instanceof Error);
           assert.match(error.message, /codex/u);
@@ -144,7 +151,7 @@ void describe("isolated verification harness environment helpers", () => {
       // 2. Version mismatch must report harness, expected version, actual output, path, and setup hint.
       writeExecutableScript(isolatedBin, "codex", "echo 'codex-cli 0.0.1'");
       assert.throws(
-        () => verifyIsolatedPinnedHarness("codex", env),
+        () => verifyIsolatedHarness("codex", env),
         (error: unknown) => {
           assert.ok(error instanceof Error);
           assert.match(error.message, /codex/u);
@@ -164,7 +171,7 @@ void describe("isolated verification harness environment helpers", () => {
         "echo 'boom: missing lib' >&2\nexit 127",
       );
       assert.throws(
-        () => verifyIsolatedPinnedHarness("codex", env),
+        () => verifyIsolatedHarness("codex", env),
         (error: unknown) => {
           assert.ok(error instanceof Error);
           assert.match(error.message, /codex/u);
@@ -181,28 +188,29 @@ void describe("isolated verification harness environment helpers", () => {
   void it("verifies all four pinned harnesses from the isolated dir and builds non-fallback PATHs", () => {
     withTempDir((rootDir) => {
       const isolatedDir = path.join(rootDir, "isolated");
-      const isolatedBin = path.join(isolatedDir, "bin");
+      const isolatedBin = (h: keyof typeof pinnedHarnessVersions) =>
+        path.join(isolatedDir, h, pinnedHarnessVersions[h].version, "bin");
       const dailyBin = path.join(rootDir, "daily-bin");
       const scratchRoot = path.join(rootDir, "scratch");
       mkdirSync(scratchRoot, { recursive: true });
 
       writeExecutableScript(
-        isolatedBin,
+        isolatedBin("codex"),
         "codex",
         `echo 'codex-cli ${pinnedHarnessVersions.codex.version}'`,
       );
       writeExecutableScript(
-        isolatedBin,
+        isolatedBin("opencode"),
         "opencode",
         `echo 'opencode v${pinnedHarnessVersions.opencode.version}'`,
       );
       writeExecutableScript(
-        isolatedBin,
+        isolatedBin("mcode"),
         "mcode",
         `echo '${pinnedHarnessVersions.mcode.version}'`,
       );
       writeExecutableScript(
-        isolatedBin,
+        isolatedBin("agy"),
         "agy",
         `echo '${pinnedHarnessVersions.agy.version}'`,
       );
@@ -218,21 +226,23 @@ void describe("isolated verification harness environment helpers", () => {
         PATH: dailyBin,
       };
 
-      const verified = verifyAllIsolatedPinnedHarnesses(env);
       for (const h of ALL_VERIFICATION_HARNESSES) {
-        assert.equal(verified[h].executable, path.join(isolatedBin, h));
-        assert.equal(verified[h].version, pinnedHarnessVersions[h].version);
-        assert.equal(verified[h].binDir, isolatedBin);
+        const verified = verifyIsolatedHarness(h, env);
+        assert.equal(verified.executable, path.join(isolatedBin(h), h));
+        assert.equal(verified.version, pinnedHarnessVersions[h].version);
+        assert.equal(verified.binDir, isolatedBin(h));
       }
 
       // Full allow-list puts isolatedBin first and strips daily harnesses while keeping helper-tool.
       const fullPath = buildIsolatedVerificationPath({
         env,
-        allowedHarnesses: new Set(ALL_VERIFICATION_HARNESSES),
+        verified: ALL_VERIFICATION_HARNESSES.map((h) =>
+          verifyIsolatedHarness(h, env),
+        ),
         scratchRoot,
       });
       const fullEntries = fullPath.split(path.delimiter);
-      assert.equal(fullEntries[0], isolatedBin);
+
       assert.equal(fullEntries.includes(dailyBin), false);
       assert.ok(
         fullEntries.some((dir) => existsSync(path.join(dir, "helper-tool"))),
@@ -241,13 +251,16 @@ void describe("isolated verification harness environment helpers", () => {
         const matches = fullEntries
           .map((dir) => path.join(dir, h))
           .filter((candidate) => existsSync(candidate));
-        assert.deepEqual(matches, [path.join(isolatedBin, h)]);
+        assert.deepEqual(
+          matches.map((name) => realpathSync(name)),
+          [path.join(isolatedBin(h), h)],
+        );
       }
 
       // Single-harness allow-list exposes only codex from isolatedBin and strips all daily harnesses.
       const codexOnlyPath = buildIsolatedVerificationPath({
         env,
-        allowedHarnesses: new Set(["codex"]),
+        verified: [verifyIsolatedHarness("codex", env)],
         scratchRoot: path.join(rootDir, "scratch-codex"),
       });
       const codexEntries = codexOnlyPath.split(path.delimiter);
@@ -261,7 +274,7 @@ void describe("isolated verification harness environment helpers", () => {
       assert.equal(codexMatches.length, 1);
       assert.equal(
         realpathSync(codexMatches[0]!),
-        realpathSync(path.join(isolatedBin, "codex")),
+        realpathSync(path.join(isolatedBin("codex"), "codex")),
       );
       for (const excluded of ["opencode", "mcode", "agy"] as const) {
         assert.equal(
@@ -270,28 +283,6 @@ void describe("isolated verification harness environment helpers", () => {
           `Expected '${excluded}' to be excluded from codex-only isolated PATH`,
         );
       }
-
-      // Missing required binary in isolated dir fails hard instead of falling back to PATH.
-      const incompleteDir = path.join(rootDir, "incomplete");
-      mkdirSync(path.join(incompleteDir, "bin"), { recursive: true });
-      assert.throws(
-        () =>
-          buildIsolatedVerificationPath({
-            env: {
-              [VERIFICATION_HARNESS_DIR_ENV]: incompleteDir,
-              PATH: dailyBin,
-            },
-            allowedHarnesses: new Set(["codex"]),
-            scratchRoot: path.join(rootDir, "scratch-incomplete"),
-          }),
-        (error: unknown) => {
-          assert.ok(error instanceof Error);
-          assert.match(error.message, /codex/u);
-          assert.match(error.message, /missing/u);
-          assert.match(error.message, /setup:verification-env/u);
-          return true;
-        },
-      );
     });
   });
 
@@ -309,7 +300,7 @@ void describe("isolated verification harness environment helpers", () => {
 
       const isolatedPath = buildIsolatedVerificationPath({
         env: { PATH: relativeEntry },
-        allowedHarnesses: new Set(),
+        verified: [],
         scratchRoot,
       });
       const entries = isolatedPath
@@ -333,6 +324,159 @@ void describe("isolated verification harness environment helpers", () => {
         }),
         "neighbor-ok\n",
       );
+    });
+  });
+});
+
+void describe("stable harness selection", () => {
+  void it("accepts a new major from the package's latest tag and leaves exact versions offline", async (t) => {
+    const request = t.mock.method(globalThis, "fetch", (source: string) => {
+      assert.equal(source, "https://registry.npmjs.org/@opencode/cli/latest");
+      return Response.json({ name: "@opencode/cli", version: "4.0.0" });
+    });
+    assert.equal(
+      (await resolveHarnessVersion("opencode", "latest")).version,
+      "4.0.0",
+    );
+    assert.equal(
+      (await resolveHarnessVersion("opencode", "2.7.0")).version,
+      "2.7.0",
+    );
+    assert.equal(
+      (await resolveHarnessVersion("opencode", "pinned")).version,
+      pinnedHarnessVersions.opencode.version,
+    );
+    await assert.rejects(resolveHarnessVersion("opencode", "../2.7.0"));
+    assert.equal(request.mock.callCount(), 1);
+  });
+  void it("keeps the official source and failure for unavailable or invalid stable metadata", async (t) => {
+    t.mock.method(globalThis, "fetch", (source: string) => {
+      if (source.includes("openai")) throw new Error("unreachable");
+      if (source.includes("minimax"))
+        return Response.json({
+          name: "@minimax-ai/code",
+          version: "1.0.0-rc.1",
+        });
+      if (source.includes("opencode"))
+        return Response.json({ name: "another", version: "2.0.0" });
+      return Response.json({
+        version: "1.6.6",
+        url: "https://invalid.example/a",
+        sha512: "a".repeat(128),
+      });
+    });
+    for (const harness of ALL_VERIFICATION_HARNESSES) {
+      const result = await resolveHarnessVersionResult(harness, "latest");
+      assert.ok("error" in result && result.error.length > 0);
+      assert.ok(Number.isFinite(Date.parse(result.queriedAt)));
+      assert.match(result.source, /^https:/u);
+    }
+  });
+  void it("probes two versions side by side and only exposes the selected executable", () => {
+    withTempDir((root) => {
+      const env = { [VERIFICATION_HARNESS_DIR_ENV]: root };
+      for (const version of [pinnedHarnessVersions.opencode.version, "2.7.0"]) {
+        writeExecutableScript(
+          path.join(root, "opencode", version, "bin"),
+          "opencode",
+          "echo " + version,
+        );
+      }
+      const isolated = buildIsolatedVerificationPath({
+        env,
+        scratchRoot: path.join(root, "scratch"),
+        verified: [
+          verifyIsolatedHarness("opencode", env, { version: "2.7.0" }),
+        ],
+      });
+      assert.equal(
+        execFileSync("opencode", ["--version"], {
+          env: { PATH: isolated },
+          encoding: "utf8",
+        }).trim(),
+        "2.7.0",
+      );
+      assert.equal(
+        verifyIsolatedHarness("opencode", env).version,
+        pinnedHarnessVersions.opencode.version,
+      );
+      assert.throws(
+        () => verifyIsolatedHarness("opencode", env, { version: "3.0.0" }),
+        /missing/u,
+      );
+    });
+  });
+});
+
+void describe("test:harnesses", () => {
+  void it("keeps partial results, validates probes and only reuses matching versions", () => {
+    withTempDir((root) => {
+      const manifest = path.join(root, "input.json");
+      const tests = path.join(root, "test/harnesses");
+      mkdirSync(tests, { recursive: true });
+      const versions: Record<string, string> = {
+        opencode: "9.0.0",
+        mcode: "2.1.0",
+        codex: pinnedHarnessVersions.codex.version,
+      };
+      const entries = ALL_VERIFICATION_HARNESSES.map((harness) => ({
+        harness,
+        queriedAt: new Date().toISOString(),
+        source: "https://example.test",
+        ...(harness === "agy"
+          ? { error: "upstream offline" }
+          : { version: versions[harness] }),
+      }));
+      writeFileSync(manifest, JSON.stringify(entries));
+      for (const name of ["codex", "mcode", "opencode"]) {
+        const version = versions[name]!;
+        writeExecutableScript(
+          path.join(root, name, version, "bin"),
+          name,
+          "echo '" +
+            (name === "mcode"
+              ? "2.0.0"
+              : name === "codex"
+                ? "codex-cli " + version
+                : version) +
+            "'",
+        );
+        writeFileSync(
+          path.join(tests, name + "-adapter.test.ts"),
+          'throw Error("incompatible protocol");',
+        );
+      }
+      writeFileSync(path.join(tests, "isolated-interruption.test.ts"), "");
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        [VERIFICATION_HARNESS_DIR_ENV]: root,
+      };
+      delete env.NODE_TEST_CONTEXT;
+      const run = spawnSync(
+        process.execPath,
+        [
+          path.resolve("scripts/test-harnesses.ts"),
+          "--manifest",
+          manifest,
+          "--reuse-pinned",
+        ],
+        { cwd: root, env, encoding: "utf8" },
+      );
+      assert.equal(run.status, 1, run.stderr);
+      const { results } = JSON.parse(
+        readFileSync(
+          path.join(root, "test-results/harness-report.json"),
+          "utf8",
+        ),
+      );
+      assert.deepEqual(
+        results.map((item: { status: string }) => item.status),
+        ["PASS", "FAIL", "UNVERIFIED", "UNVERIFIED"],
+      );
+      assert.equal(results[0].reused, true);
+      assert.match(results[1].error, /incompatible protocol/u);
+      assert.equal(results[2].actualVersion, "2.0.0");
+      assert.match(results[3].error, /offline/u);
     });
   });
 });

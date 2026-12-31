@@ -12,18 +12,41 @@ import {
 import { homedir } from "node:os";
 import path from "node:path";
 
+import {
+  ALL_VERIFICATION_HARNESSES,
+  assertStableVersion,
+  type VerificationHarnessName,
+} from "./harness-selection.ts";
 import { pinnedHarnessVersions } from "./harness-versions.ts";
+export * from "./harness-selection.ts";
 
 export const VERIFICATION_HARNESS_DIR_ENV = "STAR_VERIFICATION_HARNESS_DIR";
 
-export type VerificationHarnessName = keyof typeof pinnedHarnessVersions;
+export function resolveHarnessInstallDir(
+  harness: VerificationHarnessName,
+  version: string,
+  env: EnvMap = process.env,
+): string {
+  assertStableVersion(version);
+  return path.join(resolveVerificationHarnessDir(env), harness, version);
+}
 
-export const ALL_VERIFICATION_HARNESSES: readonly VerificationHarnessName[] = [
-  "codex",
-  "opencode",
-  "mcode",
-  "agy",
-];
+export function expectedHarnessVersion(
+  harness: VerificationHarnessName,
+  env: EnvMap = process.env,
+): string {
+  return env.STAR_TEST_HARNESS === harness
+    ? (env.STAR_TEST_HARNESS_VERSION ?? pinnedHarnessVersions[harness].version)
+    : pinnedHarnessVersions[harness].version;
+}
+
+export class HarnessVersionMismatch extends Error {
+  readonly actualVersion: string | undefined;
+  constructor(message: string, actualVersion: string | undefined) {
+    super(message);
+    this.actualVersion = actualVersion;
+  }
+}
 
 export type VerifiedIsolatedHarness = {
   readonly harness: VerificationHarnessName;
@@ -81,16 +104,17 @@ export function resolveVerificationHarnessDir(
 }
 
 /**
- * Formats the actionable command hint for preparing isolated pinned harnesses.
+ * Formats the actionable command hint for preparing isolated harnesses.
  */
 export function formatVerificationEnvSetupHint(
   env: EnvMap = process.env,
+  args = "",
 ): string {
   const override = getOverrideDir(env);
   if (override !== undefined) {
-    return `Run \`${VERIFICATION_HARNESS_DIR_ENV}=${override} pnpm run setup:verification-env\` to prepare pinned harnesses.`;
+    return `Run \`${VERIFICATION_HARNESS_DIR_ENV}=${override} pnpm run setup:verification-env${args}\` to prepare isolated harnesses.`;
   }
-  return `Run \`pnpm run setup:verification-env\` to prepare pinned harnesses in '${resolveVerificationHarnessDir(env)}'.`;
+  return `Run \`pnpm run setup:verification-env${args}\` to prepare isolated harnesses in '${resolveVerificationHarnessDir(env)}'.`;
 }
 
 function candidateExtensions(platform: NodeJS.Platform): readonly string[] {
@@ -185,21 +209,28 @@ function formatSpawnFailureReason(error: unknown): string {
 }
 
 /**
- * Verifies a pinned harness directly inside the isolated verification directory
+ * Verifies a selected harness directly inside the isolated verification directory
  * (never searches `env.PATH`). Throws with harness name, expected version,
  * isolated path, failure reason, and setup command hint.
  */
-export function verifyIsolatedPinnedHarness(
+export function verifyIsolatedHarness(
   harness: VerificationHarnessName,
   env: EnvMap = process.env,
-  options?: { readonly binDirOverride?: string },
+  options?: { readonly binDirOverride?: string; readonly version?: string },
 ): VerifiedIsolatedHarness {
-  const expectedVersion = pinnedHarnessVersions[harness].version;
+  const expectedVersion =
+    options?.version ?? expectedHarnessVersion(harness, env);
   const binDir =
     options?.binDirOverride !== undefined
       ? path.resolve(options.binDirOverride)
-      : path.join(resolveVerificationHarnessDir(env), "bin");
-  const setupHint = formatVerificationEnvSetupHint(env);
+      : path.join(
+          resolveHarnessInstallDir(harness, expectedVersion, env),
+          "bin",
+        );
+  const setupHint = formatVerificationEnvSetupHint(
+    env,
+    ` --harness ${harness} --version ${expectedVersion}`,
+  );
   const located = locateHarnessInBinDir(harness, binDir);
 
   if (located.executable === undefined) {
@@ -232,8 +263,9 @@ export function verifyIsolatedPinnedHarness(
   const firstLine = rawOutput.split(/\r?\n/u)[0]?.trim() ?? "";
   const actualVersion = parseHarnessVersionOutput(harness, firstLine);
   if (actualVersion !== expectedVersion) {
-    throw new Error(
-      `Isolated verification harness '${harness}' version mismatch at '${located.executable}': expected '${expectedVersion}' from packages/tooling-config/harness-versions.ts, got '${firstLine}'. ${setupHint}`,
+    throw new HarnessVersionMismatch(
+      `Isolated verification harness '${harness}' version mismatch at '${located.executable}': expected '${expectedVersion}', got '${firstLine}'. ${setupHint}`,
+      actualVersion,
     );
   }
 
@@ -243,20 +275,6 @@ export function verifyIsolatedPinnedHarness(
     version: expectedVersion,
     binDir,
     rawVersionOutput: rawOutput,
-  };
-}
-
-/**
- * Verifies all four pinned harnesses inside the isolated verification directory.
- */
-export function verifyAllIsolatedPinnedHarnesses(
-  env: EnvMap = process.env,
-): Record<VerificationHarnessName, VerifiedIsolatedHarness> {
-  return {
-    codex: verifyIsolatedPinnedHarness("codex", env),
-    opencode: verifyIsolatedPinnedHarness("opencode", env),
-    mcode: verifyIsolatedPinnedHarness("mcode", env),
-    agy: verifyIsolatedPinnedHarness("agy", env),
   };
 }
 
@@ -323,7 +341,7 @@ export function buildIsolatedPathWithoutHarnesses(
  */
 export function buildIsolatedVerificationPath(options: {
   readonly env?: EnvMap;
-  readonly allowedHarnesses: ReadonlySet<VerificationHarnessName>;
+  readonly verified: readonly VerifiedIsolatedHarness[];
   readonly scratchRoot: string;
 }): string {
   const env = options.env ?? process.env;
@@ -332,45 +350,16 @@ export function buildIsolatedVerificationPath(options: {
     new Set<string>(ALL_VERIFICATION_HARNESSES),
     options.scratchRoot,
   );
-  if (options.allowedHarnesses.size === 0) {
+  if (options.verified.length === 0) {
     return sanitizedPath;
   }
 
-  const binDir = path.join(resolveVerificationHarnessDir(env), "bin");
-  const setupHint = formatVerificationEnvSetupHint(env);
-  const locatedByHarness = new Map<VerificationHarnessName, string>();
-  for (const harness of options.allowedHarnesses) {
-    const located = locateHarnessInBinDir(harness, binDir);
-    if (located.executable === undefined) {
-      const missingPath =
-        located.nonExecutablePath ?? path.join(binDir, harness);
-      throw new Error(
-        `Isolated verification harness '${harness}' (expected ${pinnedHarnessVersions[harness].version}) is missing at '${missingPath}'. ${setupHint}`,
-      );
-    }
-    locatedByHarness.set(harness, located.executable);
+  const leadingDir = path.join(options.scratchRoot, "selected-harness-bin");
+  rmSync(leadingDir, { recursive: true, force: true });
+  mkdirSync(leadingDir, { recursive: true });
+  for (const { executable } of options.verified) {
+    symlinkSync(executable, path.join(leadingDir, path.basename(executable)));
   }
-
-  const allowsAll = ALL_VERIFICATION_HARNESSES.every((harness) =>
-    options.allowedHarnesses.has(harness),
-  );
-  let leadingDir = binDir;
-  if (!allowsAll) {
-    const pinnedMirrorDir = path.join(
-      options.scratchRoot,
-      "pinned-harness-bin",
-    );
-    rmSync(pinnedMirrorDir, { recursive: true, force: true });
-    mkdirSync(pinnedMirrorDir, { recursive: true });
-    for (const executable of locatedByHarness.values()) {
-      symlinkSync(
-        executable,
-        path.join(pinnedMirrorDir, path.basename(executable)),
-      );
-    }
-    leadingDir = pinnedMirrorDir;
-  }
-
   return [
     leadingDir,
     ...(sanitizedPath.length > 0 ? [sanitizedPath] : []),

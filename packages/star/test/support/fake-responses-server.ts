@@ -1,6 +1,14 @@
-import http from "node:http";
+import type http from "node:http";
 
-import { z } from "zod";
+import {
+  type FakeModelServer,
+  type FakeModelStep,
+  type ModelRequest,
+  type TurnContext,
+  messageRecords,
+  startFakeModelServer,
+  turnContext,
+} from "./fake-model-server.ts";
 
 export type FakeResponsesUsage = {
   readonly input_tokens: number;
@@ -35,20 +43,19 @@ export type FakeResponsesOutputItem =
       readonly text: string;
     };
 
-export type FakeResponsesStep = {
-  readonly headers?: Readonly<Record<string, string>>;
-  readonly delayMs?: number;
-  readonly httpError?: {
-    readonly status: number;
-    readonly body: unknown;
-  };
+export type FakeResponsesStep = FakeModelStep & {
+  /** Complete native SSE sequence. Each event uses its own type as the event name. */
+  readonly events?: readonly {
+    readonly type: string;
+    readonly [key: string]: unknown;
+  }[];
   readonly streamFailedAfterCreated?: {
     readonly code: string;
     readonly message: string;
   };
-  readonly hangUntilAborted?: boolean;
   readonly items?: readonly FakeResponsesOutputItem[];
-  readonly usage?: FakeResponsesUsage;
+  /** null omits usage. An omitted option supplies the default test counts. */
+  readonly usage?: FakeResponsesUsage | null;
 };
 
 export type FakeRateLimitWindowInput = {
@@ -65,86 +72,19 @@ export type FakeWhamUsageConfig = {
   readonly secondary?: FakeRateLimitWindowInput | null;
 };
 
-export type RecordedResponsesRequest = {
-  readonly seq: number;
-  readonly url: string;
-  readonly method: string;
-  readonly model?: string;
-  readonly reasoningEffort?: string;
-  readonly input: readonly unknown[];
-  readonly tools?: readonly unknown[];
-  readonly rawBody: Record<string, unknown>;
-};
+type RecordedResponsesRequest = ModelRequest &
+  TurnContext & {
+    readonly input: readonly Record<string, unknown>[];
+  };
 
-export type FakeResponsesResolverContext = {
-  readonly seq: number;
-  readonly request: RecordedResponsesRequest;
-  readonly latestUserText: string;
-  readonly latestFunctionCallOutput: string | undefined;
-};
-
-export type FakeResponsesServerHandle = {
-  readonly baseUrl: string;
+type FakeResponsesServerHandle = FakeModelServer<
+  RecordedResponsesRequest,
+  FakeResponsesStep
+> & {
   readonly responsesBaseUrl: string;
   readonly chatgptBaseUrl: string;
-  readonly recordedRequests: readonly RecordedResponsesRequest[];
-  setHandler(
-    handler: (
-      ctx: FakeResponsesResolverContext,
-    ) => FakeResponsesStep | Promise<FakeResponsesStep>,
-  ): void;
-  setQueue(steps: readonly FakeResponsesStep[]): void;
   setWhamUsage(config: FakeWhamUsageConfig): void;
-  clearRequests(): void;
-  close(): Promise<void>;
 };
-
-function extractLatestUserText(input: readonly unknown[]): string {
-  for (let i = input.length - 1; i >= 0; i -= 1) {
-    const item = input[i];
-    if (typeof item !== "object" || item === null) continue;
-    const rec = item as {
-      readonly type?: unknown;
-      readonly role?: unknown;
-      readonly content?: unknown;
-    };
-    if (
-      rec.type === "message" &&
-      rec.role === "user" &&
-      Array.isArray(rec.content)
-    ) {
-      const texts: string[] = [];
-      for (const part of rec.content) {
-        if (
-          typeof part === "object" &&
-          part !== null &&
-          "text" in part &&
-          typeof part.text === "string"
-        ) {
-          texts.push(part.text);
-        }
-      }
-      if (texts.length > 0) {
-        return texts.join("\n");
-      }
-    }
-  }
-  return "";
-}
-
-function extractLatestFunctionCallOutput(
-  input: readonly unknown[],
-): string | undefined {
-  for (let i = input.length - 1; i >= 0; i -= 1) {
-    const item = input[i];
-    if (typeof item !== "object" || item === null) continue;
-    const rec = item as { readonly type?: unknown; readonly output?: unknown };
-    if (rec.type === "function_call_output" && typeof rec.output === "string") {
-      return rec.output;
-    }
-  }
-  return undefined;
-}
 
 function writeSseEvent(
   res: http.ServerResponse,
@@ -183,15 +123,8 @@ function formatWhamWindow(win: FakeRateLimitWindowInput | null | undefined) {
  * (`/v1/responses`) and optional local ChatGPT `/backend-api/wham/usage` for Codex harness tests.
  */
 export async function startFakeResponsesServer(options?: {
-  readonly handler?: (
-    ctx: FakeResponsesResolverContext,
-  ) => FakeResponsesStep | Promise<FakeResponsesStep>;
   readonly whamUsage?: FakeWhamUsageConfig;
 }): Promise<FakeResponsesServerHandle> {
-  const recordedRequests: RecordedResponsesRequest[] = [];
-  const openSockets = new Set<http.ServerResponse>();
-  let queue: FakeResponsesStep[] = [];
-  let activeHandler = options?.handler;
   let whamUsage: FakeWhamUsageConfig = options?.whamUsage ?? {
     planType: "plus",
     allowed: true,
@@ -207,281 +140,222 @@ export async function startFakeResponsesServer(options?: {
       resetsAtSec: 1_797_600_000,
     },
   };
-  let seq = 0;
+  const server = await startFakeModelServer<
+    RecordedResponsesRequest,
+    FakeResponsesStep
+  >({
+    endpoint: "/responses",
+    parse(request) {
+      const input = messageRecords(request.rawBody.input);
+      return { ...request, input, ...turnContext(input) };
+    },
+    defaultStep: (request) => ({
+      items: [
+        {
+          kind: "message",
+          id: `msg_${String(request.seq)}`,
+          phase: "final_answer",
+          text: `Fake response #${String(request.seq)}`,
+        },
+      ],
+    }),
+    usage: () => ({
+      plan_type: whamUsage.planType ?? "plus",
+      rate_limit: {
+        allowed: whamUsage.allowed ?? true,
+        limit_reached: whamUsage.limitReached ?? false,
+        primary_window: formatWhamWindow(whamUsage.primary),
+        secondary_window: formatWhamWindow(whamUsage.secondary),
+      },
+    }),
+    respond: respondResponses,
+  });
+  return {
+    ...server,
+    responsesBaseUrl: `${server.baseUrl}/v1`,
+    chatgptBaseUrl: `${server.baseUrl}/backend-api`,
+    setWhamUsage(config) {
+      whamUsage = config;
+    },
+  };
+}
 
-  const server = http.createServer((req, res) => {
-    const reqUrl = req.url ?? "/";
-    const method = req.method ?? "GET";
+function respondResponses(
+  res: http.ServerResponse,
+  request: RecordedResponsesRequest,
+  step: FakeResponsesStep,
+): void {
+  res.writeHead(200, {
+    "content-type": "text/event-stream",
+    "cache-control": "no-cache",
+  });
+  if (step.events) {
+    for (const event of step.events) writeSseEvent(res, event.type, event);
+    if (!step.hangUntilAborted) res.end();
+    return;
+  }
+  const responseId = `resp_${String(request.seq)}`;
+  writeSseEvent(res, "response.created", {
+    type: "response.created",
+    response: { id: responseId, status: "in_progress" },
+  });
 
-    if (reqUrl.includes("/wham/usage")) {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          plan_type: whamUsage.planType ?? "plus",
-          rate_limit: {
-            allowed: whamUsage.allowed ?? true,
-            limit_reached: whamUsage.limitReached ?? false,
-            primary_window: formatWhamWindow(whamUsage.primary),
-            secondary_window: formatWhamWindow(whamUsage.secondary),
-          },
-        }),
-      );
-      return;
-    }
-
-    if (!reqUrl.endsWith("/responses") || method !== "POST") {
-      res.writeHead(404, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({ error: { message: `Unknown route ${reqUrl}` } }),
-      );
-      return;
-    }
-
-    let raw = "";
-    req.setEncoding("utf8");
-    req.on("data", (chunk: string) => {
-      raw += chunk;
+  if (step.streamFailedAfterCreated !== undefined) {
+    writeSseEvent(res, "response.failed", {
+      type: "response.failed",
+      response: {
+        id: responseId,
+        status: "failed",
+        error: {
+          code: step.streamFailedAfterCreated.code,
+          message: step.streamFailedAfterCreated.message,
+        },
+      },
     });
-    req.on("end", () => {
-      void (async () => {
-        seq += 1;
-        const currentSeq = seq;
-        const parsed = z.looseObject({}).parse(JSON.parse(raw));
-        const inputArr = Array.isArray(parsed.input) ? parsed.input : [];
-        const reasoningObj =
-          typeof parsed.reasoning === "object" && parsed.reasoning !== null
-            ? (parsed.reasoning as { readonly effort?: unknown })
-            : undefined;
-        const record: RecordedResponsesRequest = {
-          seq: currentSeq,
-          url: reqUrl,
-          method,
-          ...(typeof parsed.model === "string" ? { model: parsed.model } : {}),
-          ...(typeof reasoningObj?.effort === "string"
-            ? { reasoningEffort: reasoningObj.effort }
-            : {}),
-          input: inputArr,
-          ...(Array.isArray(parsed.tools) ? { tools: parsed.tools } : {}),
-          rawBody: parsed,
-        };
-        recordedRequests.push(record);
+    res.end();
+    return;
+  }
 
-        const ctx: FakeResponsesResolverContext = {
-          seq: currentSeq,
-          request: record,
-          latestUserText: extractLatestUserText(inputArr),
-          latestFunctionCallOutput: extractLatestFunctionCallOutput(inputArr),
-        };
+  if (step.hangUntilAborted) {
+    return;
+  }
 
-        let step: FakeResponsesStep;
-        if (queue.length > 0) {
-          step = queue.shift()!;
-        } else if (activeHandler !== undefined) {
-          step = await activeHandler(ctx);
-        } else {
-          step = {
-            items: [
-              {
-                kind: "message",
-                id: `msg_${String(currentSeq)}`,
-                phase: "final_answer",
-                text: `Fake response #${String(currentSeq)}`,
-              },
-            ],
-          };
-        }
-
-        if (step.delayMs !== undefined && step.delayMs > 0) {
-          await new Promise<void>((resolve) => {
-            const timer = setTimeout(resolve, step.delayMs);
-            res.once("close", () => {
-              clearTimeout(timer);
-              resolve();
-            });
-          });
-          if (res.destroyed || res.writableEnded) {
-            return;
-          }
-        }
-
-        if (step.httpError !== undefined) {
-          res.writeHead(step.httpError.status, {
-            "content-type": "application/json",
-            ...step.headers,
-          });
-          res.end(JSON.stringify(step.httpError.body));
-          return;
-        }
-
-        res.writeHead(200, {
-          "content-type": "text/event-stream",
-          "cache-control": "no-cache",
-          ...step.headers,
+  const items = step.items ?? [];
+  for (let idx = 0; idx < items.length; idx += 1) {
+    const item = items[idx]!;
+    if (item.kind === "reasoning") {
+      writeSseEvent(res, "response.output_item.added", {
+        type: "response.output_item.added",
+        output_index: idx,
+        item: {
+          id: item.id,
+          type: "reasoning",
+          summary: [],
+          content: [],
+        },
+      });
+      const summaryDeltas = item.summaryDeltas ?? [];
+      if (summaryDeltas.length > 0) {
+        writeSseEvent(res, "response.reasoning_summary_part.added", {
+          type: "response.reasoning_summary_part.added",
+          item_id: item.id,
+          output_index: idx,
+          summary_index: 0,
+          part: { type: "summary_text", text: "" },
         });
-        openSockets.add(res);
-        res.once("close", () => {
-          openSockets.delete(res);
-        });
-
-        const responseId = `resp_${String(currentSeq)}`;
-        writeSseEvent(res, "response.created", {
-          type: "response.created",
-          response: { id: responseId, status: "in_progress" },
-        });
-
-        if (step.streamFailedAfterCreated !== undefined) {
-          writeSseEvent(res, "response.failed", {
-            type: "response.failed",
-            response: {
-              id: responseId,
-              status: "failed",
-              error: {
-                code: step.streamFailedAfterCreated.code,
-                message: step.streamFailedAfterCreated.message,
-              },
-            },
+        for (const delta of summaryDeltas) {
+          writeSseEvent(res, "response.reasoning_summary_text.delta", {
+            type: "response.reasoning_summary_text.delta",
+            item_id: item.id,
+            output_index: idx,
+            summary_index: 0,
+            delta,
           });
-          res.end();
-          return;
         }
+      }
+      for (const delta of item.textDeltas ?? []) {
+        writeSseEvent(res, "response.reasoning_text.delta", {
+          type: "response.reasoning_text.delta",
+          item_id: item.id,
+          output_index: idx,
+          content_index: 0,
+          delta,
+        });
+      }
+      const summaryList =
+        item.summary ??
+        (summaryDeltas.length > 0 ? [summaryDeltas.join("")] : []);
+      const contentList =
+        item.content ??
+        (item.textDeltas !== undefined && item.textDeltas.length > 0
+          ? [item.textDeltas.join("")]
+          : []);
+      writeSseEvent(res, "response.output_item.done", {
+        type: "response.output_item.done",
+        output_index: idx,
+        item: {
+          id: item.id,
+          type: "reasoning",
+          summary: summaryList.map((text) => ({
+            type: "summary_text",
+            text,
+          })),
+          content: contentList.map((text) => ({
+            type: "reasoning_text",
+            text,
+          })),
+        },
+      });
+    } else if (item.kind === "function_call") {
+      writeSseEvent(res, "response.output_item.added", {
+        type: "response.output_item.added",
+        output_index: idx,
+        item: {
+          id: item.id,
+          type: "function_call",
+          call_id: item.callId,
+          name: item.name,
+          arguments: "",
+        },
+      });
+      writeSseEvent(res, "response.output_item.done", {
+        type: "response.output_item.done",
+        output_index: idx,
+        item: {
+          id: item.id,
+          type: "function_call",
+          call_id: item.callId,
+          name: item.name,
+          arguments: JSON.stringify(item.arguments),
+        },
+      });
+    } else {
+      writeSseEvent(res, "response.output_item.added", {
+        type: "response.output_item.added",
+        output_index: idx,
+        item: {
+          id: item.id,
+          type: "message",
+          role: "assistant",
+          status: "in_progress",
+          ...(item.phase !== undefined ? { phase: item.phase } : {}),
+          content: [],
+        },
+      });
+      for (const delta of item.textDeltas ?? []) {
+        writeSseEvent(res, "response.output_text.delta", {
+          type: "response.output_text.delta",
+          item_id: item.id,
+          output_index: idx,
+          content_index: 0,
+          delta,
+        });
+      }
+      writeSseEvent(res, "response.output_item.done", {
+        type: "response.output_item.done",
+        output_index: idx,
+        item: {
+          id: item.id,
+          type: "message",
+          role: "assistant",
+          status: "completed",
+          ...(item.phase !== undefined ? { phase: item.phase } : {}),
+          content: [{ type: "output_text", text: item.text }],
+        },
+      });
+    }
+  }
 
-        if (step.hangUntilAborted) {
-          return;
-        }
-
-        const items = step.items ?? [];
-        for (let idx = 0; idx < items.length; idx += 1) {
-          const item = items[idx]!;
-          if (item.kind === "reasoning") {
-            writeSseEvent(res, "response.output_item.added", {
-              type: "response.output_item.added",
-              output_index: idx,
-              item: {
-                id: item.id,
-                type: "reasoning",
-                summary: [],
-                content: [],
-              },
-            });
-            const summaryDeltas = item.summaryDeltas ?? [];
-            if (summaryDeltas.length > 0) {
-              writeSseEvent(res, "response.reasoning_summary_part.added", {
-                type: "response.reasoning_summary_part.added",
-                item_id: item.id,
-                output_index: idx,
-                summary_index: 0,
-                part: { type: "summary_text", text: "" },
-              });
-              for (const delta of summaryDeltas) {
-                writeSseEvent(res, "response.reasoning_summary_text.delta", {
-                  type: "response.reasoning_summary_text.delta",
-                  item_id: item.id,
-                  output_index: idx,
-                  summary_index: 0,
-                  delta,
-                });
-              }
-            }
-            for (const delta of item.textDeltas ?? []) {
-              writeSseEvent(res, "response.reasoning_text.delta", {
-                type: "response.reasoning_text.delta",
-                item_id: item.id,
-                output_index: idx,
-                content_index: 0,
-                delta,
-              });
-            }
-            const summaryList =
-              item.summary ??
-              (summaryDeltas.length > 0 ? [summaryDeltas.join("")] : []);
-            const contentList =
-              item.content ??
-              (item.textDeltas !== undefined && item.textDeltas.length > 0
-                ? [item.textDeltas.join("")]
-                : []);
-            writeSseEvent(res, "response.output_item.done", {
-              type: "response.output_item.done",
-              output_index: idx,
-              item: {
-                id: item.id,
-                type: "reasoning",
-                summary: summaryList.map((text) => ({
-                  type: "summary_text",
-                  text,
-                })),
-                content: contentList.map((text) => ({
-                  type: "reasoning_text",
-                  text,
-                })),
-              },
-            });
-          } else if (item.kind === "function_call") {
-            writeSseEvent(res, "response.output_item.added", {
-              type: "response.output_item.added",
-              output_index: idx,
-              item: {
-                id: item.id,
-                type: "function_call",
-                call_id: item.callId,
-                name: item.name,
-                arguments: "",
-              },
-            });
-            writeSseEvent(res, "response.output_item.done", {
-              type: "response.output_item.done",
-              output_index: idx,
-              item: {
-                id: item.id,
-                type: "function_call",
-                call_id: item.callId,
-                name: item.name,
-                arguments: JSON.stringify(item.arguments),
-              },
-            });
-          } else {
-            writeSseEvent(res, "response.output_item.added", {
-              type: "response.output_item.added",
-              output_index: idx,
-              item: {
-                id: item.id,
-                type: "message",
-                role: "assistant",
-                status: "in_progress",
-                ...(item.phase !== undefined ? { phase: item.phase } : {}),
-                content: [],
-              },
-            });
-            for (const delta of item.textDeltas ?? []) {
-              writeSseEvent(res, "response.output_text.delta", {
-                type: "response.output_text.delta",
-                item_id: item.id,
-                output_index: idx,
-                content_index: 0,
-                delta,
-              });
-            }
-            writeSseEvent(res, "response.output_item.done", {
-              type: "response.output_item.done",
-              output_index: idx,
-              item: {
-                id: item.id,
-                type: "message",
-                role: "assistant",
-                status: "completed",
-                ...(item.phase !== undefined ? { phase: item.phase } : {}),
-                content: [{ type: "output_text", text: item.text }],
-              },
-            });
-          }
-        }
-
-        const usage = step.usage ?? defaultUsage();
-        writeSseEvent(res, "response.completed", {
-          type: "response.completed",
-          response: {
-            id: responseId,
-            status: "completed",
-            usage: {
+  const usage = step.usage === undefined ? defaultUsage() : step.usage;
+  writeSseEvent(res, "response.completed", {
+    type: "response.completed",
+    response: {
+      id: responseId,
+      status: "completed",
+      usage:
+        usage === null
+          ? undefined
+          : {
               input_tokens: usage.input_tokens,
               input_tokens_details: {
                 cached_tokens: usage.cached_tokens,
@@ -493,50 +367,7 @@ export async function startFakeResponsesServer(options?: {
               },
               total_tokens: usage.total_tokens,
             },
-          },
-        });
-        res.end();
-      })();
-    });
+    },
   });
-
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => resolve());
-  });
-
-  const addr = server.address();
-  if (addr === null || typeof addr !== "object") {
-    throw new Error("Expected bound TCP AddressInfo for FakeResponsesServer.");
-  }
-  const baseUrl = `http://127.0.0.1:${String(addr.port)}`;
-
-  return {
-    baseUrl,
-    responsesBaseUrl: `${baseUrl}/v1`,
-    chatgptBaseUrl: `${baseUrl}/backend-api`,
-    recordedRequests,
-    setHandler(handler) {
-      queue = [];
-      activeHandler = handler;
-    },
-    setQueue(steps) {
-      queue = [...steps];
-    },
-    setWhamUsage(config) {
-      whamUsage = config;
-    },
-    clearRequests() {
-      recordedRequests.length = 0;
-    },
-    async close() {
-      for (const sock of openSockets) {
-        sock.destroy();
-      }
-      server.closeAllConnections();
-      await new Promise<void>((resolve) => {
-        server.close(() => resolve());
-      });
-    },
-  };
+  res.end();
 }

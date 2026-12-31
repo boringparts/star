@@ -1,11 +1,19 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  readdirSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 
-import { pinnedHarnessVersions } from "@star/tooling-config/harness-versions";
+import { expectedHarnessVersion } from "@star/tooling-config/verification-env";
 import { z } from "zod";
 
 import { CodexAdapter } from "../../src/adapters/codex-adapter.ts";
@@ -20,6 +28,7 @@ import { runMinimalAdapterBehaviorSuite } from "../support/adapter-behavior-suit
 import {
   buildFakeCodexConfigOverrides,
   codexIsolationDisableFlags,
+  ensurePackageTestResultsDir,
   withIsolatedCodexTestEnv,
   writeSyntheticCodexAuthFile,
 } from "../support/codex-test-env.ts";
@@ -51,15 +60,6 @@ function parseStructuredData<S extends z.ZodType>(
   };
 }
 
-function isFunctionCallOutputItem(item: unknown): boolean {
-  return (
-    typeof item === "object" &&
-    item !== null &&
-    "type" in item &&
-    item.type === "function_call_output"
-  );
-}
-
 async function waitForPidExit(pid: number, timeoutMs = 4000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -72,22 +72,25 @@ async function waitForPidExit(pid: number, timeoutMs = 4000): Promise<void> {
   }
 }
 
-void describe(`Real star CLI + daemon driving real codex-cli ${pinnedHarnessVersions.codex.version}`, () => {
+void describe(`Real star CLI + daemon driving real codex-cli ${expectedHarnessVersion("codex")}`, () => {
   void it(
     "passes the reusable minimal adapter behavior suite against real codex app-server",
     { timeout: 30_000 },
     async (t) => {
-      const hostHome = os.homedir();
-      const homeEntriesBefore = new Set(readdirSync(hostHome));
+      // A concurrent live mcode session may legitimately update the real user's home.
+      const hostHome = mkdtempSync(
+        path.join(ensurePackageTestResultsDir(), "codex-parent-"),
+      );
+      t.after(() => rmSync(hostHome, { recursive: true, force: true }));
       const minimaxDir = path.join(hostHome, ".minimax");
-      const minimaxMtimeBefore = existsSync(minimaxDir)
-        ? statSync(minimaxDir).mtimeMs
-        : undefined;
+      mkdirSync(minimaxDir);
+      const minimaxMtimeBefore = statSync(minimaxDir).mtimeMs;
       const fakeServer = await startFakeResponsesServer();
       try {
         await withIsolatedCodexTestEnv(
           t,
           {
+            extraEnv: { HOME: hostHome },
             configOverrides: buildFakeCodexConfigOverrides({
               responsesBaseUrl: fakeServer.responsesBaseUrl,
             }),
@@ -111,7 +114,7 @@ void describe(`Real star CLI + daemon driving real codex-cli ${pinnedHarnessVers
             assert.ok(explicitEffort !== undefined);
 
             fakeServer.setHandler((ctx) => {
-              if (isFunctionCallOutputItem(ctx.request.input.at(-1))) {
+              if (ctx.latestToolResult !== undefined) {
                 return {
                   items: [
                     {
@@ -175,22 +178,8 @@ void describe(`Real star CLI + daemon driving real codex-cli ${pinnedHarnessVers
       } finally {
         await fakeServer.close();
       }
-      const homeEntriesAfter = new Set(readdirSync(hostHome));
-      const addedHomeEntries = [...homeEntriesAfter].filter(
-        (entry) => !homeEntriesBefore.has(entry),
-      );
-      assert.deepStrictEqual(
-        addedHomeEntries,
-        [],
-        `Isolated Codex test leaked entries in host $HOME (${hostHome}): ${addedHomeEntries.join(", ")}`,
-      );
-      assert.equal(
-        existsSync(path.join(hostHome, ".agy-gem")),
-        homeEntriesBefore.has(".agy-gem"),
-      );
-      if (minimaxMtimeBefore !== undefined) {
-        assert.equal(statSync(minimaxDir).mtimeMs, minimaxMtimeBefore);
-      }
+      assert.deepEqual(readdirSync(hostHome), [".minimax"]);
+      assert.equal(statSync(minimaxDir).mtimeMs, minimaxMtimeBefore);
     },
   );
 
@@ -270,9 +259,7 @@ void describe(`Real star CLI + daemon driving real codex-cli ${pinnedHarnessVers
 
             let turnStep = 0;
             fakeServer.setHandler((ctx) => {
-              const lastIsToolOutput = isFunctionCallOutputItem(
-                ctx.request.input.at(-1),
-              );
+              const lastIsToolOutput = ctx.latestToolResult !== undefined;
 
               if (ctx.latestUserText === "first-cli-turn") {
                 if (!lastIsToolOutput) {
@@ -949,9 +936,7 @@ void describe(`Real star CLI + daemon driving real codex-cli ${pinnedHarnessVers
 
             let observedResumeSawPriorContext = false;
             fakeServer.setHandler((ctx) => {
-              const lastIsToolOutput = isFunctionCallOutputItem(
-                ctx.request.input.at(-1),
-              );
+              const lastIsToolOutput = ctx.latestToolResult !== undefined;
               if (ctx.latestUserText === "turn1-read-prep") {
                 if (!lastIsToolOutput) {
                   return {
@@ -973,10 +958,8 @@ void describe(`Real star CLI + daemon driving real codex-cli ${pinnedHarnessVers
                   };
                 }
                 assert.ok(
-                  ctx.latestFunctionCallOutput?.includes(
-                    "CODEX_SECRET_TOKEN_42",
-                  ),
-                  `Expected prep-context.txt output, got: ${String(ctx.latestFunctionCallOutput)}`,
+                  ctx.latestToolResult?.includes("CODEX_SECRET_TOKEN_42"),
+                  `Expected prep-context.txt output, got: ${String(ctx.latestToolResult)}`,
                 );
                 return {
                   items: [
@@ -1336,7 +1319,7 @@ void describe(`Real star CLI + daemon driving real codex-cli ${pinnedHarnessVers
   );
 
   void it(
-    `keeps live background codex ${pinnedHarnessVersions.codex.version} turns unknown, recovers completed turns once settled on disk, and converges SIGKILLed unclosed rollouts to lost`,
+    `keeps live background codex ${expectedHarnessVersion("codex")} turns unknown, recovers completed turns once settled on disk, and converges SIGKILLed unclosed rollouts to lost`,
     { timeout: 60_000 },
     async (t) => {
       const fakeServer = await startFakeResponsesServer();
