@@ -1,5 +1,16 @@
 # @boringparts/star
 
+## 0.2.2
+
+### Patch Changes
+
+- Keep an OpenCode session busy while a background shell command can still trigger more work. Star delivers the first reply immediately and records each automatic continuation as a separate turn. The CLI and SDK show which turn started the background work. Check the session status before sending another prompt or closing the session.
+- Prevent a reconnect from treating an earlier turn's idle event as completion of a newly queued prompt. When you interrupt background work, Star keeps any reply text OpenCode already delivered.
+
+### Upgrading from 0.2.1
+
+Keep your existing state directory and Hub deployment. Upgrade the CLI and any SDK dependencies to 0.2.2. Once active turns and background commands have finished and you have checked any unresolved workers, run `star daemon restart` with the updated CLI.
+
 ## 0.2.1
 
 ### Patch Changes
