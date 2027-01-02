@@ -1,4 +1,4 @@
-FROM node:26.14.0-bookworm-slim
+FROM node:26.15.1-bookworm-slim
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # Cover both users supported by the image so non-interactive commands can run global tools directly.
